@@ -140,6 +140,7 @@ export interface EditOptions {
   speed: number;
   crop?: CropSettings | null;
   audio_fade: boolean;
+  cut_fade?: boolean;
 }
 
 export interface FfmpegStatus {

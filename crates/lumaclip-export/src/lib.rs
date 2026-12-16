@@ -57,6 +57,8 @@ pub struct EditOptions {
     pub crop: Option<CropSettings>,
     #[serde(default)]
     pub audio_fade: bool,
+    #[serde(default)]
+    pub cut_fade: bool,
 }
 
 impl Default for EditOptions {
@@ -66,6 +68,7 @@ impl Default for EditOptions {
             speed: 1.0,
             crop: None,
             audio_fade: false,
+            cut_fade: false,
         }
     }
 }
@@ -175,6 +178,10 @@ pub enum ExportMode {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportRequest {
     pub input_path: PathBuf,
@@ -192,6 +199,8 @@ pub struct ExportRequest {
     pub ffmpeg_override: Option<PathBuf>,
     #[serde(default)]
     pub edits: EditOptions,
+    #[serde(default = "default_true")]
+    pub supports_av1_hw: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -524,6 +533,12 @@ pub(crate) fn build_export_args_for_segments(
         "pipe:1".into(),
     ];
 
+    let base_seek = if multi_segment {
+        segments_secs[0].0.max(0.0)
+    } else {
+        0.0
+    };
+
     if !multi_segment {
         let (seek_secs, end_secs) = segments_secs[0];
         let duration_secs = (end_secs - seek_secs).max(0.1);
@@ -539,7 +554,14 @@ pub(crate) fn build_export_args_for_segments(
             format!("{duration_secs:.3}"),
         ]);
     } else {
+        let span = (segments_secs.last().map(|&(_, e)| e).unwrap_or(base_seek) - base_seek)
+            .max(0.1)
+            + 0.25;
         args.extend([
+            "-ss".into(),
+            format!("{base_seek:.3}"),
+            "-t".into(),
+            format!("{span:.3}"),
             "-i".into(),
             req.input_path.to_string_lossy().into_owned(),
         ]);
@@ -611,13 +633,32 @@ pub(crate) fn build_export_args_for_segments(
 
         let mut concat_inputs = Vec::with_capacity(k * 2);
         for (i, &(s, e)) in segments_secs.iter().enumerate() {
-            filter_parts.push(format!(
-                "[vsp{i}]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vs{i}]"
-            ));
+            let rel_s = (s - base_seek).max(0.0);
+            let rel_e = (e - base_seek).max(rel_s + 0.05);
+            let seg_dur = (rel_e - rel_s).max(0.05);
+
+            let mut v_chain = format!(
+                "[vsp{i}]trim=start={rel_s:.3}:end={rel_e:.3},setpts=PTS-STARTPTS"
+            );
+            let mut a_suffix = String::new();
+            if req.edits.cut_fade {
+                let fade_half = 0.125_f64.min(seg_dur * 0.35);
+                if i > 0 {
+                    v_chain.push_str(&format!(",fade=t=in:st=0:d={fade_half:.3}"));
+                    a_suffix.push_str(&format!(",afade=t=in:st=0:d={fade_half:.3}"));
+                }
+                if i + 1 < k {
+                    let out_st = (seg_dur - fade_half).max(0.0);
+                    v_chain.push_str(&format!(",fade=t=out:st={out_st:.3}:d={fade_half:.3}"));
+                    a_suffix.push_str(&format!(",afade=t=out:st={out_st:.3}:d={fade_half:.3}"));
+                }
+            }
+            v_chain.push_str(&format!("[vs{i}]"));
+            filter_parts.push(v_chain);
             concat_inputs.push(format!("[vs{i}]"));
             if let Some(ref albls) = a_splits {
                 filter_parts.push(format!(
-                    "{}atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[as{i}]",
+                    "{}atrim=start={rel_s:.3}:end={rel_e:.3},asetpts=PTS-STARTPTS{a_suffix}[as{i}]",
                     albls[i]
                 ));
                 concat_inputs.push(format!("[as{i}]"));
@@ -684,11 +725,12 @@ pub(crate) fn build_export_args_for_segments(
                 if let Some(ref amap) = audio_map_label {
                     args.extend(["-map".into(), amap.clone()]);
                 }
-                let maxrate_kbps = sdr_maxrate_cap_kbps(eff_h, req.src_fps, true);
+                let use_av1 = req.supports_av1_hw;
+                let maxrate_kbps = sdr_maxrate_cap_kbps(eff_h, req.src_fps, use_av1);
                 let maxrate_str = format!("{maxrate_kbps}k");
                 args.extend([
                     "-c:v".into(),
-                    "av1_nvenc".into(),
+                    if use_av1 { "av1_nvenc" } else { "hevc_nvenc" }.into(),
                     "-preset".into(),
                     "p5".into(),
                     "-cq".into(),
@@ -708,6 +750,9 @@ pub(crate) fn build_export_args_for_segments(
                     "-temporal-aq".into(),
                     "0".into(),
                 ]);
+                if !use_av1 && req.src_is_hdr {
+                    args.extend(["-profile:v".into(), "main10".into()]);
+                }
                 if req.src_is_hdr {
                     args.extend([
                         "-color_primaries".into(),
@@ -946,6 +991,7 @@ mod tests {
             normalize_loudness: false,
             ffmpeg_override: None,
             edits: EditOptions::default(),
+            supports_av1_hw: true,
         }
     }
 
@@ -1065,6 +1111,7 @@ mod tests {
             speed: 2.0,
             crop: Some(CropSettings { aspect: AspectPreset::Ratio1x1, pan_x: 0.5, pan_y: 0.5 }),
             audio_fade: true,
+            cut_fade: false,
         };
         let args = build_export_args_for_segments(
             &req,
@@ -1076,6 +1123,9 @@ mod tests {
             None,
         );
         let joined = args.join(" ");
+        assert!(joined.contains("-ss 1.000 -t 10.250 -i"));
+        assert!(joined.contains("trim=start=0.000:end=3.000"));
+        assert!(joined.contains("trim=start=5.000:end=10.000"));
         assert!(joined.contains("split=2[vsp0][vsp1]"));
         assert!(joined.contains("concat=n=2:v=1:a=1[vcat][acat]"));
         assert!(joined.contains("crop=2160:2160:840:0"));
@@ -1083,6 +1133,61 @@ mod tests {
         assert!(joined.contains("atempo=2.000"));
         assert!(joined.contains("afade=t=in:st=0:d=0.300"));
         assert!(joined.contains("afade=t=out:st=3.700:d=0.300"));
+        assert!(!joined.contains(",fade=t=in"));
+        assert!(!joined.contains(",fade=t=out"));
         assert!(joined.contains("av1_nvenc"));
+
+        // RTX 20/30 GPU without AV1 NVENC seamlessly falls back to hevc_nvenc main10
+        req.supports_av1_hw = false;
+        let hevc_args = build_export_args_for_segments(
+            &req,
+            &req.output_path,
+            &[(1.0, 4.0), (6.0, 11.0)],
+            Some((2160, 2160, 840, 0)),
+            2.0,
+            false,
+            None,
+        );
+        let hevc_joined = hevc_args.join(" ");
+        assert!(hevc_joined.contains("hevc_nvenc"));
+        assert!(hevc_joined.contains("-profile:v main10"));
+    }
+
+    #[test]
+    fn cut_fade_adds_boundary_dip_fades_between_stitched_segments() {
+        let mut req = sample_req(ExportMode::LosslessHdr);
+        req.edits.cut_fade = true;
+        // Include one short 0.20s middle segment to verify fade_half clamps cleanly (0.20 * 0.35 = 0.070s)
+        let args = build_export_args_for_segments(
+            &req,
+            &req.output_path,
+            &[(1.0, 4.0), (5.0, 5.20), (7.0, 10.0)],
+            None,
+            1.0,
+            false,
+            None,
+        );
+        let joined = args.join(" ");
+        // Segment 0 (3.0s): out fade only (0.125s starting at 2.875s)
+        assert!(joined.contains(
+            "[vsp0]trim=start=0.000:end=3.000,setpts=PTS-STARTPTS,fade=t=out:st=2.875:d=0.125[vs0]"
+        ));
+        assert!(joined.contains(
+            "[asp0]atrim=start=0.000:end=3.000,asetpts=PTS-STARTPTS,afade=t=out:st=2.875:d=0.125[as0]"
+        ));
+        // Segment 1 (0.20s): clamped 0.070s in + out fade (out at 0.130s)
+        assert!(joined.contains(
+            "[vsp1]trim=start=4.000:end=4.200,setpts=PTS-STARTPTS,fade=t=in:st=0:d=0.070,fade=t=out:st=0.130:d=0.070[vs1]"
+        ));
+        assert!(joined.contains(
+            "[asp1]atrim=start=4.000:end=4.200,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.070,afade=t=out:st=0.130:d=0.070[as1]"
+        ));
+        // Segment 2 (3.0s): in fade only
+        assert!(joined.contains(
+            "[vsp2]trim=start=6.000:end=9.000,setpts=PTS-STARTPTS,fade=t=in:st=0:d=0.125[vs2]"
+        ));
+        assert!(joined.contains(
+            "[asp2]atrim=start=6.000:end=9.000,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.125[as2]"
+        ));
     }
 }

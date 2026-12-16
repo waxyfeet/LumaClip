@@ -10,10 +10,13 @@ import {
   Crop,
   Download,
   ExternalLink,
+  FolderOpen,
   Gauge,
+  Keyboard,
   Pause,
   Pencil,
   Play,
+  Redo2,
   Repeat,
   RotateCcw,
   Save,
@@ -24,6 +27,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Undo2,
   Upload,
   Volume2,
   X,
@@ -209,7 +213,59 @@ export function ClipEditor({
   const [speed, setSpeed] = useState<0.5 | 1 | 2>(1);
   const [crop, setCrop] = useState<CropSettings | null>(null);
   const [audioFade, setAudioFade] = useState<boolean>(false);
+  const [cutFade, setCutFade] = useState<boolean>(false);
   const [grabbingStill, setGrabbingStill] = useState<boolean>(false);
+
+  // Undo / Redo history & Shortcuts popover
+  type TimelineSnapshot = {
+    startMs: number;
+    endMs: number;
+    bladeMarksMs: number[];
+    cutRanges: CutRangeMs[];
+  };
+  const [undoStack, setUndoStack] = useState<TimelineSnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<TimelineSnapshot[]>([]);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const shortcutsRef = useRef<HTMLDivElement | null>(null);
+  const handleDragSnapRef = useRef<{ snap: TimelineSnapshot; pushed: boolean } | null>(null);
+  const slipDragRef = useRef<{
+    originClientX: number;
+    snap: TimelineSnapshot;
+    pushed: boolean;
+  } | null>(null);
+
+  const timelineSnapshotRef = useRef<TimelineSnapshot>({
+    startMs: 0,
+    endMs: clip.duration_ms,
+    bladeMarksMs: [],
+    cutRanges: [],
+  });
+  timelineSnapshotRef.current = {
+    startMs,
+    endMs,
+    bladeMarksMs,
+    cutRanges,
+  };
+
+  useEffect(() => {
+    if (!showShortcuts) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (shortcutsRef.current && !shortcutsRef.current.contains(e.target as Node)) {
+        setShowShortcuts(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowShortcuts(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showShortcuts]);
 
   const [lanes, setLanes] = useState<(TrackMixSetting & { solo: boolean })[]>(() =>
     bundle.audio_tracks.map((t) => ({
@@ -259,9 +315,18 @@ export function ClipEditor({
       speed,
       crop,
       audio_fade: audioFade,
+      cut_fade: cutFade,
     }),
-    [cutRanges, speed, crop, audioFade]
+    [cutRanges, speed, crop, audioFade, cutFade]
   );
+
+  const canSplitAtPlayhead = useMemo(() => {
+    const ms = Math.round(currentMs);
+    if (ms <= startMs + 150 || ms >= endMs - 150) return false;
+    if (cutRanges.some((c) => ms >= c.start_ms && ms <= c.end_ms)) return false;
+    if (bladeMarksMs.some((m) => Math.abs(m - ms) < 150)) return false;
+    return true;
+  }, [currentMs, startMs, endMs, cutRanges, bladeMarksMs]);
 
   const keptSegments = useMemo(
     () => computeKeptSegmentsClient(startMs, endMs, cutRanges),
@@ -488,32 +553,93 @@ export function ClipEditor({
     [clip.duration_ms]
   );
 
+  const cloneSnapshot = useCallback(
+    (s: TimelineSnapshot): TimelineSnapshot => ({
+      startMs: s.startMs,
+      endMs: s.endMs,
+      bladeMarksMs: [...s.bladeMarksMs],
+      cutRanges: s.cutRanges.map((c) => ({ ...c })),
+    }),
+    []
+  );
+
+  const pushUndoSnapshot = useCallback(
+    (customSnap?: TimelineSnapshot) => {
+      const snap = cloneSnapshot(customSnap ?? timelineSnapshotRef.current);
+      setUndoStack((prev) => [...prev.slice(-39), snap]);
+      setRedoStack([]);
+    },
+    [cloneSnapshot]
+  );
+
+  const applyTimelineSnapshot = useCallback(
+    (snap: TimelineSnapshot) => {
+      setStartMs(snap.startMs);
+      setEndMs(snap.endMs);
+      setBladeMarksMs([...snap.bladeMarksMs]);
+      setCutRanges(snap.cutRanges.map((c) => ({ ...c })));
+      setSelectedSegIdx(null);
+      if (!playing && videoRef.current && (currentMs < snap.startMs || currentMs > snap.endMs)) {
+        seekTo(snap.startMs);
+      }
+    },
+    [playing, currentMs, seekTo]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    const current = cloneSnapshot(timelineSnapshotRef.current);
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((s) => [...s.slice(-39), current]);
+    applyTimelineSnapshot(prev);
+  }, [undoStack, cloneSnapshot, applyTimelineSnapshot]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    const current = cloneSnapshot(timelineSnapshotRef.current);
+    setRedoStack((s) => s.slice(0, -1));
+    setUndoStack((s) => [...s.slice(-39), current]);
+    applyTimelineSnapshot(next);
+  }, [redoStack, cloneSnapshot, applyTimelineSnapshot]);
+
   const togglePlay = useCallback(async () => {
     const v = videoRef.current;
     if (!v) return;
+    if (skimRafRef.current !== null) {
+      cancelAnimationFrame(skimRafRef.current);
+      skimRafRef.current = null;
+    }
+    setSkimMs(null);
     if (audioCtxRef.current?.state === "suspended") {
-      await audioCtxRef.current.resume();
+      await audioCtxRef.current.resume().catch(() => {});
     }
     if (v.paused) {
-      const curMs = v.currentTime * 1000;
-      if (curMs >= endMs - 40 || curMs < startMs) {
-        seekTo(startMs);
+      let targetMs = currentMs;
+      if (targetMs >= endMs - 40 || targetMs < startMs) {
+        targetMs = startMs;
       }
+      seekTo(targetMs);
       setVideoError(null);
       v.playbackRate = speed;
-      await v.play();
-      for (const a of audioElsRef.current) {
-        a.playbackRate = speed;
-        a.currentTime = v.currentTime;
-        a.play().catch(() => {});
+      try {
+        await v.play();
+        for (const a of audioElsRef.current) {
+          a.playbackRate = speed;
+          a.currentTime = v.currentTime;
+          a.play().catch(() => {});
+        }
+        setPlaying(!v.paused);
+      } catch {
+        setPlaying(!v.paused);
       }
-      setPlaying(true);
     } else {
       v.pause();
       for (const a of audioElsRef.current) a.pause();
       setPlaying(false);
     }
-  }, [endMs, startMs, seekTo, speed]);
+  }, [currentMs, endMs, startMs, seekTo, speed]);
 
   // High-precision rAF playhead, cut-range skipping, loop selection & audio drift monitor
   useEffect(() => {
@@ -596,11 +722,10 @@ export function ClipEditor({
       onNotify("Playhead is inside an already snipped segment.");
       return;
     }
-    setBladeMarksMs((prev) => {
-      if (prev.some((m) => Math.abs(m - ms) < 150)) return prev;
-      return [...prev, ms].sort((a, b) => a - b);
-    });
-  }, [currentMs, startMs, endMs, cutRanges, onNotify]);
+    if (bladeMarksMs.some((m) => Math.abs(m - ms) < 150)) return;
+    pushUndoSnapshot();
+    setBladeMarksMs((prev) => [...prev, ms].sort((a, b) => a - b));
+  }, [currentMs, startMs, endMs, cutRanges, bladeMarksMs, pushUndoSnapshot, onNotify]);
 
   const handleSnipSegment = useCallback(
     (segIdx: number) => {
@@ -610,10 +735,11 @@ export function ClipEditor({
         onNotify("At least one kept segment must remain.");
         return;
       }
+      pushUndoSnapshot();
       setCutRanges((prev) => [...prev, { start_ms: seg.start, end_ms: seg.end }]);
       setSelectedSegIdx(null);
     },
-    [interactiveSegments, onNotify]
+    [interactiveSegments, pushUndoSnapshot, onNotify]
   );
 
   // Single-bind Pro Broadcast Keyboard Shortcuts via ref
@@ -627,6 +753,9 @@ export function ClipEditor({
     seekTo,
     handleAddBladeMark,
     handleSnipSegment,
+    handleUndo,
+    handleRedo,
+    pushUndoSnapshot,
   });
   shortcutStateRef.current = {
     playing,
@@ -638,26 +767,55 @@ export function ClipEditor({
     seekTo,
     handleAddBladeMark,
     handleSnipSegment,
+    handleUndo,
+    handleRedo,
+    pushUndoSnapshot,
   };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const s = shortcutStateRef.current;
 
-      if (e.code === "Space") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        s.togglePlay();
+        if (e.shiftKey) {
+          s.handleRedo();
+        } else {
+          s.handleUndo();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        s.handleRedo();
+        return;
+      }
+
+      if (e.code === "Space") {
+        if (e.repeat) return;
+        e.preventDefault();
+        void s.togglePlay();
+      } else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && target?.getAttribute("role") !== "slider") {
+        e.preventDefault();
+        const step = (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 5000 : 1000);
+        s.seekTo(s.currentMs + step);
       } else if (e.key === "b" || e.key === "B") {
+        if (e.repeat) return;
         e.preventDefault();
         s.handleAddBladeMark();
       } else if ((e.key === "Delete" || e.key === "Backspace") && s.selectedSegIdx !== null) {
         e.preventDefault();
         s.handleSnipSegment(s.selectedSegIdx);
       } else if (e.key === "i" || e.key === "I") {
+        if (e.repeat) return;
+        s.pushUndoSnapshot();
         setStartMs(Math.min(s.currentMs, s.endMs - 250));
       } else if (e.key === "o" || e.key === "O") {
+        if (e.repeat) return;
+        s.pushUndoSnapshot();
         setEndMs(Math.max(s.currentMs, s.startMs + 250));
       } else if (e.key === ",") {
         s.seekTo(s.currentMs - Math.round(1000 / Math.max(1, clip.fps)));
@@ -668,8 +826,9 @@ export function ClipEditor({
       } else if (e.key === "l" || e.key === "L") {
         s.seekTo(s.currentMs + 2000);
       } else if (e.key === "k" || e.key === "K") {
-        if (s.playing) s.togglePlay();
-      } else if (["1", "2", "3", "4"].includes(e.key)) {
+        if (e.repeat) return;
+        if (s.playing) void s.togglePlay();
+      } else if (["1", "2", "3", "4"].includes(e.key) && !e.repeat) {
         const idx = Number(e.key) - 1;
         setLanes((prev) =>
           prev.map((l, i) => (i === idx ? { ...l, muted: !l.muted } : l))
@@ -844,9 +1003,12 @@ export function ClipEditor({
       setBladeMarksMs([]);
       setCutRanges([]);
       setSelectedSegIdx(null);
+      setUndoStack([]);
+      setRedoStack([]);
       setSpeed(1);
       setCrop(null);
       setAudioFade(false);
+      setCutFade(false);
       setAudioReady(false);
       setFilmstripUrls([]);
       autoProxyAttemptedRef.current = false;
@@ -982,7 +1144,7 @@ export function ClipEditor({
       } else if (res.copied_to_clipboard) {
         setLastExportForClipboard(res.output_path);
         setStatusMsg(
-          `Ready (${formatBytes(res.file_size_bytes)}) — Copied to clipboard! Press Ctrl+V in Discord.`
+          `Ready (${formatBytes(res.file_size_bytes)}) — Copied & saved to LumaClip\\Exports! Press Ctrl+V in Discord.`
         );
       } else {
         setLastExportForClipboard(res.output_path);
@@ -1109,6 +1271,10 @@ export function ClipEditor({
     e.stopPropagation();
     if (e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    handleDragSnapRef.current = {
+      snap: cloneSnapshot(timelineSnapshotRef.current),
+      pushed: false,
+    };
   };
 
   const moveDragHandle = (which: "in" | "out", e: React.PointerEvent<HTMLButtonElement>) => {
@@ -1117,17 +1283,76 @@ export function ClipEditor({
     const targetMs = Math.round(timelineFracFromClientX(e.clientX) * clip.duration_ms);
     if (which === "in") {
       const clamped = Math.max(0, Math.min(targetMs, endMs - 250));
+      if (clamped !== startMs && handleDragSnapRef.current && !handleDragSnapRef.current.pushed) {
+        pushUndoSnapshot(handleDragSnapRef.current.snap);
+        handleDragSnapRef.current.pushed = true;
+      }
       setStartMs(clamped);
       if (!playing && videoRef.current) {
         videoRef.current.currentTime = clamped / 1000;
       }
     } else {
       const clamped = Math.min(clip.duration_ms, Math.max(targetMs, startMs + 250));
+      if (clamped !== endMs && handleDragSnapRef.current && !handleDragSnapRef.current.pushed) {
+        pushUndoSnapshot(handleDragSnapRef.current.snap);
+        handleDragSnapRef.current.pushed = true;
+      }
       setEndMs(clamped);
       if (!playing && videoRef.current) {
         videoRef.current.currentTime = clamped / 1000;
       }
     }
+  };
+
+  const endDragHandle = () => {
+    handleDragSnapRef.current = null;
+  };
+
+  const startSlipDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    slipDragRef.current = {
+      originClientX: e.clientX,
+      snap: cloneSnapshot(timelineSnapshotRef.current),
+      pushed: false,
+    };
+  };
+
+  const moveSlipDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const slip = slipDragRef.current;
+    if (!slip || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    e.stopPropagation();
+    const el = timelineRef.current;
+    if (!el) return;
+    const width = Math.max(1, el.getBoundingClientRect().width);
+    const rawDeltaMs = Math.round(((e.clientX - slip.originClientX) / width) * clip.duration_ms);
+    const deltaMs = Math.max(
+      -slip.snap.startMs,
+      Math.min(clip.duration_ms - slip.snap.endMs, rawDeltaMs)
+    );
+    if (deltaMs !== 0 && !slip.pushed) {
+      pushUndoSnapshot(slip.snap);
+      slip.pushed = true;
+    }
+    const nextStart = slip.snap.startMs + deltaMs;
+    const nextEnd = slip.snap.endMs + deltaMs;
+    setStartMs(nextStart);
+    setEndMs(nextEnd);
+    setBladeMarksMs(slip.snap.bladeMarksMs.map((m) => m + deltaMs));
+    setCutRanges(
+      slip.snap.cutRanges.map((c) => ({
+        start_ms: c.start_ms + deltaMs,
+        end_ms: c.end_ms + deltaMs,
+      }))
+    );
+    if (!playing && videoRef.current) {
+      videoRef.current.currentTime = nextStart / 1000;
+    }
+  };
+
+  const endSlipDrag = () => {
+    slipDragRef.current = null;
   };
 
   const frameMs = Math.max(1, Math.round(1000 / Math.max(1, clip.fps)));
@@ -1302,6 +1527,11 @@ export function ClipEditor({
                 }
                 drawSplitPreviewFrame();
               }}
+              onPlay={() => setPlaying(true)}
+              onPause={() => {
+                for (const a of audioElsRef.current) a.pause();
+                setPlaying(false);
+              }}
               onSeeked={() => drawSplitPreviewFrame()}
               onWaiting={() => {
                 setVideoBuffering(true);
@@ -1454,7 +1684,14 @@ export function ClipEditor({
         {/* Transport Bar + Quick Editing Extras + Front-and-Center Trim Save Actions */}
         <div className="transport-bar">
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <button type="button" className="btn btn-primary" onClick={togglePlay}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                void togglePlay();
+              }}
+            >
               {playing ? <Pause size={13} /> : <Play size={13} />}
               {playing ? "Pause" : "Play"}
             </button>
@@ -1463,7 +1700,10 @@ export function ClipEditor({
               className="btn btn-icon"
               title="Step Back 1 Frame (,)"
               aria-label="Step back 1 frame"
-              onClick={() => seekTo(currentMs - frameMs)}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                seekTo(currentMs - frameMs);
+              }}
             >
               <ChevronLeft size={14} />
             </button>
@@ -1472,7 +1712,10 @@ export function ClipEditor({
               className="btn btn-icon"
               title="Step Forward 1 Frame (.)"
               aria-label="Step forward 1 frame"
-              onClick={() => seekTo(currentMs + frameMs)}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                seekTo(currentMs + frameMs);
+              }}
             >
               <ChevronRight size={14} />
             </button>
@@ -1481,7 +1724,10 @@ export function ClipEditor({
               className={`btn ${loopSelection ? "btn-active-cyan" : ""}`}
               title="Loop kept selection during playback"
               aria-pressed={loopSelection}
-              onClick={() => setLoopSelection((l) => !l)}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setLoopSelection((l) => !l);
+              }}
             >
               <Repeat size={12} /> Loop
             </button>
@@ -1491,10 +1737,45 @@ export function ClipEditor({
             <button
               type="button"
               className="btn"
-              title="Split kept clip at playhead (B) to snip out a boring middle section"
-              onClick={handleAddBladeMark}
+              disabled={!canSplitAtPlayhead}
+              title={
+                canSplitAtPlayhead
+                  ? "Split the clip at the white playhead line (B) to remove a section and stitch the rest together"
+                  : "Move the playhead inside a kept section to split"
+              }
+              onClick={(e) => {
+                e.currentTarget.blur();
+                handleAddBladeMark();
+              }}
             >
-              <Scissors size={12} /> Blade (B)
+              <Scissors size={12} /> Split Here (B)
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-icon"
+              disabled={undoStack.length === 0}
+              title="Undo timeline edit (Ctrl+Z)"
+              aria-label="Undo timeline edit"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                handleUndo();
+              }}
+            >
+              <Undo2 size={13} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon"
+              disabled={redoStack.length === 0}
+              title="Redo timeline edit (Ctrl+Y)"
+              aria-label="Redo timeline edit"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                handleRedo();
+              }}
+            >
+              <Redo2 size={13} />
             </button>
 
             {/* Quick Speed Toggle */}
@@ -1562,7 +1843,10 @@ export function ClipEditor({
               <button
                 type="button"
                 className={`btn ${splitScreen ? "btn-amber" : ""}`}
-                onClick={() => setSplitScreen((s) => !s)}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setSplitScreen((s) => !s);
+                }}
               >
                 <Sliders size={12} /> HDR Lab Split
               </button>
@@ -1574,6 +1858,36 @@ export function ClipEditor({
             <div className="mono" style={{ fontSize: 12 }}>
               <span style={{ color: "var(--text-primary)" }}>{formatTimecode(currentMs)}</span>
               <span style={{ color: "var(--text-muted)" }}> / {formatTimecode(clip.duration_ms)}</span>
+            </div>
+
+            <div className="shortcuts-anchor" ref={shortcutsRef}>
+              <button
+                type="button"
+                className={`btn btn-icon ${showShortcuts ? "btn-active-cyan" : ""}`}
+                title="Keyboard Shortcuts"
+                aria-label="Keyboard shortcuts"
+                aria-expanded={showShortcuts}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setShowShortcuts((v) => !v);
+                }}
+              >
+                <Keyboard size={13} />
+              </button>
+              {showShortcuts && (
+                <div className="shortcuts-popover" role="dialog" aria-label="Editor keyboard shortcuts">
+                  <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-primary)", marginBottom: 2 }}>
+                    Timeline Shortcuts
+                  </div>
+                  <div className="shortcuts-row"><span>Play / Pause</span><span className="shortcuts-kbd">Space</span></div>
+                  <div className="shortcuts-row"><span>Seek ±1s (Shift ±5s)</span><span className="shortcuts-kbd">← / →</span></div>
+                  <div className="shortcuts-row"><span>Step 1 Frame</span><span className="shortcuts-kbd">, / .</span></div>
+                  <div className="shortcuts-row"><span>Set Trim In / Out</span><span className="shortcuts-kbd">I / O</span></div>
+                  <div className="shortcuts-row"><span>Split Here / Remove</span><span className="shortcuts-kbd">B / Del</span></div>
+                  <div className="shortcuts-row"><span>Undo / Redo</span><span className="shortcuts-kbd">Ctrl+Z / Y</span></div>
+                  <div className="shortcuts-row"><span>Mute Track 1–4</span><span className="shortcuts-kbd">1 – 4</span></div>
+                </div>
+              )}
             </div>
 
             <button
@@ -1638,18 +1952,21 @@ export function ClipEditor({
           {(bladeMarksMs.length > 0 || cutRanges.length > 0) && (
             <div className="blade-bar">
               <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                {interactiveSegments.length} kept segment(s)
-                {cutRanges.length > 0 ? ` · ${cutRanges.length} snipped middle cut(s)` : ""}
+                {cutRanges.length === 0
+                  ? `${interactiveSegments.length} parts · Click any part below to remove it, or press B again to add another split`
+                  : `${interactiveSegments.length} kept part(s) · ${cutRanges.length} removed — non-red parts stitch together on save`}
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                {selectedSegIdx !== null && interactiveSegments.length > 1 && (
+                {selectedSegIdx !== null && interactiveSegments[selectedSegIdx] && interactiveSegments.length > 1 && (
                   <button
                     type="button"
                     className="btn btn-danger"
                     style={{ padding: "3px 8px", fontSize: 11 }}
                     onClick={() => handleSnipSegment(selectedSegIdx)}
                   >
-                    <Trash2 size={11} /> Snip Selected Segment (Del)
+                    <Trash2 size={11} /> Remove{" "}
+                    {formatTimecode(interactiveSegments[selectedSegIdx].start)}–
+                    {formatTimecode(interactiveSegments[selectedSegIdx].end)} (Del)
                   </button>
                 )}
                 {cutRanges.map((c, idx) => (
@@ -1658,25 +1975,43 @@ export function ClipEditor({
                     type="button"
                     className="pill pill-warn"
                     style={{ cursor: "pointer" }}
-                    title="Restore snipped segment"
-                    onClick={() =>
-                      setCutRanges((prev) => prev.filter((_, i) => i !== idx))
-                    }
+                    title="Restore this removed section"
+                    onClick={() => {
+                      pushUndoSnapshot();
+                      setCutRanges((prev) => prev.filter((_, i) => i !== idx));
+                    }}
                   >
                     <span>
-                      Cut {formatTimecode(c.start_ms)}–{formatTimecode(c.end_ms)}
+                      Restore {formatTimecode(c.start_ms)}–{formatTimecode(c.end_ms)}
                     </span>
                     <X size={11} />
                   </button>
                 ))}
+                {cutRanges.length > 0 && (
+                  <button
+                    type="button"
+                    className={`btn ${cutFade ? "btn-active-cyan" : ""}`}
+                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    aria-pressed={cutFade}
+                    title="Add a smooth 0.25s dip-to-black and audio fade between stitched parts"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      setCutFade((f) => !f);
+                    }}
+                  >
+                    <Sparkles size={11} /> Fade Cuts
+                  </button>
+                )}
                 {(bladeMarksMs.length > 0 || cutRanges.length > 0) && (
                   <button
                     type="button"
                     className="btn"
                     style={{ padding: "3px 8px", fontSize: 11 }}
                     onClick={() => {
+                      pushUndoSnapshot();
                       setBladeMarksMs([]);
                       setCutRanges([]);
+                      setCutFade(false);
                       setSelectedSegIdx(null);
                     }}
                   >
@@ -1797,7 +2132,7 @@ export function ClipEditor({
               />
             ))}
 
-            {/* Bold Kept-Range Selection Box + Centered Kept Duration Pill */}
+            {/* Bold Kept-Range Selection Box + Draggable Kept Duration Pill */}
             <div
               className="trim-selection-box"
               style={{
@@ -1805,10 +2140,18 @@ export function ClipEditor({
                 width: `${((endMs - startMs) / Math.max(1, clip.duration_ms)) * 100}%`,
               }}
             >
-              <span className="kept-duration-pill mono">
+              <button
+                type="button"
+                className="kept-duration-pill mono"
+                title="Drag left/right to slide the kept selection window"
+                onPointerDown={startSlipDrag}
+                onPointerMove={moveSlipDrag}
+                onPointerUp={endSlipDrag}
+                onPointerCancel={endSlipDrag}
+              >
                 Kept: {formatTimecode(effectiveKeptMs)}
                 {speed !== 1 ? ` (${speed}×)` : ""}
-              </span>
+              </button>
             </div>
 
             {/* Chunky Grabbable Left Bracket Handle ([ ⋮) */}
@@ -1823,12 +2166,16 @@ export function ClipEditor({
               style={{ left: `${(startMs / Math.max(1, clip.duration_ms)) * 100}%` }}
               onPointerDown={(e) => startDragHandle("in", e)}
               onPointerMove={(e) => moveDragHandle("in", e)}
+              onPointerUp={endDragHandle}
+              onPointerCancel={endDragHandle}
               onKeyDown={(e) => {
                 if (e.key === "ArrowLeft") {
                   e.preventDefault();
+                  if (!e.repeat) pushUndoSnapshot();
                   setStartMs((s) => Math.max(0, s - 100));
                 } else if (e.key === "ArrowRight") {
                   e.preventDefault();
+                  if (!e.repeat) pushUndoSnapshot();
                   setStartMs((s) => Math.min(endMs - 250, s + 100));
                 }
               }}
@@ -1849,12 +2196,16 @@ export function ClipEditor({
               style={{ left: `${(endMs / Math.max(1, clip.duration_ms)) * 100}%` }}
               onPointerDown={(e) => startDragHandle("out", e)}
               onPointerMove={(e) => moveDragHandle("out", e)}
+              onPointerUp={endDragHandle}
+              onPointerCancel={endDragHandle}
               onKeyDown={(e) => {
                 if (e.key === "ArrowLeft") {
                   e.preventDefault();
+                  if (!e.repeat) pushUndoSnapshot();
                   setEndMs((v) => Math.max(startMs + 250, v - 100));
                 } else if (e.key === "ArrowRight") {
                   e.preventDefault();
+                  if (!e.repeat) pushUndoSnapshot();
                   setEndMs((v) => Math.min(clip.duration_ms, v + 100));
                 }
               }}
@@ -2242,6 +2593,22 @@ export function ClipEditor({
             >
               <ClipboardCopy size={14} /> Fit {discordLimitMb} MB & Copy (Ctrl+V)
             </button>
+
+            <div className="discord-export-note">
+              <span>
+                Also saves an MP4 in <code className="mono">LumaClip\Exports</code>
+              </span>
+              <button
+                type="button"
+                className="link-btn-inline"
+                title="Open LumaClip\Exports folder in Explorer"
+                onClick={() =>
+                  invoke("open_exports_folder").catch((e) => setErrorMsg(String(e)))
+                }
+              >
+                <FolderOpen size={11} /> Open Exports
+              </button>
+            </div>
 
             {clipboardFailed && lastExportForClipboard && (
               <button type="button" className="btn btn-amber" onClick={handleRetryClipboardCopy}>

@@ -815,6 +815,7 @@ async fn export_clip(
             normalize_loudness: payload.normalize_loudness,
             ffmpeg_override: cfg.ffmpeg_path.clone(),
             edits: payload.edits,
+            supports_av1_hw: cached_supports_av1_hw(),
         };
 
         let result = run_export_cancellable(&req, &cancel_for_blocking, |p| {
@@ -933,6 +934,7 @@ async fn save_trimmed_clip(
         normalize_loudness: payload.normalize_loudness,
         ffmpeg_override: cfg.ffmpeg_path.clone(),
         edits: payload.edits,
+        supports_av1_hw: cached_supports_av1_hw(),
     };
 
     let cancel_for_blocking = Arc::clone(&cancel_flag);
@@ -1079,6 +1081,7 @@ async fn overwrite_original_clip(
         normalize_loudness: payload.normalize_loudness,
         ffmpeg_override: cfg.ffmpeg_path.clone(),
         edits: payload.edits,
+        supports_av1_hw: cached_supports_av1_hw(),
     };
 
     let cancel_for_blocking = Arc::clone(&cancel_flag);
@@ -1464,6 +1467,7 @@ async fn upload_to_youtube(
             normalize_loudness: normalize_loudness.unwrap_or(false),
             ffmpeg_override: cfg.ffmpeg_path.clone(),
             edits: EditOptions::default(),
+            supports_av1_hw: cached_supports_av1_hw(),
         };
         let app_c = app.clone();
         let mix_res = tokio::task::spawn_blocking(move || {
@@ -1719,6 +1723,15 @@ async fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+fn cached_supports_av1_hw() -> bool {
+    static AV1_HW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AV1_HW.get_or_init(|| {
+        probe_system_hardware()
+            .map(|hw| hw.supports_av1_10bit)
+            .unwrap_or(false)
+    })
+}
+
 #[tauri::command]
 async fn open_clips_folder(state: State<'_, StudioState>) -> Result<(), String> {
     let paths = state.paths.clone();
@@ -1728,6 +1741,20 @@ async fn open_clips_folder(state: State<'_, StudioState>) -> Result<(), String> 
         let _ = std::fs::create_dir_all(&layout.clips_dir);
         let _ = std::fs::create_dir_all(&layout.exports_dir);
         let url = layout.root.to_string_lossy().into_owned();
+        open_url_shell(&url).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_exports_folder(state: State<'_, StudioState>) -> Result<(), String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let cfg = load_config_for(&paths)?;
+        let layout = resolve_storage_layout(&cfg.buffer.clips_dir);
+        let _ = std::fs::create_dir_all(&layout.exports_dir);
+        let url = layout.exports_dir.to_string_lossy().into_owned();
         open_url_shell(&url).map_err(|e| format!("{e:#}"))
     })
     .await
@@ -2093,6 +2120,7 @@ fn main() {
             get_autostart_enabled,
             set_autostart_enabled,
             open_clips_folder,
+            open_exports_folder,
             default_tonemap_params,
             export_diagnostics_zip,
         ]);
