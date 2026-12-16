@@ -1,0 +1,680 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Capture engine priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    /// Windows.Graphics.Capture Game-Window capture (continues capturing borderless games
+    /// even when alt-tabbed to Discord/Chrome!) with automatic DXGI fallback.
+    WgcGameWindow,
+    /// Full monitor DXGI Output5 Desktop Duplication.
+    DxgiMonitor,
+}
+
+impl Default for CaptureMode {
+    fn default() -> Self {
+        Self::WgcGameWindow
+    }
+}
+
+/// Target capture resolution. Preserves ultrawide aspect ratios by scaling height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionPreset {
+    Native,
+    P1080,
+    P1440,
+    P2160,
+}
+
+impl Default for ResolutionPreset {
+    fn default() -> Self {
+        Self::Native
+    }
+}
+
+impl ResolutionPreset {
+    /// Computes even-aligned `(out_width, out_height)` preserving source aspect ratio.
+    /// Never upscales beyond source dimensions.
+    pub fn resolve_dimensions(self, src_w: u32, src_h: u32) -> (u32, u32) {
+        let target_h = match self {
+            Self::Native => src_h,
+            Self::P1080 => 1080,
+            Self::P1440 => 1440,
+            Self::P2160 => 2160,
+        };
+
+        if src_h <= target_h || src_h == 0 || src_w == 0 {
+            return (align_even(src_w), align_even(src_h));
+        }
+
+        let aspect = src_w as f64 / src_h as f64;
+        let out_h = align_even(target_h);
+        let out_w = align_even((out_h as f64 * aspect).round() as u32);
+        (out_w.max(2), out_h.max(2))
+    }
+}
+
+fn align_even(v: u32) -> u32 {
+    (v & !1).max(2)
+}
+
+/// Hardware video codec targeting NVIDIA RTX 40-series and above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    /// RTX 40/50-series AV1 10-bit (P010 input for both HDR and SDR). Default.
+    Av110Bit,
+    /// HEVC Main10 10-bit (P010 input) optional toggle for legacy editor compatibility.
+    Hevc10Bit,
+}
+
+impl Default for VideoCodec {
+    fn default() -> Self {
+        Self::Av110Bit
+    }
+}
+
+/// NVENC CQ-VBR quality tier calibrated for RTX 40-series+ AV1/HEVC 10-bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityTier {
+    /// Smallest file sizes (~70-110 MB / 2 min): CQ 30.
+    Compact,
+    /// Balanced visual sharpness and compact file sizes (~100-180 MB / 2 min): CQ 26.
+    #[serde(alias = "sweet_spot")]
+    Balanced,
+    /// High-bitrate near-lossless archival quality: CQ 20.
+    Archival,
+    /// User-defined CQ and Max Bitrate cap.
+    Custom,
+}
+
+impl Default for QualityTier {
+    fn default() -> Self {
+        Self::Balanced
+    }
+}
+
+/// Effective NVENC rate-control parameters resolved for a given output size/fps/codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedEncodeParams {
+    pub cq: u8,
+    pub max_bitrate_kbps: u32,
+    pub avg_bitrate_kbps: u32,
+    pub split_frame_encoding: bool,
+    pub zero_cuda_contention: bool,
+}
+
+/// Where rolling replay GOPs live before you hit Save Replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RingStorageMode {
+    /// Pre-allocated circular file (`ring.luma`) written on background I/O thread.
+    /// Keeps daemon RAM flat at ~20 MB regardless of replay duration.
+    DiskCircular,
+    /// Pure in-memory RAM ring buffer (zero disk writes, higher RAM usage).
+    RamOnly,
+}
+
+impl Default for RingStorageMode {
+    fn default() -> Self {
+        Self::DiskCircular
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoConfig {
+    pub capture_mode: CaptureMode,
+    pub resolution: ResolutionPreset,
+    pub fps: u32,
+    pub codec: VideoCodec,
+    pub quality_tier: QualityTier,
+    pub custom_cq: u8,
+    pub custom_max_bitrate_mbps: u32,
+    /// Keeps Lookahead & Temporal AQ OFF so NVENC uses 0% CUDA/3D shaders.
+    pub zero_cuda_contention: bool,
+    /// Enables Dual-NVENC Split-Frame encoding on RTX 4070 Ti / 4080 / 4090 / 5080 / 5090.
+    pub dual_nvenc_split_frame: bool,
+    /// Use 10-bit P010 even for SDR capture (eliminates dark banding + ~10% better AV1 compression).
+    pub ten_bit_sdr: bool,
+    pub capture_cursor: bool,
+    pub monitor_index: u32,
+    /// Opt-in desktop/non-game recording. Defaults to `false` (Game-Only Standby by default).
+    #[serde(default)]
+    pub allow_desktop_recording: bool,
+    /// User-ignored non-game executables excluded from automatic game detection.
+    #[serde(default)]
+    pub ignored_game_executables: Vec<String>,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            capture_mode: CaptureMode::WgcGameWindow,
+            resolution: ResolutionPreset::Native,
+            fps: 60,
+            codec: VideoCodec::Av110Bit,
+            quality_tier: QualityTier::Balanced,
+            custom_cq: 26,
+            custom_max_bitrate_mbps: 32,
+            zero_cuda_contention: true,
+            dual_nvenc_split_frame: true,
+            ten_bit_sdr: true,
+            capture_cursor: false,
+            monitor_index: 0,
+            allow_desktop_recording: false,
+            ignored_game_executables: Vec::new(),
+        }
+    }
+}
+
+impl VideoConfig {
+    /// Resolves optimal RTX 40-series+ CQ-VBR parameters based on actual output height & FPS.
+    pub fn resolve_encode_params(&self, out_h: u32) -> ResolvedEncodeParams {
+        let is_high_fps = self.fps >= 100;
+        let hevc_multiplier = match self.codec {
+            VideoCodec::Av110Bit => 1.0_f32,
+            VideoCodec::Hevc10Bit => 1.30_f32,
+        };
+
+        let (cq, base_max_mbps) = match self.quality_tier {
+            QualityTier::Compact => {
+                let cap = if out_h >= 2000 {
+                    if is_high_fps { 33 } else { 22 }
+                } else if out_h >= 1350 {
+                    if is_high_fps { 21 } else { 14 }
+                } else if is_high_fps {
+                    12
+                } else {
+                    8
+                };
+                (30u8, cap)
+            }
+            QualityTier::Balanced => {
+                let cap = if out_h >= 2000 {
+                    if is_high_fps { 48 } else { 32 }
+                } else if out_h >= 1350 {
+                    if is_high_fps { 30 } else { 20 }
+                } else if is_high_fps {
+                    18
+                } else {
+                    12
+                };
+                (26u8, cap)
+            }
+            QualityTier::Archival => {
+                let cap = if out_h >= 2000 {
+                    if is_high_fps { 82 } else { 55 }
+                } else if out_h >= 1350 {
+                    if is_high_fps { 52 } else { 35 }
+                } else if is_high_fps {
+                    33
+                } else {
+                    22
+                };
+                (20u8, cap)
+            }
+            QualityTier::Custom => (
+                self.custom_cq.clamp(12, 40),
+                self.custom_max_bitrate_mbps.clamp(5, 200),
+            ),
+        };
+
+        let max_bitrate_kbps =
+            ((base_max_mbps as f32 * hevc_multiplier).round() as u32) * 1000;
+        // Average bitrate target sits at ~65% of max cap under CQ-VBR; NVENC primarily obeys `cq`.
+        let avg_bitrate_kbps = (max_bitrate_kbps * 65) / 100;
+
+        ResolvedEncodeParams {
+            cq,
+            max_bitrate_kbps,
+            avg_bitrate_kbps,
+            split_frame_encoding: self.dual_nvenc_split_frame && out_h >= 1440,
+            zero_cuda_contention: self.zero_cuda_contention,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioConfig {
+    pub capture_game_track: bool,
+    pub capture_voice_track: bool,
+    pub capture_mic_track: bool,
+    pub capture_other_desktop_track: bool,
+    /// Voice chat executables whose root process tree is captured on Track 2.
+    pub voice_app_executables: Vec<String>,
+    /// Selected WASAPI microphone device ID (`None` = system default communications/capture mic).
+    pub mic_device_id: Option<String>,
+    pub aac_bitrate_kbps: u32,
+    pub auto_highlight_audio_spikes: bool,
+    pub spike_threshold_db: f32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            capture_game_track: true,
+            capture_voice_track: true,
+            capture_mic_track: true,
+            capture_other_desktop_track: false,
+            voice_app_executables: vec![
+                "Discord.exe".into(),
+                "DiscordPTB.exe".into(),
+                "DiscordCanary.exe".into(),
+                "ts3client_win64.exe".into(),
+            ],
+            mic_device_id: None,
+            aac_bitrate_kbps: 192,
+            auto_highlight_audio_spikes: true,
+            spike_threshold_db: -6.0,
+        }
+    }
+}
+
+pub const MIN_REPLAY_DURATION_SECS: u32 = 15;
+pub const MAX_REPLAY_DURATION_SECS: u32 = 1200; // 20 minutes
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BufferConfig {
+    pub storage_mode: RingStorageMode,
+    /// Replay duration saved when pressing Save Replay (seconds).
+    pub replay_duration_secs: u32,
+    /// Custom directory for `ring.luma` circular scratch file (`None` = LocalAppData cache).
+    pub ring_dir: Option<PathBuf>,
+    /// Output folder where saved `.mp4` clips are written.
+    pub clips_dir: PathBuf,
+    /// Optional storage cap in GB for unstarred raw replays (`0` = unlimited).
+    pub max_unstarred_storage_gb: u32,
+}
+
+impl BufferConfig {
+    pub fn with_default_clips_dir(clips_dir: PathBuf) -> Self {
+        Self {
+            storage_mode: RingStorageMode::DiskCircular,
+            replay_duration_secs: 120,
+            ring_dir: None,
+            clips_dir,
+            max_unstarred_storage_gb: 50,
+        }
+    }
+
+    /// Estimates the pre-allocated `ring.luma` footprint in bytes for a given replay duration
+    /// and maximum video bitrate (matching `lumaclip_buffer::ring` capacity sizing).
+    pub fn estimate_ring_bytes(duration_secs: u32, max_bitrate_kbps: u32) -> u64 {
+        let secs = duration_secs.clamp(MIN_REPLAY_DURATION_SECS, MAX_REPLAY_DURATION_SECS) as u64;
+        let est_bytes = secs.saturating_mul((max_bitrate_kbps as u64 + 1024) * 1000 / 8);
+        ((est_bytes.saturating_mul(135)) / 100).max(64 * 1024 * 1024)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyConfig {
+    pub save_replay: String,
+    pub drop_marker: String,
+    pub toggle_manual_record: String,
+    #[serde(default)]
+    pub toggle_replay: Option<String>,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            save_replay: "Alt+F10".into(),
+            drop_marker: "Alt+F9".into(),
+            toggle_manual_record: "Alt+F8".into(),
+            toggle_replay: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivacyGuardConfig {
+    pub enabled: bool,
+    pub blocked_executables: Vec<String>,
+    pub blocked_title_substrings: Vec<String>,
+}
+
+impl Default for PrivacyGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            blocked_executables: vec![
+                "1Password.exe".into(),
+                "Bitwarden.exe".into(),
+                "KeePass.exe".into(),
+                "KeePassXC.exe".into(),
+            ],
+            blocked_title_substrings: vec![
+                "InPrivate".into(),
+                "Incognito".into(),
+                "1Password".into(),
+                "Bitwarden".into(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameProfileOverride {
+    pub resolution: Option<ResolutionPreset>,
+    pub fps: Option<u32>,
+    pub replay_duration_secs: Option<u32>,
+    pub capture_mode: Option<CaptureMode>,
+    pub capture_cursor: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadConfig {
+    pub discord_webhooks: Vec<DiscordWebhookTarget>,
+    pub youtube_client_id: Option<String>,
+    pub default_discord_limit_mb: u32,
+    pub default_discord_use_av1: bool,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            discord_webhooks: Vec::new(),
+            youtube_client_id: None,
+            default_discord_limit_mb: 10,
+            default_discord_use_av1: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscordWebhookTarget {
+    pub id: String,
+    pub name: String,
+    /// Stored in Windows Credential Manager under key `discord_webhook_<id>` under service `"LumaClip"`.
+    pub has_secret: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub video: VideoConfig,
+    pub audio: AudioConfig,
+    pub buffer: BufferConfig,
+    pub hotkeys: HotkeyConfig,
+    pub privacy: PrivacyGuardConfig,
+    pub upload: UploadConfig,
+    pub ffmpeg_path: Option<PathBuf>,
+    pub start_with_windows: bool,
+    pub show_save_toast: bool,
+    #[serde(default = "default_true")]
+    pub replay_enabled: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    pub game_profiles: HashMap<String, GameProfileOverride>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let clips_dir = directories::UserDirs::new()
+            .and_then(|u| u.video_dir().map(|p| p.join("LumaClip")))
+            .unwrap_or_else(|| PathBuf::from("Clips"));
+        Self::default_with_clips_dir(clips_dir)
+    }
+}
+
+impl AppConfig {
+    pub fn default_with_clips_dir(clips_dir: PathBuf) -> Self {
+        Self {
+            video: VideoConfig::default(),
+            audio: AudioConfig::default(),
+            buffer: BufferConfig::with_default_clips_dir(clips_dir),
+            hotkeys: HotkeyConfig::default(),
+            privacy: PrivacyGuardConfig::default(),
+            upload: UploadConfig::default(),
+            ffmpeg_path: None,
+            start_with_windows: false,
+            show_save_toast: true,
+            replay_enabled: true,
+            onboarding_completed: false,
+            game_profiles: HashMap::new(),
+        }
+    }
+
+    pub fn load_or_create(path: &Path, default_clips_dir: PathBuf) -> Result<Self> {
+        if path.exists() {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read config at {}", path.display()))?;
+            let cfg: Self = toml::from_str(&text)
+                .with_context(|| format!("Failed to parse config at {}", path.display()))?;
+            std::fs::create_dir_all(&cfg.buffer.clips_dir)?;
+            Ok(cfg)
+        } else {
+            let cfg = Self::default_with_clips_dir(default_clips_dir);
+            std::fs::create_dir_all(&cfg.buffer.clips_dir)?;
+            cfg.save(path)?;
+            Ok(cfg)
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self).context("Failed to serialize config")?;
+        let tmp_path = path.with_extension(format!("toml.{}.tmp", uuid::Uuid::new_v4().simple()));
+        if std::fs::write(&tmp_path, &text).is_ok() {
+            match std::fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(rename_err) => {
+                    tracing::warn!(
+                        "Atomic config rename failed ({rename_err}); falling back to direct write at {}",
+                        path.display()
+                    );
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            }
+        }
+        std::fs::write(path, &text)
+            .with_context(|| format!("Failed to save config to {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolution_preserves_ultrawide_and_never_upscales() {
+        // 4K 16:9 -> 1440p
+        assert_eq!(ResolutionPreset::P1440.resolve_dimensions(3840, 2160), (2560, 1440));
+        // 4K 16:9 -> 1080p
+        assert_eq!(ResolutionPreset::P1080.resolve_dimensions(3840, 2160), (1920, 1080));
+        // 3440x1440 ultrawide -> 1080p keeps 21:9 aspect (~2580x1080)
+        assert_eq!(ResolutionPreset::P1080.resolve_dimensions(3440, 1440), (2580, 1080));
+        // 1080p source asked for 4K does NOT upscale
+        assert_eq!(ResolutionPreset::P2160.resolve_dimensions(1920, 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn encode_params_match_rtx40_av1_calibrated_tiers() {
+        let cfg = VideoConfig::default();
+        assert!(!cfg.allow_desktop_recording);
+        assert!(cfg.ignored_game_executables.is_empty());
+        assert_eq!(cfg.quality_tier, QualityTier::Balanced);
+        assert_eq!(cfg.custom_cq, 26);
+        assert_eq!(cfg.custom_max_bitrate_mbps, 32);
+
+        let p4k = cfg.resolve_encode_params(2160);
+        assert_eq!(p4k.cq, 26);
+        assert_eq!(p4k.max_bitrate_kbps, 32_000);
+        assert_eq!(p4k.avg_bitrate_kbps, 20_800);
+        assert!(p4k.split_frame_encoding);
+        assert!(p4k.zero_cuda_contention);
+
+        let p1440 = cfg.resolve_encode_params(1440);
+        assert_eq!(p1440.cq, 26);
+        assert_eq!(p1440.max_bitrate_kbps, 20_000);
+
+        let p1080 = cfg.resolve_encode_params(1080);
+        assert_eq!(p1080.cq, 26);
+        assert_eq!(p1080.max_bitrate_kbps, 12_000);
+        assert!(!p1080.split_frame_encoding);
+
+        let mut cfg_120 = cfg.clone();
+        cfg_120.fps = 120;
+        assert_eq!(cfg_120.resolve_encode_params(2160).max_bitrate_kbps, 48_000);
+        assert_eq!(cfg_120.resolve_encode_params(1440).max_bitrate_kbps, 30_000);
+        assert_eq!(cfg_120.resolve_encode_params(1080).max_bitrate_kbps, 18_000);
+
+        let mut compact = cfg.clone();
+        compact.quality_tier = QualityTier::Compact;
+        assert_eq!(compact.resolve_encode_params(2160).cq, 30);
+        assert_eq!(compact.resolve_encode_params(2160).max_bitrate_kbps, 22_000);
+        assert_eq!(compact.resolve_encode_params(1440).max_bitrate_kbps, 14_000);
+        assert_eq!(compact.resolve_encode_params(1080).max_bitrate_kbps, 8_000);
+        compact.fps = 120;
+        assert_eq!(compact.resolve_encode_params(2160).max_bitrate_kbps, 33_000);
+        assert_eq!(compact.resolve_encode_params(1440).max_bitrate_kbps, 21_000);
+        assert_eq!(compact.resolve_encode_params(1080).max_bitrate_kbps, 12_000);
+
+        let mut archival = cfg.clone();
+        archival.quality_tier = QualityTier::Archival;
+        assert_eq!(archival.resolve_encode_params(2160).cq, 20);
+        assert_eq!(archival.resolve_encode_params(2160).max_bitrate_kbps, 55_000);
+        assert_eq!(archival.resolve_encode_params(1440).max_bitrate_kbps, 35_000);
+        assert_eq!(archival.resolve_encode_params(1080).max_bitrate_kbps, 22_000);
+
+        archival.fps = 120;
+        assert_eq!(archival.resolve_encode_params(2160).max_bitrate_kbps, 82_000);
+        assert_eq!(archival.resolve_encode_params(1440).max_bitrate_kbps, 52_000);
+        assert_eq!(archival.resolve_encode_params(1080).max_bitrate_kbps, 33_000);
+
+        let mut hevc_balanced = cfg.clone();
+        hevc_balanced.codec = VideoCodec::Hevc10Bit;
+        assert_eq!(hevc_balanced.resolve_encode_params(1080).max_bitrate_kbps, 16_000);
+        assert_eq!(hevc_balanced.resolve_encode_params(1440).max_bitrate_kbps, 26_000);
+        assert_eq!(hevc_balanced.resolve_encode_params(2160).max_bitrate_kbps, 42_000);
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_false_and_preserves_legacy_toml() {
+        let def = AppConfig::default();
+        assert!(!def.onboarding_completed);
+        assert!(!def.start_with_windows);
+
+        let full_toml = toml::to_string_pretty(&def).unwrap();
+        let legacy_toml: String = full_toml
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !t.starts_with("onboarding_completed")
+                    && !t.starts_with("ignored_game_executables")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("quality_tier = \"balanced\"", "quality_tier = \"sweet_spot\"");
+
+        let parsed: AppConfig = toml::from_str(&legacy_toml).unwrap();
+        assert!(!parsed.onboarding_completed);
+        assert_eq!(parsed.video.codec, VideoCodec::Av110Bit);
+        assert_eq!(parsed.video.quality_tier, QualityTier::Balanced);
+        assert!(parsed.video.ignored_game_executables.is_empty());
+        assert_eq!(parsed.video.resolve_encode_params(2160).avg_bitrate_kbps, 20_800);
+    }
+
+    #[test]
+    fn allow_desktop_recording_defaults_false_on_legacy_toml() {
+        let def = AppConfig::default();
+        assert!(!def.video.allow_desktop_recording);
+
+        let full_toml = toml::to_string_pretty(&def).unwrap();
+        let legacy_toml: String = full_toml
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("allow_desktop_recording"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let parsed: AppConfig = toml::from_str(&legacy_toml).unwrap();
+        assert!(!parsed.video.allow_desktop_recording);
+
+        let mut enabled = def.clone();
+        enabled.video.allow_desktop_recording = true;
+        let enabled_toml = toml::to_string_pretty(&enabled).unwrap();
+        let reparsed: AppConfig = toml::from_str(&enabled_toml).unwrap();
+        assert!(reparsed.video.allow_desktop_recording);
+    }
+
+    #[test]
+    fn save_creates_and_overwrites_existing_config_cleanly() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_cfg_save_{}", uuid::Uuid::new_v4()));
+        let cfg_path = dir.join("config.toml");
+
+        let mut cfg = AppConfig::default_with_clips_dir(dir.join("Clips"));
+        cfg.save(&cfg_path).unwrap();
+        assert!(cfg_path.is_file());
+
+        cfg.onboarding_completed = true;
+        cfg.video.fps = 120;
+        cfg.save(&cfg_path).unwrap();
+
+        let reloaded = AppConfig::load_or_create(&cfg_path, dir.join("Clips")).unwrap();
+        assert!(reloaded.onboarding_completed);
+        assert_eq!(reloaded.video.fps, 120);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_enabled_defaults_true_and_toggle_replay_roundtrips() {
+        let def = AppConfig::default();
+        assert!(def.replay_enabled);
+        assert_eq!(def.hotkeys.toggle_replay, None);
+
+        let full_toml = toml::to_string_pretty(&def).unwrap();
+        let legacy_toml: String = full_toml
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !t.starts_with("replay_enabled") && !t.starts_with("toggle_replay")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let legacy_parsed: AppConfig = toml::from_str(&legacy_toml).unwrap();
+        assert!(legacy_parsed.replay_enabled);
+        assert_eq!(legacy_parsed.hotkeys.toggle_replay, None);
+
+        let mut custom = AppConfig::default();
+        custom.replay_enabled = false;
+        custom.hotkeys.toggle_replay = Some("Alt+F7".into());
+        let custom_toml = toml::to_string_pretty(&custom).unwrap();
+        let custom_parsed: AppConfig = toml::from_str(&custom_toml).unwrap();
+        assert!(!custom_parsed.replay_enabled);
+        assert_eq!(custom_parsed.hotkeys.toggle_replay.as_deref(), Some("Alt+F7"));
+    }
+
+    #[test]
+    fn replay_duration_bounds_and_ring_footprint_estimate_match_ring_formula() {
+        assert_eq!(MIN_REPLAY_DURATION_SECS, 15);
+        assert_eq!(MAX_REPLAY_DURATION_SECS, 1200);
+
+        let est_20m_4k = BufferConfig::estimate_ring_bytes(1200, 65_000);
+        let expected = ((1200u64 * ((65_000u64 + 1024) * 1000 / 8)) * 135) / 100;
+        assert_eq!(est_20m_4k, expected);
+        assert_eq!(est_20m_4k, 13_369_860_000);
+
+        // Values above MAX_REPLAY_DURATION_SECS clamp to 1200s
+        assert_eq!(BufferConfig::estimate_ring_bytes(9999, 65_000), est_20m_4k);
+
+        // Very small durations clamp to MIN_REPLAY_DURATION_SECS and respect the 64 MiB floor
+        assert_eq!(BufferConfig::estimate_ring_bytes(1, 500), 64 * 1024 * 1024);
+        assert_eq!(
+            BufferConfig::estimate_ring_bytes(1, 65_000),
+            BufferConfig::estimate_ring_bytes(MIN_REPLAY_DURATION_SECS, 65_000)
+        );
+    }
+}

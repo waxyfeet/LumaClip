@@ -1,0 +1,528 @@
+use anyhow::{anyhow, Context, Result};
+use lumaclip_core::{ColorSpaceEpoch, MasteringDisplayMetadata};
+use serde::{Deserialize, Serialize};
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput6, DXGI_ADAPTER_DESC1,
+    DXGI_OUTPUT_DESC1,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+};
+
+pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+#[derive(Debug, Clone)]
+pub struct NvidiaAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub dedicated_vram_mb: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DisplayInfo {
+    pub monitor_index: u32,
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub color_epoch: ColorSpaceEpoch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorCapabilityInfo {
+    pub monitor_index: u32,
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub is_hdr: bool,
+    pub max_luminance_nits: f32,
+    pub sdr_white_level_nits: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareCapabilities {
+    pub gpu_name: String,
+    pub dedicated_vram_mb: u64,
+    pub is_rtx_40_plus: bool,
+    pub supports_av1_10bit: bool,
+    pub supports_hevc_10bit: bool,
+    pub supports_split_frame: bool,
+    pub monitors: Vec<MonitorCapabilityInfo>,
+}
+
+/// Probes the NVIDIA DXGI adapter, RTX 40-series+ capabilities, and all connected monitors.
+pub fn probe_system_hardware() -> Result<HardwareCapabilities> {
+    let (adapter, adapter_info) = find_nvidia_adapter()?;
+    let (is_rtx_40_plus, supports_av1_10bit, supports_hevc_10bit, supports_split_frame) =
+        detect_rtx_capabilities(&adapter_info);
+
+    let mut monitors = Vec::new();
+    let mut idx = 0u32;
+    unsafe {
+        while let Ok(output) = adapter.EnumOutputs(idx) {
+            if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+                if let Ok(desc) = out6.GetDesc1() {
+                    let device_name = utf16_to_string(&desc.DeviceName);
+                    let width =
+                        (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).unsigned_abs();
+                    let height =
+                        (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).unsigned_abs();
+                    let refresh_hz = query_monitor_refresh_hz(&desc.DeviceName).unwrap_or(60);
+                    let color_epoch = desc_to_color_epoch(&desc, &device_name);
+                    let (is_hdr, max_luminance_nits, sdr_white_level_nits) = match color_epoch {
+                        ColorSpaceEpoch::HdrRec2020Pq {
+                            mastering_display,
+                            sdr_white_level_nits,
+                        } => (true, mastering_display.max_luminance_nits, sdr_white_level_nits),
+                        ColorSpaceEpoch::SdrRec709 => (false, 80.0, 80.0),
+                    };
+                    monitors.push(MonitorCapabilityInfo {
+                        monitor_index: idx,
+                        device_name,
+                        width,
+                        height,
+                        refresh_hz,
+                        is_hdr,
+                        max_luminance_nits,
+                        sdr_white_level_nits,
+                    });
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    Ok(HardwareCapabilities {
+        gpu_name: adapter_info.name,
+        dedicated_vram_mb: adapter_info.dedicated_vram_mb,
+        is_rtx_40_plus,
+        supports_av1_10bit,
+        supports_hevc_10bit,
+        supports_split_frame,
+        monitors,
+    })
+}
+
+fn detect_rtx_capabilities(info: &NvidiaAdapterInfo) -> (bool, bool, bool, bool) {
+    let lower = info.name.to_ascii_lowercase();
+    let is_ada_or_newer_id = (0x2600..=0x2FFF).contains(&info.device_id);
+    let is_rtx_40_plus = lower.contains("rtx 40")
+        || lower.contains("rtx 50")
+        || lower.contains("rtx 60")
+        || lower.contains("rtx pro")
+        || lower.contains("ada")
+        || lower.contains("l40")
+        || is_ada_or_newer_id;
+
+    let supports_av1_10bit = is_rtx_40_plus;
+    let supports_hevc_10bit = info.vendor_id == NVIDIA_VENDOR_ID;
+    let is_dual_nvenc_model = lower.contains("4070 ti")
+        || lower.contains("4080")
+        || lower.contains("4090")
+        || lower.contains("5070 ti")
+        || lower.contains("5080")
+        || lower.contains("5090")
+        || lower.contains("rtx 4500")
+        || lower.contains("rtx 5000")
+        || lower.contains("rtx 6000")
+        || lower.contains("l40")
+        || (is_rtx_40_plus
+            && info.dedicated_vram_mb >= 15_000
+            && !lower.contains("4060")
+            && !lower.contains("4070")
+            && !lower.contains("5060"));
+
+    (
+        is_rtx_40_plus,
+        supports_av1_10bit,
+        supports_hevc_10bit,
+        is_rtx_40_plus && is_dual_nvenc_model,
+    )
+}
+
+fn query_monitor_refresh_hz(device_name_utf16: &[u16]) -> Option<u32> {
+    unsafe {
+        let mut devmode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(
+            PCWSTR(device_name_utf16.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut devmode,
+        )
+        .as_bool()
+            && devmode.dmDisplayFrequency > 1
+        {
+            Some(devmode.dmDisplayFrequency)
+        } else {
+            None
+        }
+    }
+}
+
+/// Finds the primary NVIDIA GPU adapter (RTX 40-series+ target).
+pub fn find_nvidia_adapter() -> Result<(IDXGIAdapter1, NvidiaAdapterInfo)> {
+    unsafe {
+        let factory: IDXGIFactory1 =
+            CreateDXGIFactory1().context("Failed to create DXGI 1.1 factory")?;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            let desc: DXGI_ADAPTER_DESC1 = adapter.GetDesc1()?;
+            if desc.VendorId == NVIDIA_VENDOR_ID {
+                let name = utf16_to_string(&desc.Description);
+                let info = NvidiaAdapterInfo {
+                    name,
+                    vendor_id: desc.VendorId,
+                    device_id: desc.DeviceId,
+                    dedicated_vram_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
+                };
+                return Ok((adapter, info));
+            }
+            idx += 1;
+        }
+        Err(anyhow!(
+            "No NVIDIA GPU adapter found. LumaClip requires an NVIDIA RTX 40-series or newer GPU."
+        ))
+    }
+}
+
+/// Returns `true` if the `IDXGIFactory1` backing `adapter` is still current (no display mode / HDR toggle).
+pub fn is_adapter_factory_current(adapter: &IDXGIAdapter1) -> bool {
+    unsafe {
+        adapter
+            .GetParent::<IDXGIFactory1>()
+            .map(|f| f.IsCurrent().as_bool())
+            .unwrap_or(false)
+    }
+}
+
+fn refresh_adapter_if_stale(adapter: &IDXGIAdapter1) -> Result<IDXGIAdapter1> {
+    if is_adapter_factory_current(adapter) {
+        return Ok(adapter.clone());
+    }
+    let (fresh, _) = find_nvidia_adapter()?;
+    Ok(fresh)
+}
+
+/// Resolves an `IDXGIOutput6` by monitor index on the given adapter (refreshing if DXGI factory is stale).
+pub fn get_output6_by_index(adapter: &IDXGIAdapter1, monitor_index: u32) -> Result<IDXGIOutput6> {
+    let active_adapter = refresh_adapter_if_stale(adapter)?;
+    unsafe {
+        let output = active_adapter
+            .EnumOutputs(monitor_index)
+            .with_context(|| format!("Monitor index {monitor_index} not found on NVIDIA adapter"))?;
+        output
+            .cast::<IDXGIOutput6>()
+            .context("Output does not support IDXGIOutput6 (Windows 10 1803+ required)")
+    }
+}
+
+/// Resolves the `IDXGIOutput6` currently displaying a given window handle (for WGC HDR detection).
+pub fn get_output6_for_window(adapter: &IDXGIAdapter1, hwnd: HWND) -> Result<IDXGIOutput6> {
+    let active_adapter = refresh_adapter_if_stale(adapter)?;
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        let mut idx = 0u32;
+        while let Ok(output) = active_adapter.EnumOutputs(idx) {
+            if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+                let desc = out6.GetDesc1()?;
+                if desc.Monitor == hmon {
+                    return Ok(out6);
+                }
+            }
+            idx += 1;
+        }
+        get_output6_by_index(&active_adapter, 0)
+    }
+}
+
+/// Queries live `ColorSpaceEpoch` (SDR Rec.709 vs HDR Rec.2020 PQ + real monitor primaries & nits
+/// + Windows SDR content brightness slider) for a DXGI output.
+pub fn query_output_info(output6: &IDXGIOutput6, monitor_index: u32) -> Result<DisplayInfo> {
+    unsafe {
+        let desc: DXGI_OUTPUT_DESC1 = output6.GetDesc1()?;
+        let device_name = utf16_to_string(&desc.DeviceName);
+        let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).unsigned_abs();
+        let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).unsigned_abs();
+        let color_epoch = desc_to_color_epoch(&desc, &device_name);
+
+        Ok(DisplayInfo {
+            monitor_index,
+            device_name,
+            width,
+            height,
+            color_epoch,
+        })
+    }
+}
+
+/// Convenience helper: queries the current `ColorSpaceEpoch` for a specific monitor handle.
+pub fn query_monitor_color_epoch(adapter: &IDXGIAdapter1, hwnd: HWND) -> Result<ColorSpaceEpoch> {
+    let out6 = get_output6_for_window(adapter, hwnd)?;
+    Ok(query_output_info(&out6, 0)?.color_epoch)
+}
+
+fn is_valid_cie_xy(xy: [f32; 2]) -> bool {
+    xy[0].is_finite()
+        && xy[1].is_finite()
+        && xy[0] > 0.01
+        && xy[0] <= 1.0
+        && xy[1] > 0.01
+        && xy[1] <= 1.0
+}
+
+fn desc_to_color_epoch(desc: &DXGI_OUTPUT_DESC1, device_name: &str) -> ColorSpaceEpoch {
+    if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        || desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+    {
+        let mut md = MasteringDisplayMetadata {
+            red_primary: desc.RedPrimary,
+            green_primary: desc.GreenPrimary,
+            blue_primary: desc.BluePrimary,
+            white_point: desc.WhitePoint,
+            max_luminance_nits: desc.MaxLuminance,
+            min_luminance_nits: desc.MinLuminance,
+        };
+        // Sanity clamp if a monitor reports broken EDID zeros/NaNs
+        if !md.max_luminance_nits.is_finite() || md.max_luminance_nits < 100.0 {
+            md.max_luminance_nits = 1000.0;
+        }
+        if !md.min_luminance_nits.is_finite()
+            || md.min_luminance_nits <= 0.0
+            || md.min_luminance_nits > 5.0
+        {
+            md.min_luminance_nits = 0.005;
+        }
+        if !is_valid_cie_xy(md.red_primary)
+            || !is_valid_cie_xy(md.green_primary)
+            || !is_valid_cie_xy(md.blue_primary)
+            || !is_valid_cie_xy(md.white_point)
+        {
+            let def = MasteringDisplayMetadata::default();
+            md.red_primary = def.red_primary;
+            md.green_primary = def.green_primary;
+            md.blue_primary = def.blue_primary;
+            md.white_point = def.white_point;
+        }
+        let sdr_white_level_nits = query_sdr_white_level_nits(device_name).unwrap_or(240.0);
+        ColorSpaceEpoch::HdrRec2020Pq {
+            mastering_display: md,
+            sdr_white_level_nits,
+        }
+    } else {
+        ColorSpaceEpoch::SdrRec709
+    }
+}
+
+/// Queries Windows Settings -> HDR -> "SDR content brightness" in nits for a given GDI device name
+/// (e.g., `\\.\DISPLAY1`). Windows reports `SDRWhiteLevel` where `1000 == 80 nits`.
+pub fn query_sdr_white_level_nits(gdi_device_name: &str) -> Option<f32> {
+    unsafe {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).0
+            != 0
+        {
+            return None;
+        }
+
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .0 != 0
+        {
+            return None;
+        }
+
+        for path in paths.iter().take(path_count as usize) {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            src_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src_name.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            src_name.header.adapterId = path.sourceInfo.adapterId;
+            src_name.header.id = path.sourceInfo.id;
+
+            if DisplayConfigGetDeviceInfo(&mut src_name.header) != 0 {
+                continue;
+            }
+            let name = utf16_to_string(&src_name.viewGdiDeviceName);
+            if !name.eq_ignore_ascii_case(gdi_device_name) {
+                continue;
+            }
+
+            let mut sdr_white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            sdr_white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            sdr_white.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+            sdr_white.header.adapterId = path.targetInfo.adapterId;
+            sdr_white.header.id = path.targetInfo.id;
+
+            if DisplayConfigGetDeviceInfo(&mut sdr_white.header) == 0 && sdr_white.SDRWhiteLevel > 0
+            {
+                return Some((sdr_white.SDRWhiteLevel as f32) * 80.0 / 1000.0);
+            }
+        }
+        None
+    }
+}
+
+pub fn monitor_gdi_name(hmon: HMONITOR) -> Option<String> {
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _).as_bool() {
+            Some(utf16_to_string(&info.szDevice))
+        } else {
+            None
+        }
+    }
+}
+
+fn utf16_to_string(slice: &[u16]) -> String {
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+
+    #[test]
+    fn desc_to_color_epoch_validates_all_primaries_and_g10_scrgb() {
+        let mut desc = DXGI_OUTPUT_DESC1 {
+            ColorSpace: DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            RedPrimary: [0.68, 0.32],
+            GreenPrimary: [0.265, 0.69],
+            BluePrimary: [0.15, 0.06],
+            WhitePoint: [0.3127, 0.3290],
+            MaxLuminance: 1200.0,
+            MinLuminance: 0.01,
+            ..Default::default()
+        };
+
+        // Valid HDR10 primaries preserved
+        let ep = desc_to_color_epoch(&desc, "");
+        match ep {
+            ColorSpaceEpoch::HdrRec2020Pq { mastering_display, .. } => {
+                assert_eq!(mastering_display.max_luminance_nits, 1200.0);
+                assert_eq!(mastering_display.red_primary, [0.68, 0.32]);
+            }
+            _ => panic!("expected HDR epoch"),
+        }
+
+        // Invalid blue_primary (<= 0.01) or > 1.0 resets primaries to safe fallback
+        desc.BluePrimary = [0.0, 0.06];
+        let ep_bad_blue = desc_to_color_epoch(&desc, "");
+        match ep_bad_blue {
+            ColorSpaceEpoch::HdrRec2020Pq { mastering_display, .. } => {
+                assert_eq!(mastering_display.blue_primary, MasteringDisplayMetadata::default().blue_primary);
+                assert_eq!(mastering_display.max_luminance_nits, 1200.0);
+            }
+            _ => panic!("expected HDR epoch"),
+        }
+
+        // > 1.0 primary also resets
+        desc.BluePrimary = [0.15, 0.06];
+        desc.GreenPrimary = [1.2, 0.69];
+        let ep_over = desc_to_color_epoch(&desc, "");
+        match ep_over {
+            ColorSpaceEpoch::HdrRec2020Pq { mastering_display, .. } => {
+                assert_eq!(mastering_display.green_primary, MasteringDisplayMetadata::default().green_primary);
+            }
+            _ => panic!("expected HDR epoch"),
+        }
+
+        // G10_NONE_P709 (scRGB Advanced Color) recognized as HDR
+        desc.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        desc.GreenPrimary = [0.265, 0.69];
+        assert!(desc_to_color_epoch(&desc, "").is_hdr());
+
+        // G22_NONE_P709 -> SDR
+        desc.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        assert!(!desc_to_color_epoch(&desc, "").is_hdr());
+    }
+
+    #[test]
+    fn desc_to_color_epoch_transitions_sdr_hdr_sdr_cleanly() {
+        let mut desc = DXGI_OUTPUT_DESC1 {
+            ColorSpace: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            RedPrimary: [0.68, 0.32],
+            GreenPrimary: [0.265, 0.69],
+            BluePrimary: [0.15, 0.06],
+            WhitePoint: [0.3127, 0.3290],
+            MaxLuminance: 1400.0,
+            MinLuminance: 0.005,
+            ..Default::default()
+        };
+
+        // 1. Desktop starts in SDR (G22)
+        let ep_sdr_initial = desc_to_color_epoch(&desc, "");
+        assert_eq!(ep_sdr_initial, ColorSpaceEpoch::SdrRec709);
+
+        // 2. Game launches with HDR ON / AutoHDR -> G2084 PQ
+        desc.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let ep_hdr_g2084 = desc_to_color_epoch(&desc, "");
+        match ep_hdr_g2084 {
+            ColorSpaceEpoch::HdrRec2020Pq {
+                mastering_display,
+                sdr_white_level_nits,
+            } => {
+                assert_eq!(mastering_display.max_luminance_nits, 1400.0);
+                assert!(sdr_white_level_nits >= 80.0);
+            }
+            _ => panic!("expected HDR epoch for G2084"),
+        }
+
+        // 3. Windowed/scRGB HDR composition -> G10 scRGB
+        desc.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        desc.MaxLuminance = 1000.0;
+        let ep_hdr_g10 = desc_to_color_epoch(&desc, "");
+        match ep_hdr_g10 {
+            ColorSpaceEpoch::HdrRec2020Pq {
+                mastering_display, ..
+            } => {
+                assert_eq!(mastering_display.max_luminance_nits, 1000.0);
+            }
+            _ => panic!("expected HDR epoch for G10"),
+        }
+
+        // 4. User exits game & toggles HDR OFF -> returns to G22 SDR
+        desc.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        assert_eq!(desc_to_color_epoch(&desc, ""), ColorSpaceEpoch::SdrRec709);
+    }
+
+    #[test]
+    fn rtx_4080_capability_detection() {
+        let info = NvidiaAdapterInfo {
+            name: "NVIDIA GeForce RTX 4080".into(),
+            vendor_id: NVIDIA_VENDOR_ID,
+            device_id: 0x2704,
+            dedicated_vram_mb: 16384,
+        };
+        let (rtx40, av1, hevc, split) = detect_rtx_capabilities(&info);
+        assert!(rtx40);
+        assert!(av1);
+        assert!(hevc);
+        assert!(split);
+    }
+}

@@ -1,0 +1,444 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ClipEditor } from "./components/ClipEditor";
+import { ClipLibrary } from "./components/ClipLibrary";
+import { SettingsModal } from "./components/SettingsModal";
+import { SetupWizardModal } from "./components/SetupWizardModal";
+import { TopBar } from "./components/TopBar";
+import type {
+  AppConfig,
+  ClipRecord,
+  DaemonTelemetry,
+  HardwareCapabilities,
+  PreparedEditorBundle,
+  RecorderUiEvent,
+} from "./types";
+
+export function App() {
+  const [mediaBaseUrl, setMediaBaseUrl] = useState("");
+  const [telemetry, setTelemetry] = useState<DaemonTelemetry | null>(null);
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [clips, setClips] = useState<ClipRecord[]>([]);
+  const [storage, setStorage] = useState({ unstarred_bytes: 0, cap_gb: 50 });
+
+  const [filter, setFilter] = useState<string>("all");
+  const [search, setSearch] = useState("");
+  const [savingReplay, setSavingReplay] = useState(false);
+  const [capturingTest, setCapturingTest] = useState(false);
+  const [togglingReplay, setTogglingReplay] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showWizard, setShowWizard] = useState(false);
+  const autoOpenedWizardRef = useRef(false);
+
+  const [activeBundle, setActiveBundle] = useState<PreparedEditorBundle | null>(null);
+  const [thumbVersions, setThumbVersions] = useState<Record<string, number>>({});
+  const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
+  const [hardwareError, setHardwareError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast(msg);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const refreshLibrary = useCallback(async () => {
+    invoke<AppConfig>("get_config")
+      .then((cfg) => {
+        setConfig(cfg);
+        if (!cfg.onboarding_completed && !autoOpenedWizardRef.current) {
+          autoOpenedWizardRef.current = true;
+          setShowWizard(true);
+        }
+      })
+      .catch((e) => console.error(e));
+
+    try {
+      const [list, st] = await Promise.all([
+        invoke<ClipRecord[]>("list_clips", {
+          query: { hdr_only: false, starred_only: false },
+        }),
+        invoke<{ unstarred_bytes: number; cap_gb: number }>("get_storage_stats"),
+      ]);
+      setClips(list);
+      setStorage(st);
+      setActiveBundle((prev) => {
+        if (!prev) return null;
+        const updated = list.find((c) => c.id === prev.clip.id);
+        return updated ? { ...prev, clip: updated } : prev;
+      });
+    } catch (e) {
+      console.error(e);
+    }
+  }, []);
+
+  const telemetryInFlightRef = useRef(false);
+  const lastUnfocusedPollRef = useRef(0);
+  const pollTelemetry = useCallback((force = false) => {
+    if (document.hidden) return;
+    if (!force && !document.hasFocus()) {
+      const now = Date.now();
+      if (now - lastUnfocusedPollRef.current < 3000) return;
+      lastUnfocusedPollRef.current = now;
+    }
+    if (telemetryInFlightRef.current) return;
+    telemetryInFlightRef.current = true;
+    invoke<DaemonTelemetry>("get_daemon_telemetry")
+      .then(setTelemetry)
+      .catch((e) => console.error(e))
+      .finally(() => {
+        telemetryInFlightRef.current = false;
+      });
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const baseUrl = await invoke<string>("get_media_base_url");
+        if (mounted) setMediaBaseUrl(baseUrl);
+      } catch (e) {
+        console.error(e);
+      }
+      if (mounted) {
+        await refreshLibrary();
+        pollTelemetry(true);
+        invoke<HardwareCapabilities>("get_system_hardware")
+          .then((hw) => {
+            if (mounted) {
+              setHardware(hw);
+              setHardwareError(null);
+            }
+          })
+          .catch((e) => {
+            if (mounted) setHardwareError(String(e));
+          });
+      }
+    })();
+
+    const timer = window.setInterval(() => pollTelemetry(false), 1200);
+    const onVisibility = () => {
+      if (!document.hidden && document.hasFocus()) pollTelemetry(true);
+    };
+    const onFocus = () => {
+      // Gentle compositor wakeup after DWM/fullscreen game transitions on multi-monitor setups
+      document.documentElement.style.transform = "translateZ(0)";
+      window.requestAnimationFrame(() => {
+        document.documentElement.style.transform = "";
+      });
+      pollTelemetry(true);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refreshLibrary, pollTelemetry]);
+
+  useEffect(() => {
+    const unlistenPromise = listen<RecorderUiEvent>("recorder-event", (event) => {
+      const ev = event.payload;
+      if (ev.kind === "replay_saved") {
+        showToast(`Replay saved: ${ev.game_name} (${(ev.duration_ms / 1000).toFixed(1)}s)`);
+        refreshLibrary();
+      } else if (ev.kind === "thumbnail_ready") {
+        setClips((prev) =>
+          prev.map((c) =>
+            c.id === ev.clip_id ? { ...c, thumbnail_path: ev.thumbnail_path } : c
+          )
+        );
+        setThumbVersions((prev) => ({
+          ...prev,
+          [ev.clip_id]: (prev[ev.clip_id] ?? 0) + 1,
+        }));
+      } else if (ev.kind === "marker_dropped") {
+        showToast(`Highlight pin dropped: ${ev.label}`);
+      } else if (ev.kind === "manual_record_toggled") {
+        pollTelemetry(true);
+        if (!ev.recording) {
+          refreshLibrary();
+          showToast("Manual recording finalized!");
+        } else {
+          showToast("Manual recording started.");
+        }
+      } else if (ev.kind === "replay_toggled") {
+        pollTelemetry(true);
+        refreshLibrary();
+        showToast(
+          ev.enabled
+            ? "Instant Replay ON — ready (Game-Only Standby until a game starts)"
+            : "Instant Replay OFF — 0% GPU/CPU/disk"
+        );
+      } else if (ev.kind === "status_changed") {
+        pollTelemetry(true);
+      } else if (ev.kind === "pipeline_error") {
+        showToast(`Capture notice: ${ev.message}`);
+      }
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, [pollTelemetry, refreshLibrary, showToast]);
+
+  const handleToggleReplay = async (enabled: boolean) => {
+    setTogglingReplay(true);
+    try {
+      await invoke("daemon_set_replay_enabled", { enabled });
+      pollTelemetry(true);
+      await refreshLibrary();
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setTogglingReplay(false);
+    }
+  };
+
+  const handleSaveReplay = async () => {
+    setSavingReplay(true);
+    try {
+      await invoke<string>("daemon_save_replay", { durationSecs: null });
+      showToast("Instant replay saved!");
+      await refreshLibrary();
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setSavingReplay(false);
+    }
+  };
+
+  const handleCaptureTestClip = async () => {
+    setCapturingTest(true);
+    showToast("Capturing 4-second GPU test clip...");
+    try {
+      await invoke<string>("capture_test_clip");
+      showToast("4-second test clip captured!");
+      await refreshLibrary();
+      pollTelemetry(true);
+    } catch (e) {
+      showToast(`Test capture failed: ${e}`);
+    } finally {
+      setCapturingTest(false);
+    }
+  };
+
+  const handleTogglePause = async () => {
+    if (!telemetry) return;
+    const nextPaused = telemetry.state !== "paused";
+    try {
+      await invoke("daemon_set_paused", { paused: nextPaused });
+      showToast(nextPaused ? "Capture paused." : "Capture resumed.");
+      pollTelemetry(true);
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleDropMarker = async () => {
+    try {
+      await invoke("daemon_drop_marker", { label: null });
+      showToast("Highlight pin dropped!");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleToggleManualRecord = async () => {
+    try {
+      await invoke("daemon_toggle_manual_record");
+      pollTelemetry(true);
+      await refreshLibrary();
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleIgnoreGameExe = async (exeName: string) => {
+    try {
+      await invoke("ignore_game_exe", { exeName });
+      showToast(`Ignored "${exeName}" — returning to 0% GPU Standby.`);
+      pollTelemetry(true);
+      await refreshLibrary();
+    } catch (e) {
+      showToast(`Failed to ignore app: ${e}`);
+    }
+  };
+
+  const handleOpenClip = async (clip: ClipRecord) => {
+    try {
+      const bundle = await invoke<PreparedEditorBundle>("prepare_clip_editor", {
+        clipId: clip.id,
+      });
+      setActiveBundle(bundle);
+    } catch (e) {
+      showToast(`Failed to open editor: ${e}`);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <TopBar
+        telemetry={telemetry}
+        savingReplay={savingReplay}
+        togglingReplay={togglingReplay}
+        onToggleReplay={handleToggleReplay}
+        onSaveReplay={handleSaveReplay}
+        onTogglePause={handleTogglePause}
+        onDropMarker={handleDropMarker}
+        onToggleManualRecord={handleToggleManualRecord}
+        onOpenFolder={() =>
+          invoke("open_clips_folder").catch((e) => showToast(String(e)))
+        }
+        onOpenSettings={() => setShowSettings(true)}
+      />
+
+      {activeBundle && config ? (
+        <ClipEditor
+          key={activeBundle.clip.id}
+          bundle={activeBundle}
+          config={config}
+          onBack={() => {
+            setActiveBundle(null);
+            refreshLibrary();
+          }}
+          onClipChanged={refreshLibrary}
+          onClipUpdated={(updated) => {
+            setActiveBundle((prev) => (prev ? { ...prev, clip: updated } : null));
+            setThumbVersions((prev) => ({
+              ...prev,
+              [updated.id]: (prev[updated.id] ?? 0) + 1,
+            }));
+            refreshLibrary();
+          }}
+          onOpenSettings={() => setShowSettings(true)}
+          onNotify={showToast}
+        />
+      ) : (
+        <ClipLibrary
+          clips={clips}
+          mediaBaseUrl={mediaBaseUrl}
+          thumbVersions={thumbVersions}
+          telemetry={telemetry}
+          config={config}
+          hardware={hardware}
+          hardwareError={hardwareError}
+          capturingTest={capturingTest}
+          togglingReplay={togglingReplay}
+          selectedFilter={filter}
+          search={search}
+          unstarredBytes={storage.unstarred_bytes}
+          capGb={storage.cap_gb}
+          onFilterChange={setFilter}
+          onSearchChange={setSearch}
+          onOpenClip={handleOpenClip}
+          onOpenSettings={() => setShowSettings(true)}
+          onToggleStar={async (clip) => {
+            try {
+              await invoke("star_clip", { clipId: clip.id, starred: !clip.starred });
+              await refreshLibrary();
+            } catch (e) {
+              showToast(String(e));
+            }
+          }}
+          onDeleteClip={async (clip) => {
+            try {
+              await invoke("delete_clip", { clipId: clip.id });
+              showToast(`Deleted "${clip.title}".`);
+              await refreshLibrary();
+            } catch (e) {
+              showToast(`Delete failed: ${e}`);
+            }
+          }}
+          onPruneStorage={async () => {
+            try {
+              const count = await invoke<number>("prune_unstarred");
+              showToast(
+                count > 0 ? `Cleaned ${count} old unstarred clip(s).` : "Storage is within cap."
+              );
+              await refreshLibrary();
+            } catch (e) {
+              showToast(String(e));
+            }
+          }}
+          onCaptureTestClip={handleCaptureTestClip}
+          onToggleReplay={handleToggleReplay}
+          onIgnoreGameExe={handleIgnoreGameExe}
+        />
+      )}
+
+      {showSettings && config && (
+        <SettingsModal
+          config={config}
+          onClose={() => setShowSettings(false)}
+          onSave={async (newCfg) => {
+            await invoke("update_config", { config: newCfg });
+            setConfig(newCfg);
+            pollTelemetry(true);
+            showToast("Settings saved & applied.");
+          }}
+          onOpenWizard={() => setShowWizard(true)}
+        />
+      )}
+
+      {showWizard && config && (
+        <SetupWizardModal
+          config={config}
+          replayEnabled={telemetry?.replay_enabled ?? config.replay_enabled}
+          onClose={() => setShowWizard(false)}
+          onComplete={async (finalCfg, captureTestAfter) => {
+            await invoke("update_config", { config: finalCfg });
+            setConfig(finalCfg);
+            setShowWizard(false);
+            if (captureTestAfter) {
+              await handleCaptureTestClip();
+            } else {
+              showToast("LumaClip setup complete!");
+              pollTelemetry(true);
+            }
+          }}
+        />
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            position: "fixed",
+            bottom: 18,
+            right: 18,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--accent-cyan)",
+            color: "var(--text-primary)",
+            padding: "9px 14px",
+            borderRadius: 8,
+            fontSize: 12.5,
+            boxShadow: "0 10px 30px rgba(0,0,0,0.55)",
+            zIndex: 100,
+            maxWidth: 460,
+          }}
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

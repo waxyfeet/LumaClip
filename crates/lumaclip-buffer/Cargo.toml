@@ -1,0 +1,16 @@
+[package]
+name = "lumaclip-buffer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lumaclip-core.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+lumaclip-audio.workspace = true
+lumaclip-export.workspace = true

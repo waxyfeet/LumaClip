@@ -1,0 +1,24 @@
+# Build & packaging outputs
+target/
+dist/
+apps/lumaclip-studio/dist/
+apps/lumaclip-studio/src-tauri/target/
+
+# Dependencies
+node_modules/
+
+# Binaries, media & runtime state
+*.exe
+*.dll
+*.mp4
+*.webp
+*.luma
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.zip
+
+# OS junk
+.DS_Store
+Thumbs.db

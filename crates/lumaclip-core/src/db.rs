@@ -1,0 +1,1000 @@
+use crate::config::VideoCodec;
+use crate::hdr::{HdrLightStats, MasteringDisplayMetadata, PerSecondNitSample};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerKind {
+    ManualPin,
+    AutoAudioSpike,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HighlightMarker {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub kind: MarkerKind,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioTrackMeta {
+    pub index: u8,
+    pub name: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadRecord {
+    pub id: String,
+    pub provider: String,
+    pub url: String,
+    pub uploaded_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipRecord {
+    pub id: String,
+    pub title: String,
+    pub game_name: String,
+    pub game_exe: String,
+    pub file_path: PathBuf,
+    pub thumbnail_path: Option<PathBuf>,
+    pub created_at: DateTime<Utc>,
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: VideoCodec,
+    pub is_hdr: bool,
+    pub hdr_stats: HdrLightStats,
+    pub mastering_display: Option<MasteringDisplayMetadata>,
+    pub file_size_bytes: u64,
+    pub starred: bool,
+    pub tracks: Vec<AudioTrackMeta>,
+    pub markers: Vec<HighlightMarker>,
+    pub nit_timeline: Vec<PerSecondNitSample>,
+    pub uploads: Vec<UploadRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClipQuery {
+    pub game_name: Option<String>,
+    pub hdr_only: bool,
+    pub starred_only: bool,
+    pub search: Option<String>,
+    pub limit: Option<u32>,
+}
+
+struct ImmediateTxGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTxGuard<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn escape_like_pattern(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for ch in term.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(anyhow::Error::new(err)
+            .context(format!("Failed to delete file {}", path.display()))),
+    }
+}
+
+/// SQLite-backed clip catalog shared by `lumaclip-daemon` and `lumaclip-studio`.
+pub struct ClipCatalog {
+    conn: Connection,
+}
+
+impl ClipCatalog {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)
+            .with_context(|| format!("Failed to open SQLite catalog at {}", path.display()))?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let catalog = Self { conn };
+        catalog.migrate()?;
+        Ok(catalog)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        let catalog = Self { conn };
+        catalog.migrate()?;
+        Ok(catalog)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let user_version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version < 1 {
+            let tx = ImmediateTxGuard::begin(&self.conn)?;
+            self.conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS clips (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    game_name TEXT NOT NULL,
+                    game_exe TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    thumbnail_path TEXT,
+                    created_at TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    fps INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    is_hdr INTEGER NOT NULL,
+                    max_cll INTEGER NOT NULL,
+                    max_fall INTEGER NOT NULL,
+                    mastering_json TEXT,
+                    file_size_bytes INTEGER NOT NULL,
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    tracks_json TEXT NOT NULL,
+                    markers_json TEXT NOT NULL,
+                    nit_timeline_json TEXT NOT NULL,
+                    uploads_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_clips_created_at ON clips(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_clips_game_name ON clips(game_name);
+                PRAGMA user_version = 1;
+                "#,
+            )?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn insert_clip(&self, clip: &ClipRecord) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT OR REPLACE INTO clips (
+                id, title, game_name, game_exe, file_path, thumbnail_path,
+                created_at, duration_ms, width, height, fps, codec, is_hdr,
+                max_cll, max_fall, mastering_json, file_size_bytes, starred,
+                tracks_json, markers_json, nit_timeline_json, uploads_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+            "#,
+            params![
+                clip.id,
+                clip.title,
+                clip.game_name,
+                clip.game_exe,
+                clip.file_path.to_string_lossy().as_ref(),
+                clip.thumbnail_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                clip.created_at.to_rfc3339(),
+                clip.duration_ms as i64,
+                clip.width as i64,
+                clip.height as i64,
+                clip.fps as i64,
+                serde_json::to_string(&clip.codec)?,
+                clip.is_hdr as i32,
+                clip.hdr_stats.max_cll as i64,
+                clip.hdr_stats.max_fall as i64,
+                clip.mastering_display.as_ref().map(serde_json::to_string).transpose()?,
+                clip.file_size_bytes as i64,
+                clip.starred as i32,
+                serde_json::to_string(&clip.tracks)?,
+                serde_json::to_string(&clip.markers)?,
+                serde_json::to_string(&clip.nit_timeline)?,
+                serde_json::to_string(&clip.uploads)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_clips(&self, q: &ClipQuery) -> Result<Vec<ClipRecord>> {
+        let mut sql = String::from(
+            "SELECT id, title, game_name, game_exe, file_path, thumbnail_path,
+                    created_at, duration_ms, width, height, fps, codec, is_hdr,
+                    max_cll, max_fall, mastering_json, file_size_bytes, starred,
+                    tracks_json, markers_json, nit_timeline_json, uploads_json
+             FROM clips WHERE 1=1",
+        );
+
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(ref game) = q.game_name {
+            sql.push_str(" AND game_name = ?");
+            args.push(Box::new(game.clone()));
+        }
+        if q.hdr_only {
+            sql.push_str(" AND is_hdr = 1");
+        }
+        if q.starred_only {
+            sql.push_str(" AND starred = 1");
+        }
+        if let Some(ref term) = q.search {
+            let trimmed = term.trim();
+            if !trimmed.is_empty() {
+                sql.push_str(r" AND (title LIKE ? ESCAPE '\' OR game_name LIKE ? ESCAPE '\')");
+                let pattern = format!("%{}%", escape_like_pattern(trimmed));
+                args.push(Box::new(pattern.clone()));
+                args.push(Box::new(pattern));
+            }
+        }
+        sql.push_str(" ORDER BY created_at DESC");
+        if let Some(lim) = q.limit {
+            sql.push_str(" LIMIT ?");
+            args.push(Box::new(lim as i64));
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|a| a.as_ref()).collect();
+        let rows = stmt.query_map(param_refs.as_slice(), Self::row_to_clip)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_clip(&self, id: &str) -> Result<Option<ClipRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, game_name, game_exe, file_path, thumbnail_path,
+                    created_at, duration_ms, width, height, fps, codec, is_hdr,
+                    max_cll, max_fall, mastering_json, file_size_bytes, starred,
+                    tracks_json, markers_json, nit_timeline_json, uploads_json
+             FROM clips WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], Self::row_to_clip)?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_starred(&self, id: &str, starred: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE clips SET starred = ?2 WHERE id = ?1",
+            params![id, starred as i32],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_clip(&self, id: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE clips SET title = ?2 WHERE id = ?1",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_thumbnail_path(&self, id: &str, thumb_path: Option<&Path>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE clips SET thumbnail_path = ?2 WHERE id = ?1",
+            params![
+                id,
+                thumb_path.map(|p| p.to_string_lossy().into_owned()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_clip_after_overwrite(
+        &self,
+        id: &str,
+        duration_ms: u64,
+        width: u32,
+        height: u32,
+        file_size_bytes: u64,
+        tracks: &[AudioTrackMeta],
+        thumbnail_path: Option<&Path>,
+    ) -> Result<()> {
+        let tracks_json = serde_json::to_string(tracks)?;
+        self.conn.execute(
+            "UPDATE clips SET duration_ms = ?2, width = ?3, height = ?4, file_size_bytes = ?5, tracks_json = ?6, thumbnail_path = ?7 WHERE id = ?1",
+            params![
+                id,
+                duration_ms as i64,
+                width as i64,
+                height as i64,
+                file_size_bytes as i64,
+                tracks_json,
+                thumbnail_path.map(|p| p.to_string_lossy().into_owned()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_upload_record(&self, clip_id: &str, provider: &str, url: &str) -> Result<UploadRecord> {
+        let tx = ImmediateTxGuard::begin(&self.conn)?;
+        let mut clip = self
+            .get_clip(clip_id)?
+            .with_context(|| format!("Clip {clip_id} not found"))?;
+        let record = UploadRecord {
+            id: Uuid::new_v4().to_string(),
+            provider: provider.to_string(),
+            url: url.to_string(),
+            uploaded_at: Utc::now(),
+        };
+        clip.uploads.push(record.clone());
+        let uploads_json = serde_json::to_string(&clip.uploads)?;
+        self.conn.execute(
+            "UPDATE clips SET uploads_json = ?2 WHERE id = ?1",
+            params![clip_id, uploads_json],
+        )?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Removes stale DB rows whose backing `file_path` no longer exists on disk.
+    pub fn reconcile_missing_files(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare("SELECT id, file_path FROM clips")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+
+        let missing_ids: Vec<String> = rows
+            .into_iter()
+            .filter_map(|(id, path_str)| match Path::new(&path_str).try_exists() {
+                Ok(false) => Some(id),
+                Ok(true) => None,
+                Err(err) => {
+                    tracing::warn!("Skipping reconcile check for '{}': {err}", path_str);
+                    None
+                }
+            })
+            .collect();
+
+        if missing_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = ImmediateTxGuard::begin(&self.conn)?;
+        let mut removed = 0usize;
+        for id in missing_ids {
+            removed += self
+                .conn
+                .execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn delete_clip(&self, id: &str, delete_files: bool) -> Result<()> {
+        if delete_files {
+            if let Some(clip) = self.get_clip(id)? {
+                if clip.file_path.exists() {
+                    remove_file_if_exists(&clip.file_path)?;
+                }
+                if let Some(thumb) = clip.thumbnail_path {
+                    remove_file_if_exists(&thumb)?;
+                }
+            }
+        }
+        self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Returns total storage used by unstarred clips in bytes.
+    pub fn unstarred_storage_bytes(&self) -> Result<u64> {
+        let bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(file_size_bytes), 0) FROM clips WHERE starred = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    /// Auto-prunes oldest unstarred clips until total unstarred storage is under `max_gb`.
+    pub fn prune_unstarred_to_cap(&self, max_gb: u32) -> Result<usize> {
+        if max_gb == 0 {
+            return Ok(0);
+        }
+        let _ = self.reconcile_missing_files()?;
+
+        let cap_bytes = (max_gb as u64) * 1024 * 1024 * 1024;
+        let tx = ImmediateTxGuard::begin(&self.conn)?;
+        let mut current = self.unstarred_storage_bytes()?;
+        if current <= cap_bytes {
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_size_bytes, file_path, thumbnail_path FROM clips WHERE starred = 0 ORDER BY created_at ASC",
+        )?;
+        let candidates: Vec<(String, u64, PathBuf, Option<PathBuf>)> = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let size = r.get::<_, i64>(1)? as u64;
+                let file_path = PathBuf::from(r.get::<_, String>(2)?);
+                let thumb_path = r.get::<_, Option<String>>(3)?.map(PathBuf::from);
+                Ok((id, size, file_path, thumb_path))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+
+        let mut deleted = 0usize;
+        let mut files_to_remove: Vec<PathBuf> = Vec::new();
+        for (id, size, file_path, thumb_path) in candidates {
+            if current <= cap_bytes {
+                break;
+            }
+            self.delete_clip(&id, false)?;
+            files_to_remove.push(file_path);
+            if let Some(tp) = thumb_path {
+                files_to_remove.push(tp);
+            }
+            current = current.saturating_sub(size);
+            deleted += 1;
+        }
+        tx.commit()?;
+
+        for path in files_to_remove {
+            let _ = remove_file_if_exists(&path);
+        }
+        Ok(deleted)
+    }
+
+    fn parse_json_vec_or_legacy_empty<T: for<'de> Deserialize<'de>>(
+        clip_id: &str,
+        field: &str,
+        col: usize,
+        raw: &str,
+    ) -> rusqlite::Result<Vec<T>> {
+        if raw.trim().is_empty() {
+            tracing::warn!(
+                clip_id = %clip_id,
+                field,
+                "Empty legacy JSON column in clips table; using empty list"
+            );
+            return Ok(Vec::new());
+        }
+        serde_json::from_str(raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+        })
+    }
+
+    fn parse_codec(clip_id: &str, raw: &str) -> rusqlite::Result<VideoCodec> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            tracing::warn!(
+                clip_id = %clip_id,
+                "Empty legacy codec column in clips table; defaulting to Av110Bit"
+            );
+            return Ok(VideoCodec::default());
+        }
+        match serde_json::from_str::<VideoCodec>(trimmed) {
+            Ok(codec) => Ok(codec),
+            Err(_) if trimmed.eq_ignore_ascii_case("av1_10_bit") => {
+                tracing::warn!(clip_id = %clip_id, "Unquoted legacy codec string 'av1_10_bit'");
+                Ok(VideoCodec::Av110Bit)
+            }
+            Err(_) if trimmed.eq_ignore_ascii_case("hevc_10_bit") => {
+                tracing::warn!(clip_id = %clip_id, "Unquoted legacy codec string 'hevc_10_bit'");
+                Ok(VideoCodec::Hevc10Bit)
+            }
+            Err(e) => Err(rusqlite::Error::FromSqlConversionFailure(
+                11,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )),
+        }
+    }
+
+    fn parse_mastering(
+        raw: Option<String>,
+    ) -> rusqlite::Result<Option<MasteringDisplayMetadata>> {
+        match raw {
+            None => Ok(None),
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+                    Ok(None)
+                } else {
+                    serde_json::from_str(trimmed).map(Some).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            15,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })
+                }
+            }
+        }
+    }
+
+    fn parse_created_at(clip_id: &str, raw: &str) -> rusqlite::Result<DateTime<Utc>> {
+        if raw.trim().is_empty() {
+            tracing::warn!(
+                clip_id = %clip_id,
+                "Empty legacy created_at column in clips table; using current UTC time"
+            );
+            return Ok(Utc::now());
+        }
+        DateTime::parse_from_rfc3339(raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+    }
+
+    fn row_to_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
+        let id: String = r.get(0)?;
+        let created_str: String = r.get(6)?;
+        let codec_json: String = r.get(11)?;
+        let mastering_json: Option<String> = r.get(15)?;
+        let tracks_json: String = r.get(18)?;
+        let markers_json: String = r.get(19)?;
+        let nit_json: String = r.get(20)?;
+        let uploads_json: String = r.get(21)?;
+
+        Ok(ClipRecord {
+            id: id.clone(),
+            title: r.get(1)?,
+            game_name: r.get(2)?,
+            game_exe: r.get(3)?,
+            file_path: PathBuf::from(r.get::<_, String>(4)?),
+            thumbnail_path: r.get::<_, Option<String>>(5)?.map(PathBuf::from),
+            created_at: Self::parse_created_at(&id, &created_str)?,
+            duration_ms: r.get::<_, i64>(7)? as u64,
+            width: r.get::<_, i64>(8)? as u32,
+            height: r.get::<_, i64>(9)? as u32,
+            fps: r.get::<_, i64>(10)? as u32,
+            codec: Self::parse_codec(&id, &codec_json)?,
+            is_hdr: r.get::<_, i32>(12)? != 0,
+            hdr_stats: HdrLightStats {
+                max_cll: r.get::<_, i64>(13)? as u16,
+                max_fall: r.get::<_, i64>(14)? as u16,
+            },
+            mastering_display: Self::parse_mastering(mastering_json)?,
+            file_size_bytes: r.get::<_, i64>(16)? as u64,
+            starred: r.get::<_, i32>(17)? != 0,
+            tracks: Self::parse_json_vec_or_legacy_empty(&id, "tracks_json", 18, &tracks_json)?,
+            markers: Self::parse_json_vec_or_legacy_empty(&id, "markers_json", 19, &markers_json)?,
+            nit_timeline: Self::parse_json_vec_or_legacy_empty(
+                &id,
+                "nit_timeline_json",
+                20,
+                &nit_json,
+            )?,
+            uploads: Self::parse_json_vec_or_legacy_empty(&id, "uploads_json", 21, &uploads_json)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+    use std::sync::{Arc, Barrier};
+
+    fn make_test_clip(id: &str, title: &str, game: &str, file_path: PathBuf) -> ClipRecord {
+        ClipRecord {
+            id: id.into(),
+            title: title.into(),
+            game_name: game.into(),
+            game_exe: "game.exe".into(),
+            file_path,
+            thumbnail_path: None,
+            created_at: Utc::now(),
+            duration_ms: 60_000,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            codec: VideoCodec::Av110Bit,
+            is_hdr: true,
+            hdr_stats: HdrLightStats {
+                max_cll: 940,
+                max_fall: 280,
+            },
+            mastering_display: Some(MasteringDisplayMetadata::default()),
+            file_size_bytes: 200_000_000,
+            starred: false,
+            tracks: vec![AudioTrackMeta {
+                index: 0,
+                name: "Game".into(),
+                sample_rate: 48000,
+                channels: 2,
+            }],
+            markers: vec![HighlightMarker {
+                id: "m1".into(),
+                timestamp_ms: 42_500,
+                kind: MarkerKind::ManualPin,
+                label: Some("Headshot".into()),
+            }],
+            nit_timeline: vec![PerSecondNitSample {
+                sec_offset: 0,
+                peak_nits: 940,
+                avg_nits: 240,
+            }],
+            uploads: vec![],
+        }
+    }
+
+    #[test]
+    fn clip_catalog_roundtrip() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let clip = make_test_clip(
+            &Uuid::new_v4().to_string(),
+            "Cyberpunk Clutch",
+            "Cyberpunk 2077",
+            PathBuf::from("C:\\Videos\\test.mp4"),
+        );
+
+        db.insert_clip(&clip).unwrap();
+        let fetched = db.get_clip(&clip.id).unwrap().unwrap();
+        assert_eq!(fetched.game_name, "Cyberpunk 2077");
+        assert!(fetched.is_hdr);
+        assert_eq!(fetched.hdr_stats.max_cll, 940);
+        assert_eq!(fetched.markers.len(), 1);
+
+        let version: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn concurrent_wal_writer_and_reader_respects_busy_timeout() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_wal_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("clips.db");
+
+        let db1 = ClipCatalog::open(&db_path).unwrap();
+        let mode: String = db1
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"));
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b2 = barrier.clone();
+        let path2 = db_path.clone();
+
+        let writer = std::thread::spawn(move || {
+            let db2 = ClipCatalog::open(&path2).unwrap();
+            b2.wait();
+            for i in 0..20 {
+                let clip = make_test_clip(
+                    &format!("w2_{i}"),
+                    &format!("Writer2 {i}"),
+                    "Apex",
+                    PathBuf::from(format!("C:\\Videos\\w2_{i}.mp4")),
+                );
+                db2.insert_clip(&clip).unwrap();
+            }
+        });
+
+        barrier.wait();
+        for i in 0..20 {
+            let clip = make_test_clip(
+                &format!("w1_{i}"),
+                &format!("Writer1 {i}"),
+                "Apex",
+                PathBuf::from(format!("C:\\Videos\\w1_{i}.mp4")),
+            );
+            db1.insert_clip(&clip).unwrap();
+            let _ = db1.list_clips(&ClipQuery::default()).unwrap();
+        }
+        writer.join().unwrap();
+
+        let all = db1.list_clips(&ClipQuery::default()).unwrap();
+        assert_eq!(all.len(), 40);
+
+        drop(db1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_upload_record_is_atomic_under_concurrency() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_upload_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("clips.db");
+
+        let db = ClipCatalog::open(&db_path).unwrap();
+        let clip = make_test_clip(
+            "clip_atomic",
+            "Upload Test",
+            "Valorant",
+            dir.join("test.mp4"),
+        );
+        db.insert_clip(&clip).unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let b = barrier.clone();
+            let p = db_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let c = ClipCatalog::open(&p).unwrap();
+                b.wait();
+                for j in 0..5 {
+                    c.add_upload_record(
+                        "clip_atomic",
+                        &format!("discord_{t}"),
+                        &format!("https://example.com/{t}/{j}"),
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let updated = db.get_clip("clip_atomic").unwrap().unwrap();
+        assert_eq!(updated.uploads.len(), 20);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_unstarred_reconciles_missing_files_and_keeps_starred() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_prune_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+
+        let existing_old = dir.join("old.mp4");
+        let existing_new = dir.join("new.mp4");
+        let existing_starred = dir.join("starred.mp4");
+        std::fs::write(&existing_old, b"old").unwrap();
+        std::fs::write(&existing_new, b"new").unwrap();
+        std::fs::write(&existing_starred, b"star").unwrap();
+
+        let now = Utc::now();
+        // Missing file row (2 GB) should be reconciled first and NOT count toward pruning existing clips.
+        let mut stale = make_test_clip("stale", "Missing", "Game", dir.join("missing.mp4"));
+        stale.created_at = now - ChronoDuration::seconds(30);
+        stale.file_size_bytes = 2 * 1024 * 1024 * 1024;
+        db.insert_clip(&stale).unwrap();
+
+        let mut old_clip = make_test_clip("old", "Old", "Game", existing_old.clone());
+        old_clip.created_at = now - ChronoDuration::seconds(20);
+        old_clip.file_size_bytes = 700 * 1024 * 1024;
+        db.insert_clip(&old_clip).unwrap();
+
+        let mut starred_clip = make_test_clip("star", "Star", "Game", existing_starred.clone());
+        starred_clip.created_at = now - ChronoDuration::seconds(15);
+        starred_clip.file_size_bytes = 2 * 1024 * 1024 * 1024;
+        starred_clip.starred = true;
+        db.insert_clip(&starred_clip).unwrap();
+
+        let mut new_clip = make_test_clip("new", "New", "Game", existing_new.clone());
+        new_clip.created_at = now - ChronoDuration::seconds(10);
+        new_clip.file_size_bytes = 600 * 1024 * 1024;
+        db.insert_clip(&new_clip).unwrap();
+
+        // Cap = 1 GB (1024 MB). After reconciling stale, unstarred = 700 + 600 = 1300 MB > 1024 MB.
+        // Should prune `old` (leaving `new` = 600 MB <= 1024 MB) and leave `star` untouched.
+        let pruned = db.prune_unstarred_to_cap(1).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(db.get_clip("stale").unwrap().is_none());
+        assert!(db.get_clip("old").unwrap().is_none());
+        assert!(!existing_old.exists());
+        assert!(db.get_clip("new").unwrap().is_some());
+        assert!(existing_new.exists());
+        assert!(db.get_clip("star").unwrap().is_some());
+        assert!(existing_starred.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_clips_escapes_like_wildcards_and_binds_limit() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        db.insert_clip(&make_test_clip(
+            "c1",
+            "100% Clutch",
+            "Halo",
+            PathBuf::from("C:\\1.mp4"),
+        ))
+        .unwrap();
+        db.insert_clip(&make_test_clip(
+            "c2",
+            "1000 Clutch",
+            "Halo",
+            PathBuf::from("C:\\2.mp4"),
+        ))
+        .unwrap();
+        db.insert_clip(&make_test_clip(
+            "c3",
+            "foo_bar",
+            "Halo",
+            PathBuf::from("C:\\3.mp4"),
+        ))
+        .unwrap();
+        db.insert_clip(&make_test_clip(
+            "c4",
+            "fooxbar",
+            "Halo",
+            PathBuf::from("C:\\4.mp4"),
+        ))
+        .unwrap();
+        db.insert_clip(&make_test_clip(
+            "c5",
+            r"a\b",
+            "Halo",
+            PathBuf::from("C:\\5.mp4"),
+        ))
+        .unwrap();
+
+        let pct = db
+            .list_clips(&ClipQuery {
+                search: Some("100%".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].id, "c1");
+
+        let underscore = db
+            .list_clips(&ClipQuery {
+                search: Some("foo_bar".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(underscore.len(), 1);
+        assert_eq!(underscore[0].id, "c3");
+
+        let backslash = db
+            .list_clips(&ClipQuery {
+                search: Some(r"a\b".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(backslash.len(), 1);
+        assert_eq!(backslash[0].id, "c5");
+
+        let limited = db
+            .list_clips(&ClipQuery {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(limited.len(), 2);
+    }
+
+    #[test]
+    fn delete_clip_propagates_file_lock_error_without_deleting_row() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_del_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+
+        // Point file_path to an existing directory: std::fs::remove_file on a directory fails on Windows (PermissionDenied)
+        // while `exists()` is true, deterministically testing non-NotFound error propagation.
+        let dir_as_file = dir.join("locked_dir.mp4");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+
+        let clip = make_test_clip("locked_id", "Locked", "Game", dir_as_file);
+        db.insert_clip(&clip).unwrap();
+
+        let err = db.delete_clip("locked_id", true).unwrap_err();
+        assert!(err.to_string().contains("Failed to delete file"));
+        assert!(db.get_clip("locked_id").unwrap().is_some());
+
+        // Missing file + missing thumbnail deletes cleanly
+        let missing_thumb = dir.join("missing.webp");
+        let mut clip2 = make_test_clip("missing_id", "Missing", "Game", dir.join("no_such.mp4"));
+        clip2.thumbnail_path = Some(missing_thumb);
+        db.insert_clip(&clip2).unwrap();
+        db.delete_clip("missing_id", true).unwrap();
+        assert!(db.get_clip("missing_id").unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn row_to_clip_rejects_corrupted_json_and_accepts_empty_legacy() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let clip = make_test_clip("j1", "JSON", "Game", PathBuf::from("C:\\j1.mp4"));
+        db.insert_clip(&clip).unwrap();
+
+        // Empty legacy JSON falls back gracefully
+        db.conn
+            .execute(
+                "UPDATE clips SET markers_json = '', uploads_json = '' WHERE id = 'j1'",
+                [],
+            )
+            .unwrap();
+        let fetched = db.get_clip("j1").unwrap().unwrap();
+        assert!(fetched.markers.is_empty());
+        assert!(fetched.uploads.is_empty());
+
+        // Corrupted non-empty JSON is NOT silently masked
+        db.conn
+            .execute(
+                "UPDATE clips SET uploads_json = '{corrupt' WHERE id = 'j1'",
+                [],
+            )
+            .unwrap();
+        assert!(db.get_clip("j1").is_err());
+    }
+
+    #[test]
+    fn update_thumbnail_path_and_overwrite_clip_metadata() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let clip = make_test_clip("ov1", "Original", "Game", PathBuf::from("C:\\ov1.mp4"));
+        db.insert_clip(&clip).unwrap();
+
+        let thumb = PathBuf::from("C:\\thumbs\\ov1.webp");
+        db.update_thumbnail_path("ov1", Some(&thumb)).unwrap();
+        let after_thumb = db.get_clip("ov1").unwrap().unwrap();
+        assert_eq!(after_thumb.thumbnail_path.as_deref(), Some(thumb.as_path()));
+
+        let new_tracks = vec![AudioTrackMeta {
+            index: 0,
+            name: "Mixed".into(),
+            sample_rate: 48000,
+            channels: 2,
+        }];
+        let new_thumb = PathBuf::from("C:\\thumbs\\ov1_new.webp");
+        db.update_clip_after_overwrite(
+            "ov1",
+            25_000,
+            1080,
+            1920,
+            42_000_000,
+            &new_tracks,
+            Some(&new_thumb),
+        )
+        .unwrap();
+        let overwritten = db.get_clip("ov1").unwrap().unwrap();
+        assert_eq!(overwritten.duration_ms, 25_000);
+        assert_eq!(overwritten.width, 1080);
+        assert_eq!(overwritten.height, 1920);
+        assert_eq!(overwritten.file_size_bytes, 42_000_000);
+        assert_eq!(overwritten.tracks.len(), 1);
+        assert_eq!(overwritten.tracks[0].name, "Mixed");
+        assert_eq!(overwritten.thumbnail_path.as_deref(), Some(new_thumb.as_path()));
+    }
+}

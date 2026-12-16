@@ -1,0 +1,2911 @@
+use crate::game_detect::{
+    clean_game_name, current_process_ram_mb, find_active_game_window, is_privacy_blocked_window,
+    is_user_ignored_exe, is_window_still_alive,
+};
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use crossbeam_channel::{bounded, Receiver, Sender};
+use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket};
+use lumaclip_buffer::{
+    mux_gop_reader_to_mp4, open_split, GopChunk, GopSpillFile, GopSpillIter, RingSnapshotter,
+    RingWriter, StoredAudioPacket, StoredVideoPacket,
+};
+use lumaclip_capture::{
+    qpc_now_us, CfrFramePacer, ColorConvertPipeline, DxgiOutputCapturer, GpuDeviceContext,
+    WgcWindowCapturer,
+};
+use lumaclip_core::{
+    AppConfig, CaptureMode, ClipCatalog, ClipRecord, ColorSpaceEpoch, DaemonTelemetry,
+    HdrLightStats, HighlightMarker, LumaClipPaths, MarkerKind, RecorderState, ResolutionPreset,
+    RingStorageMode,
+};
+use lumaclip_encode::{NvencEncoder, NvencSessionConfig, DEFAULT_GOP_SECS};
+use lumaclip_export::generate_tonemapped_thumbnail;
+use parking_lot::{Mutex, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender as UiSender;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+};
+
+#[derive(Debug, Clone)]
+pub struct SavedReplayInfo {
+    pub clip_id: String,
+    pub file_path: String,
+    pub game_name: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum DaemonUiEvent {
+    ReloadHotkeys,
+    ReplaySaved {
+        clip_id: String,
+        file_path: String,
+        game_name: String,
+        duration_ms: u64,
+    },
+    ThumbnailReady {
+        clip_id: String,
+        thumbnail_path: String,
+    },
+    MarkerDropped {
+        label: String,
+    },
+    ManualRecordToggled {
+        recording: bool,
+    },
+    ReplayToggled {
+        enabled: bool,
+    },
+    StatusChanged,
+    PipelineError {
+        message: String,
+    },
+}
+
+#[derive(Clone, Default)]
+struct UiNotifier {
+    tx: Option<UiSender<DaemonUiEvent>>,
+}
+
+impl UiNotifier {
+    fn new(tx: Option<UiSender<DaemonUiEvent>>) -> Self {
+        Self { tx }
+    }
+
+    fn notify(&self, ev: DaemonUiEvent) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(ev);
+        }
+    }
+}
+
+pub enum PipelineCommand {
+    SaveReplay {
+        duration_secs: Option<u32>,
+        reply: Option<Sender<Result<(String, PathBuf)>>>,
+    },
+    CaptureTestClip {
+        secs: u32,
+        reply: Sender<Result<(String, PathBuf)>>,
+    },
+    DropMarker {
+        label: Option<String>,
+    },
+    SetPaused(bool),
+    ToggleManualRecord,
+    UpdateConfig(Box<AppConfig>),
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePixelFormat {
+    Dxgi(i32),
+    Wgc(i32),
+}
+
+enum ActiveCapturer {
+    Wgc {
+        cap: WgcWindowCapturer,
+        hwnd_raw: isize,
+    },
+    Dxgi(DxgiOutputCapturer),
+}
+
+impl ActiveCapturer {
+    fn color_epoch(&self) -> ColorSpaceEpoch {
+        match self {
+            Self::Wgc { cap, .. } => cap.color_epoch(),
+            Self::Dxgi(cap) => cap.color_epoch(),
+        }
+    }
+
+    fn pixel_format(&self) -> CapturePixelFormat {
+        match self {
+            Self::Wgc { cap, .. } => CapturePixelFormat::Wgc(cap.pixel_format().0),
+            Self::Dxgi(cap) => CapturePixelFormat::Dxgi(cap.pixel_format().0),
+        }
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Wgc { cap, .. } => cap.dimensions(),
+            Self::Dxgi(cap) => cap.dimensions(),
+        }
+    }
+
+    fn mode(&self) -> CaptureMode {
+        match self {
+            Self::Wgc { .. } => CaptureMode::WgcGameWindow,
+            Self::Dxgi(_) => CaptureMode::DxgiMonitor,
+        }
+    }
+
+    fn acquire_latest_texture(
+        &mut self,
+    ) -> Result<Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>> {
+        match self {
+            Self::Wgc { cap, .. } => cap.acquire_latest_texture(),
+            Self::Dxgi(cap) => cap.acquire_latest_texture(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StickyGame {
+    hwnd_raw: isize,
+    name: String,
+}
+
+struct PipelineRuntime {
+    cmd_tx: Sender<PipelineCommand>,
+    stop_flag: Arc<AtomicBool>,
+    worker: JoinHandle<()>,
+}
+
+pub struct RecorderHandle {
+    paths: LumaClipPaths,
+    pub telemetry: Arc<RwLock<DaemonTelemetry>>,
+    pub config: Arc<RwLock<AppConfig>>,
+    ui_notifier: UiNotifier,
+    runtime: Mutex<Option<PipelineRuntime>>,
+    lifecycle_lock: Mutex<()>,
+}
+
+impl RecorderHandle {
+    pub fn start(
+        paths: LumaClipPaths,
+        config: AppConfig,
+        ui_tx: Option<UiSender<DaemonUiEvent>>,
+    ) -> Result<Self> {
+        let initial_enabled = config.replay_enabled;
+        let mut initial_tel = DaemonTelemetry {
+            state: if initial_enabled {
+                RecorderState::Idle
+            } else {
+                RecorderState::Off
+            },
+            fps: config.video.fps,
+            codec: config.video.codec,
+            capture_mode: config.video.capture_mode,
+            replay_enabled: initial_enabled,
+            daemon_ram_mb: current_process_ram_mb(),
+            audio_peak_db: -96.0,
+            ..Default::default()
+        };
+        if !initial_enabled {
+            initial_tel.width = 0;
+            initial_tel.height = 0;
+            initial_tel.buffered_secs = 0;
+        }
+
+        let handle = Self {
+            paths,
+            telemetry: Arc::new(RwLock::new(initial_tel)),
+            config: Arc::new(RwLock::new(config)),
+            ui_notifier: UiNotifier::new(ui_tx),
+            runtime: Mutex::new(None),
+            lifecycle_lock: Mutex::new(()),
+        };
+
+        if initial_enabled {
+            let _guard = handle.lifecycle_lock.lock();
+            handle.spawn_pipeline_locked()?;
+        }
+
+        Ok(handle)
+    }
+
+    fn spawn_pipeline_locked(&self) -> Result<()> {
+        if self.runtime.lock().is_some() {
+            return Ok(());
+        }
+
+        let (cmd_tx, cmd_rx) = bounded(64);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let paths_c = self.paths.clone();
+        let tel_c = Arc::clone(&self.telemetry);
+        let cfg_c = Arc::clone(&self.config);
+        let stop_c = Arc::clone(&stop_flag);
+        let ui_c = self.ui_notifier.clone();
+
+        {
+            let cfg = cfg_c.read();
+            let mut tel = tel_c.write();
+            tel.state = RecorderState::Idle;
+            tel.replay_enabled = true;
+            tel.fps = cfg.video.fps;
+            tel.codec = cfg.video.codec;
+            tel.capture_mode = cfg.video.capture_mode;
+        }
+
+        let worker = thread::Builder::new()
+            .name("lumaclip-capture-pipeline".into())
+            .spawn(move || {
+                if let Err(e) =
+                    run_pipeline_thread(paths_c, cfg_c, tel_c.clone(), cmd_rx, stop_c, ui_c.clone())
+                {
+                    let msg = format!("{e:#}");
+                    tracing::error!("Capture pipeline terminated with error: {msg}");
+                    ui_c.notify(DaemonUiEvent::PipelineError { message: msg });
+                }
+            })
+            .context("Failed to spawn capture pipeline thread")?;
+
+        *self.runtime.lock() = Some(PipelineRuntime {
+            cmd_tx,
+            stop_flag,
+            worker,
+        });
+
+        Ok(())
+    }
+
+    fn stop_pipeline_locked(&self) {
+        let rt = self.runtime.lock().take();
+        if let Some(rt) = rt {
+            rt.stop_flag.store(true, Ordering::Relaxed);
+            let _ = rt.cmd_tx.send(PipelineCommand::Shutdown);
+            let _ = rt.worker.join();
+        }
+    }
+
+    /// Toggles Instant Replay ON / OFF cleanly.
+    /// When `false`, stops & joins capture, NVENC, WASAPI, and ring-I/O threads (0% GPU/CPU/disk).
+    /// When `true`, starts the pipeline immediately (even mid-game).
+    pub fn set_replay_enabled(&self, enabled: bool) -> Result<()> {
+        let _guard = self.lifecycle_lock.lock();
+        {
+            let mut cfg = self.config.write();
+            cfg.replay_enabled = enabled;
+            if let Err(e) = cfg.save(&self.paths.config_file) {
+                tracing::warn!("Failed to persist replay_enabled={enabled}: {e:#}");
+            }
+        }
+
+        if enabled {
+            self.spawn_pipeline_locked()?;
+        } else {
+            self.stop_pipeline_locked();
+            let cfg = self.config.read();
+            let warnings = self.telemetry.read().hotkey_warnings.clone();
+            let mut tel = self.telemetry.write();
+            *tel = DaemonTelemetry {
+                state: RecorderState::Off,
+                capture_mode: cfg.video.capture_mode,
+                fps: cfg.video.fps,
+                codec: cfg.video.codec,
+                replay_enabled: false,
+                hotkey_warnings: warnings,
+                daemon_ram_mb: current_process_ram_mb(),
+                audio_peak_db: -96.0,
+                ..Default::default()
+            };
+        }
+
+        self.ui_notifier
+            .notify(DaemonUiEvent::ReplayToggled { enabled });
+        Ok(())
+    }
+
+    pub fn save_replay_blocking(&self, duration_secs: Option<u32>) -> Result<(String, String)> {
+        let cmd_tx = self
+            .runtime
+            .lock()
+            .as_ref()
+            .map(|r| r.cmd_tx.clone())
+            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
+
+        let (tx, rx) = bounded(1);
+        cmd_tx
+            .send(PipelineCommand::SaveReplay {
+                duration_secs,
+                reply: Some(tx),
+            })
+            .context("Pipeline thread is not running")?;
+        let (clip_id, path) = rx.recv().context("Pipeline dropped save reply")??;
+        Ok((clip_id, path.to_string_lossy().into_owned()))
+    }
+
+    pub fn capture_test_clip_blocking(&self, secs: u32) -> Result<(String, String)> {
+        if !self.telemetry_snapshot().replay_enabled || self.runtime.lock().is_none() {
+            self.set_replay_enabled(true)?;
+        }
+        let cmd_tx = self
+            .runtime
+            .lock()
+            .as_ref()
+            .map(|r| r.cmd_tx.clone())
+            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
+
+        let (tx, rx) = bounded(1);
+        cmd_tx
+            .send(PipelineCommand::CaptureTestClip {
+                secs: secs.clamp(1, 10),
+                reply: tx,
+            })
+            .context("Pipeline thread is not running")?;
+        let (clip_id, path) = rx.recv().context("Pipeline dropped test clip reply")??;
+        Ok((clip_id, path.to_string_lossy().into_owned()))
+    }
+
+    pub fn send_save_replay(&self, duration_secs: Option<u32>) {
+        let cmd_tx = self.runtime.lock().as_ref().map(|r| r.cmd_tx.clone());
+        if let Some(tx) = cmd_tx {
+            let _ = tx.send(PipelineCommand::SaveReplay {
+                duration_secs,
+                reply: None,
+            });
+        }
+    }
+
+    pub fn drop_marker(&self, label: Option<String>) -> Result<()> {
+        let cmd_tx = self
+            .runtime
+            .lock()
+            .as_ref()
+            .map(|r| r.cmd_tx.clone())
+            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
+        cmd_tx
+            .send(PipelineCommand::DropMarker { label })
+            .context("Pipeline thread is not running")
+    }
+
+    pub fn toggle_manual_record(&self) -> Result<()> {
+        let cmd_tx = self
+            .runtime
+            .lock()
+            .as_ref()
+            .map(|r| r.cmd_tx.clone())
+            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
+        cmd_tx
+            .send(PipelineCommand::ToggleManualRecord)
+            .context("Pipeline thread is not running")
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        let cmd_tx = self
+            .runtime
+            .lock()
+            .as_ref()
+            .map(|r| r.cmd_tx.clone())
+            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
+        cmd_tx
+            .send(PipelineCommand::SetPaused(paused))
+            .context("Pipeline thread is not running")
+    }
+
+    pub fn update_config(&self, new_cfg: AppConfig) -> Result<()> {
+        new_cfg.save(&self.paths.config_file)?;
+        let prev_enabled = self.config.read().replay_enabled;
+        let next_enabled = new_cfg.replay_enabled;
+
+        *self.config.write() = new_cfg.clone();
+
+        if prev_enabled != next_enabled {
+            self.set_replay_enabled(next_enabled)?;
+        } else {
+            let cmd_tx = self.runtime.lock().as_ref().map(|r| r.cmd_tx.clone());
+            if let Some(tx) = cmd_tx {
+                let _ = tx.send(PipelineCommand::UpdateConfig(Box::new(new_cfg)));
+            }
+        }
+
+        self.ui_notifier.notify(DaemonUiEvent::ReloadHotkeys);
+        Ok(())
+    }
+
+    /// Adds a non-game executable to `video.ignored_game_executables` and persists/applies immediately
+    /// so LumaClip drops back to 0% GPU Standby if it was latching onto that app.
+    pub fn ignore_game_exe(&self, exe_name: String) -> Result<()> {
+        let trimmed = exe_name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Executable name cannot be empty"));
+        }
+        let mut cfg = self.config.read().clone();
+        if !cfg
+            .video
+            .ignored_game_executables
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&trimmed))
+        {
+            cfg.video.ignored_game_executables.push(trimmed);
+            self.update_config(cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_hotkey_warnings(&self, warnings: Vec<String>) {
+        self.telemetry.write().hotkey_warnings = warnings;
+    }
+
+    pub fn telemetry_snapshot(&self) -> DaemonTelemetry {
+        let mut tel = self.telemetry.read().clone();
+        if tel.state == RecorderState::Off {
+            tel.daemon_ram_mb = current_process_ram_mb();
+        }
+        tel
+    }
+
+    pub fn shutdown(&self) {
+        let _guard = self.lifecycle_lock.lock();
+        self.stop_pipeline_locked();
+    }
+}
+
+impl Drop for RecorderHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn resolve_ring_path(cfg: &AppConfig, paths: &LumaClipPaths) -> PathBuf {
+    cfg.buffer
+        .ring_dir
+        .as_ref()
+        .map(|d| d.join("ring.luma"))
+        .unwrap_or_else(|| paths.ring_file.clone())
+}
+
+fn spawn_ring_io_thread(
+    mut writer: RingWriter,
+    gop_rx: Receiver<GopChunk>,
+    dropped_gops: Arc<AtomicU64>,
+) -> Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("lumaclip-ring-io".into())
+        .spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            }
+            while let Ok(gop) = gop_rx.recv() {
+                if let Err(e) = writer.push_gop(gop) {
+                    dropped_gops.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!("Failed to flush GOP to circular ring: {e:#}");
+                }
+            }
+        })
+        .context("Failed to spawn lumaclip-ring-io thread")
+}
+
+fn sdr_white_for_epoch(epoch: ColorSpaceEpoch) -> f32 {
+    match epoch {
+        ColorSpaceEpoch::HdrRec2020Pq {
+            sdr_white_level_nits,
+            ..
+        } => sdr_white_level_nits,
+        ColorSpaceEpoch::SdrRec709 => 80.0,
+    }
+}
+
+struct ActivePipeline {
+    capturer: ActiveCapturer,
+    shader_pipe: Option<ColorConvertPipeline>,
+    encoder: Option<NvencEncoder>,
+    seq_header: Vec<u8>,
+    out_w: u32,
+    out_h: u32,
+    use_p010: bool,
+    current_epoch: ColorSpaceEpoch,
+    current_pixel_format: CapturePixelFormat,
+    encode_params: lumaclip_core::ResolvedEncodeParams,
+    pacer: CfrFramePacer,
+    audio_mgr: AudioCaptureManager,
+    audio_tx: Sender<EncodedAudioPacket>,
+    audio_rx: Receiver<EncodedAudioPacket>,
+    first_video_pts_us: Option<i64>,
+    cur_video: Vec<StoredVideoPacket>,
+    cur_audio: Vec<StoredAudioPacket>,
+    cur_markers: Vec<HighlightMarker>,
+    cur_gop_start_us: i64,
+    needs_gpu_rebuild: bool,
+}
+
+impl ActivePipeline {
+    fn start(
+        gpu: &GpuDeviceContext,
+        cfg: &AppConfig,
+        sticky_game: Option<&StickyGame>,
+        active_game_pid: u32,
+    ) -> Result<Self> {
+        let capturer = if let Some(sg) = sticky_game {
+            if cfg.video.capture_mode == CaptureMode::WgcGameWindow {
+                match WgcWindowCapturer::attach(
+                    gpu.clone(),
+                    HWND(sg.hwnd_raw as *mut _),
+                    cfg.video.capture_cursor,
+                ) {
+                    Ok(wgc) => {
+                        tracing::info!(
+                            "Locked WGC Game-Window Capture onto '{}' (PID {}) — survives alt-tab!",
+                            sg.name,
+                            active_game_pid
+                        );
+                        ActiveCapturer::Wgc {
+                            cap: wgc,
+                            hwnd_raw: sg.hwnd_raw,
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "WGC attach failed ({e:#}), falling back to DXGI monitor capture for '{}'",
+                            sg.name
+                        );
+                        ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
+                            gpu.clone(),
+                            cfg.video.monitor_index,
+                        )?)
+                    }
+                }
+            } else {
+                ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
+                    gpu.clone(),
+                    cfg.video.monitor_index,
+                )?)
+            }
+        } else {
+            ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
+                gpu.clone(),
+                cfg.video.monitor_index,
+            )?)
+        };
+
+        let (src_w, src_h) = capturer.dimensions();
+        let (out_w, out_h) = cfg.video.resolution.resolve_dimensions(src_w, src_h);
+        let current_epoch = capturer.color_epoch();
+        let current_pixel_format = capturer.pixel_format();
+        let use_p010 = current_epoch.is_hdr() || cfg.video.ten_bit_sdr;
+
+        let shader_pipe = ColorConvertPipeline::new(gpu.clone(), out_w, out_h, use_p010)?;
+        let encode_params = cfg.video.resolve_encode_params(out_h);
+        let encoder = NvencEncoder::new(
+            &gpu.device,
+            &shader_pipe.pool_textures(),
+            NvencSessionConfig {
+                width: out_w,
+                height: out_h,
+                fps: cfg.video.fps,
+                codec: cfg.video.codec,
+                input_format: shader_pipe.output_format(),
+                color_epoch: current_epoch,
+                rate_control: encode_params,
+            },
+        )?;
+        let seq_header = encoder.sequence_params().unwrap_or_default();
+
+        let pacer = CfrFramePacer::new(cfg.video.fps)?;
+
+        // Start multi-track WASAPI audio capture AFTER GPU/NVENC init so audio doesn't race ahead.
+        let (audio_tx, audio_rx) = bounded::<EncodedAudioPacket>(2048);
+        let audio_mgr = AudioCaptureManager::start(&cfg.audio, audio_tx.clone())?;
+        audio_mgr.set_active_game_pid(active_game_pid);
+
+        Ok(Self {
+            capturer,
+            shader_pipe: Some(shader_pipe),
+            encoder: Some(encoder),
+            seq_header,
+            out_w,
+            out_h,
+            use_p010,
+            current_epoch,
+            current_pixel_format,
+            encode_params,
+            pacer,
+            audio_mgr,
+            audio_tx,
+            audio_rx,
+            first_video_pts_us: None,
+            cur_video: Vec::with_capacity(
+                (cfg.video.fps as usize) * (DEFAULT_GOP_SECS as usize) + 4,
+            ),
+            cur_audio: Vec::with_capacity(256),
+            cur_markers: Vec::new(),
+            cur_gop_start_us: qpc_now_us(),
+            needs_gpu_rebuild: false,
+        })
+    }
+}
+
+struct TestCaptureState {
+    target_secs: u32,
+    target_frames: u32,
+    encoded_frames: u32,
+    deadline: Instant,
+    reply: Sender<Result<(String, PathBuf)>>,
+}
+
+fn ring_bitrate_hint_kbps(cfg: &AppConfig) -> u32 {
+    let hint_h = match cfg.video.resolution {
+        ResolutionPreset::P1080 => 1080,
+        ResolutionPreset::P1440 => 1440,
+        ResolutionPreset::P2160 | ResolutionPreset::Native => 2160,
+    };
+    cfg.video.resolve_encode_params(hint_h).max_bitrate_kbps
+}
+
+/// Chooses the effective hardware 10-bit codec for the active GPU, automatically falling back
+/// from AV1 10-bit to HEVC 10-bit on RTX 20/30-series GPUs.
+pub fn select_effective_codec(
+    requested: lumaclip_core::VideoCodec,
+    supports_av1_10bit: bool,
+    supports_hevc_10bit: bool,
+) -> Result<lumaclip_core::VideoCodec> {
+    use lumaclip_core::VideoCodec;
+    match (requested, supports_av1_10bit, supports_hevc_10bit) {
+        (VideoCodec::Av110Bit, true, _) => Ok(VideoCodec::Av110Bit),
+        (VideoCodec::Av110Bit, false, true) => Ok(VideoCodec::Hevc10Bit),
+        (VideoCodec::Hevc10Bit, _, true) => Ok(VideoCodec::Hevc10Bit),
+        (VideoCodec::Hevc10Bit, true, false) => Ok(VideoCodec::Av110Bit),
+        (_, false, false) => Err(anyhow!(
+            "No hardware 10-bit AV1 or HEVC NVENC encoder detected on this GPU. LumaClip requires an NVIDIA RTX GPU (RTX 40+ for AV1 10-bit, or RTX 20/30 for HEVC 10-bit)."
+        )),
+    }
+}
+
+fn run_pipeline_thread(
+    paths: LumaClipPaths,
+    config_arc: Arc<RwLock<AppConfig>>,
+    telemetry_arc: Arc<RwLock<DaemonTelemetry>>,
+    cmd_rx: Receiver<PipelineCommand>,
+    stop_flag: Arc<AtomicBool>,
+    ui_notifier: UiNotifier,
+) -> Result<()> {
+    let mut gpu = GpuDeviceContext::create_nvidia()?;
+    let caps = NvencEncoder::probe_capabilities(&gpu.device)?;
+    tracing::info!(
+        "RTX NVENC Capabilities: driver {}.{} | AV1-10bit={} | HEVC-10bit={} | SplitFrame={}",
+        caps.driver_nvenc_version.0,
+        caps.driver_nvenc_version.1,
+        caps.supports_av1_10bit,
+        caps.supports_hevc_10bit,
+        caps.supports_split_frame
+    );
+
+    let mut cfg = config_arc.read().clone();
+    let effective_codec = select_effective_codec(
+        cfg.video.codec,
+        caps.supports_av1_10bit,
+        caps.supports_hevc_10bit,
+    )?;
+    if effective_codec != cfg.video.codec {
+        tracing::warn!(
+            "GPU does not support {:?}; auto-falling back to {:?} (RTX 20/30 compatibility)",
+            cfg.video.codec,
+            effective_codec
+        );
+        cfg.video.codec = effective_codec;
+        *config_arc.write() = cfg.clone();
+        let _ = cfg.save(&paths.config_file);
+        telemetry_arc.write().codec = effective_codec;
+        ui_notifier.notify(DaemonUiEvent::StatusChanged);
+    }
+
+    // Open split circular disk ring: RingWriter belongs exclusively to `lumaclip-ring-io`,
+    // while `RingSnapshotter` stays non-blocking for telemetry and off-thread save muxers.
+    // Kept alive even in Game-Only Standby so post-game Alt+F10 saves remain instant.
+    let mut ring_max_bitrate_kbps = ring_bitrate_hint_kbps(&cfg);
+    let ring_path = resolve_ring_path(&cfg, &paths);
+    let (ring_writer, mut ring_snapshotter) = open_split(
+        cfg.buffer.storage_mode,
+        &ring_path,
+        cfg.buffer.replay_duration_secs,
+        ring_max_bitrate_kbps,
+    )?;
+
+    let dropped_gops = Arc::new(AtomicU64::new(0));
+    let (mut gop_tx, gop_rx) = bounded::<GopChunk>(8);
+    let mut io_thread = Some(spawn_ring_io_thread(
+        ring_writer,
+        gop_rx,
+        Arc::clone(&dropped_gops),
+    )?);
+
+    let mut active_pipe: Option<ActivePipeline> = None;
+    let mut pending_cmd: Option<PipelineCommand> = None;
+    let mut test_capture: Option<TestCaptureState> = None;
+
+    let mut paused = false;
+    let mut was_halted = false;
+    let mut manual_recording = false;
+    let mut manual_spill: Option<GopSpillFile> = None;
+    let mut dropped_frames = 0u64;
+    let mut gop_counter = 0u64;
+
+    let mut sticky_game: Option<StickyGame> = None;
+    let mut active_game_name = String::from("Desktop");
+    let mut active_game_exe = String::from("explorer.exe");
+    let mut last_game_name = String::from("Desktop");
+    let mut last_game_exe = String::from("explorer.exe");
+    let mut active_game_pid: u32 = 0;
+    let mut privacy_blanked = false;
+    let mut last_game_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_spike_us = 0i64;
+    let mut last_paused_tel_update = Instant::now();
+    let mut last_tel_update = Instant::now();
+
+    let mut save_workers: Vec<JoinHandle<()>> = Vec::new();
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        reap_finished_workers(&mut save_workers);
+
+        // 1. Drain control commands
+        while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
+            match cmd {
+                PipelineCommand::Shutdown => {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+                PipelineCommand::SetPaused(p) => {
+                    paused = p;
+                    tracing::info!("Capture paused={paused}");
+                }
+                PipelineCommand::DropMarker { label } => {
+                    if let Some(ref mut ap) = active_pipe {
+                        let ts_ms = (qpc_now_us() / 1000).max(0) as u64;
+                        let is_hotkey = label.is_none();
+                        let label_text = label.clone().unwrap_or_else(|| "Highlight Pin".into());
+                        ap.cur_markers.push(HighlightMarker {
+                            id: Uuid::new_v4().to_string(),
+                            timestamp_ms: ts_ms,
+                            kind: MarkerKind::ManualPin,
+                            label,
+                        });
+                        tracing::info!("Dropped highlight marker at {ts_ms} ms");
+                        if is_hotkey {
+                            ui_notifier.notify(DaemonUiEvent::MarkerDropped {
+                                label: format!("{label_text} in {active_game_name}"),
+                            });
+                        }
+                    } else {
+                        tracing::debug!("Ignoring DropMarker while in Game-Only Standby");
+                    }
+                }
+                PipelineCommand::ToggleManualRecord => {
+                    if !manual_recording {
+                        if !can_start_manual_recording(
+                            sticky_game.is_some(),
+                            cfg.video.allow_desktop_recording,
+                        ) {
+                            tracing::info!(
+                                "Blocked manual recording start in Game-Only Standby (no active game detected)"
+                            );
+                            ui_notifier.notify(DaemonUiEvent::PipelineError {
+                                message: "No active game detected — launch a game or enable Allow Desktop Recording in Settings".into(),
+                            });
+                        } else {
+                            let spill_path = paths
+                                .cache_dir
+                                .join(format!("manual_{}.luma", Uuid::new_v4().simple()));
+                            match GopSpillFile::create(&spill_path) {
+                                Ok(spill) => {
+                                    manual_spill = Some(spill);
+                                    manual_recording = true;
+                                    tracing::info!(
+                                        "Started disk-spilled manual recording at {}",
+                                        spill_path.display()
+                                    );
+                                    ui_notifier.notify(DaemonUiEvent::ManualRecordToggled {
+                                        recording: true,
+                                    });
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        "Failed to create manual recording spill file: {e:#}"
+                                    );
+                                    ui_notifier.notify(DaemonUiEvent::PipelineError {
+                                        message: format!("Failed to start manual recording: {e:#}"),
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        let (save_game, save_exe) = if sticky_game.is_some() {
+                            (active_game_name.clone(), active_game_exe.clone())
+                        } else {
+                            ("Desktop".to_string(), "explorer.exe".to_string())
+                        };
+                        finalize_manual_recording(
+                            active_pipe.as_mut(),
+                            &mut gop_counter,
+                            &cfg,
+                            &paths,
+                            &mut manual_recording,
+                            &mut manual_spill,
+                            save_game,
+                            save_exe,
+                            &ui_notifier,
+                            &mut save_workers,
+                            true,
+                        );
+                    }
+                }
+                PipelineCommand::SaveReplay {
+                    duration_secs,
+                    reply,
+                } => {
+                    let dur = duration_secs.unwrap_or(cfg.buffer.replay_duration_secs);
+                    let notify_event = reply.is_none();
+                    let desktop_active = sticky_game.is_none()
+                        && (cfg.video.allow_desktop_recording
+                            || manual_recording
+                            || test_capture.is_some());
+                    let (save_game, save_exe) = if sticky_game.is_some() || desktop_active {
+                        (active_game_name.clone(), active_game_exe.clone())
+                    } else {
+                        (last_game_name.clone(), last_game_exe.clone())
+                    };
+                    let handle = spawn_replay_save_job(
+                        ring_snapshotter.clone(),
+                        dur,
+                        save_game,
+                        save_exe,
+                        cfg.clone(),
+                        paths.clone(),
+                        notify_event,
+                        ui_notifier.clone(),
+                        reply,
+                    );
+                    if let Some(h) = handle {
+                        save_workers.push(h);
+                    }
+                }
+                PipelineCommand::CaptureTestClip { secs, reply } => {
+                    if test_capture.is_some() {
+                        let _ = reply.send(Err(anyhow!(
+                            "A test clip capture is already in progress"
+                        )));
+                    } else {
+                        let target_secs = secs.clamp(1, 10);
+                        let target_frames = target_secs.saturating_mul(cfg.video.fps.max(1));
+                        tracing::info!("Starting {target_secs}s test clip capture ({target_frames} frames)");
+                        test_capture = Some(TestCaptureState {
+                            target_secs,
+                            target_frames,
+                            encoded_frames: 0,
+                            deadline: Instant::now() + Duration::from_secs(15),
+                            reply,
+                        });
+                    }
+                }
+                PipelineCommand::UpdateConfig(new_cfg) => {
+                    let mut new_cfg = *new_cfg;
+                    if let Ok(effective) = select_effective_codec(
+                        new_cfg.video.codec,
+                        caps.supports_av1_10bit,
+                        caps.supports_hevc_10bit,
+                    ) {
+                        if effective != new_cfg.video.codec {
+                            tracing::warn!(
+                                "GPU does not support {:?}; auto-falling back to {:?}",
+                                new_cfg.video.codec,
+                                effective
+                            );
+                            new_cfg.video.codec = effective;
+                            let _ = new_cfg.save(&paths.config_file);
+                        }
+                    }
+                    let old_cfg = cfg.clone();
+
+                    let hotkeys_changed = new_cfg.hotkeys.save_replay
+                        != old_cfg.hotkeys.save_replay
+                        || new_cfg.hotkeys.drop_marker != old_cfg.hotkeys.drop_marker
+                        || new_cfg.hotkeys.toggle_manual_record
+                            != old_cfg.hotkeys.toggle_manual_record
+                        || new_cfg.hotkeys.toggle_replay != old_cfg.hotkeys.toggle_replay;
+                    if hotkeys_changed {
+                        *config_arc.write() = new_cfg.clone();
+                        ui_notifier.notify(DaemonUiEvent::ReloadHotkeys);
+                    }
+
+                    let mut target_ring_bitrate_kbps = ring_bitrate_hint_kbps(&new_cfg);
+
+                    if let Some(ref mut ap) = active_pipe {
+                        // 1. Capture source / cursor / monitor changes
+                        let cap_changed = new_cfg.video.capture_mode != old_cfg.video.capture_mode
+                            || new_cfg.video.monitor_index != old_cfg.video.monitor_index
+                            || new_cfg.video.capture_cursor != old_cfg.video.capture_cursor;
+                        if cap_changed {
+                            if new_cfg.video.capture_mode == CaptureMode::WgcGameWindow {
+                                if let Some(ref sg) = sticky_game {
+                                    match WgcWindowCapturer::attach(
+                                        gpu.clone(),
+                                        HWND(sg.hwnd_raw as *mut _),
+                                        new_cfg.video.capture_cursor,
+                                    ) {
+                                        Ok(wgc) => {
+                                            ap.capturer = ActiveCapturer::Wgc {
+                                                cap: wgc,
+                                                hwnd_raw: sg.hwnd_raw,
+                                            };
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                "WGC re-attach failed on UpdateConfig ({e:#}); falling back to DXGI"
+                                            );
+                                            if let Ok(dxgi) = DxgiOutputCapturer::new(
+                                                gpu.clone(),
+                                                new_cfg.video.monitor_index,
+                                            ) {
+                                                ap.capturer = ActiveCapturer::Dxgi(dxgi);
+                                            }
+                                        }
+                                    }
+                                } else if let Ok(dxgi) = DxgiOutputCapturer::new(
+                                    gpu.clone(),
+                                    new_cfg.video.monitor_index,
+                                ) {
+                                    ap.capturer = ActiveCapturer::Dxgi(dxgi);
+                                }
+                            } else if let Ok(dxgi) = DxgiOutputCapturer::new(
+                                gpu.clone(),
+                                new_cfg.video.monitor_index,
+                            ) {
+                                ap.capturer = ActiveCapturer::Dxgi(dxgi);
+                            } else {
+                                tracing::warn!(
+                                    "Failed to switch capture monitor/mode on UpdateConfig"
+                                );
+                            }
+                        }
+
+                        // 2. FPS pacer change
+                        if new_cfg.video.fps != old_cfg.video.fps {
+                            match CfrFramePacer::new(new_cfg.video.fps) {
+                                Ok(new_pacer) => ap.pacer = new_pacer,
+                                Err(e) => tracing::warn!("Failed to rebuild CFR pacer: {e:#}"),
+                            }
+                        }
+
+                        // 3. Audio config change
+                        let audio_changed = new_cfg.audio.capture_game_track
+                            != old_cfg.audio.capture_game_track
+                            || new_cfg.audio.capture_voice_track
+                                != old_cfg.audio.capture_voice_track
+                            || new_cfg.audio.capture_mic_track != old_cfg.audio.capture_mic_track
+                            || new_cfg.audio.capture_other_desktop_track
+                                != old_cfg.audio.capture_other_desktop_track
+                            || new_cfg.audio.voice_app_executables
+                                != old_cfg.audio.voice_app_executables
+                            || new_cfg.audio.mic_device_id != old_cfg.audio.mic_device_id
+                            || new_cfg.audio.aac_bitrate_kbps != old_cfg.audio.aac_bitrate_kbps;
+                        if audio_changed {
+                            // Drop old audio manager first by replacing with a dummy/restarting cleanly
+                            let new_mgr =
+                                match AudioCaptureManager::start(&new_cfg.audio, ap.audio_tx.clone())
+                                {
+                                    Ok(mgr) => Some(mgr),
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "Failed to start updated AudioCaptureManager: {e:#}"
+                                        );
+                                        None
+                                    }
+                                };
+                            if let Some(mgr) = new_mgr {
+                                ap.audio_mgr = mgr;
+                                while ap.audio_rx.try_recv().is_ok() {}
+                                ap.audio_mgr.set_active_game_pid(active_game_pid);
+                            }
+                        }
+
+                        // 4. Video shader + NVENC rebuild (drop encoder BEFORE shader_pipe.reconfigure!)
+                        let (sw, sh) = ap.capturer.dimensions();
+                        let (target_w, target_h) =
+                            new_cfg.video.resolution.resolve_dimensions(sw, sh);
+                        let new_epoch = ap.capturer.color_epoch();
+                        let new_px_fmt = ap.capturer.pixel_format();
+                        let target_p010 = new_epoch.is_hdr() || new_cfg.video.ten_bit_sdr;
+                        let new_encode_params = new_cfg.video.resolve_encode_params(target_h);
+                        target_ring_bitrate_kbps = new_encode_params.max_bitrate_kbps;
+
+                        let video_reconfig_needed = target_w != ap.out_w
+                            || target_h != ap.out_h
+                            || target_p010 != ap.use_p010
+                            || new_epoch != ap.current_epoch
+                            || new_px_fmt != ap.current_pixel_format
+                            || new_cfg.video.fps != old_cfg.video.fps
+                            || new_cfg.video.codec != old_cfg.video.codec
+                            || new_encode_params != ap.encode_params;
+
+                        if video_reconfig_needed {
+                            if !ap.cur_video.is_empty() {
+                                flush_current_gop(
+                                    &mut gop_counter,
+                                    ap.cur_gop_start_us,
+                                    qpc_now_us().max(ap.cur_gop_start_us + 1),
+                                    ap.out_w,
+                                    ap.out_h,
+                                    cfg.video.fps,
+                                    cfg.video.codec,
+                                    ap.current_epoch,
+                                    &ap.seq_header,
+                                    ap.shader_pipe.as_mut(),
+                                    &mut ap.cur_video,
+                                    &mut ap.cur_audio,
+                                    &mut ap.cur_markers,
+                                    manual_recording,
+                                    &mut manual_spill,
+                                    &gop_tx,
+                                    &dropped_gops,
+                                );
+                            }
+                            ap.cur_gop_start_us = qpc_now_us();
+
+                            // Critical: drop NVENC before shader_pipe reallocates registered pool textures!
+                            ap.encoder = None;
+                            if let Some(ref mut sp) = ap.shader_pipe {
+                                if let Err(e) = sp.reconfigure(target_w, target_h, target_p010) {
+                                    tracing::warn!(
+                                        "Shader reconfigure failed on UpdateConfig: {e:#}"
+                                    );
+                                } else {
+                                    match NvencEncoder::new(
+                                        &gpu.device,
+                                        &sp.pool_textures(),
+                                        NvencSessionConfig {
+                                            width: target_w,
+                                            height: target_h,
+                                            fps: new_cfg.video.fps,
+                                            codec: new_cfg.video.codec,
+                                            input_format: sp.output_format(),
+                                            color_epoch: new_epoch,
+                                            rate_control: new_encode_params,
+                                        },
+                                    ) {
+                                        Ok(enc) => {
+                                            ap.seq_header =
+                                                enc.sequence_params().unwrap_or_default();
+                                            ap.encoder = Some(enc);
+                                            ap.out_w = target_w;
+                                            ap.out_h = target_h;
+                                            ap.use_p010 = target_p010;
+                                            ap.current_epoch = new_epoch;
+                                            ap.current_pixel_format = new_px_fmt;
+                                            ap.encode_params = new_encode_params;
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                "NVENC rebuild failed on UpdateConfig: {e:#}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. Circular ring reopen if mode / duration / dir / bitrate changed
+                    let old_ring_path = resolve_ring_path(&old_cfg, &paths);
+                    let new_ring_path = resolve_ring_path(&new_cfg, &paths);
+                    let ring_changed = new_cfg.buffer.storage_mode != old_cfg.buffer.storage_mode
+                        || new_cfg.buffer.replay_duration_secs
+                            != old_cfg.buffer.replay_duration_secs
+                        || new_ring_path != old_ring_path
+                        || target_ring_bitrate_kbps != ring_max_bitrate_kbps;
+                    if ring_changed {
+                        let (new_gop_tx, new_gop_rx) = bounded::<GopChunk>(8);
+                        drop(std::mem::replace(&mut gop_tx, new_gop_tx));
+                        if let Some(h) = io_thread.take() {
+                            let _ = h.join();
+                        }
+                        match open_split(
+                            new_cfg.buffer.storage_mode,
+                            &new_ring_path,
+                            new_cfg.buffer.replay_duration_secs,
+                            target_ring_bitrate_kbps,
+                        ) {
+                            Ok((new_writer, new_snap)) => {
+                                ring_snapshotter = new_snap;
+                                ring_max_bitrate_kbps = target_ring_bitrate_kbps;
+                                io_thread = Some(spawn_ring_io_thread(
+                                    new_writer,
+                                    new_gop_rx,
+                                    Arc::clone(&dropped_gops),
+                                )?);
+                            }
+                            Err(e) => {
+                                tracing::error!("Failed to reopen ring on UpdateConfig: {e:#}");
+                                let (fallback_tx, fallback_rx) = bounded::<GopChunk>(8);
+                                gop_tx = fallback_tx;
+                                if let Ok((w, s)) = open_split(
+                                    RingStorageMode::RamOnly,
+                                    &new_ring_path,
+                                    new_cfg.buffer.replay_duration_secs,
+                                    target_ring_bitrate_kbps,
+                                ) {
+                                    ring_snapshotter = s;
+                                    ring_max_bitrate_kbps = target_ring_bitrate_kbps;
+                                    io_thread = Some(spawn_ring_io_thread(
+                                        w,
+                                        fallback_rx,
+                                        Arc::clone(&dropped_gops),
+                                    )?);
+                                }
+                            }
+                        }
+                    }
+
+                    if manual_recording
+                        && sticky_game.is_none()
+                        && !new_cfg.video.allow_desktop_recording
+                    {
+                        finalize_manual_recording(
+                            active_pipe.as_mut(),
+                            &mut gop_counter,
+                            &cfg,
+                            &paths,
+                            &mut manual_recording,
+                            &mut manual_spill,
+                            "Desktop".to_string(),
+                            "explorer.exe".to_string(),
+                            &ui_notifier,
+                            &mut save_workers,
+                            true,
+                        );
+                    }
+
+                    if sticky_game.as_ref().is_some_and(|sg| {
+                        is_user_ignored_exe(&active_game_exe, &new_cfg.video.ignored_game_executables)
+                            || is_privacy_blocked_window(
+                                &new_cfg.privacy,
+                                &active_game_exe,
+                                &sg.name,
+                            )
+                    }) {
+                        tracing::info!(
+                            "Active app '{}' ({}) ignored or blocked — returning to standby",
+                            active_game_name,
+                            active_game_exe
+                        );
+                        sticky_game = None;
+                        active_game_name = "Desktop".into();
+                        active_game_exe = "explorer.exe".into();
+                        active_game_pid = 0;
+                        if let Some(ref ap) = active_pipe {
+                            ap.audio_mgr.set_active_game_pid(0);
+                        }
+                        last_game_poll = Instant::now() - Duration::from_secs(1);
+                    }
+
+                    cfg = new_cfg;
+                    *config_arc.write() = cfg.clone();
+                }
+            }
+        }
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // 2. Periodically detect active game (foreground + EnumWindows Z-order fallback) every 250 ms
+        //    Also runs immediately on iteration 0 so already-running games are detected at startup.
+        if last_game_poll.elapsed().as_millis() >= 250 {
+            last_game_poll = Instant::now();
+
+            let detected =
+                find_active_game_window(&cfg.privacy, &cfg.video.ignored_game_executables);
+            privacy_blanked = detected.as_ref().is_some_and(|f| f.is_privacy_blocked);
+
+            if let Some(ref f) = detected {
+                if f.is_likely_game {
+                    let gname = clean_game_name(&f.exe_name, &f.window_title);
+                    if active_game_pid != f.pid || active_game_name != gname {
+                        active_game_name = gname.clone();
+                        active_game_exe = f.exe_name.clone();
+                        last_game_name = gname.clone();
+                        last_game_exe = f.exe_name.clone();
+                        active_game_pid = f.pid;
+                        if let Some(ref ap) = active_pipe {
+                            ap.audio_mgr.set_active_game_pid(f.pid);
+                            {
+                                let mut tel = telemetry_arc.write();
+                                tel.active_game = Some(active_game_name.clone());
+                                tel.active_game_exe = Some(active_game_exe.clone());
+                            }
+                            ui_notifier.notify(DaemonUiEvent::StatusChanged);
+                        }
+                        tracing::info!(
+                            "Active game detected: '{}' ({}, PID {})",
+                            active_game_name,
+                            active_game_exe,
+                            active_game_pid
+                        );
+                    }
+                    sticky_game = Some(StickyGame {
+                        hwnd_raw: f.hwnd_raw,
+                        name: gname,
+                    });
+
+                    if cfg.video.capture_mode == CaptureMode::WgcGameWindow {
+                        if let Some(ref mut ap) = active_pipe {
+                            let already_attached = matches!(
+                                &ap.capturer,
+                                ActiveCapturer::Wgc { hwnd_raw, .. } if *hwnd_raw == f.hwnd_raw
+                            );
+                            if !already_attached {
+                                match WgcWindowCapturer::attach(
+                                    gpu.clone(),
+                                    HWND(f.hwnd_raw as *mut _),
+                                    cfg.video.capture_cursor,
+                                ) {
+                                    Ok(wgc) => {
+                                        tracing::info!(
+                                            "Locked WGC Game-Window Capture onto '{}' ({}, PID {}) — survives alt-tab!",
+                                            active_game_name,
+                                            f.exe_name,
+                                            f.pid
+                                        );
+                                        ap.capturer = ActiveCapturer::Wgc {
+                                            cap: wgc,
+                                            hwnd_raw: f.hwnd_raw,
+                                        };
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            "WGC attach skipped ({e:#}), keeping DXGI fallback for '{}'",
+                                            active_game_name
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Validate sticky game lifetime
+            if let Some(ref sg) = sticky_game {
+                if !is_window_still_alive(sg.hwnd_raw) {
+                    tracing::info!("Game window '{}' closed — returning to standby", sg.name);
+                    sticky_game = None;
+                    active_game_name = "Desktop".into();
+                    active_game_exe = "explorer.exe".into();
+                    active_game_pid = 0;
+                    if let Some(ref ap) = active_pipe {
+                        ap.audio_mgr.set_active_game_pid(0);
+                    }
+                    if manual_recording && !cfg.video.allow_desktop_recording {
+                        finalize_manual_recording(
+                            active_pipe.as_mut(),
+                            &mut gop_counter,
+                            &cfg,
+                            &paths,
+                            &mut manual_recording,
+                            &mut manual_spill,
+                            last_game_name.clone(),
+                            last_game_exe.clone(),
+                            &ui_notifier,
+                            &mut save_workers,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Game-Only Standby check: when no game is running and desktop capture isn't allowed,
+        //    tear down any active capture/encode/audio pipeline and sleep at 0% GPU/NVENC/disk.
+        let desktop_allowed =
+            cfg.video.allow_desktop_recording || manual_recording || test_capture.is_some();
+
+        if sticky_game.is_none() && !desktop_allowed {
+            let entered_standby = active_pipe.is_some();
+            if let Some(mut ap) = active_pipe.take() {
+                let teardown_started = Instant::now();
+                ap.audio_mgr.set_active_game_pid(0);
+                if !ap.cur_video.is_empty() {
+                    flush_current_gop(
+                        &mut gop_counter,
+                        ap.cur_gop_start_us,
+                        qpc_now_us().max(ap.cur_gop_start_us + 1),
+                        ap.out_w,
+                        ap.out_h,
+                        cfg.video.fps,
+                        cfg.video.codec,
+                        ap.current_epoch,
+                        &ap.seq_header,
+                        ap.shader_pipe.as_mut(),
+                        &mut ap.cur_video,
+                        &mut ap.cur_audio,
+                        &mut ap.cur_markers,
+                        manual_recording,
+                        &mut manual_spill,
+                        &gop_tx,
+                        &dropped_gops,
+                    );
+                }
+                drop(ap);
+                was_halted = false;
+                tracing::info!(
+                    "Entered Game-Only Standby in {}ms (0% GPU capture, 0% NVENC, 0% WASAPI, 0% disk writes)",
+                    teardown_started.elapsed().as_millis()
+                );
+            }
+
+            {
+                let mut tel = telemetry_arc.write();
+                tel.state = if paused {
+                    RecorderState::Paused
+                } else if privacy_blanked {
+                    RecorderState::PrivacyBlanked
+                } else {
+                    RecorderState::Idle
+                };
+                tel.replay_enabled = true;
+                tel.active_game = None;
+                tel.active_game_exe = None;
+                tel.capture_mode = cfg.video.capture_mode;
+                tel.width = 0;
+                tel.height = 0;
+                tel.fps = cfg.video.fps;
+                tel.codec = cfg.video.codec;
+                tel.is_hdr = false;
+                tel.current_peak_nits = 0;
+                tel.gpu_shader_ms = 0.0;
+                tel.nvenc_encode_ms = 0.0;
+                tel.active_audio_tracks = Vec::new();
+                tel.audio_peak_db = -96.0;
+                tel.buffered_secs = ring_snapshotter.buffered_secs();
+                tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
+                tel.daemon_ram_mb = current_process_ram_mb();
+                tel.dropped_frames = dropped_frames;
+                tel.dropped_gops = dropped_gops.load(Ordering::Relaxed);
+            }
+            if entered_standby {
+                ui_notifier.notify(DaemonUiEvent::StatusChanged);
+            }
+
+            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(cmd) => pending_cmd = Some(cmd),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    stop_flag.store(true, Ordering::Relaxed);
+                }
+            }
+            continue;
+        }
+
+        // 4. Ensure ActivePipeline is spun up when a game is running or desktop capture is allowed
+        if active_pipe.is_none() {
+            match ActivePipeline::start(&gpu, &cfg, sticky_game.as_ref(), active_game_pid) {
+                Ok(ap) => {
+                    if sticky_game.is_none() && cfg.video.allow_desktop_recording {
+                        last_game_name = "Desktop".into();
+                        last_game_exe = "explorer.exe".into();
+                    }
+                    {
+                        let mut tel = telemetry_arc.write();
+                        tel.state = if manual_recording {
+                            RecorderState::ManualRecording
+                        } else {
+                            RecorderState::Buffering
+                        };
+                        tel.replay_enabled = true;
+                        tel.active_game = Some(active_game_name.clone());
+                        tel.active_game_exe = Some(active_game_exe.clone());
+                        tel.capture_mode = ap.capturer.mode();
+                        tel.width = ap.out_w;
+                        tel.height = ap.out_h;
+                        tel.fps = cfg.video.fps;
+                        tel.codec = cfg.video.codec;
+                        tel.is_hdr = ap.current_epoch.is_hdr();
+                        tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
+                        tel.active_audio_tracks = ap.audio_mgr.track_names().to_vec();
+                        tel.audio_peak_db = ap.audio_mgr.active_peak_db();
+                    }
+                    active_pipe = Some(ap);
+                    ui_notifier.notify(DaemonUiEvent::StatusChanged);
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to start active capture pipeline: {e:#}");
+                    if let Some(ref tc) = test_capture {
+                        if Instant::now() >= tc.deadline {
+                            let tc = test_capture.take().unwrap();
+                            let _ = tc.reply.send(Err(anyhow!(
+                                "Test clip capture failed to start GPU pipeline: {e:#}"
+                            )));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            }
+        }
+
+        let ap = active_pipe.as_mut().expect("active_pipe initialized above");
+
+        // Handle deferred GPU rebuild after DEVICE_REMOVED / DEVICE_RESET
+        if ap.needs_gpu_rebuild {
+            ap.encoder = None;
+            ap.shader_pipe = None;
+            std::thread::sleep(Duration::from_millis(250));
+            match rebuild_gpu_stack(&cfg, sticky_game.as_ref(), ap.out_w, ap.out_h) {
+                Ok((
+                    new_gpu,
+                    new_cap,
+                    new_sp,
+                    new_enc,
+                    new_seq,
+                    new_w,
+                    new_h,
+                    new_p010,
+                    new_ep,
+                    new_px,
+                    new_params,
+                )) => {
+                    gpu = new_gpu;
+                    ap.capturer = new_cap;
+                    ap.shader_pipe = Some(new_sp);
+                    ap.encoder = Some(new_enc);
+                    ap.seq_header = new_seq;
+                    ap.out_w = new_w;
+                    ap.out_h = new_h;
+                    ap.use_p010 = new_p010;
+                    ap.current_epoch = new_ep;
+                    ap.current_pixel_format = new_px;
+                    ap.encode_params = new_params;
+                    ap.needs_gpu_rebuild = false;
+                    ap.cur_video.clear();
+                    ap.cur_audio.clear();
+                    ap.cur_markers.clear();
+                }
+                Err(e) => {
+                    tracing::warn!("Waiting for GPU recovery: {e:#}");
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            }
+        }
+
+        // Validate WGC window handle if still attached
+        if let ActiveCapturer::Wgc { hwnd_raw, .. } = ap.capturer {
+            if !is_window_still_alive(hwnd_raw) {
+                if !cfg.video.allow_desktop_recording && test_capture.is_none() {
+                    tracing::info!(
+                        "WGC game window closed — returning immediately to Game-Only Standby"
+                    );
+                    sticky_game = None;
+                    active_game_name = "Desktop".into();
+                    active_game_exe = "explorer.exe".into();
+                    active_game_pid = 0;
+                    ap.audio_mgr.set_active_game_pid(0);
+                    if manual_recording {
+                        finalize_manual_recording(
+                            active_pipe.as_mut(),
+                            &mut gop_counter,
+                            &cfg,
+                            &paths,
+                            &mut manual_recording,
+                            &mut manual_spill,
+                            last_game_name.clone(),
+                            last_game_exe.clone(),
+                            &ui_notifier,
+                            &mut save_workers,
+                            true,
+                        );
+                    }
+                    if let Some(mut ap_owned) = active_pipe.take() {
+                        if !ap_owned.cur_video.is_empty() {
+                            flush_current_gop(
+                                &mut gop_counter,
+                                ap_owned.cur_gop_start_us,
+                                qpc_now_us().max(ap_owned.cur_gop_start_us + 1),
+                                ap_owned.out_w,
+                                ap_owned.out_h,
+                                cfg.video.fps,
+                                cfg.video.codec,
+                                ap_owned.current_epoch,
+                                &ap_owned.seq_header,
+                                ap_owned.shader_pipe.as_mut(),
+                                &mut ap_owned.cur_video,
+                                &mut ap_owned.cur_audio,
+                                &mut ap_owned.cur_markers,
+                                false,
+                                &mut manual_spill,
+                                &gop_tx,
+                                &dropped_gops,
+                            );
+                        }
+                        drop(ap_owned);
+                    }
+                    was_halted = false;
+                    last_game_poll = Instant::now() - Duration::from_secs(1);
+                    continue;
+                }
+
+                tracing::info!(
+                    "WGC game window closed — falling back to DXGI monitor capture"
+                );
+                if sticky_game
+                    .as_ref()
+                    .is_some_and(|sg| sg.hwnd_raw == hwnd_raw)
+                {
+                    sticky_game = None;
+                    active_game_name = "Desktop".into();
+                    active_game_exe = "explorer.exe".into();
+                    active_game_pid = 0;
+                    ap.audio_mgr.set_active_game_pid(0);
+                }
+                if let Ok(dxgi) = DxgiOutputCapturer::new(gpu.clone(), cfg.video.monitor_index) {
+                    ap.capturer = ActiveCapturer::Dxgi(dxgi);
+                }
+            }
+        }
+
+        if privacy_blanked && !paused {
+            telemetry_arc.write().state = RecorderState::PrivacyBlanked;
+        }
+
+        // 5. Wait for exact CFR frame tick (eliminates VRR/G-Sync stutter)
+        let frame_pts_us = ap.pacer.wait_next_frame();
+
+        if paused || privacy_blanked {
+            // Drain & DISCARD all audio while paused or privacy-blanked!
+            while ap.audio_rx.try_recv().is_ok() {}
+            if !was_halted || !ap.cur_video.is_empty() || !ap.cur_audio.is_empty() {
+                ap.cur_video.clear();
+                ap.cur_audio.clear();
+                ap.cur_markers.clear();
+                if let Some(ref mut sp) = ap.shader_pipe {
+                    sp.clear_histogram();
+                }
+                ap.cur_gop_start_us = frame_pts_us;
+                was_halted = true;
+            }
+            if let Some(ref tc) = test_capture {
+                if Instant::now() >= tc.deadline {
+                    let tc = test_capture.take().unwrap();
+                    let _ = tc.reply.send(Err(anyhow!(
+                        "Test clip capture timed out while capture was paused or privacy-blanked"
+                    )));
+                }
+            }
+            if last_paused_tel_update.elapsed().as_millis() >= 200 {
+                last_paused_tel_update = Instant::now();
+                let mut tel = telemetry_arc.write();
+                tel.state = if privacy_blanked {
+                    RecorderState::PrivacyBlanked
+                } else {
+                    RecorderState::Paused
+                };
+                tel.replay_enabled = true;
+                tel.active_game = Some(active_game_name.clone());
+                tel.active_game_exe = Some(active_game_exe.clone());
+                tel.buffered_secs = ring_snapshotter.buffered_secs();
+                tel.daemon_ram_mb = current_process_ram_mb();
+                tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
+                tel.dropped_gops = dropped_gops.load(Ordering::Relaxed);
+                tel.audio_peak_db = -96.0;
+            }
+            continue;
+        }
+
+        if was_halted {
+            was_halted = false;
+            ap.cur_gop_start_us = frame_pts_us;
+        }
+
+        // 6. Acquire latest VRAM surface (zero CPU readback!)
+        let src_tex = match ap.capturer.acquire_latest_texture() {
+            Ok(Some(tex)) => tex,
+            Ok(None) => {
+                if ap.first_video_pts_us.is_none() {
+                    while ap.audio_rx.try_recv().is_ok() {}
+                }
+                if let Some(ref tc) = test_capture {
+                    if Instant::now() >= tc.deadline {
+                        let tc = test_capture.take().unwrap();
+                        let _ = tc.reply.send(Err(anyhow!(
+                            "Test clip capture timed out waiting for capture frames"
+                        )));
+                    }
+                }
+                continue;
+            }
+            Err(e) => {
+                dropped_frames += 1;
+                let removed = unsafe { gpu.device.GetDeviceRemovedReason() };
+                if removed.is_err() {
+                    tracing::error!(
+                        "D3D11 device removed/reset ({removed:?}) during capture: {e:#}"
+                    );
+                    ap.needs_gpu_rebuild = true;
+                } else if matches!(
+                    ap.capturer,
+                    ActiveCapturer::Wgc { hwnd_raw, .. } if !is_window_still_alive(hwnd_raw)
+                ) && !cfg.video.allow_desktop_recording
+                    && test_capture.is_none()
+                {
+                    tracing::info!(
+                        "WGC acquire ended because game window closed — returning immediately to Game-Only Standby"
+                    );
+                    sticky_game = None;
+                    active_game_name = "Desktop".into();
+                    active_game_exe = "explorer.exe".into();
+                    active_game_pid = 0;
+                    ap.audio_mgr.set_active_game_pid(0);
+                    if manual_recording {
+                        finalize_manual_recording(
+                            active_pipe.as_mut(),
+                            &mut gop_counter,
+                            &cfg,
+                            &paths,
+                            &mut manual_recording,
+                            &mut manual_spill,
+                            last_game_name.clone(),
+                            last_game_exe.clone(),
+                            &ui_notifier,
+                            &mut save_workers,
+                            true,
+                        );
+                    }
+                    if let Some(mut ap_owned) = active_pipe.take() {
+                        if !ap_owned.cur_video.is_empty() {
+                            flush_current_gop(
+                                &mut gop_counter,
+                                ap_owned.cur_gop_start_us,
+                                qpc_now_us().max(ap_owned.cur_gop_start_us + 1),
+                                ap_owned.out_w,
+                                ap_owned.out_h,
+                                cfg.video.fps,
+                                cfg.video.codec,
+                                ap_owned.current_epoch,
+                                &ap_owned.seq_header,
+                                ap_owned.shader_pipe.as_mut(),
+                                &mut ap_owned.cur_video,
+                                &mut ap_owned.cur_audio,
+                                &mut ap_owned.cur_markers,
+                                false,
+                                &mut manual_spill,
+                                &gop_tx,
+                                &dropped_gops,
+                            );
+                        }
+                        drop(ap_owned);
+                    }
+                    was_halted = false;
+                    last_game_poll = Instant::now() - Duration::from_secs(1);
+                    continue;
+                } else if matches!(ap.capturer, ActiveCapturer::Wgc { .. }) {
+                    tracing::warn!(
+                        "WGC acquire failed ({e:#}) — falling back to DXGI monitor capture"
+                    );
+                    if let Ok(dxgi) = DxgiOutputCapturer::new(gpu.clone(), cfg.video.monitor_index)
+                    {
+                        ap.capturer = ActiveCapturer::Dxgi(dxgi);
+                    }
+                } else {
+                    tracing::debug!("DXGI acquire texture warning: {e:#}");
+                    if let ActiveCapturer::Dxgi(ref mut dxgi) = ap.capturer {
+                        let _ = dxgi.recreate_duplication();
+                    }
+                }
+                continue;
+            }
+        };
+
+        // 7. Check for SDR <-> HDR hot-switch (epoch or pixel format) or resolution change
+        let new_epoch = ap.capturer.color_epoch();
+        let new_px_fmt = ap.capturer.pixel_format();
+        let (sw, sh) = ap.capturer.dimensions();
+        let (target_w, target_h) = cfg.video.resolution.resolve_dimensions(sw, sh);
+        let target_p010 = new_epoch.is_hdr() || cfg.video.ten_bit_sdr;
+
+        let need_reconfig = ap.encoder.is_none()
+            || new_epoch != ap.current_epoch
+            || new_px_fmt != ap.current_pixel_format
+            || target_w != ap.out_w
+            || target_h != ap.out_h
+            || target_p010 != ap.use_p010;
+
+        if need_reconfig {
+            tracing::info!(
+                "Hot-reconfiguring pipeline: {}x{} ({:?}, {}) -> {}x{} ({:?}, {})",
+                ap.out_w,
+                ap.out_h,
+                ap.current_pixel_format,
+                if ap.current_epoch.is_hdr() { "HDR" } else { "SDR" },
+                target_w,
+                target_h,
+                new_px_fmt,
+                if new_epoch.is_hdr() { "HDR" } else { "SDR" },
+            );
+
+            // Seal & flush any completed/partial GOP under the OLD epoch before tearing down NVENC!
+            if !ap.cur_video.is_empty() {
+                flush_current_gop(
+                    &mut gop_counter,
+                    ap.cur_gop_start_us,
+                    frame_pts_us,
+                    ap.out_w,
+                    ap.out_h,
+                    cfg.video.fps,
+                    cfg.video.codec,
+                    ap.current_epoch,
+                    &ap.seq_header,
+                    ap.shader_pipe.as_mut(),
+                    &mut ap.cur_video,
+                    &mut ap.cur_audio,
+                    &mut ap.cur_markers,
+                    manual_recording,
+                    &mut manual_spill,
+                    &gop_tx,
+                    &dropped_gops,
+                );
+            }
+            ap.cur_gop_start_us = frame_pts_us;
+
+            // Drop encoder BEFORE reallocating shader_pipe pool textures!
+            ap.encoder = None;
+            let sp = match ap.shader_pipe.as_mut() {
+                Some(sp) => sp,
+                None => {
+                    ap.needs_gpu_rebuild = true;
+                    continue;
+                }
+            };
+            if let Err(e) = sp.reconfigure(target_w, target_h, target_p010) {
+                tracing::warn!("Shader reconfigure failed ({e:#}); retrying");
+                if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
+                    ap.needs_gpu_rebuild = true;
+                }
+                dropped_frames += 1;
+                continue;
+            }
+
+            let new_params = cfg.video.resolve_encode_params(target_h);
+            match NvencEncoder::new(
+                &gpu.device,
+                &sp.pool_textures(),
+                NvencSessionConfig {
+                    width: target_w,
+                    height: target_h,
+                    fps: cfg.video.fps,
+                    codec: cfg.video.codec,
+                    input_format: sp.output_format(),
+                    color_epoch: new_epoch,
+                    rate_control: new_params,
+                },
+            ) {
+                Ok(enc) => {
+                    ap.seq_header = enc.sequence_params().unwrap_or_default();
+                    ap.encoder = Some(enc);
+                    ap.out_w = target_w;
+                    ap.out_h = target_h;
+                    ap.use_p010 = target_p010;
+                    ap.current_epoch = new_epoch;
+                    ap.current_pixel_format = new_px_fmt;
+                    ap.encode_params = new_params;
+
+                    // Update telemetry HDR/SDR status immediately on transition
+                    let mut tel = telemetry_arc.write();
+                    tel.width = ap.out_w;
+                    tel.height = ap.out_h;
+                    tel.is_hdr = ap.current_epoch.is_hdr();
+                    tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
+                    if !ap.current_epoch.is_hdr() {
+                        tel.current_peak_nits = 0;
+                    }
+                    tel.replay_enabled = true;
+                }
+                Err(e) => {
+                    tracing::warn!("NVENC reconfigure failed ({e:#}); retrying next frame");
+                    if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
+                        ap.needs_gpu_rebuild = true;
+                    }
+                    dropped_frames += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Drain audio packets arriving up to this frame (discarding pre-first-frame audio)
+        while let Ok(pkt_audio) = ap.audio_rx.try_recv() {
+            let Some(v0) = ap.first_video_pts_us else {
+                continue;
+            };
+            if pkt_audio.pts_us + pkt_audio.duration_us <= v0 - 42_667 {
+                continue;
+            }
+            if cfg.audio.auto_highlight_audio_spikes
+                && pkt_audio.rms_db >= cfg.audio.spike_threshold_db
+                && frame_pts_us - last_spike_us > 10_000_000
+            {
+                last_spike_us = frame_pts_us;
+                ap.cur_markers.push(HighlightMarker {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp_ms: (pkt_audio.pts_us / 1000).max(0) as u64,
+                    kind: MarkerKind::AutoAudioSpike,
+                    label: Some(format!("{} Spike", pkt_audio.track_name)),
+                });
+            }
+            ap.cur_audio.push(StoredAudioPacket {
+                track_index: pkt_audio.track_index,
+                track_name: pkt_audio.track_name.as_ref().to_owned(),
+                data: pkt_audio.data,
+                pts_us: pkt_audio.pts_us,
+                duration_us: pkt_audio.duration_us,
+            });
+        }
+
+        // 8. Flush completed 3-second GOP k (and drain its HDR histogram) BEFORE converting GOP k+1's IDR!
+        let sp = match ap.shader_pipe.as_mut() {
+            Some(sp) => sp,
+            None => {
+                ap.needs_gpu_rebuild = true;
+                continue;
+            }
+        };
+
+        let target_gop_frames =
+            (cfg.video.fps.max(1) as usize).saturating_mul(DEFAULT_GOP_SECS as usize);
+        let mut flushed_gop_stats: Option<HdrLightStats> = None;
+        if ap.cur_video.len() >= target_gop_frames {
+            let hdr_stats = flush_current_gop(
+                &mut gop_counter,
+                ap.cur_gop_start_us,
+                frame_pts_us,
+                ap.out_w,
+                ap.out_h,
+                cfg.video.fps,
+                cfg.video.codec,
+                ap.current_epoch,
+                &ap.seq_header,
+                Some(sp),
+                &mut ap.cur_video,
+                &mut ap.cur_audio,
+                &mut ap.cur_markers,
+                manual_recording,
+                &mut manual_spill,
+                &gop_tx,
+                &dropped_gops,
+            );
+            ap.cur_gop_start_us = frame_pts_us;
+            flushed_gop_stats = Some(hdr_stats);
+        }
+
+        if flushed_gop_stats.is_some() || last_tel_update.elapsed() >= Duration::from_secs(1) {
+            last_tel_update = Instant::now();
+            // Update telemetry once per second (minimal lock contention)
+            let mut tel = telemetry_arc.write();
+            tel.state = if manual_recording {
+                RecorderState::ManualRecording
+            } else {
+                RecorderState::Buffering
+            };
+            tel.replay_enabled = true;
+            tel.active_game = Some(active_game_name.clone());
+            tel.active_game_exe = Some(active_game_exe.clone());
+            tel.capture_mode = ap.capturer.mode();
+            tel.width = ap.out_w;
+            tel.height = ap.out_h;
+            tel.fps = cfg.video.fps;
+            tel.codec = cfg.video.codec;
+            tel.is_hdr = ap.current_epoch.is_hdr();
+            if let Some(hdr_stats) = flushed_gop_stats {
+                tel.current_peak_nits = hdr_stats.max_cll;
+            }
+            tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
+            tel.dropped_frames = dropped_frames;
+            tel.dropped_gops = dropped_gops.load(Ordering::Relaxed);
+            tel.buffered_secs = ring_snapshotter.buffered_secs();
+            tel.daemon_ram_mb = current_process_ram_mb();
+            tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
+            tel.active_audio_tracks = ap.audio_mgr.track_names().to_vec();
+            tel.audio_peak_db = ap.audio_mgr.active_peak_db();
+        }
+
+        // Check if an active CaptureTestClip request has accumulated its target frames (or hit deadline)
+        let test_done = test_capture.as_ref().is_some_and(|tc| {
+            tc.encoded_frames >= tc.target_frames || Instant::now() >= tc.deadline
+        });
+        if test_done {
+            if let Some(tc) = test_capture.take() {
+                if !ap.cur_video.is_empty() {
+                    flush_current_gop(
+                        &mut gop_counter,
+                        ap.cur_gop_start_us,
+                        frame_pts_us.max(ap.cur_gop_start_us + 1),
+                        ap.out_w,
+                        ap.out_h,
+                        cfg.video.fps,
+                        cfg.video.codec,
+                        ap.current_epoch,
+                        &ap.seq_header,
+                        ap.shader_pipe.as_mut(),
+                        &mut ap.cur_video,
+                        &mut ap.cur_audio,
+                        &mut ap.cur_markers,
+                        manual_recording,
+                        &mut manual_spill,
+                        &gop_tx,
+                        &dropped_gops,
+                    );
+                    ap.cur_gop_start_us = frame_pts_us;
+                }
+
+                if tc.encoded_frames == 0 {
+                    let _ = tc.reply.send(Err(anyhow!(
+                        "Test clip capture timed out after 15s waiting for frames"
+                    )));
+                } else {
+                    let wait_until = Instant::now() + Duration::from_millis(500);
+                    while (!gop_tx.is_empty() || ring_snapshotter.buffered_secs() == 0)
+                        && Instant::now() < wait_until
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // Allow ring I/O thread a brief moment to complete the last in-flight write
+                    std::thread::sleep(Duration::from_millis(20));
+
+                    let (save_game, save_exe) = if sticky_game.is_some() {
+                        (active_game_name.clone(), active_game_exe.clone())
+                    } else {
+                        ("Desktop".to_string(), "explorer.exe".to_string())
+                    };
+                    let handle = spawn_replay_save_job(
+                        ring_snapshotter.clone(),
+                        tc.target_secs,
+                        save_game,
+                        save_exe,
+                        cfg.clone(),
+                        paths.clone(),
+                        false,
+                        ui_notifier.clone(),
+                        Some(tc.reply),
+                    );
+                    if let Some(h) = handle {
+                        save_workers.push(h);
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 9. Dispatch 3-way HLSL compute shader (scRGB/PQ/SDR -> P010/NV12 + Lanczos-2 + Nit Histogram)
+        let sp = match ap.shader_pipe.as_mut() {
+            Some(sp) => sp,
+            None => {
+                ap.needs_gpu_rebuild = true;
+                continue;
+            }
+        };
+        let collect_hist = (ap.cur_video.len() % 4) == 0;
+        let converted = match sp.convert(&src_tex, ap.current_epoch.is_hdr(), collect_hist) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!("Shader convert warning: {e:#}");
+                if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
+                    ap.needs_gpu_rebuild = true;
+                }
+                dropped_frames += 1;
+                continue;
+            }
+        };
+
+        // 10. Encode pre-registered VRAM texture directly on RTX NVENC silicon
+        let force_idr = ap.cur_video.is_empty();
+        let enc = ap.encoder.as_mut().expect("encoder checked above");
+        let pkt = match enc.encode_pool_slot(converted.slot_index, frame_pts_us, force_idr) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("NVENC encode error: {e:#}");
+                if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
+                    ap.needs_gpu_rebuild = true;
+                } else {
+                    ap.encoder = None;
+                }
+                dropped_frames += 1;
+                continue;
+            }
+        };
+
+        if ap.first_video_pts_us.is_none() {
+            ap.first_video_pts_us = Some(frame_pts_us);
+        }
+
+        if ap.cur_video.is_empty() {
+            ap.cur_gop_start_us = frame_pts_us;
+        }
+        {
+            let mut tel = telemetry_arc.write();
+            tel.gpu_shader_ms = converted.shader_time_ms;
+            tel.nvenc_encode_ms = pkt.encode_time_ms;
+            tel.audio_peak_db = ap.audio_mgr.active_peak_db();
+            if tel.state == RecorderState::Idle {
+                tel.state = if manual_recording {
+                    RecorderState::ManualRecording
+                } else {
+                    RecorderState::Buffering
+                };
+                tel.replay_enabled = true;
+                tel.width = ap.out_w;
+                tel.height = ap.out_h;
+                tel.fps = cfg.video.fps;
+                tel.codec = cfg.video.codec;
+                tel.is_hdr = ap.current_epoch.is_hdr();
+                tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
+                tel.capture_mode = ap.capturer.mode();
+                tel.active_game = Some(active_game_name.clone());
+                tel.active_game_exe = Some(active_game_exe.clone());
+                tel.active_audio_tracks = ap.audio_mgr.track_names().to_vec();
+            }
+        }
+
+        ap.cur_video.push(StoredVideoPacket {
+            data: pkt.data,
+            pts_us: pkt.pts_us,
+            duration_us: pkt.duration_us,
+            is_keyframe: pkt.is_keyframe,
+        });
+        if let Some(ref mut tc) = test_capture {
+            tc.encoded_frames = tc.encoded_frames.saturating_add(1);
+        }
+    }
+
+    if let Some(tc) = test_capture.take() {
+        let _ = tc.reply.send(Err(anyhow!(
+            "Capture pipeline shut down before test clip completed"
+        )));
+    }
+
+    // Flush active manual recording cleanly on shutdown so no footage is lost!
+    if manual_recording {
+        let (save_game, save_exe) = if sticky_game.is_some() {
+            (active_game_name.clone(), active_game_exe.clone())
+        } else if !cfg.video.allow_desktop_recording {
+            (last_game_name.clone(), last_game_exe.clone())
+        } else {
+            ("Desktop".to_string(), "explorer.exe".to_string())
+        };
+        finalize_manual_recording(
+            active_pipe.as_mut(),
+            &mut gop_counter,
+            &cfg,
+            &paths,
+            &mut manual_recording,
+            &mut manual_spill,
+            save_game,
+            save_exe,
+            &ui_notifier,
+            &mut save_workers,
+            false,
+        );
+    }
+
+    drop(active_pipe);
+    drop(gop_tx);
+    if let Some(h) = io_thread.take() {
+        let _ = h.join();
+    }
+    for h in save_workers.drain(..) {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+fn can_start_manual_recording(has_sticky_game: bool, allow_desktop_recording: bool) -> bool {
+    has_sticky_game || allow_desktop_recording
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_manual_recording(
+    active_pipe: Option<&mut ActivePipeline>,
+    gop_counter: &mut u64,
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    manual_recording: &mut bool,
+    manual_spill: &mut Option<GopSpillFile>,
+    save_game_name: String,
+    save_game_exe: String,
+    ui_notifier: &UiNotifier,
+    save_workers: &mut Vec<JoinHandle<()>>,
+    notify_toggle_off: bool,
+) {
+    *manual_recording = false;
+    if notify_toggle_off {
+        ui_notifier.notify(DaemonUiEvent::ManualRecordToggled { recording: false });
+    }
+    if let Some(ap) = active_pipe {
+        if !ap.cur_video.is_empty() {
+            let hdr_stats = if ap.current_epoch.is_hdr() {
+                ap.shader_pipe
+                    .as_mut()
+                    .and_then(|sp| sp.drain_hdr_light_stats().ok())
+                    .unwrap_or_default()
+            } else {
+                HdrLightStats::default()
+            };
+            let partial_end_us = qpc_now_us().max(ap.cur_gop_start_us + 1);
+            let partial_gop = GopChunk {
+                gop_id: *gop_counter,
+                start_pts_us: ap.cur_gop_start_us,
+                end_pts_us: partial_end_us,
+                width: ap.out_w,
+                height: ap.out_h,
+                fps: cfg.video.fps,
+                codec: cfg.video.codec,
+                color_epoch: ap.current_epoch,
+                hdr_stats,
+                sequence_header: ap.seq_header.clone(),
+                video_packets: std::mem::take(&mut ap.cur_video),
+                audio_packets: std::mem::take(&mut ap.cur_audio),
+                markers: std::mem::take(&mut ap.cur_markers),
+            };
+            *gop_counter += 1;
+            ap.cur_gop_start_us = partial_end_us;
+            if let Some(ref mut spill) = manual_spill {
+                if let Err(e) = spill.push_gop(&partial_gop) {
+                    tracing::warn!("Failed to push partial GOP to manual spill: {e:#}");
+                }
+            }
+        }
+    }
+
+    if let Some(mut spill) = manual_spill.take() {
+        let _ = spill.flush();
+        let gop_count = spill.len();
+        let spill_path = spill.path().to_path_buf();
+        drop(spill);
+        if gop_count > 0 {
+            if let Some(h) = spawn_manual_save_job(
+                spill_path,
+                gop_count,
+                save_game_name,
+                save_game_exe,
+                cfg.clone(),
+                paths.clone(),
+                ui_notifier.clone(),
+            ) {
+                save_workers.push(h);
+            }
+        } else {
+            let _ = std::fs::remove_file(&spill_path);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_current_gop(
+    gop_counter: &mut u64,
+    start_pts_us: i64,
+    end_pts_us: i64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: lumaclip_core::VideoCodec,
+    color_epoch: ColorSpaceEpoch,
+    seq_header: &[u8],
+    shader_pipe: Option<&mut ColorConvertPipeline>,
+    cur_video: &mut Vec<StoredVideoPacket>,
+    cur_audio: &mut Vec<StoredAudioPacket>,
+    cur_markers: &mut Vec<HighlightMarker>,
+    manual_recording: bool,
+    manual_spill: &mut Option<GopSpillFile>,
+    gop_tx: &Sender<GopChunk>,
+    dropped_gops: &Arc<AtomicU64>,
+) -> HdrLightStats {
+    let hdr_stats = if color_epoch.is_hdr() {
+        shader_pipe
+            .and_then(|sp| sp.drain_hdr_light_stats().ok())
+            .unwrap_or_default()
+    } else {
+        HdrLightStats::default()
+    };
+
+    let gop = GopChunk {
+        gop_id: *gop_counter,
+        start_pts_us,
+        end_pts_us: end_pts_us.max(start_pts_us + 1),
+        width,
+        height,
+        fps,
+        codec,
+        color_epoch,
+        hdr_stats,
+        sequence_header: seq_header.to_vec(),
+        video_packets: std::mem::take(cur_video),
+        audio_packets: std::mem::take(cur_audio),
+        markers: std::mem::take(cur_markers),
+    };
+    *gop_counter += 1;
+
+    if manual_recording {
+        if let Some(ref mut spill) = manual_spill {
+            if let Err(e) = spill.push_gop(&gop) {
+                tracing::error!("Failed to spill manual GOP to disk: {e:#}");
+            }
+        }
+    }
+
+    if gop_tx.try_send(gop).is_err() {
+        let total_dropped = dropped_gops.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(
+            "Ring I/O channel full — dropped GOP (total dropped_gops={total_dropped})"
+        );
+    }
+
+    hdr_stats
+}
+
+#[allow(clippy::type_complexity)]
+fn rebuild_gpu_stack(
+    cfg: &AppConfig,
+    sticky_game: Option<&StickyGame>,
+    prev_w: u32,
+    prev_h: u32,
+) -> Result<(
+    GpuDeviceContext,
+    ActiveCapturer,
+    ColorConvertPipeline,
+    NvencEncoder,
+    Vec<u8>,
+    u32,
+    u32,
+    bool,
+    ColorSpaceEpoch,
+    CapturePixelFormat,
+    lumaclip_core::ResolvedEncodeParams,
+)> {
+    let gpu = GpuDeviceContext::create_nvidia()?;
+    let capturer = if let Some(sg) = sticky_game {
+        if cfg.video.capture_mode == CaptureMode::WgcGameWindow {
+            match WgcWindowCapturer::attach(
+                gpu.clone(),
+                HWND(sg.hwnd_raw as *mut _),
+                cfg.video.capture_cursor,
+            ) {
+                Ok(wgc) => ActiveCapturer::Wgc {
+                    cap: wgc,
+                    hwnd_raw: sg.hwnd_raw,
+                },
+                Err(_) => ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
+                    gpu.clone(),
+                    cfg.video.monitor_index,
+                )?),
+            }
+        } else {
+            ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
+                gpu.clone(),
+                cfg.video.monitor_index,
+            )?)
+        }
+    } else {
+        ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
+            gpu.clone(),
+            cfg.video.monitor_index,
+        )?)
+    };
+    let (sw, sh) = capturer.dimensions();
+    let (out_w, out_h) = if sw > 0 && sh > 0 {
+        cfg.video.resolution.resolve_dimensions(sw, sh)
+    } else {
+        (prev_w, prev_h)
+    };
+    let epoch = capturer.color_epoch();
+    let px_fmt = capturer.pixel_format();
+    let use_p010 = epoch.is_hdr() || cfg.video.ten_bit_sdr;
+    let sp = ColorConvertPipeline::new(gpu.clone(), out_w, out_h, use_p010)?;
+    let params = cfg.video.resolve_encode_params(out_h);
+    let enc = NvencEncoder::new(
+        &gpu.device,
+        &sp.pool_textures(),
+        NvencSessionConfig {
+            width: out_w,
+            height: out_h,
+            fps: cfg.video.fps,
+            codec: cfg.video.codec,
+            input_format: sp.output_format(),
+            color_epoch: epoch,
+            rate_control: params,
+        },
+    )?;
+    let seq = enc.sequence_params().unwrap_or_default();
+    Ok((
+        gpu,
+        capturer,
+        sp,
+        enc,
+        seq,
+        out_w,
+        out_h,
+        use_p010,
+        epoch,
+        px_fmt,
+        params,
+    ))
+}
+
+fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let h = workers.swap_remove(i);
+            let _ = h.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_replay_save_job(
+    snapshotter: RingSnapshotter,
+    duration_secs: u32,
+    game_name: String,
+    game_exe: String,
+    cfg: AppConfig,
+    paths: LumaClipPaths,
+    notify_event: bool,
+    ui_notifier: UiNotifier,
+    reply: Option<Sender<Result<(String, PathBuf)>>>,
+) -> Option<JoinHandle<()>> {
+    let reply_on_spawn_err = reply.clone();
+    match thread::Builder::new()
+        .name("lumaclip-save-muxer".into())
+        .spawn(move || {
+            let res = execute_replay_save_job(
+                &snapshotter,
+                duration_secs,
+                &game_name,
+                &game_exe,
+                &cfg,
+                &paths,
+                &ui_notifier,
+            );
+            match &res {
+                Ok((id, path, dur_ms)) => {
+                    tracing::info!("Saved replay {id} -> {}", path.display());
+                    if notify_event {
+                        ui_notifier.notify(DaemonUiEvent::ReplaySaved {
+                            clip_id: id.clone(),
+                            file_path: path.to_string_lossy().into_owned(),
+                            game_name: game_name.clone(),
+                            duration_ms: *dur_ms,
+                        });
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("Failed to save replay: {e:#}");
+                    if notify_event {
+                        ui_notifier.notify(DaemonUiEvent::PipelineError {
+                            message: format!("Save replay failed: {e:#}"),
+                        });
+                    }
+                }
+            }
+            if let Some(tx) = reply {
+                let _ = tx.send(res.map(|(id, path, _)| (id, path)));
+            }
+        }) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            if let Some(tx) = reply_on_spawn_err {
+                let _ = tx.send(Err(anyhow!("Failed to spawn save muxer worker: {e}")));
+            }
+            None
+        }
+    }
+}
+
+fn spawn_manual_save_job(
+    spill_path: PathBuf,
+    gop_count: usize,
+    game_name: String,
+    game_exe: String,
+    cfg: AppConfig,
+    paths: LumaClipPaths,
+    ui_notifier: UiNotifier,
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("lumaclip-save-muxer".into())
+        .spawn(move || {
+            let res = execute_spill_save_job(
+                &spill_path,
+                gop_count,
+                &game_name,
+                &game_exe,
+                &cfg,
+                &paths,
+                &ui_notifier,
+            );
+            let _ = std::fs::remove_file(&spill_path);
+            match res {
+                Ok((id, path, dur_ms)) => {
+                    tracing::info!("Saved manual recording {id} -> {}", path.display());
+                    ui_notifier.notify(DaemonUiEvent::ReplaySaved {
+                        clip_id: id,
+                        file_path: path.to_string_lossy().into_owned(),
+                        game_name,
+                        duration_ms: dur_ms,
+                    });
+                }
+                Err(e) => {
+                    tracing::error!("Failed to save manual recording: {e:#}");
+                    ui_notifier.notify(DaemonUiEvent::PipelineError {
+                        message: format!("Failed to save manual recording: {e:#}"),
+                    });
+                }
+            }
+        })
+        .ok()
+}
+
+fn build_unique_clip_dest(
+    clip_id: &str,
+    game_name: &str,
+    cfg: &AppConfig,
+) -> Result<(chrono::DateTime<Utc>, PathBuf)> {
+    let now = Utc::now();
+    let safe_game: String = game_name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let folder_name = if safe_game.is_empty() {
+        "Desktop"
+    } else {
+        &safe_game
+    };
+    let game_dir = cfg.buffer.clips_dir.join(folder_name);
+    std::fs::create_dir_all(&game_dir)?;
+
+    let stem = folder_name.replace(' ', "_");
+    let short_id = &clip_id[..8.min(clip_id.len())];
+    let filename = format!(
+        "{stem}_{}_{short_id}.mp4",
+        now.format("%Y-%m-%d_%H-%M-%S_%3f")
+    );
+    Ok((now, game_dir.join(filename)))
+}
+
+fn execute_replay_save_job(
+    snapshotter: &RingSnapshotter,
+    duration_secs: u32,
+    game_name: &str,
+    game_exe: &str,
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    ui_notifier: &UiNotifier,
+) -> Result<(String, PathBuf, u64)> {
+    let clip_id = Uuid::new_v4().to_string();
+    let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
+
+    let mux = match cfg.buffer.storage_mode {
+        RingStorageMode::DiskCircular => {
+            let slots = snapshotter.snapshot_slots(duration_secs)?;
+            if slots.is_empty() {
+                return Err(anyhow!(
+                    "Replay buffer is still filling — try again in 2 seconds"
+                ));
+            }
+            mux_gop_reader_to_mp4(
+                slots.len(),
+                || {
+                    let snap = snapshotter.clone();
+                    Ok(slots
+                        .clone()
+                        .into_iter()
+                        .map(move |slot| snap.read_gop_slot(&slot)))
+                },
+                cfg.audio.aac_bitrate_kbps,
+                &mp4_path,
+            )?
+        }
+        RingStorageMode::RamOnly => {
+            let gops = snapshotter.snapshot_last(duration_secs)?;
+            if gops.is_empty() {
+                return Err(anyhow!(
+                    "Replay buffer is still filling — try again in 2 seconds"
+                ));
+            }
+            mux_gop_reader_to_mp4(
+                gops.len(),
+                || Ok(gops.iter().cloned().map(Ok)),
+                cfg.audio.aac_bitrate_kbps,
+                &mp4_path,
+            )?
+        }
+    };
+
+    finalize_saved_clip(
+        clip_id,
+        now,
+        mp4_path,
+        mux,
+        game_name,
+        game_exe,
+        cfg,
+        paths,
+        ui_notifier,
+    )
+}
+
+fn execute_spill_save_job(
+    spill_path: &Path,
+    gop_count: usize,
+    game_name: &str,
+    game_exe: &str,
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    ui_notifier: &UiNotifier,
+) -> Result<(String, PathBuf, u64)> {
+    let clip_id = Uuid::new_v4().to_string();
+    let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
+
+    let mux = mux_gop_reader_to_mp4(
+        gop_count,
+        || GopSpillIter::open(spill_path),
+        cfg.audio.aac_bitrate_kbps,
+        &mp4_path,
+    )?;
+
+    finalize_saved_clip(
+        clip_id,
+        now,
+        mp4_path,
+        mux,
+        game_name,
+        game_exe,
+        cfg,
+        paths,
+        ui_notifier,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_saved_clip(
+    clip_id: String,
+    now: chrono::DateTime<Utc>,
+    mp4_path: PathBuf,
+    mux: lumaclip_buffer::MuxResult,
+    game_name: &str,
+    game_exe: &str,
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    ui_notifier: &UiNotifier,
+) -> Result<(String, PathBuf, u64)> {
+    let duration_ms = mux.duration_ms;
+
+    // Optimistic Library insert: persist clip immediately after MP4 muxing without blocking on FFmpeg thumbnail!
+    let record = ClipRecord {
+        id: clip_id.clone(),
+        title: format!("{game_name} — {}", now.format("%b %d %H:%M")),
+        game_name: game_name.to_string(),
+        game_exe: game_exe.to_string(),
+        file_path: mp4_path.clone(),
+        thumbnail_path: None,
+        created_at: now,
+        duration_ms: mux.duration_ms,
+        width: mux.width,
+        height: mux.height,
+        fps: mux.fps,
+        codec: mux.codec,
+        is_hdr: mux.is_hdr,
+        hdr_stats: mux.hdr_stats,
+        mastering_display: mux.mastering_display,
+        file_size_bytes: mux.file_size_bytes,
+        starred: false,
+        tracks: mux.tracks,
+        markers: mux.markers,
+        nit_timeline: mux.nit_timeline,
+        uploads: Vec::new(),
+    };
+
+    let catalog = ClipCatalog::open(&paths.db_file)?;
+    catalog.insert_clip(&record)?;
+    let _ = catalog.prune_unstarred_to_cap(cfg.buffer.max_unstarred_storage_gb);
+    drop(catalog);
+
+    // Generate WebP thumbnail asynchronously and emit ThumbnailReady when done.
+    let thumb_clip_id = clip_id.clone();
+    let thumb_mp4 = mp4_path.clone();
+    let thumb_path = paths.thumbnails_dir.join(format!("{clip_id}.webp"));
+    let db_file = paths.db_file.clone();
+    let ffmpeg_override = cfg.ffmpeg_path.clone();
+    let is_hdr = mux.is_hdr;
+    let max_cll = mux.hdr_stats.max_cll;
+    let ui_thumb = ui_notifier.clone();
+    let _ = thread::Builder::new()
+        .name("lumaclip-thumb-gen".into())
+        .spawn(move || {
+            if generate_tonemapped_thumbnail(
+                &thumb_mp4,
+                &thumb_path,
+                duration_ms,
+                is_hdr,
+                max_cll,
+                ffmpeg_override.as_deref(),
+            )
+            .is_ok()
+            {
+                if let Ok(cat) = ClipCatalog::open(&db_file) {
+                    if let Err(e) = cat.update_thumbnail_path(&thumb_clip_id, Some(&thumb_path)) {
+                        tracing::warn!(
+                            "Failed to update thumbnail_path for {thumb_clip_id}: {e:#}"
+                        );
+                    }
+                }
+                ui_thumb.notify(DaemonUiEvent::ThumbnailReady {
+                    clip_id: thumb_clip_id,
+                    thumbnail_path: thumb_path.to_string_lossy().into_owned(),
+                });
+            }
+        });
+
+    Ok((clip_id, mp4_path, duration_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumaclip_core::LumaClipPaths;
+
+    #[test]
+    fn recorder_handle_respects_replay_enabled_false_with_zero_threads() {
+        let root = std::env::temp_dir().join(format!("lumaclip_w4_2_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let clips = root.join("Clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let paths = LumaClipPaths {
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            cache_dir: root.clone(),
+            default_clips_dir: clips.clone(),
+            config_file: root.join("config.toml"),
+            db_file: root.join("clips.db"),
+            ring_file: root.join("ring.luma"),
+            thumbnails_dir: root.join("thumbs"),
+            previews_dir: root.join("previews"),
+        };
+
+        let mut cfg = AppConfig::default_with_clips_dir(clips);
+        cfg.replay_enabled = false;
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let rec = RecorderHandle::start(paths, cfg, Some(tx)).expect("start with replay_enabled=false");
+        let tel = rec.telemetry_snapshot();
+        assert_eq!(tel.state, RecorderState::Off);
+        assert!(!tel.replay_enabled);
+        assert_eq!(tel.width, 0);
+        assert_eq!(tel.height, 0);
+        assert_eq!(tel.buffered_secs, 0);
+
+        let err = rec.save_replay_blocking(Some(5)).unwrap_err();
+        assert!(err.to_string().contains("OFF"));
+        assert!(rec.drop_marker(None).is_err());
+        assert!(rec.toggle_manual_record().is_err());
+        assert!(rec.set_paused(true).is_err());
+
+        rec.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn game_only_standby_default_and_capture_test_clip_roundtrip() {
+        let root = std::env::temp_dir().join(format!("lumaclip_w5_3_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let clips = root.join("Clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let paths = LumaClipPaths {
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            cache_dir: root.clone(),
+            default_clips_dir: clips.clone(),
+            config_file: root.join("config.toml"),
+            db_file: root.join("clips.db"),
+            ring_file: root.join("ring.luma"),
+            thumbnails_dir: root.join("thumbs"),
+            previews_dir: root.join("previews"),
+        };
+
+        let mut cfg = AppConfig::default_with_clips_dir(clips);
+        assert!(!cfg.video.allow_desktop_recording);
+        assert_eq!(DaemonTelemetry::default().audio_peak_db, -96.0);
+
+        cfg.buffer.storage_mode = RingStorageMode::RamOnly;
+        cfg.buffer.replay_duration_secs = 5;
+
+        // Verify PipelineCommand::CaptureTestClip & RecorderHandle::capture_test_clip_blocking
+        // compile cleanly and behave as expected.
+        let _capture_fn: fn(&RecorderHandle, u32) -> Result<(String, String)> =
+            RecorderHandle::capture_test_clip_blocking;
+        let (cmd_tx, cmd_rx) = bounded::<PipelineCommand>(2);
+        let (reply_tx, _reply_rx) = bounded::<Result<(String, PathBuf)>>(1);
+        cmd_tx
+            .send(PipelineCommand::CaptureTestClip {
+                secs: 3,
+                reply: reply_tx,
+            })
+            .unwrap();
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            PipelineCommand::CaptureTestClip { secs: 3, .. }
+        ));
+
+        let rec = RecorderHandle::start(paths, cfg.clone(), None).expect("start in standby");
+        std::thread::sleep(Duration::from_millis(350));
+        let tel = rec.telemetry_snapshot();
+        assert!(tel.replay_enabled);
+        if tel.active_game.is_none() {
+            assert_eq!(tel.state, RecorderState::Idle);
+            assert_eq!(tel.width, 0);
+            assert_eq!(tel.height, 0);
+            assert!(tel.active_audio_tracks.is_empty());
+            assert_eq!(tel.audio_peak_db, -96.0);
+        }
+
+        // Probe whether DXGI desktop duplication is accessible in this session (sandboxed or
+        // locked sessions return E_ACCESSDENIED 0x80070005). When accessible, run the full
+        // live CaptureTestClip -> Standby roundtrip.
+        let can_capture_desktop = GpuDeviceContext::create_nvidia()
+            .and_then(|g| DxgiOutputCapturer::new(g, cfg.video.monitor_index))
+            .is_ok();
+        if can_capture_desktop {
+            let (clip_id, path_str) = rec
+                .capture_test_clip_blocking(1)
+                .expect("capture_test_clip_blocking(1)");
+            assert!(!clip_id.is_empty());
+            assert!(
+                Path::new(&path_str).is_file(),
+                "expected test clip at {path_str}"
+            );
+
+            std::thread::sleep(Duration::from_millis(350));
+            let after_tel = rec.telemetry_snapshot();
+            if after_tel.active_game.is_none() {
+                assert_eq!(after_tel.state, RecorderState::Idle);
+                assert_eq!(after_tel.width, 0);
+                assert_eq!(after_tel.height, 0);
+                assert!(after_tel.active_audio_tracks.is_empty());
+                assert_eq!(after_tel.audio_peak_db, -96.0);
+            }
+        }
+
+        rec.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_record_blocked_in_game_only_standby_and_finalize_cleans_up() {
+        assert!(!can_start_manual_recording(false, false));
+        assert!(can_start_manual_recording(true, false));
+        assert!(can_start_manual_recording(false, true));
+        assert!(can_start_manual_recording(true, true));
+
+        let root = std::env::temp_dir().join(format!("lumaclip_w5_manual_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let clips = root.join("Clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let paths = LumaClipPaths {
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            cache_dir: root.clone(),
+            default_clips_dir: clips.clone(),
+            config_file: root.join("config.toml"),
+            db_file: root.join("clips.db"),
+            ring_file: root.join("ring.luma"),
+            thumbnails_dir: root.join("thumbs"),
+            previews_dir: root.join("previews"),
+        };
+
+        let mut cfg = AppConfig::default_with_clips_dir(clips);
+        cfg.buffer.storage_mode = RingStorageMode::RamOnly;
+
+        // Verify finalize_manual_recording resets flag, emits ManualRecordToggled(false),
+        // and removes an empty spill file cleanly.
+        let spill_path = root.join("manual_test.luma");
+        let spill = GopSpillFile::create(&spill_path).unwrap();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui_notifier = UiNotifier::new(Some(ui_tx));
+        let mut gop_counter = 0u64;
+        let mut manual_recording = true;
+        let mut manual_spill = Some(spill);
+        let mut save_workers = Vec::new();
+        finalize_manual_recording(
+            None,
+            &mut gop_counter,
+            &cfg,
+            &paths,
+            &mut manual_recording,
+            &mut manual_spill,
+            "Elden Ring".into(),
+            "eldenring.exe".into(),
+            &ui_notifier,
+            &mut save_workers,
+            true,
+        );
+        assert!(!manual_recording);
+        assert!(manual_spill.is_none());
+        assert!(!spill_path.exists());
+        assert!(matches!(
+            ui_rx.try_recv().unwrap(),
+            DaemonUiEvent::ManualRecordToggled { recording: false }
+        ));
+
+        // Verify ToggleManualRecord while in Game-Only Standby emits PipelineError and stays Idle
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rec = RecorderHandle::start(paths, cfg, Some(tx)).expect("start in standby");
+        std::thread::sleep(Duration::from_millis(350));
+        if rec.telemetry_snapshot().active_game.is_none() {
+            rec.toggle_manual_record().unwrap();
+            let ev = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("expected PipelineError when toggling manual record in standby");
+            match ev {
+                DaemonUiEvent::PipelineError { message } => {
+                    assert!(message.contains("No active game detected"));
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let tel = rec.telemetry_snapshot();
+            assert_eq!(tel.state, RecorderState::Idle);
+            assert_eq!(tel.width, 0);
+            assert_eq!(tel.height, 0);
+            let has_manual_spill = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with("manual_"));
+            assert!(!has_manual_spill, "no spill file should be created in standby");
+        }
+
+        rec.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn select_effective_codec_falls_back_to_hevc_on_rtx_20_30_and_errors_without_nvenc() {
+        use lumaclip_core::VideoCodec;
+
+        assert_eq!(
+            select_effective_codec(VideoCodec::Av110Bit, true, true).unwrap(),
+            VideoCodec::Av110Bit
+        );
+        // RTX 20/30: no AV1 10-bit -> seamless HEVC 10-bit fallback
+        assert_eq!(
+            select_effective_codec(VideoCodec::Av110Bit, false, true).unwrap(),
+            VideoCodec::Hevc10Bit
+        );
+        assert_eq!(
+            select_effective_codec(VideoCodec::Hevc10Bit, false, true).unwrap(),
+            VideoCodec::Hevc10Bit
+        );
+        assert!(select_effective_codec(VideoCodec::Av110Bit, false, false).is_err());
+    }
+}

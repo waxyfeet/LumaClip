@@ -1,0 +1,13 @@
+[package]
+name = "lumaclip-capture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+lumaclip-core.workspace = true
+serde.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true

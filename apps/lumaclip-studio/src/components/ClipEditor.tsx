@@ -1,0 +1,2447 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  ArrowLeft,
+  Camera,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardCopy,
+  Crop,
+  Download,
+  ExternalLink,
+  Gauge,
+  Pause,
+  Pencil,
+  Play,
+  Repeat,
+  RotateCcw,
+  Save,
+  Scissors,
+  Send,
+  Settings,
+  Sliders,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  Volume2,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  formatBytes,
+  formatTimecode,
+  type AppConfig,
+  type AspectPreset,
+  type ClipRecord,
+  type CropSettings,
+  type CutRangeMs,
+  type DiscordFitPlan,
+  type EditOptions,
+  type ExportResult,
+  type PreparedAudioLane,
+  type PreparedEditorBundle,
+  type ToneMapAlgorithm,
+  type ToneMapParams,
+  type TrackMixSetting,
+  type YouTubeStatus,
+} from "../types";
+import { HelpTip } from "./HelpTip";
+
+const LANE_COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#94a3b8"];
+
+const DEFAULT_TONEMAP: ToneMapParams = {
+  algorithm: "bt2390",
+  target_peak_nits: 203,
+  exposure: 1.0,
+  saturation: 1.05,
+  contrast: 1.0,
+};
+
+const ASPECT_OPTIONS: Array<{ id: AspectPreset; label: string; ratio: number | null }> = [
+  { id: "original", label: "Original", ratio: null },
+  { id: "ratio16x9", label: "16:9", ratio: 16 / 9 },
+  { id: "ratio9x16", label: "9:16", ratio: 9 / 16 },
+  { id: "ratio1x1", label: "1:1", ratio: 1 },
+];
+
+function computeKeptSegmentsClient(
+  startMs: number,
+  endMs: number,
+  cutRanges: CutRangeMs[]
+): Array<[number, number]> {
+  if (endMs <= startMs) return [];
+  const clamped = cutRanges
+    .map((c) => [Math.max(startMs, c.start_ms), Math.min(endMs, c.end_ms)] as [number, number])
+    .filter(([s, e]) => e > s)
+    .sort((a, b) => a[0] - b[0]);
+
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of clamped) {
+    const last = merged[merged.length - 1];
+    if (last && s <= last[1]) {
+      last[1] = Math.max(last[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+
+  const kept: Array<[number, number]> = [];
+  let cursor = startMs;
+  for (const [cs, ce] of merged) {
+    if (cs > cursor && cs - cursor >= 40) {
+      kept.push([cursor, cs]);
+    }
+    cursor = Math.max(cursor, ce);
+  }
+  if (endMs > cursor && endMs - cursor >= 40) {
+    kept.push([cursor, endMs]);
+  }
+  return kept;
+}
+
+function computeCropOverlayPct(
+  srcW: number,
+  srcH: number,
+  crop: CropSettings | null
+): { leftPct: number; topPct: number; widthPct: number; heightPct: number } | null {
+  if (!crop || crop.aspect === "original" || srcW < 4 || srcH < 4) return null;
+  const opt = ASPECT_OPTIONS.find((o) => o.id === crop.aspect);
+  if (!opt || !opt.ratio) return null;
+  const srcAr = srcW / srcH;
+  const targetAr = opt.ratio;
+  if (Math.abs(srcAr - targetAr) < 0.01) return null;
+
+  let cropW = srcW;
+  let cropH = srcH;
+  if (srcAr > targetAr) {
+    cropH = srcH;
+    cropW = Math.min(srcW, Math.round(cropH * targetAr));
+  } else {
+    cropW = srcW;
+    cropH = Math.min(srcH, Math.round(cropW / targetAr));
+  }
+  const widthPct = (cropW / srcW) * 100;
+  const heightPct = (cropH / srcH) * 100;
+  const leftPct = ((srcW - cropW) / srcW) * 100 * Math.max(0, Math.min(1, crop.pan_x));
+  const topPct = ((srcH - cropH) / srcH) * 100 * Math.max(0, Math.min(1, crop.pan_y));
+  return { leftPct, topPct, widthPct, heightPct };
+}
+
+interface ClipEditorProps {
+  bundle: PreparedEditorBundle;
+  config: AppConfig;
+  onBack: () => void;
+  onClipChanged: () => void;
+  onClipUpdated: (clip: ClipRecord) => void;
+  onOpenSettings: () => void;
+  onNotify: (msg: string) => void;
+}
+
+export function ClipEditor({
+  bundle,
+  config,
+  onBack,
+  onClipChanged,
+  onClipUpdated,
+  onOpenSettings,
+  onNotify,
+}: ClipEditorProps) {
+  const [clip, setClip] = useState<ClipRecord>(bundle.clip);
+  const [videoSrc, setVideoSrc] = useState<string>(bundle.video_url);
+  const [audioTracks, setAudioTracks] = useState<PreparedAudioLane[]>(bundle.audio_tracks);
+  const [audioReady, setAudioReady] = useState<boolean>(bundle.audio_ready);
+  const [filmstripUrls, setFilmstripUrls] = useState<string[]>(bundle.filmstrip_urls);
+  const [hydratingAudio, setHydratingAudio] = useState<boolean>(!bundle.audio_ready);
+  const [generatingProxy, setGeneratingProxy] = useState<boolean>(false);
+  const [reloadRev, setReloadRev] = useState<number>(0);
+
+  const autoProxyAttemptedRef = useRef(false);
+  const svgFilterId = useId().replace(/:/g, "_");
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audioElsRef = useRef<HTMLAudioElement[]>([]);
+  const gainNodesRef = useRef<GainNode[]>([]);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const videoWrapRef = useRef<HTMLDivElement | null>(null);
+  const skimRafRef = useRef<number | null>(null);
+  const lastSkimSeekAtRef = useRef<number>(0);
+
+  const [title, setTitle] = useState(clip.title);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(clip.title);
+
+  const [playing, setPlaying] = useState(false);
+  const [loopSelection, setLoopSelection] = useState(true);
+  const [videoBuffering, setVideoBuffering] = useState(false);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [currentMs, setCurrentMs] = useState(0);
+  const [skimMs, setSkimMs] = useState<number | null>(null);
+  const [startMs, setStartMs] = useState(0);
+  const [endMs, setEndMs] = useState(clip.duration_ms);
+  const [splitScreen, setSplitScreen] = useState(false);
+  const [curtainPct, setCurtainPct] = useState(50);
+  const [confirmBackWhileBusy, setConfirmBackWhileBusy] = useState(false);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [hoverNit, setHoverNit] = useState<{
+    sec: number;
+    peak: number;
+    avg: number;
+  } | null>(null);
+
+  // Lightweight Editing Extras state
+  const [bladeMarksMs, setBladeMarksMs] = useState<number[]>([]);
+  const [cutRanges, setCutRanges] = useState<CutRangeMs[]>([]);
+  const [selectedSegIdx, setSelectedSegIdx] = useState<number | null>(null);
+  const [speed, setSpeed] = useState<0.5 | 1 | 2>(1);
+  const [crop, setCrop] = useState<CropSettings | null>(null);
+  const [audioFade, setAudioFade] = useState<boolean>(false);
+  const [grabbingStill, setGrabbingStill] = useState<boolean>(false);
+
+  const [lanes, setLanes] = useState<(TrackMixSetting & { solo: boolean })[]>(() =>
+    bundle.audio_tracks.map((t) => ({
+      track_index: t.track_index,
+      muted: false,
+      solo: false,
+      gain: 1.0,
+      noise_reduction: t.name.toLowerCase().includes("mic"),
+    }))
+  );
+
+  // HDR Lab Tone-Map Parameters
+  const [tonemap, setTonemap] = useState<ToneMapParams>({ ...DEFAULT_TONEMAP });
+
+  // Export & Share Drawer state
+  const [tab, setTab] = useState<"discord" | "local" | "youtube">("discord");
+  const [keepHdr, setKeepHdr] = useState(clip.is_hdr);
+  const [normalizeLoudness, setNormalizeLoudness] = useState(false);
+  const [deleteOriginal, setDeleteOriginal] = useState(false);
+
+  const [discordLimitMb, setDiscordLimitMb] = useState(
+    config.upload.default_discord_limit_mb || 10
+  );
+  const [discordAv1, setDiscordAv1] = useState(config.upload.default_discord_use_av1);
+  const [discordPlan, setDiscordPlan] = useState<DiscordFitPlan | null>(null);
+  const [lastExportForClipboard, setLastExportForClipboard] = useState<string | null>(null);
+  const [clipboardFailed, setClipboardFailed] = useState(false);
+  const [selectedWebhookId, setSelectedWebhookId] = useState(
+    config.upload.discord_webhooks[0]?.id ?? ""
+  );
+
+  const [ytStatus, setYtStatus] = useState<YouTubeStatus | null>(null);
+  const [ytTitle, setYtTitle] = useState(
+    `${clip.game_name} — ${clip.title}${clip.is_hdr ? " (HDR)" : ""}`
+  );
+  const [ytDesc, setYtDesc] = useState("Captured with LumaClip RTX 10-bit HDR");
+  const [ytPrivacy, setYtPrivacy] = useState<"unlisted" | "private" | "public">("unlisted");
+
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const [progress, setProgress] = useState(0);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const editOptions: EditOptions = useMemo(
+    () => ({
+      cut_ranges: cutRanges,
+      speed,
+      crop,
+      audio_fade: audioFade,
+    }),
+    [cutRanges, speed, crop, audioFade]
+  );
+
+  const keptSegments = useMemo(
+    () => computeKeptSegmentsClient(startMs, endMs, cutRanges),
+    [startMs, endMs, cutRanges]
+  );
+
+  const effectiveKeptMs = useMemo(() => {
+    const raw = keptSegments.reduce((acc, [s, e]) => acc + (e - s), 0);
+    return Math.round(raw / speed);
+  }, [keptSegments, speed]);
+
+  // Sub-segments formed by blade split marks inside currently kept segments
+  const interactiveSegments = useMemo(() => {
+    const segs: Array<{ start: number; end: number }> = [];
+    const sortedMarks = [...bladeMarksMs].sort((a, b) => a - b);
+    for (const [ks, ke] of keptSegments) {
+      let cur = ks;
+      for (const m of sortedMarks) {
+        if (m > cur + 150 && m < ke - 150) {
+          segs.push({ start: cur, end: m });
+          cur = m;
+        }
+      }
+      if (ke - cur >= 100) {
+        segs.push({ start: cur, end: ke });
+      }
+    }
+    return segs;
+  }, [keptSegments, bladeMarksMs]);
+
+  // Non-blocking background hydration: demux audio first, then extract filmstrip sequentially so slow/USB drives aren't thrashed
+  useEffect(() => {
+    let active = true;
+    const loadFilmstrip = () => {
+      if (!active || filmstripUrls.length > 0) return;
+      invoke<string[]>("prepare_editor_filmstrip", { clipId: clip.id })
+        .then((urls) => {
+          if (active && urls.length > 0) setFilmstripUrls(urls);
+        })
+        .catch(() => {});
+    };
+
+    if (!audioReady) {
+      setHydratingAudio(true);
+      invoke<PreparedAudioLane[]>("prepare_editor_audio", { clipId: clip.id })
+        .then((loaded) => {
+          if (!active) return;
+          setAudioTracks(loaded);
+          setAudioReady(true);
+          setHydratingAudio(false);
+          setLanes((prev) =>
+            loaded.map((t) => {
+              const existing = prev.find((p) => p.track_index === t.track_index);
+              return (
+                existing ?? {
+                  track_index: t.track_index,
+                  muted: false,
+                  solo: false,
+                  gain: 1.0,
+                  noise_reduction: t.name.toLowerCase().includes("mic"),
+                }
+              );
+            })
+          );
+        })
+        .catch(() => {
+          if (active) setHydratingAudio(false);
+        })
+        .finally(() => {
+          loadFilmstrip();
+        });
+    } else {
+      loadFilmstrip();
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [clip.id, audioReady, filmstripUrls.length, reloadRev]);
+
+  // Refresh YouTube auth status on mount and when config changes
+  useEffect(() => {
+    invoke<YouTubeStatus>("get_youtube_status")
+      .then(setYtStatus)
+      .catch(() => {});
+  }, [config]);
+
+  useEffect(() => {
+    if (
+      config.upload.discord_webhooks.length > 0 &&
+      !config.upload.discord_webhooks.some((w) => w.id === selectedWebhookId)
+    ) {
+      setSelectedWebhookId(config.upload.discord_webhooks[0].id);
+    }
+  }, [config.upload.discord_webhooks, selectedWebhookId]);
+
+  // Pre-encode Discord Auto-Fit estimate
+  useEffect(() => {
+    let active = true;
+    invoke<DiscordFitPlan>("preview_discord_fit_plan", {
+      clipId: clip.id,
+      startMs: Math.round(startMs),
+      endMs: Math.round(endMs),
+      limitMb: discordLimitMb,
+      useAv1: discordAv1,
+      edits: editOptions,
+    })
+      .then((plan) => {
+        if (active) setDiscordPlan(plan);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [clip.id, startMs, endMs, discordLimitMb, discordAv1, editOptions]);
+
+  // Initialize synchronized Web Audio API multi-track engine once audio tracks are demuxed
+  useEffect(() => {
+    if (!audioReady || audioTracks.length === 0) return;
+
+    const ctx = new AudioContext();
+    audioCtxRef.current = ctx;
+    const els: HTMLAudioElement[] = [];
+    const gains: GainNode[] = [];
+
+    for (const track of audioTracks) {
+      if (!track.audio_url) continue;
+      const a = new Audio(track.audio_url);
+      a.crossOrigin = "anonymous";
+      a.preload = "auto";
+      a.playbackRate = speed;
+      const src = ctx.createMediaElementSource(a);
+      const gain = ctx.createGain();
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      els.push(a);
+      gains.push(gain);
+    }
+
+    audioElsRef.current = els;
+    gainNodesRef.current = gains;
+
+    const v = videoRef.current;
+    if (v && !v.paused) {
+      for (const a of els) {
+        a.currentTime = v.currentTime;
+        a.play().catch(() => {});
+      }
+    }
+
+    return () => {
+      for (const a of els) {
+        a.pause();
+        a.src = "";
+      }
+      audioElsRef.current = [];
+      gainNodesRef.current = [];
+      ctx.close().catch(() => {});
+    };
+  }, [audioReady, audioTracks]);
+
+  // Keep video & audio playback speed synced
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = speed;
+    }
+    for (const a of audioElsRef.current) {
+      a.playbackRate = speed;
+    }
+  }, [speed]);
+
+  // Apply real-time Mute / Solo / Gain with smooth de-clicking ramp
+  useEffect(() => {
+    const ctx = audioCtxRef.current;
+    const anySolo = lanes.some((l) => l.solo);
+    lanes.forEach((l, i) => {
+      const node = gainNodesRef.current[i];
+      if (!node) return;
+      const active = anySolo ? l.solo && !l.muted : !l.muted;
+      const target = active ? l.gain : 0;
+      if (ctx) {
+        node.gain.setTargetAtTime(target, ctx.currentTime, 0.015);
+      } else {
+        node.gain.value = target;
+      }
+    });
+  }, [lanes]);
+
+  // Subscribe to Rust export/upload progress events
+  useEffect(() => {
+    const un1 = listen<number>("export-progress", (e) => setProgress(e.payload));
+    const un2 = listen<number>("upload-progress", (e) => setProgress(e.payload));
+    return () => {
+      un1.then((f) => f());
+      un2.then((f) => f());
+    };
+  }, []);
+
+  const drawSplitPreviewFrame = useCallback(() => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || !splitScreen || !clip.is_hdr) return;
+    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return;
+
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  }, [splitScreen, clip.is_hdr]);
+
+  const seekTo = useCallback(
+    (ms: number) => {
+      const clamped = Math.max(0, Math.min(clip.duration_ms, ms));
+      setCurrentMs(clamped);
+      const sec = clamped / 1000;
+      if (videoRef.current) videoRef.current.currentTime = sec;
+      for (const a of audioElsRef.current) {
+        a.currentTime = sec;
+      }
+    },
+    [clip.duration_ms]
+  );
+
+  const togglePlay = useCallback(async () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (audioCtxRef.current?.state === "suspended") {
+      await audioCtxRef.current.resume();
+    }
+    if (v.paused) {
+      const curMs = v.currentTime * 1000;
+      if (curMs >= endMs - 40 || curMs < startMs) {
+        seekTo(startMs);
+      }
+      setVideoError(null);
+      v.playbackRate = speed;
+      await v.play();
+      for (const a of audioElsRef.current) {
+        a.playbackRate = speed;
+        a.currentTime = v.currentTime;
+        a.play().catch(() => {});
+      }
+      setPlaying(true);
+    } else {
+      v.pause();
+      for (const a of audioElsRef.current) a.pause();
+      setPlaying(false);
+    }
+  }, [endMs, startMs, seekTo, speed]);
+
+  // High-precision rAF playhead, cut-range skipping, loop selection & audio drift monitor
+  useEffect(() => {
+    if (!playing) {
+      drawSplitPreviewFrame();
+      return;
+    }
+    let rafId = 0;
+    const tick = () => {
+      const v = videoRef.current;
+      if (v) {
+        let ms = v.currentTime * 1000;
+
+        // Skip over any snipped middle cut range seamlessly during preview
+        const activeCut = cutRanges.find((c) => ms >= c.start_ms && ms < c.end_ms - 25);
+        if (activeCut) {
+          const jumpMs = Math.min(endMs, activeCut.end_ms);
+          v.currentTime = jumpMs / 1000;
+          for (const a of audioElsRef.current) {
+            a.currentTime = jumpMs / 1000;
+          }
+          ms = jumpMs;
+        }
+
+        setCurrentMs(ms);
+        drawSplitPreviewFrame();
+
+        if (ms >= endMs) {
+          if (loopSelection) {
+            const loopStart = keptSegments[0]?.[0] ?? startMs;
+            v.currentTime = loopStart / 1000;
+            for (const a of audioElsRef.current) {
+              a.currentTime = loopStart / 1000;
+            }
+            setCurrentMs(loopStart);
+          } else {
+            v.pause();
+            for (const a of audioElsRef.current) a.pause();
+            setPlaying(false);
+            return;
+          }
+        }
+        if (!v.paused && !videoBuffering) {
+          for (const a of audioElsRef.current) {
+            if (Math.abs(a.currentTime - v.currentTime) > 0.035) {
+              a.currentTime = v.currentTime;
+            }
+          }
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    playing,
+    startMs,
+    endMs,
+    loopSelection,
+    cutRanges,
+    keptSegments,
+    videoBuffering,
+    drawSplitPreviewFrame,
+    tonemap,
+  ]);
+
+  // Redraw split canvas when tonemap sliders change while paused
+  useEffect(() => {
+    drawSplitPreviewFrame();
+  }, [tonemap, splitScreen, currentMs, drawSplitPreviewFrame]);
+
+  // Blade / Snip middle actions
+  const handleAddBladeMark = useCallback(() => {
+    const ms = Math.round(currentMs);
+    if (ms <= startMs + 150 || ms >= endMs - 150) {
+      onNotify("Move the playhead inside the kept selection to split with Blade (B).");
+      return;
+    }
+    if (cutRanges.some((c) => ms >= c.start_ms && ms <= c.end_ms)) {
+      onNotify("Playhead is inside an already snipped segment.");
+      return;
+    }
+    setBladeMarksMs((prev) => {
+      if (prev.some((m) => Math.abs(m - ms) < 150)) return prev;
+      return [...prev, ms].sort((a, b) => a - b);
+    });
+  }, [currentMs, startMs, endMs, cutRanges, onNotify]);
+
+  const handleSnipSegment = useCallback(
+    (segIdx: number) => {
+      const seg = interactiveSegments[segIdx];
+      if (!seg) return;
+      if (interactiveSegments.length <= 1) {
+        onNotify("At least one kept segment must remain.");
+        return;
+      }
+      setCutRanges((prev) => [...prev, { start_ms: seg.start, end_ms: seg.end }]);
+      setSelectedSegIdx(null);
+    },
+    [interactiveSegments, onNotify]
+  );
+
+  // Single-bind Pro Broadcast Keyboard Shortcuts via ref
+  const shortcutStateRef = useRef({
+    playing,
+    currentMs,
+    startMs,
+    endMs,
+    selectedSegIdx,
+    togglePlay,
+    seekTo,
+    handleAddBladeMark,
+    handleSnipSegment,
+  });
+  shortcutStateRef.current = {
+    playing,
+    currentMs,
+    startMs,
+    endMs,
+    selectedSegIdx,
+    togglePlay,
+    seekTo,
+    handleAddBladeMark,
+    handleSnipSegment,
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const s = shortcutStateRef.current;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        s.togglePlay();
+      } else if (e.key === "b" || e.key === "B") {
+        e.preventDefault();
+        s.handleAddBladeMark();
+      } else if ((e.key === "Delete" || e.key === "Backspace") && s.selectedSegIdx !== null) {
+        e.preventDefault();
+        s.handleSnipSegment(s.selectedSegIdx);
+      } else if (e.key === "i" || e.key === "I") {
+        setStartMs(Math.min(s.currentMs, s.endMs - 250));
+      } else if (e.key === "o" || e.key === "O") {
+        setEndMs(Math.max(s.currentMs, s.startMs + 250));
+      } else if (e.key === ",") {
+        s.seekTo(s.currentMs - Math.round(1000 / Math.max(1, clip.fps)));
+      } else if (e.key === ".") {
+        s.seekTo(s.currentMs + Math.round(1000 / Math.max(1, clip.fps)));
+      } else if (e.key === "j" || e.key === "J") {
+        s.seekTo(s.currentMs - 2000);
+      } else if (e.key === "l" || e.key === "L") {
+        s.seekTo(s.currentMs + 2000);
+      } else if (e.key === "k" || e.key === "K") {
+        if (s.playing) s.togglePlay();
+      } else if (["1", "2", "3", "4"].includes(e.key)) {
+        const idx = Number(e.key) - 1;
+        setLanes((prev) =>
+          prev.map((l, i) => (i === idx ? { ...l, muted: !l.muted } : l))
+        );
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [clip.fps]);
+
+  // Dual Peak & Avg Luminance Nit Graph SVG paths
+  const nitGraph = useMemo(() => {
+    if (!clip.nit_timeline || clip.nit_timeline.length === 0) return null;
+    const samples =
+      clip.nit_timeline.length === 1
+        ? [clip.nit_timeline[0], { ...clip.nit_timeline[0], sec_offset: 1 }]
+        : clip.nit_timeline;
+    const maxNits = Math.max(1000, ...samples.map((s) => s.peak_nits));
+    const n = samples.length - 1;
+
+    const peakPts = samples.map((s, i) => {
+      const x = (i / n) * 100;
+      const y = 100 - Math.min(96, (s.peak_nits / maxNits) * 92);
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    });
+    const avgPts = samples.map((s, i) => {
+      const x = (i / n) * 100;
+      const y = 100 - Math.min(96, (s.avg_nits / maxNits) * 92);
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    });
+    const y203 = 100 - Math.min(96, (203 / maxNits) * 92);
+    const y1000 = 100 - Math.min(96, (1000 / maxNits) * 92);
+
+    return {
+      peakArea: `M 0,100 L ${peakPts.join(" L ")} L 100,100 Z`,
+      peakLine: `M ${peakPts.join(" L ")}`,
+      avgLine: `M ${avgPts.join(" L ")}`,
+      y203,
+      y1000,
+    };
+  }, [clip.nit_timeline]);
+
+  // Compute SVG Tone-Map Preview parameters
+  const svgToneParams = useMemo(() => {
+    const peakBoost = Math.pow(203 / Math.max(100, tonemap.target_peak_nits), 0.25);
+    const algoGamma =
+      tonemap.algorithm === "aces"
+        ? 0.92
+        : tonemap.algorithm === "mobius"
+        ? 1.06
+        : 1.0;
+    const algoSlope =
+      tonemap.algorithm === "aces"
+        ? 1.12
+        : tonemap.algorithm === "mobius"
+        ? 0.96
+        : 1.02;
+    const slope = Math.max(0.2, tonemap.exposure * tonemap.contrast * peakBoost * algoSlope);
+    const intercept = 0.5 * (1 - tonemap.contrast);
+    return {
+      exponent: algoGamma,
+      slope,
+      intercept,
+      saturation: tonemap.saturation,
+    };
+  }, [tonemap]);
+
+  const effectiveMixTracks = (): TrackMixSetting[] => {
+    const anySolo = lanes.some((l) => l.solo);
+    return lanes.map((l) => ({
+      track_index: l.track_index,
+      muted: anySolo ? !l.solo || l.muted : l.muted,
+      gain: l.gain,
+      noise_reduction: l.noise_reduction,
+    }));
+  };
+
+  const handleGenerateProxy = async () => {
+    if (generatingProxy) return;
+    setGeneratingProxy(true);
+    try {
+      const proxyUrl = await invoke<string>("generate_hdr_preview_proxy", {
+        clipId: clip.id,
+      });
+      setVideoSrc(proxyUrl);
+      setVideoError(null);
+    } catch (e) {
+      setVideoError(`Preview decode failed: ${e}`);
+    } finally {
+      setGeneratingProxy(false);
+    }
+  };
+
+  const handleGrabStillFrame = async () => {
+    if (grabbingStill) return;
+    setGrabbingStill(true);
+    setErrorMsg(null);
+    try {
+      await invoke("grab_still_frame", {
+        clipId: clip.id,
+        timestampMs: Math.round(currentMs),
+        tonemap,
+        crop,
+      });
+      onNotify(`Copied still frame (${formatTimecode(currentMs)}) to clipboard!`);
+      setStatusMsg(`Still frame copied to clipboard (${formatTimecode(currentMs)}).`);
+    } catch (e) {
+      setErrorMsg(`Grab still frame failed: ${e}`);
+    } finally {
+      setGrabbingStill(false);
+    }
+  };
+
+  const handleSaveAsNewClip = async () => {
+    setBusyLabel("Saving Trimmed Clip to Library...");
+    setProgress(0);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const created = await invoke<ClipRecord>("save_trimmed_clip", {
+        payload: {
+          clip_id: clip.id,
+          start_ms: Math.round(startMs),
+          end_ms: Math.round(endMs),
+          tracks: effectiveMixTracks(),
+          edits: editOptions,
+          tonemap,
+          keep_hdr: keepHdr,
+          normalize_loudness: normalizeLoudness,
+        },
+      });
+      onClipChanged();
+      onNotify(`Saved new clip "${created.title}" (${formatBytes(created.file_size_bytes)})!`);
+      setStatusMsg(
+        `Added to Library (${formatBytes(created.file_size_bytes)}) -> ${created.file_path}`
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  };
+
+  const handleOverwriteOriginal = async () => {
+    setConfirmOverwrite(false);
+    setBusyLabel("Overwriting Original Clip...");
+    setProgress(0);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    if (playing) {
+      videoRef.current?.pause();
+      for (const a of audioElsRef.current) a.pause();
+      setPlaying(false);
+    }
+    try {
+      const updated = await invoke<ClipRecord>("overwrite_original_clip", {
+        payload: {
+          clip_id: clip.id,
+          start_ms: Math.round(startMs),
+          end_ms: Math.round(endMs),
+          tracks: effectiveMixTracks(),
+          edits: editOptions,
+          tonemap,
+          keep_hdr: keepHdr,
+          normalize_loudness: normalizeLoudness,
+        },
+      });
+      setClip(updated);
+      setStartMs(0);
+      setEndMs(updated.duration_ms);
+      setCurrentMs(0);
+      setBladeMarksMs([]);
+      setCutRanges([]);
+      setSelectedSegIdx(null);
+      setSpeed(1);
+      setCrop(null);
+      setAudioFade(false);
+      setAudioReady(false);
+      setFilmstripUrls([]);
+      autoProxyAttemptedRef.current = false;
+      setVideoSrc(`${bundle.video_url.split("?")[0]}?v=${updated.file_size_bytes}_${Date.now()}`);
+      setReloadRev((r) => r + 1);
+      onClipUpdated(updated);
+      onNotify(`Overwrote original clip (${formatBytes(updated.file_size_bytes)})!`);
+      setStatusMsg(`Original replaced in-place (${formatBytes(updated.file_size_bytes)}).`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  };
+
+  const handleRenameSubmit = async () => {
+    const trimmed = titleDraft.trim();
+    if (!trimmed || trimmed === title) {
+      setTitleDraft(title);
+      setEditingTitle(false);
+      return;
+    }
+    try {
+      await invoke("rename_clip", { clipId: clip.id, title: trimmed });
+      setTitle(trimmed);
+      setEditingTitle(false);
+      onClipChanged();
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleCancelActiveJob = async () => {
+    try {
+      await invoke("cancel_active_job");
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleRetryClipboardCopy = async () => {
+    if (!lastExportForClipboard) return;
+    setErrorMsg(null);
+    try {
+      await invoke("copy_exported_file_to_clipboard", {
+        filePath: lastExportForClipboard,
+      });
+      setClipboardFailed(false);
+      setStatusMsg(
+        `Copied to clipboard (${lastExportForClipboard})! Press Ctrl+V in Discord.`
+      );
+    } catch (e) {
+      setErrorMsg(`Clipboard copy failed: ${e}`);
+    }
+  };
+
+  const handleLocalExport = async () => {
+    setBusyLabel(keepHdr ? "Smart-Cutting Native 10-bit HDR..." : "GPU Tone-Mapping SDR...");
+    setProgress(0);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setClipboardFailed(false);
+    try {
+      const mode =
+        keepHdr && clip.is_hdr
+          ? { mode: "lossless_hdr" }
+          : { mode: "gpu_tone_map_sdr", tonemap, use_av1: false };
+      const res = await invoke<ExportResult>("export_clip", {
+        payload: {
+          clip_id: clip.id,
+          start_ms: Math.round(startMs),
+          end_ms: Math.round(endMs),
+          tracks: effectiveMixTracks(),
+          mode,
+          normalize_loudness: normalizeLoudness,
+          delete_original: deleteOriginal,
+          edits: editOptions,
+        },
+      });
+      setStatusMsg(
+        `Exported (${formatBytes(res.file_size_bytes)}) -> ${res.output_path}`
+      );
+      if (deleteOriginal) {
+        onClipChanged();
+        onBack();
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  };
+
+  const handleDiscordExport = async (sendWebhook: boolean) => {
+    setBusyLabel(`Fitting into ${discordLimitMb} MB for Discord...`);
+    setProgress(0);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setClipboardFailed(false);
+    try {
+      const res = await invoke<ExportResult>("export_clip", {
+        payload: {
+          clip_id: clip.id,
+          start_ms: Math.round(startMs),
+          end_ms: Math.round(endMs),
+          tracks: effectiveMixTracks(),
+          mode: {
+            mode: "discord_auto_fit",
+            limit_mb: discordLimitMb,
+            use_av1: discordAv1,
+            tonemap,
+            copy_to_clipboard: !sendWebhook,
+          },
+          normalize_loudness: normalizeLoudness,
+          delete_original: false,
+          edits: editOptions,
+        },
+      });
+
+      if (sendWebhook && selectedWebhookId) {
+        setBusyLabel("Uploading to Discord Webhook...");
+        const caption = `**${clip.game_name}** · ${formatTimecode(effectiveKeptMs)} (${formatBytes(
+          res.file_size_bytes
+        )})`;
+        await invoke("share_to_discord_webhook", {
+          clipId: clip.id,
+          webhookId: selectedWebhookId,
+          filePath: res.output_path,
+          caption,
+        });
+        setStatusMsg(`Posted to Discord (${formatBytes(res.file_size_bytes)})!`);
+        onClipChanged();
+      } else if (res.copied_to_clipboard) {
+        setLastExportForClipboard(res.output_path);
+        setStatusMsg(
+          `Ready (${formatBytes(res.file_size_bytes)}) — Copied to clipboard! Press Ctrl+V in Discord.`
+        );
+      } else {
+        setLastExportForClipboard(res.output_path);
+        setClipboardFailed(true);
+        setErrorMsg(
+          `Exported (${formatBytes(
+            res.file_size_bytes
+          )}), but Windows clipboard copy was blocked by another app. Click "Retry Clipboard Copy" below.`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  };
+
+  const handleYouTubeUpload = async () => {
+    if (!ytStatus?.has_client_id || !ytStatus?.connected) {
+      setErrorMsg("Connect your YouTube account in Settings first.");
+      return;
+    }
+    setBusyLabel("Preparing clip for YouTube...");
+    setProgress(0);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const exp = await invoke<ExportResult>("export_clip", {
+        payload: {
+          clip_id: clip.id,
+          start_ms: Math.round(startMs),
+          end_ms: Math.round(endMs),
+          tracks: effectiveMixTracks(),
+          mode: { mode: "lossless_hdr" },
+          normalize_loudness: normalizeLoudness,
+          delete_original: false,
+          edits: editOptions,
+        },
+      });
+      setBusyLabel(
+        clip.is_hdr ? "Uploading Native HDR to YouTube..." : "Uploading to YouTube..."
+      );
+      setProgress(0);
+      const url = await invoke<string>("upload_to_youtube", {
+        clipId: clip.id,
+        filePath: exp.output_path,
+        title: ytTitle,
+        description: ytDesc,
+        privacyStatus: ytPrivacy,
+      });
+      await navigator.clipboard.writeText(url).catch(() => {});
+      setStatusMsg(`Uploaded to YouTube (link copied): ${url}`);
+      onClipChanged();
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  };
+
+  const timelineFracFromClientX = (clientX: number): number => {
+    const el = timelineRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+  };
+
+  const handleTimelinePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const ms = timelineFracFromClientX(e.clientX) * clip.duration_ms;
+    seekTo(ms);
+    if (interactiveSegments.length > 1) {
+      const hitIdx = interactiveSegments.findIndex((s) => ms >= s.start && ms <= s.end);
+      setSelectedSegIdx(hitIdx >= 0 ? hitIdx : null);
+    } else {
+      setSelectedSegIdx(null);
+    }
+  };
+
+  const handleTimelinePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const frac = timelineFracFromClientX(e.clientX);
+    const ms = Math.round(frac * clip.duration_ms);
+    setSkimMs(ms);
+
+    if (e.buttons === 1 && e.currentTarget.hasPointerCapture(e.pointerId)) {
+      seekTo(ms);
+    } else if (!playing && videoRef.current) {
+      // Hover skimming live preview while paused (throttled & skipped if already seeking)
+      if (skimRafRef.current !== null) cancelAnimationFrame(skimRafRef.current);
+      skimRafRef.current = requestAnimationFrame(() => {
+        const v = videoRef.current;
+        const now = performance.now();
+        if (v && !playing && !v.seeking && now - lastSkimSeekAtRef.current >= 110) {
+          lastSkimSeekAtRef.current = now;
+          v.currentTime = ms / 1000;
+        }
+      });
+    }
+
+    if (clip.nit_timeline && clip.nit_timeline.length > 0) {
+      const idx = Math.min(
+        clip.nit_timeline.length - 1,
+        Math.max(0, Math.floor(frac * clip.nit_timeline.length))
+      );
+      const s = clip.nit_timeline[idx];
+      setHoverNit({ sec: s.sec_offset, peak: s.peak_nits, avg: s.avg_nits });
+    }
+  };
+
+  const handleTimelinePointerLeave = () => {
+    setHoverNit(null);
+    setSkimMs(null);
+    if (skimRafRef.current !== null) {
+      cancelAnimationFrame(skimRafRef.current);
+      skimRafRef.current = null;
+    }
+    if (!playing && videoRef.current) {
+      videoRef.current.currentTime = currentMs / 1000;
+    }
+  };
+
+  const startDragHandle = (which: "in" | "out", e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const moveDragHandle = (which: "in" | "out", e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    e.stopPropagation();
+    const targetMs = Math.round(timelineFracFromClientX(e.clientX) * clip.duration_ms);
+    if (which === "in") {
+      const clamped = Math.max(0, Math.min(targetMs, endMs - 250));
+      setStartMs(clamped);
+      if (!playing && videoRef.current) {
+        videoRef.current.currentTime = clamped / 1000;
+      }
+    } else {
+      const clamped = Math.min(clip.duration_ms, Math.max(targetMs, startMs + 250));
+      setEndMs(clamped);
+      if (!playing && videoRef.current) {
+        videoRef.current.currentTime = clamped / 1000;
+      }
+    }
+  };
+
+  const frameMs = Math.max(1, Math.round(1000 / Math.max(1, clip.fps)));
+  const aspectRatio = `${Math.max(1, clip.width)} / ${Math.max(1, clip.height)}`;
+  const cropBoxPct = useMemo(
+    () => computeCropOverlayPct(clip.width, clip.height, crop),
+    [clip.width, clip.height, crop]
+  );
+  const discordOverWarning =
+    discordPlan && discordPlan.estimated_size_bytes > discordLimitMb * 1_000_000 * 0.96;
+
+  return (
+    <div className="editor-layout">
+      {/* Live SVG Tone-Map Shader Filter for HDR Lab */}
+      <svg width="0" height="0" style={{ position: "absolute" }} aria-hidden="true">
+        <defs>
+          <filter id={svgFilterId} colorInterpolationFilters="sRGB">
+            <feColorMatrix type="saturate" values={svgToneParams.saturation.toFixed(3)} />
+            <feComponentTransfer>
+              <feFuncR
+                type="gamma"
+                amplitude={svgToneParams.slope.toFixed(3)}
+                exponent={svgToneParams.exponent.toFixed(3)}
+                offset={svgToneParams.intercept.toFixed(3)}
+              />
+              <feFuncG
+                type="gamma"
+                amplitude={svgToneParams.slope.toFixed(3)}
+                exponent={svgToneParams.exponent.toFixed(3)}
+                offset={svgToneParams.intercept.toFixed(3)}
+              />
+              <feFuncB
+                type="gamma"
+                amplitude={svgToneParams.slope.toFixed(3)}
+                exponent={svgToneParams.exponent.toFixed(3)}
+                offset={svgToneParams.intercept.toFixed(3)}
+              />
+            </feComponentTransfer>
+          </filter>
+        </defs>
+      </svg>
+
+      <div className="editor-center">
+        {/* Editor Sub-Header */}
+        <div className="editor-header">
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                if (busyLabel) {
+                  setConfirmBackWhileBusy(true);
+                } else {
+                  onBack();
+                }
+              }}
+            >
+              <ArrowLeft size={13} /> Library
+            </button>
+
+            {editingTitle ? (
+              <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                <input
+                  type="text"
+                  value={titleDraft}
+                  autoFocus
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleRenameSubmit();
+                    if (e.key === "Escape") {
+                      setTitleDraft(title);
+                      setEditingTitle(false);
+                    }
+                  }}
+                />
+                <button type="button" className="btn btn-primary" onClick={handleRenameSubmit}>
+                  Save
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  aria-label="Cancel rename"
+                  onClick={() => {
+                    setTitleDraft(title);
+                    setEditingTitle(false);
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <strong className="selectable telemetry-truncate" style={{ fontSize: 13.5 }}>
+                  {title}
+                </strong>
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  style={{ minWidth: 24, minHeight: 24, padding: 3 }}
+                  title="Rename clip"
+                  aria-label="Rename clip"
+                  onClick={() => {
+                    setTitleDraft(title);
+                    setEditingTitle(true);
+                  }}
+                >
+                  <Pencil size={12} />
+                </button>
+              </div>
+            )}
+
+            {clip.is_hdr ? (
+              <span className="pill pill-hdr">
+                HDR 10-BIT · PEAK {clip.hdr_stats.max_cll} NITS
+              </span>
+            ) : (
+              <span className="pill pill-sdr">SDR 10-BIT</span>
+            )}
+          </div>
+          <div className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)", flexShrink: 0 }}>
+            {clip.width}x{clip.height}@{clip.fps} · {clip.codec === "hevc10_bit" ? "HEVC" : "AV1"} ·{" "}
+            {formatBytes(clip.file_size_bytes)}
+          </div>
+        </div>
+
+        {confirmBackWhileBusy && (
+          <div className="delete-confirm-bar" style={{ padding: "8px 14px" }}>
+            <span>Export/upload is currently running. Cancel active job and return to Library?</span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setConfirmBackWhileBusy(false)}
+              >
+                Keep Working
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={async () => {
+                  await handleCancelActiveJob();
+                  setConfirmBackWhileBusy(false);
+                  onBack();
+                }}
+              >
+                Cancel Job & Exit
+              </button>
+            </div>
+          </div>
+        )}
+
+        {confirmOverwrite && (
+          <div className="delete-confirm-bar" style={{ padding: "8px 14px" }}>
+            <span>
+              Overwrite the original replay file on disk? This permanently replaces the raw recording to save space.
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setConfirmOverwrite(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={handleOverwriteOriginal}
+              >
+                Confirm Overwrite
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Video Monitor + Live Dual-Layer HDR Lab Split-Screen + Draggable Crop Overlay */}
+        <div className="monitor-stage">
+          <div
+            ref={videoWrapRef}
+            className="video-frame-wrap"
+            style={{ aspectRatio }}
+          >
+            <video
+              ref={videoRef}
+              className="video-el"
+              src={videoSrc}
+              muted={audioReady}
+              playsInline
+              style={{
+                filter: !splitScreen && clip.is_hdr ? `url(#${svgFilterId})` : undefined,
+              }}
+              onLoadedData={() => {
+                setVideoError(null);
+                if (videoRef.current) {
+                  videoRef.current.playbackRate = speed;
+                }
+                drawSplitPreviewFrame();
+              }}
+              onSeeked={() => drawSplitPreviewFrame()}
+              onWaiting={() => {
+                setVideoBuffering(true);
+                for (const a of audioElsRef.current) a.pause();
+              }}
+              onPlaying={() => {
+                setVideoBuffering(false);
+                const v = videoRef.current;
+                if (v && playing) {
+                  for (const a of audioElsRef.current) {
+                    a.currentTime = v.currentTime;
+                    a.play().catch(() => {});
+                  }
+                }
+              }}
+              onEnded={() => {
+                if (loopSelection) {
+                  const loopStart = keptSegments[0]?.[0] ?? startMs;
+                  seekTo(loopStart);
+                  videoRef.current?.play().catch(() => {});
+                } else {
+                  for (const a of audioElsRef.current) a.pause();
+                  setPlaying(false);
+                }
+              }}
+              onError={() => {
+                for (const a of audioElsRef.current) a.pause();
+                setPlaying(false);
+                setVideoBuffering(false);
+                if (!autoProxyAttemptedRef.current && videoSrc.includes("/video/")) {
+                  autoProxyAttemptedRef.current = true;
+                  handleGenerateProxy();
+                } else {
+                  setVideoError("Preview video failed to load or decode.");
+                }
+              }}
+            />
+
+            {cropBoxPct && crop && (
+              <div className="crop-overlay-root">
+                <div
+                  className="crop-frame"
+                  style={{
+                    left: `${cropBoxPct.leftPct}%`,
+                    top: `${cropBoxPct.topPct}%`,
+                    width: `${cropBoxPct.widthPct}%`,
+                    height: `${cropBoxPct.heightPct}%`,
+                  }}
+                  title="Drag to pan crop window"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  }}
+                  onPointerMove={(e) => {
+                    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                    const wrap = videoWrapRef.current;
+                    if (!wrap) return;
+                    const rect = wrap.getBoundingClientRect();
+                    const availX = Math.max(1, ((100 - cropBoxPct.widthPct) / 100) * rect.width);
+                    const availY = Math.max(1, ((100 - cropBoxPct.heightPct) / 100) * rect.height);
+                    setCrop((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            pan_x: Math.max(0, Math.min(1, prev.pan_x + e.movementX / availX)),
+                            pan_y: Math.max(0, Math.min(1, prev.pan_y + e.movementY / availY)),
+                          }
+                        : prev
+                    );
+                  }}
+                >
+                  <div className="crop-thirds-h" />
+                  <div className="crop-thirds-v" />
+                  <span className="crop-badge mono">
+                    {ASPECT_OPTIONS.find((o) => o.id === crop.aspect)?.label} · Drag to Pan
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {clip.is_hdr && splitScreen && (
+              <>
+                <canvas
+                  ref={canvasRef}
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "contain",
+                    pointerEvents: "none",
+                    clipPath: `inset(0 0 0 ${curtainPct}%)`,
+                    filter: `url(#${svgFilterId})`,
+                    zIndex: 2,
+                  }}
+                />
+                <button
+                  type="button"
+                  role="slider"
+                  aria-label="HDR split comparison curtain"
+                  aria-valuemin={5}
+                  aria-valuemax={95}
+                  aria-valuenow={Math.round(curtainPct)}
+                  className="curtain-divider-hit"
+                  style={{ left: `${curtainPct}%` }}
+                  onPointerDown={(e) => {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  }}
+                  onPointerMove={(e) => {
+                    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                    const rect = videoWrapRef.current?.getBoundingClientRect();
+                    if (!rect) return;
+                    const pct = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+                    setCurtainPct(Math.max(5, Math.min(95, pct)));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      setCurtainPct((p) => Math.max(5, p - 2));
+                    } else if (e.key === "ArrowRight") {
+                      e.preventDefault();
+                      setCurtainPct((p) => Math.min(95, p + 2));
+                    }
+                  }}
+                >
+                  <span className="curtain-divider-line" />
+                  <span className="curtain-divider-grip">↔</span>
+                </button>
+                <div className="curtain-badge" style={{ left: 10, color: "#94a3b8" }}>
+                  ORIGINAL
+                </div>
+                <div className="curtain-badge" style={{ right: 10, color: "var(--accent-amber)" }}>
+                  {tonemap.algorithm.toUpperCase()} · {Math.round(tonemap.target_peak_nits)} NITS
+                </div>
+              </>
+            )}
+
+            {(videoBuffering || generatingProxy || videoError) && (
+              <div className="video-overlay-banner">
+                {videoError ??
+                  (generatingProxy
+                    ? "Generating hardware-decoded HDR preview proxy..."
+                    : "Buffering preview...")}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Transport Bar + Quick Editing Extras + Front-and-Center Trim Save Actions */}
+        <div className="transport-bar">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <button type="button" className="btn btn-primary" onClick={togglePlay}>
+              {playing ? <Pause size={13} /> : <Play size={13} />}
+              {playing ? "Pause" : "Play"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon"
+              title="Step Back 1 Frame (,)"
+              aria-label="Step back 1 frame"
+              onClick={() => seekTo(currentMs - frameMs)}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon"
+              title="Step Forward 1 Frame (.)"
+              aria-label="Step forward 1 frame"
+              onClick={() => seekTo(currentMs + frameMs)}
+            >
+              <ChevronRight size={14} />
+            </button>
+            <button
+              type="button"
+              className={`btn ${loopSelection ? "btn-active-cyan" : ""}`}
+              title="Loop kept selection during playback"
+              aria-pressed={loopSelection}
+              onClick={() => setLoopSelection((l) => !l)}
+            >
+              <Repeat size={12} /> Loop
+            </button>
+
+            <span className="transport-sep" />
+
+            <button
+              type="button"
+              className="btn"
+              title="Split kept clip at playhead (B) to snip out a boring middle section"
+              onClick={handleAddBladeMark}
+            >
+              <Scissors size={12} /> Blade (B)
+            </button>
+
+            {/* Quick Speed Toggle */}
+            <div className="segmented-pills" role="group" aria-label="Playback speed">
+              <Gauge size={12} color="var(--text-muted)" style={{ margin: "0 4px" }} />
+              {([0.5, 1, 2] as const).map((sp) => (
+                <button
+                  key={sp}
+                  type="button"
+                  className={`seg-pill ${speed === sp ? "active" : ""}`}
+                  onClick={() => setSpeed(sp)}
+                >
+                  {sp}×
+                </button>
+              ))}
+            </div>
+
+            {/* 1-Click Crop / Aspect Presets */}
+            <div className="segmented-pills" role="group" aria-label="Aspect crop preset">
+              <Crop size={12} color="var(--text-muted)" style={{ margin: "0 4px" }} />
+              {ASPECT_OPTIONS.map((opt) => {
+                const active = (crop?.aspect ?? "original") === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`seg-pill ${active ? "active" : ""}`}
+                    onClick={() =>
+                      setCrop(
+                        opt.id === "original"
+                          ? null
+                          : { aspect: opt.id, pan_x: crop?.pan_x ?? 0.5, pan_y: crop?.pan_y ?? 0.5 }
+                      )
+                    }
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 0.3s Audio Fade In/Out */}
+            <button
+              type="button"
+              className={`btn ${audioFade ? "btn-active-cyan" : ""}`}
+              title="Apply smooth 0.3s audio fade in & fade out on save/export"
+              aria-pressed={audioFade}
+              onClick={() => setAudioFade((f) => !f)}
+            >
+              <Volume2 size={12} /> 0.3s Fade
+            </button>
+
+            {/* Grab Still Frame to Clipboard */}
+            <button
+              type="button"
+              className="btn"
+              disabled={grabbingStill}
+              title="Copy the paused frame as PNG to Windows clipboard"
+              onClick={handleGrabStillFrame}
+            >
+              <Camera size={12} /> {grabbingStill ? "Copying..." : "Grab Still"}
+            </button>
+
+            {clip.is_hdr && (
+              <button
+                type="button"
+                className={`btn ${splitScreen ? "btn-amber" : ""}`}
+                onClick={() => setSplitScreen((s) => !s)}
+              >
+                <Sliders size={12} /> HDR Lab Split
+              </button>
+            )}
+          </div>
+
+          {/* Front-and-Center Trim Save Actions + Timecode */}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div className="mono" style={{ fontSize: 12 }}>
+              <span style={{ color: "var(--text-primary)" }}>{formatTimecode(currentMs)}</span>
+              <span style={{ color: "var(--text-muted)" }}> / {formatTimecode(clip.duration_ms)}</span>
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!!busyLabel}
+              title="Save trimmed & edited clip as a new item in your Clip Library"
+              onClick={handleSaveAsNewClip}
+            >
+              <Save size={13} /> Save as New Clip
+            </button>
+            <button
+              type="button"
+              className="btn btn-amber"
+              disabled={!!busyLabel}
+              title="Replace the raw replay file on disk with your trimmed edit to save space"
+              onClick={() => setConfirmOverwrite(true)}
+            >
+              <Scissors size={13} /> Overwrite Original
+            </button>
+          </div>
+        </div>
+
+        {/* Final Cut Pro-Style Filmstrip Timeline + Chunky Bracket Handles + Audio Lanes */}
+        <div className="timeline-dock">
+          {(bladeMarksMs.length > 0 || cutRanges.length > 0) && (
+            <div className="blade-bar">
+              <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                {interactiveSegments.length} kept segment(s)
+                {cutRanges.length > 0 ? ` · ${cutRanges.length} snipped middle cut(s)` : ""}
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {selectedSegIdx !== null && interactiveSegments.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    onClick={() => handleSnipSegment(selectedSegIdx)}
+                  >
+                    <Trash2 size={11} /> Snip Selected Segment (Del)
+                  </button>
+                )}
+                {cutRanges.map((c, idx) => (
+                  <button
+                    key={`${c.start_ms}-${c.end_ms}-${idx}`}
+                    type="button"
+                    className="pill pill-warn"
+                    style={{ cursor: "pointer" }}
+                    title="Restore snipped segment"
+                    onClick={() =>
+                      setCutRanges((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                  >
+                    <span>
+                      Cut {formatTimecode(c.start_ms)}–{formatTimecode(c.end_ms)}
+                    </span>
+                    <X size={11} />
+                  </button>
+                ))}
+                {(bladeMarksMs.length > 0 || cutRanges.length > 0) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    onClick={() => {
+                      setBladeMarksMs([]);
+                      setCutRanges([]);
+                      setSelectedSegIdx(null);
+                    }}
+                  >
+                    Clear Cuts
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div
+            ref={timelineRef}
+            className="timeline-track-area fcp-timeline"
+            onPointerDown={handleTimelinePointerDown}
+            onPointerMove={handleTimelinePointerMove}
+            onPointerLeave={handleTimelinePointerLeave}
+          >
+            {/* 12-Frame Video Filmstrip */}
+            <div className="filmstrip-row" aria-hidden="true">
+              {filmstripUrls.length > 0
+                ? filmstripUrls.map((url, idx) => (
+                    <img
+                      key={idx}
+                      src={url}
+                      alt=""
+                      className="filmstrip-frame"
+                      draggable={false}
+                    />
+                  ))
+                : Array.from({ length: 12 }).map((_, idx) => (
+                    <div key={idx} className="filmstrip-placeholder" />
+                  ))}
+            </div>
+
+            {/* Dual Peak + Average Luminance Nit Graph for HDR clips */}
+            {clip.is_hdr && nitGraph && (
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  pointerEvents: "none",
+                  opacity: 0.78,
+                  zIndex: 2,
+                }}
+              >
+                <line
+                  x1="0"
+                  y1={nitGraph.y203}
+                  x2="100"
+                  y2={nitGraph.y203}
+                  stroke="rgba(148, 163, 184, 0.25)"
+                  strokeWidth="0.4"
+                  strokeDasharray="1.5 1.5"
+                />
+                <line
+                  x1="0"
+                  y1={nitGraph.y1000}
+                  x2="100"
+                  y2={nitGraph.y1000}
+                  stroke="rgba(245, 158, 11, 0.28)"
+                  strokeWidth="0.4"
+                  strokeDasharray="1.5 1.5"
+                />
+                <path d={nitGraph.peakArea} fill="rgba(245, 158, 11, 0.14)" />
+                <path d={nitGraph.peakLine} fill="none" stroke="#f59e0b" strokeWidth="0.8" />
+                <path d={nitGraph.avgLine} fill="none" stroke="#38bdf8" strokeWidth="0.7" />
+              </svg>
+            )}
+
+            {/* Dimmed & Hatched Cut-Out Outer Regions */}
+            <div
+              className="trim-cutout-mask left"
+              style={{
+                width: `${(startMs / Math.max(1, clip.duration_ms)) * 100}%`,
+              }}
+            />
+            <div
+              className="trim-cutout-mask right"
+              style={{
+                left: `${(endMs / Math.max(1, clip.duration_ms)) * 100}%`,
+                right: 0,
+              }}
+            />
+
+            {/* Snipped Middle Cut Zones */}
+            {cutRanges.map((c, idx) => (
+              <div
+                key={`cut-${idx}`}
+                className="cut-zone-mask"
+                style={{
+                  left: `${(c.start_ms / Math.max(1, clip.duration_ms)) * 100}%`,
+                  width: `${((c.end_ms - c.start_ms) / Math.max(1, clip.duration_ms)) * 100}%`,
+                }}
+              />
+            ))}
+
+            {/* Selected Sub-Segment Highlight */}
+            {selectedSegIdx !== null && interactiveSegments[selectedSegIdx] && (
+              <div
+                className="selected-seg-overlay"
+                style={{
+                  left: `${(interactiveSegments[selectedSegIdx].start / Math.max(1, clip.duration_ms)) * 100}%`,
+                  width: `${((interactiveSegments[selectedSegIdx].end - interactiveSegments[selectedSegIdx].start) / Math.max(1, clip.duration_ms)) * 100}%`,
+                }}
+              />
+            )}
+
+            {/* Blade Split Lines */}
+            {bladeMarksMs.map((ms) => (
+              <div
+                key={`blade-${ms}`}
+                className="blade-mark-line"
+                style={{ left: `${(ms / Math.max(1, clip.duration_ms)) * 100}%` }}
+              />
+            ))}
+
+            {/* Bold Kept-Range Selection Box + Centered Kept Duration Pill */}
+            <div
+              className="trim-selection-box"
+              style={{
+                left: `${(startMs / Math.max(1, clip.duration_ms)) * 100}%`,
+                width: `${((endMs - startMs) / Math.max(1, clip.duration_ms)) * 100}%`,
+              }}
+            >
+              <span className="kept-duration-pill mono">
+                Kept: {formatTimecode(effectiveKeptMs)}
+                {speed !== 1 ? ` (${speed}×)` : ""}
+              </span>
+            </div>
+
+            {/* Chunky Grabbable Left Bracket Handle ([ ⋮) */}
+            <button
+              type="button"
+              role="slider"
+              aria-label="Trim Start handle"
+              aria-valuemin={0}
+              aria-valuemax={Math.max(0, Math.round(endMs - 250))}
+              aria-valuenow={Math.round(startMs)}
+              className="fcp-bracket-handle left"
+              style={{ left: `${(startMs / Math.max(1, clip.duration_ms)) * 100}%` }}
+              onPointerDown={(e) => startDragHandle("in", e)}
+              onPointerMove={(e) => moveDragHandle("in", e)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  setStartMs((s) => Math.max(0, s - 100));
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  setStartMs((s) => Math.min(endMs - 250, s + 100));
+                }
+              }}
+            >
+              <span className="bracket-timecode mono">{formatTimecode(startMs)}</span>
+              <span className="bracket-grip">[ ⋮</span>
+            </button>
+
+            {/* Chunky Grabbable Right Bracket Handle (⋮ ]) */}
+            <button
+              type="button"
+              role="slider"
+              aria-label="Trim End handle"
+              aria-valuemin={Math.min(clip.duration_ms, Math.round(startMs + 250))}
+              aria-valuemax={clip.duration_ms}
+              aria-valuenow={Math.round(endMs)}
+              className="fcp-bracket-handle right"
+              style={{ left: `${(endMs / Math.max(1, clip.duration_ms)) * 100}%` }}
+              onPointerDown={(e) => startDragHandle("out", e)}
+              onPointerMove={(e) => moveDragHandle("out", e)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  setEndMs((v) => Math.max(startMs + 250, v - 100));
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  setEndMs((v) => Math.min(clip.duration_ms, v + 100));
+                }
+              }}
+            >
+              <span className="bracket-timecode mono">{formatTimecode(endMs)}</span>
+              <span className="bracket-grip">⋮ ]</span>
+            </button>
+
+            {/* Hover Skimmer Line & Timecode */}
+            {skimMs !== null && (
+              <div
+                className="skim-line"
+                style={{ left: `${(skimMs / Math.max(1, clip.duration_ms)) * 100}%` }}
+              >
+                <span className="skim-timecode mono">{formatTimecode(skimMs)}</span>
+              </div>
+            )}
+
+            {clip.is_hdr && hoverNit && (
+              <div className="nit-tooltip mono">
+                {hoverNit.sec}s · Peak {hoverNit.peak} nits · Avg {hoverNit.avg} nits
+              </div>
+            )}
+
+            {/* Highlight Marker Pins */}
+            {clip.markers.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                className="marker-pin-btn"
+                title={m.label ?? (m.kind === "manual_pin" ? "Highlight Pin" : "Audio Spike")}
+                aria-label={`Jump to marker ${formatTimecode(m.timestamp_ms)}`}
+                style={{
+                  left: `${(m.timestamp_ms / Math.max(1, clip.duration_ms)) * 100}%`,
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  seekTo(m.timestamp_ms);
+                }}
+              >
+                <span
+                  className="marker-pin-dot"
+                  style={{
+                    background:
+                      m.kind === "manual_pin" ? "var(--accent-cyan)" : "var(--accent-amber)",
+                  }}
+                />
+              </button>
+            ))}
+
+            {/* Playhead */}
+            <div
+              className="playhead-line"
+              style={{ left: `${(currentMs / Math.max(1, clip.duration_ms)) * 100}%` }}
+            />
+          </div>
+
+          {/* 4 Color-Coded Multi-Track Audio Waveform Lanes (Non-blocking hydration) */}
+          <div className="audio-lanes">
+            {audioTracks.map((track, i) => {
+              const lane = lanes[i];
+              const color = LANE_COLORS[i % LANE_COLORS.length];
+              return (
+                <div key={track.track_index} className="audio-lane">
+                  <div className="lane-controls">
+                    <span className="lane-badge" style={{ background: color }} />
+                    <span
+                      style={{
+                        width: 68,
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {track.name}
+                    </span>
+                    <button
+                      type="button"
+                      className={`mini-toggle ${lane?.muted ? "muted" : ""}`}
+                      title={`Mute (${i + 1})`}
+                      aria-label={`Mute ${track.name}`}
+                      onClick={() =>
+                        setLanes((prev) =>
+                          prev.map((l, idx) => (idx === i ? { ...l, muted: !l.muted } : l))
+                        )
+                      }
+                    >
+                      M
+                    </button>
+                    <button
+                      type="button"
+                      className={`mini-toggle ${lane?.solo ? "solo" : ""}`}
+                      title="Solo"
+                      aria-label={`Solo ${track.name}`}
+                      onClick={() =>
+                        setLanes((prev) =>
+                          prev.map((l, idx) => (idx === i ? { ...l, solo: !l.solo } : l))
+                        )
+                      }
+                    >
+                      S
+                    </button>
+                    <button
+                      type="button"
+                      className={`mini-toggle ${lane?.noise_reduction ? "nr-on" : ""}`}
+                      title="Speech Noise Reduction on Export (Highpass + FFT)"
+                      aria-label={`Noise reduction ${track.name}`}
+                      onClick={() =>
+                        setLanes((prev) =>
+                          prev.map((l, idx) =>
+                            idx === i ? { ...l, noise_reduction: !l.noise_reduction } : l
+                          )
+                        )
+                      }
+                    >
+                      NR
+                    </button>
+                    <input
+                      type="range"
+                      aria-label={`${track.name} volume`}
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      style={{ width: 58 }}
+                      value={lane?.gain ?? 1}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setLanes((prev) =>
+                          prev.map((l, idx) => (idx === i ? { ...l, gain: val } : l))
+                        );
+                      }}
+                    />
+                  </div>
+
+                  {track.peaks.length > 0 ? (
+                    <div
+                      className="waveform-bars"
+                      style={{ opacity: lane?.muted ? 0.2 : 1 }}
+                    >
+                      {track.peaks.map((pk, idx) => (
+                        <div
+                          key={idx}
+                          className="waveform-bar"
+                          style={{
+                            height: `${Math.max(8, Math.round(pk * 100))}%`,
+                            background: color,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="waveform-loading mono">
+                      {hydratingAudio ? "Analyzing audio waveform..." : "No waveform data"}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Right Export, HDR Lab & Share Inspector */}
+      <aside className="inspector">
+        <div className="tab-strip" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "discord"}
+            className={`tab-btn ${tab === "discord" ? "active" : ""}`}
+            onClick={() => setTab("discord")}
+          >
+            Discord
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "local"}
+            className={`tab-btn ${tab === "local" ? "active" : ""}`}
+            onClick={() => setTab("local")}
+          >
+            Export
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "youtube"}
+            className={`tab-btn ${tab === "youtube" ? "active" : ""}`}
+            onClick={() => setTab("youtube")}
+          >
+            YouTube
+          </button>
+        </div>
+
+        {/* HDR -> SDR Tone-Map Lab Card */}
+        {clip.is_hdr && (
+          <div className="panel-card">
+            <div className="field-row">
+              <span className="field-label-with-tip">
+                <span className="panel-label" style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                  <Sparkles size={12} color="var(--accent-amber)" /> HDR → SDR Tone-Map Lab
+                </span>
+                <HelpTip
+                  text="Fine-tunes how bright HDR highlights compress down for Discord or SDR monitors without washing out colors."
+                  recommendation="BT.2390 at 203 nits."
+                />
+              </span>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "2px 6px", fontSize: 10.5 }}
+                onClick={() => setTonemap({ ...DEFAULT_TONEMAP })}
+              >
+                <RotateCcw size={11} /> Reset
+              </button>
+            </div>
+            <div className="mono" style={{ fontSize: 10.5, color: "var(--accent-amber)" }}>
+              MaxCLL {clip.hdr_stats.max_cll} nits · MaxFALL {clip.hdr_stats.max_fall} nits
+            </div>
+
+            <div className="field-row">
+              <span className="field-label-with-tip">
+                Algorithm
+                <HelpTip
+                  text="BT.2390 preserves true game colors; ACES Filmic adds contrast punch; Mobius protects bright sky/muzzle highlights."
+                  recommendation="BT.2390."
+                />
+              </span>
+              <select
+                value={tonemap.algorithm}
+                onChange={(e) =>
+                  setTonemap({ ...tonemap, algorithm: e.target.value as ToneMapAlgorithm })
+                }
+              >
+                <option value="bt2390">BT.2390 (Broadcast)</option>
+                <option value="aces">ACES Filmic (Punchy)</option>
+                <option value="mobius">Mobius (Highlights)</option>
+              </select>
+            </div>
+
+            <label className="field-row">
+              <span>Target Peak ({Math.round(tonemap.target_peak_nits)} nits)</span>
+              <input
+                type="range"
+                min={100}
+                max={400}
+                step={5}
+                value={tonemap.target_peak_nits}
+                onChange={(e) =>
+                  setTonemap({ ...tonemap, target_peak_nits: Number(e.target.value) })
+                }
+              />
+            </label>
+
+            <label className="field-row">
+              <span>Exposure ({tonemap.exposure.toFixed(2)})</span>
+              <input
+                type="range"
+                min={0.6}
+                max={1.6}
+                step={0.02}
+                value={tonemap.exposure}
+                onChange={(e) => setTonemap({ ...tonemap, exposure: Number(e.target.value) })}
+              />
+            </label>
+
+            <label className="field-row">
+              <span>Saturation ({tonemap.saturation.toFixed(2)})</span>
+              <input
+                type="range"
+                min={0.6}
+                max={1.5}
+                step={0.02}
+                value={tonemap.saturation}
+                onChange={(e) => setTonemap({ ...tonemap, saturation: Number(e.target.value) })}
+              />
+            </label>
+
+            <label className="field-row">
+              <span>Contrast ({tonemap.contrast.toFixed(2)})</span>
+              <input
+                type="range"
+                min={0.75}
+                max={1.4}
+                step={0.02}
+                value={tonemap.contrast}
+                onChange={(e) => setTonemap({ ...tonemap, contrast: Number(e.target.value) })}
+              />
+            </label>
+
+            {!videoSrc.includes("/proxy/") && (
+              <button
+                type="button"
+                className="btn"
+                style={{ fontSize: 11 }}
+                disabled={generatingProxy}
+                onClick={handleGenerateProxy}
+              >
+                {generatingProxy ? "Building NVDEC Proxy..." : "Build Tone-Mapped Preview Proxy"}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Tab-Specific Actions */}
+        {tab === "discord" && (
+          <div className="panel-card">
+            <div className="field-row">
+              <span className="field-label-with-tip">
+                <span className="panel-label">Discord Smart Size-Fitter</span>
+                <HelpTip
+                  text="Automatically chooses resolution and bitrate so your clip fits under Discord's file limit without blocky mush."
+                  recommendation="10 MB for free Discord; 50 MB for Nitro Basic."
+                />
+              </span>
+            </div>
+            <div className="size-pills">
+              {[10, 25, 50, 500].map((mb) => (
+                <button
+                  type="button"
+                  key={mb}
+                  className={`size-pill ${discordLimitMb === mb ? "active" : ""}`}
+                  onClick={() => setDiscordLimitMb(mb)}
+                >
+                  {mb} MB
+                </button>
+              ))}
+            </div>
+
+            {discordPlan && (
+              <div
+                className="mono"
+                style={{
+                  fontSize: 11,
+                  color: discordOverWarning ? "#fbbf24" : "var(--text-secondary)",
+                  background: "var(--bg-panel)",
+                  padding: "6px 8px",
+                  borderRadius: 5,
+                  border: "1px solid var(--border-hairline)",
+                }}
+              >
+                Plan: {discordPlan.out_width}x{discordPlan.out_height}@{discordPlan.out_fps} ·{" "}
+                {discordPlan.video_bitrate_kbps} kbps · Est.{" "}
+                {formatBytes(discordPlan.estimated_size_bytes)}
+              </div>
+            )}
+
+            <label className="field-row">
+              <span className="field-label-with-tip">
+                Use AV1 (Higher Sharpness)
+                <HelpTip
+                  text="AV1 squeezes sharper video into 10 MB, though some mobile Discord clients prefer H.264 (unchecked)."
+                  recommendation="Unchecked for mobile compatibility; checked for desktop."
+                />
+              </span>
+              <input
+                type="checkbox"
+                checked={discordAv1}
+                onChange={(e) => setDiscordAv1(e.target.checked)}
+              />
+            </label>
+            <label className="field-row">
+              <span className="field-label-with-tip">
+                Normalize Audio Loudness
+                <HelpTip
+                  text="Evens out quiet game audio and loud mic peaks to standard broadcast volume (-16 LUFS)."
+                  recommendation="ON if your mic is much quieter or louder than the game."
+                />
+              </span>
+              <input
+                type="checkbox"
+                checked={normalizeLoudness}
+                onChange={(e) => setNormalizeLoudness(e.target.checked)}
+              />
+            </label>
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!!busyLabel}
+              onClick={() => handleDiscordExport(false)}
+            >
+              <ClipboardCopy size={14} /> Fit {discordLimitMb} MB & Copy (Ctrl+V)
+            </button>
+
+            {clipboardFailed && lastExportForClipboard && (
+              <button type="button" className="btn btn-amber" onClick={handleRetryClipboardCopy}>
+                <ClipboardCopy size={14} /> Retry Clipboard Copy
+              </button>
+            )}
+
+            {config.upload.discord_webhooks.length > 0 ? (
+              <>
+                <div className="field-row" style={{ marginTop: 4 }}>
+                  <span>Webhook</span>
+                  <select
+                    value={selectedWebhookId}
+                    onChange={(e) => setSelectedWebhookId(e.target.value)}
+                  >
+                    {config.upload.discord_webhooks.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!!busyLabel || !selectedWebhookId}
+                  onClick={() => handleDiscordExport(true)}
+                >
+                  <Send size={13} /> Post Directly to Discord
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn"
+                style={{ fontSize: 11.5 }}
+                onClick={onOpenSettings}
+              >
+                <Settings size={12} /> Configure Discord Webhook in Settings
+              </button>
+            )}
+          </div>
+        )}
+
+        {tab === "local" && (
+          <div className="panel-card">
+            <div className="panel-label">Export to Exports Subfolder</div>
+            {clip.is_hdr && (
+              <label className="field-row">
+                <span className="field-label-with-tip">
+                  Preserve Native 10-bit HDR
+                  <HelpTip
+                    text="Keeps full HDR luminance for HDR TVs/monitors and YouTube. Turn OFF to convert to standard SDR MP4."
+                    recommendation="ON for YouTube/HDR playback; OFF for sharing."
+                  />
+                </span>
+                <input
+                  type="checkbox"
+                  checked={keepHdr}
+                  onChange={(e) => setKeepHdr(e.target.checked)}
+                />
+              </label>
+            )}
+            <label className="field-row">
+              <span>Normalize Audio Loudness</span>
+              <input
+                type="checkbox"
+                checked={normalizeLoudness}
+                onChange={(e) => setNormalizeLoudness(e.target.checked)}
+              />
+            </label>
+            <label className="field-row">
+              <span>Delete Raw Replay After Export</span>
+              <input
+                type="checkbox"
+                checked={deleteOriginal}
+                onChange={(e) => setDeleteOriginal(e.target.checked)}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!!busyLabel}
+              onClick={handleLocalExport}
+            >
+              <Download size={14} />
+              {keepHdr && clip.is_hdr ? "Export Native 10-bit HDR" : "Export MP4"}
+            </button>
+          </div>
+        )}
+
+        {tab === "youtube" && (
+          <div className="panel-card">
+            <div className="field-row">
+              <span className="panel-label">
+                {clip.is_hdr ? "YouTube (Native HDR)" : "YouTube Upload"}
+              </span>
+              <span className={`pill ${ytStatus?.connected ? "pill-live" : "pill-idle"}`}>
+                {ytStatus?.connected ? "READY" : "SIGN IN"}
+              </span>
+            </div>
+
+            {(!ytStatus?.has_client_id || !ytStatus?.connected) && (
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: "#fbbf24",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <span>Connect your YouTube account in Settings to upload directly.</span>
+                <button type="button" className="btn" onClick={onOpenSettings}>
+                  <Settings size={12} /> Open YouTube Settings
+                </button>
+              </div>
+            )}
+
+            <input
+              type="text"
+              value={ytTitle}
+              onChange={(e) => setYtTitle(e.target.value)}
+              placeholder="Video title"
+            />
+            <textarea
+              rows={3}
+              value={ytDesc}
+              onChange={(e) => setYtDesc(e.target.value)}
+              placeholder="Description"
+            />
+            <div className="field-row">
+              <span>Visibility</span>
+              <select
+                value={ytPrivacy}
+                onChange={(e) =>
+                  setYtPrivacy(e.target.value as "unlisted" | "private" | "public")
+                }
+              >
+                <option value="unlisted">Unlisted (Link Only)</option>
+                <option value="private">Private</option>
+                <option value="public">Public</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!!busyLabel || !ytStatus?.connected || !ytStatus?.has_client_id}
+              onClick={handleYouTubeUpload}
+            >
+              <Upload size={14} />{" "}
+              {clip.is_hdr ? "Upload Native HDR to YouTube" : "Upload to YouTube"}
+            </button>
+          </div>
+        )}
+
+        {/* Shared Links History Card */}
+        {clip.uploads.length > 0 && (
+          <div className="panel-card">
+            <div className="panel-label">Shared Links</div>
+            {clip.uploads.map((u) => (
+              <div key={u.id} className="field-row" style={{ fontSize: 11.5 }}>
+                <span className="pill pill-sdr">{u.provider}</span>
+                <span className="selectable telemetry-truncate mono" style={{ flex: 1 }}>
+                  {u.url}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  style={{ minWidth: 24, minHeight: 24, padding: 3 }}
+                  title="Copy link"
+                  aria-label="Copy shared link"
+                  onClick={() => navigator.clipboard.writeText(u.url).catch(() => {})}
+                >
+                  <ExternalLink size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Progress & Status */}
+        {busyLabel && (
+          <div className="panel-card">
+            <div className="field-row">
+              <span style={{ fontSize: 11.5 }}>{busyLabel}</span>
+              <span className="mono">{Math.round(progress * 100)}%</span>
+            </div>
+            <div className="progress-track">
+              <div className="progress-bar" style={{ width: `${Math.round(progress * 100)}%` }} />
+            </div>
+            <button
+              type="button"
+              className="btn btn-danger"
+              style={{ padding: "4px 8px", fontSize: 11.5 }}
+              onClick={handleCancelActiveJob}
+            >
+              <Square size={11} /> Cancel Job
+            </button>
+          </div>
+        )}
+
+        {statusMsg && (
+          <div
+            className="panel-card status-text"
+            style={{ borderColor: "rgba(52, 211, 153, 0.4)", color: "var(--accent-emerald)" }}
+          >
+            <div style={{ display: "flex", gap: 6, alignItems: "flex-start", fontSize: 11.5 }}>
+              <Check size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+              <span style={{ wordBreak: "break-word" }}>{statusMsg}</span>
+            </div>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div
+            className="panel-card error-text"
+            style={{ borderColor: "rgba(244, 63, 94, 0.45)", color: "#fb7185", fontSize: 11.5 }}
+          >
+            <span style={{ wordBreak: "break-word" }}>{errorMsg}</span>
+          </div>
+        )}
+      </aside>
+    </div>
+  );
+}

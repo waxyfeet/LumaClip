@@ -1,0 +1,741 @@
+use anyhow::{anyhow, Context, Result};
+use lumaclip_core::{DaemonTelemetry, RecorderState};
+use lumaclip_daemon::{hotkeys, DaemonUiEvent, RecorderHandle};
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, WebviewWindowBuilder};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
+    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+};
+
+const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 1;
+const WM_APP_UI_EVENT: u32 = WM_APP + 11;
+const TRAY_ICON_UID: u32 = 1;
+const IDT_TOOLTIP_REFRESH: usize = 1;
+pub const WAKE_STUDIO_MSG_NAME: PCWSTR = w!("LumaClipShowStudio");
+
+const IDM_OPEN_STUDIO: usize = 1001;
+const IDM_TOGGLE_REPLAY: usize = 1002;
+const IDM_SAVE_REPLAY: usize = 1003;
+const IDM_DROP_MARKER: usize = 1004;
+const IDM_TOGGLE_MANUAL: usize = 1005;
+const IDM_TOGGLE_PAUSE: usize = 1006;
+const IDM_QUIT: usize = 1007;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecorderEventPayload {
+    ReplaySaved {
+        clip_id: String,
+        file_path: String,
+        game_name: String,
+        duration_ms: u64,
+    },
+    ThumbnailReady {
+        clip_id: String,
+        thumbnail_path: String,
+    },
+    MarkerDropped {
+        label: String,
+    },
+    ManualRecordToggled {
+        recording: bool,
+    },
+    ReplayToggled {
+        enabled: bool,
+    },
+    StatusChanged,
+    PipelineError {
+        message: String,
+    },
+}
+
+struct TrayContext {
+    app_handle: AppHandle,
+    recorder: Arc<RecorderHandle>,
+    shutting_down: Arc<AtomicBool>,
+    hicon: HICON,
+    last_tooltip: Mutex<String>,
+}
+
+pub fn open_or_focus_main_window(app_handle: &AppHandle) {
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+            return;
+        }
+        if let Some(win_cfg) = handle.config().app.windows.first() {
+            match WebviewWindowBuilder::from_config(&handle, win_cfg) {
+                Ok(builder) => match builder.build() {
+                    Ok(win) => {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    Err(e) => tracing::error!("Failed to build main WebView window: {e}"),
+                },
+                Err(e) => tracing::error!("Failed to prepare main WebView builder: {e}"),
+            }
+        }
+    });
+}
+
+pub fn spawn_tray_thread(
+    app_handle: AppHandle,
+    recorder: Arc<RecorderHandle>,
+    ui_rx: Receiver<DaemonUiEvent>,
+    shutting_down: Arc<AtomicBool>,
+) -> Result<()> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+
+    std::thread::Builder::new()
+        .name("lumaclip-tray".into())
+        .spawn(move || {
+            let hicon = match build_tray_hicon() {
+                Ok(i) => i,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let tray_hwnd = match create_hidden_tray_window() {
+                Ok(h) => h,
+                Err(e) => {
+                    unsafe {
+                        let _ = DestroyIcon(hicon);
+                    }
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let ui_queue: Arc<Mutex<VecDeque<DaemonUiEvent>>> =
+                Arc::new(Mutex::new(VecDeque::new()));
+            let ui_queue_bridge = Arc::clone(&ui_queue);
+            let tray_hwnd_raw = tray_hwnd.0 as isize;
+            if let Err(e) = std::thread::Builder::new()
+                .name("lumaclip-ui-bridge".into())
+                .spawn(move || {
+                    while let Ok(ev) = ui_rx.recv() {
+                        ui_queue_bridge.lock().push_back(ev);
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(tray_hwnd_raw as *mut _),
+                                WM_APP_UI_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                })
+            {
+                unsafe {
+                    let _ = DestroyWindow(tray_hwnd);
+                    let _ = DestroyIcon(hicon);
+                }
+                let _ = ready_tx.send(Err(anyhow!("Failed to spawn UI bridge thread: {e}")));
+                return;
+            }
+
+            let initial_tip = tray_tooltip(&recorder.telemetry_snapshot());
+            let tray_ctx = Box::new(TrayContext {
+                app_handle: app_handle.clone(),
+                recorder: Arc::clone(&recorder),
+                shutting_down: Arc::clone(&shutting_down),
+                hicon,
+                last_tooltip: Mutex::new(initial_tip.clone()),
+            });
+            let tray_ctx_ptr = Box::into_raw(tray_ctx);
+            unsafe {
+                SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, tray_ctx_ptr as isize);
+            }
+
+            let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+            let wm_show_studio = unsafe { RegisterWindowMessageW(WAKE_STUDIO_MSG_NAME) };
+
+            if !add_tray_icon(tray_hwnd, hicon, &initial_tip) {
+                tracing::warn!(
+                    "Initial Shell_NotifyIconW(NIM_ADD) failed; will retry on TaskbarCreated"
+                );
+            }
+
+            unsafe {
+                let _ = SetTimer(tray_hwnd, IDT_TOOLTIP_REFRESH, 2000, None);
+            }
+
+            // Register global hotkeys on this Win32 message-pump thread
+            let hk_cfg = recorder.config.read().hotkeys.clone();
+            let hotkey_warnings = hotkeys::register_hotkeys(&hk_cfg);
+            recorder.set_hotkey_warnings(hotkey_warnings);
+
+            let _ = ready_tx.send(Ok(()));
+
+            unsafe {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_HOTKEY {
+                        match msg.wParam.0 as i32 {
+                            hotkeys::HK_SAVE_REPLAY => {
+                                recorder.send_save_replay(None);
+                            }
+                            hotkeys::HK_DROP_MARKER => {
+                                let _ = recorder.drop_marker(None);
+                            }
+                            hotkeys::HK_MANUAL_REC => {
+                                let _ = recorder.toggle_manual_record();
+                            }
+                            hotkeys::HK_TOGGLE_REPLAY => {
+                                let rec = Arc::clone(&recorder);
+                                let next = !rec.telemetry_snapshot().replay_enabled;
+                                let _ = std::thread::Builder::new()
+                                    .name("lumaclip-tray-toggle".into())
+                                    .spawn(move || {
+                                        let _ = rec.set_replay_enabled(next);
+                                    });
+                            }
+                            _ => {}
+                        }
+                    } else if msg.message == WM_APP_UI_EVENT {
+                        while let Some(ev) = ui_queue.lock().pop_front() {
+                            let show_toast = recorder.config.read().show_save_toast;
+                            match ev {
+                                DaemonUiEvent::ReloadHotkeys => {
+                                    let hk = recorder.config.read().hotkeys.clone();
+                                    let warnings = hotkeys::re_register_hotkeys(&hk);
+                                    recorder.set_hotkey_warnings(warnings);
+                                }
+                                DaemonUiEvent::ReplaySaved {
+                                    clip_id,
+                                    file_path,
+                                    game_name,
+                                    duration_ms,
+                                } => {
+                                    if show_toast {
+                                        let fname = std::path::Path::new(&file_path)
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| file_path.clone());
+                                        show_tray_toast(
+                                            tray_hwnd,
+                                            "LumaClip — Replay Saved",
+                                            &format!(
+                                                "{game_name} ({:.1}s) -> {fname}",
+                                                (duration_ms as f64) / 1000.0
+                                            ),
+                                        );
+                                    }
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::ReplaySaved {
+                                            clip_id,
+                                            file_path,
+                                            game_name,
+                                            duration_ms,
+                                        },
+                                    );
+                                }
+                                DaemonUiEvent::ThumbnailReady {
+                                    clip_id,
+                                    thumbnail_path,
+                                } => {
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::ThumbnailReady {
+                                            clip_id,
+                                            thumbnail_path,
+                                        },
+                                    );
+                                }
+                                DaemonUiEvent::MarkerDropped { label } => {
+                                    if show_toast {
+                                        show_tray_toast(
+                                            tray_hwnd,
+                                            "LumaClip — Highlight Pin Dropped",
+                                            &label,
+                                        );
+                                    }
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::MarkerDropped { label },
+                                    );
+                                }
+                                DaemonUiEvent::ManualRecordToggled { recording } => {
+                                    if show_toast {
+                                        let body = if recording {
+                                            "Manual recording started"
+                                        } else {
+                                            "Manual recording stopped — finalizing MP4"
+                                        };
+                                        show_tray_toast(
+                                            tray_hwnd,
+                                            "LumaClip — Manual Recording",
+                                            body,
+                                        );
+                                    }
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::ManualRecordToggled { recording },
+                                    );
+                                }
+                                DaemonUiEvent::ReplayToggled { enabled } => {
+                                    let tel = recorder.telemetry_snapshot();
+                                    let tip = tray_tooltip(&tel);
+                                    *(*tray_ctx_ptr).last_tooltip.lock() = tip.clone();
+                                    update_tray_tooltip(tray_hwnd, &tip);
+                                    if show_toast {
+                                        let body = if enabled {
+                                            if tel.active_game.is_none() && tel.width == 0 {
+                                                "Instant Replay ON — STANDBY (0% GPU until a game starts)"
+                                            } else {
+                                                "Instant Replay ON — buffering in background"
+                                            }
+                                        } else {
+                                            "Instant Replay OFF — 0% GPU/CPU/disk"
+                                        };
+                                        show_tray_toast(
+                                            tray_hwnd,
+                                            "LumaClip — Instant Replay",
+                                            body,
+                                        );
+                                    }
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::ReplayToggled { enabled },
+                                    );
+                                }
+                                DaemonUiEvent::StatusChanged => {
+                                    let tel = recorder.telemetry_snapshot();
+                                    let tip = tray_tooltip(&tel);
+                                    *(*tray_ctx_ptr).last_tooltip.lock() = tip.clone();
+                                    update_tray_tooltip(tray_hwnd, &tip);
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::StatusChanged,
+                                    );
+                                }
+                                DaemonUiEvent::PipelineError { message } => {
+                                    if show_toast {
+                                        show_tray_toast(
+                                            tray_hwnd,
+                                            "LumaClip — Capture Notice",
+                                            &message,
+                                        );
+                                    }
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::PipelineError { message },
+                                    );
+                                }
+                            }
+                        }
+                    } else if wm_taskbar_created != 0 && msg.message == wm_taskbar_created {
+                        let tip = tray_tooltip(&recorder.telemetry_snapshot());
+                        *(*tray_ctx_ptr).last_tooltip.lock() = tip.clone();
+                        let _ = add_tray_icon(tray_hwnd, hicon, &tip);
+                    } else if wm_show_studio != 0 && msg.message == wm_show_studio {
+                        open_or_focus_main_window(&app_handle);
+                    }
+
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                // Clean exit from tray loop
+                let _ = KillTimer(tray_hwnd, IDT_TOOLTIP_REFRESH);
+                hotkeys::unregister_hotkeys();
+                remove_tray_icon(tray_hwnd);
+                let _ = DestroyWindow(tray_hwnd);
+                let ctx_box = Box::from_raw(tray_ctx_ptr);
+                let _ = DestroyIcon(ctx_box.hicon);
+                ctx_box.recorder.shutdown();
+                ctx_box.app_handle.exit(0);
+            }
+        })
+        .context("Failed to spawn tray thread")?;
+
+    ready_rx
+        .recv()
+        .context("Tray thread exited before signaling ready")?
+}
+
+fn tray_tooltip(tel: &DaemonTelemetry) -> String {
+    if !tel.replay_enabled {
+        "LumaClip — Instant Replay OFF (0% GPU/CPU)".to_string()
+    } else if tel.active_game.is_none() && tel.width == 0 {
+        "LumaClip — STANDBY (Waiting for a game · 0% GPU/Disk)".to_string()
+    } else if let Some(ref game) = tel.active_game {
+        format!("LumaClip — Capturing: {game}")
+    } else {
+        "LumaClip — Instant Replay ON".to_string()
+    }
+}
+
+fn tray_menu_status_text(tel: &DaemonTelemetry) -> String {
+    if !tel.replay_enabled {
+        "Status: Instant Replay OFF (0% GPU/CPU)".to_string()
+    } else if tel.active_game.is_none() && tel.width == 0 {
+        "Status: STANDBY (Waiting for a game · 0% GPU/Disk)".to_string()
+    } else if let Some(ref game) = tel.active_game {
+        format!("Status: Capturing — {game}")
+    } else {
+        "Status: Instant Replay ON".to_string()
+    }
+}
+
+fn create_hidden_tray_window() -> Result<HWND> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None)?;
+        let class_name = w!("LumaClipUnifiedTrayWindow");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(tray_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("LumaClip Tray"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )?;
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let _ = lparam.0 as *const CREATESTRUCTW;
+        return LRESULT(0);
+    }
+
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext;
+    if ctx_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ctx = &*ctx_ptr;
+
+    match msg {
+        WM_TIMER => {
+            if wparam.0 == IDT_TOOLTIP_REFRESH {
+                let tip = tray_tooltip(&ctx.recorder.telemetry_snapshot());
+                let mut last = ctx.last_tooltip.lock();
+                if *last != tip {
+                    *last = tip.clone();
+                    update_tray_tooltip(hwnd, &tip);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_CALLBACK => {
+            let ev = lparam.0 as u32;
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                let tel = ctx.recorder.telemetry_snapshot();
+                let tip = tray_tooltip(&tel);
+                {
+                    let mut last = ctx.last_tooltip.lock();
+                    if *last != tip {
+                        *last = tip.clone();
+                        update_tray_tooltip(hwnd, &tip);
+                    }
+                }
+                show_tray_context_menu(hwnd, &ctx.recorder);
+            } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                open_or_focus_main_window(&ctx.app_handle);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd_id = (wparam.0 & 0xFFFF) as usize;
+            match cmd_id {
+                IDM_OPEN_STUDIO => {
+                    open_or_focus_main_window(&ctx.app_handle);
+                }
+                IDM_TOGGLE_REPLAY => {
+                    let rec = Arc::clone(&ctx.recorder);
+                    let next = !rec.telemetry_snapshot().replay_enabled;
+                    let _ = std::thread::Builder::new()
+                        .name("lumaclip-tray-toggle".into())
+                        .spawn(move || {
+                            let _ = rec.set_replay_enabled(next);
+                        });
+                }
+                IDM_SAVE_REPLAY => {
+                    ctx.recorder.send_save_replay(None);
+                }
+                IDM_DROP_MARKER => {
+                    let _ = ctx.recorder.drop_marker(None);
+                }
+                IDM_TOGGLE_MANUAL => {
+                    let _ = ctx.recorder.toggle_manual_record();
+                }
+                IDM_TOGGLE_PAUSE => {
+                    let currently_paused =
+                        matches!(ctx.recorder.telemetry_snapshot().state, RecorderState::Paused);
+                    let _ = ctx.recorder.set_paused(!currently_paused);
+                }
+                IDM_QUIT => {
+                    ctx.shutting_down.store(true, Ordering::Release);
+                    PostQuitMessage(0);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => LRESULT(0),
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_tray_context_menu(hwnd: HWND, recorder: &Arc<RecorderHandle>) {
+    let hk = recorder.config.read().hotkeys.clone();
+    let tel = recorder.telemetry_snapshot();
+    let is_paused = matches!(tel.state, RecorderState::Paused);
+    let is_manual = matches!(tel.state, RecorderState::ManualRecording);
+    let replay_flags = if tel.replay_enabled {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED
+    };
+
+    let Ok(hmenu) = CreatePopupMenu() else {
+        return;
+    };
+
+    let open_label = to_wide_z("Open LumaClip");
+    let status_label = to_wide_z(&tray_menu_status_text(&tel));
+    let replay_label = to_wide_z(if tel.replay_enabled {
+        "Instant Replay: ON (Click to Turn OFF)"
+    } else {
+        "Instant Replay: OFF (Click to Turn ON)"
+    });
+    let save_label = to_wide_z(&format!("Save Replay ({})", hk.save_replay));
+    let marker_label = to_wide_z(&format!("Drop Highlight Pin ({})", hk.drop_marker));
+    let manual_label = to_wide_z(&format!(
+        "{} ({})",
+        if is_manual {
+            "Stop Manual Recording"
+        } else {
+            "Manual Record"
+        },
+        hk.toggle_manual_record
+    ));
+    let pause_label = to_wide_z(if is_paused {
+        "Resume Capture"
+    } else {
+        "Pause Capture"
+    });
+    let quit_label = to_wide_z("Quit LumaClip");
+
+    let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN_STUDIO, PCWSTR(open_label.as_ptr()));
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_label.as_ptr()));
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        IDM_TOGGLE_REPLAY,
+        PCWSTR(replay_label.as_ptr()),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        replay_flags,
+        IDM_SAVE_REPLAY,
+        PCWSTR(save_label.as_ptr()),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        replay_flags,
+        IDM_DROP_MARKER,
+        PCWSTR(marker_label.as_ptr()),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        replay_flags,
+        IDM_TOGGLE_MANUAL,
+        PCWSTR(manual_label.as_ptr()),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        replay_flags,
+        IDM_TOGGLE_PAUSE,
+        PCWSTR(pause_label.as_ptr()),
+    );
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(hmenu, MF_STRING, IDM_QUIT, PCWSTR(quit_label.as_ptr()));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(
+        hmenu,
+        TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(hmenu);
+}
+
+fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_UID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY_CALLBACK,
+        hIcon: hicon,
+        ..Default::default()
+    };
+    write_wide_fixed(&mut nid.szTip, tooltip);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+}
+
+fn update_tray_tooltip(hwnd: HWND, tooltip: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_UID,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    write_wide_fixed(&mut nid.szTip, tooltip);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn show_tray_toast(hwnd: HWND, title: &str, body: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_UID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+        ..Default::default()
+    };
+    write_wide_fixed(&mut nid.szInfoTitle, title);
+    write_wide_fixed(&mut nid.szInfo, body);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_UID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+fn write_wide_fixed(dest: &mut [u16], text: &str) {
+    dest.fill(0);
+    if dest.is_empty() {
+        return;
+    }
+    let max_chars = dest.len() - 1;
+    for (dst, ch) in dest[..max_chars].iter_mut().zip(text.encode_utf16()) {
+        *dst = ch;
+    }
+}
+
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn build_tray_hicon() -> Result<HICON> {
+    const SIZE: i32 = 32;
+    let mut bgra = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let mut mask_bytes = vec![0xFFu8; ((SIZE * SIZE) / 8) as usize];
+    let center = (SIZE as f32 - 1.0) * 0.5;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let i = ((y * SIZE + x) * 4) as usize;
+            if dist <= 13.8 {
+                let bit_idx = (y * SIZE + x) as usize;
+                mask_bytes[bit_idx / 8] &= !(1u8 << (7 - (bit_idx % 8)));
+                if dist <= 6.2 {
+                    bgra[i] = 248;
+                    bgra[i + 1] = 189;
+                    bgra[i + 2] = 56;
+                    bgra[i + 3] = 255;
+                } else {
+                    bgra[i] = 26;
+                    bgra[i + 1] = 20;
+                    bgra[i + 2] = 18;
+                    bgra[i + 3] = 255;
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let hbm_color = CreateBitmap(SIZE, SIZE, 1, 32, Some(bgra.as_ptr() as *const _));
+        if hbm_color.is_invalid() {
+            return Err(anyhow!("CreateBitmap(color) failed for tray icon"));
+        }
+        let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr() as *const _));
+        if hbm_mask.is_invalid() {
+            let _ = DeleteObject(hbm_color);
+            return Err(anyhow!("CreateBitmap(mask) failed for tray icon"));
+        }
+
+        let ii = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let icon = CreateIconIndirect(&ii);
+        let _ = DeleteObject(hbm_color);
+        let _ = DeleteObject(hbm_mask);
+        icon.context("CreateIconIndirect failed for tray icon")
+    }
+}

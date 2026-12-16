@@ -1,0 +1,1603 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  CheckCircle2,
+  ChevronRight,
+  Download,
+  FolderOpen,
+  Keyboard,
+  Plus,
+  Sparkles,
+  Trash2,
+  X,
+  Youtube,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  estimateRingFootprintBytes,
+  formatBytes,
+  MAX_REPLAY_DURATION_SECS,
+  MIN_REPLAY_DURATION_SECS,
+  REPLAY_DURATION_PRESETS,
+  type AppConfig,
+  type AudioDeviceInfo,
+  type CaptureMode,
+  type DiscordWebhookTarget,
+  type FfmpegStatus,
+  type HardwareCapabilities,
+  type QualityTier,
+  type ResolutionPreset,
+  type RingStorageMode,
+  type VideoCodec,
+  type YouTubeStatus,
+} from "../types";
+import {
+  assignExclusiveHotkey,
+  findDuplicateHotkeys,
+  formatHotkeyFromEvent,
+  type HotkeyField,
+} from "../utils/hotkeys";
+import { HelpTip } from "./HelpTip";
+
+interface SettingsModalProps {
+  config: AppConfig;
+  onClose: () => void;
+  onSave: (cfg: AppConfig) => Promise<void>;
+  onOpenWizard: () => void;
+}
+
+type SettingsTab = "video" | "audio" | "buffer" | "sharing";
+
+function splitCsv(val: string): string[] {
+  return val
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function spikeSensitivityValue(db: number): "low" | "medium" | "high" {
+  if (db >= -4.5) return "low";
+  if (db <= -9.0) return "high";
+  return "medium";
+}
+
+function sensitivityToDb(level: "low" | "medium" | "high"): number {
+  if (level === "low") return -3.0;
+  if (level === "high") return -12.0;
+  return -6.0;
+}
+
+export function SettingsModal({
+  config,
+  onClose,
+  onSave,
+  onOpenWizard,
+}: SettingsModalProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const [tab, setTab] = useState<SettingsTab>("video");
+  const [draft, setDraft] = useState<AppConfig>(() => structuredClone(config));
+  const [voiceAppsText, setVoiceAppsText] = useState(() =>
+    config.audio.voice_app_executables.join(", ")
+  );
+  const [blockedExesText, setBlockedExesText] = useState(() =>
+    config.privacy.blocked_executables.join(", ")
+  );
+  const [blockedTitlesText, setBlockedTitlesText] = useState(() =>
+    config.privacy.blocked_title_substrings.join(", ")
+  );
+
+  const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
+  const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
+  const [ytStatus, setYtStatus] = useState<YouTubeStatus | null>(null);
+  const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+
+  const [whName, setWhName] = useState("");
+  const [whUrl, setWhUrl] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [hotkeyNotice, setHotkeyNotice] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [capturingKey, setCapturingKey] = useState<null | HotkeyField>(null);
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (dlg && !dlg.open) {
+      dlg.showModal();
+    }
+  }, []);
+
+  useEffect(() => {
+    invoke<HardwareCapabilities>("get_system_hardware")
+      .then(setHardware)
+      .catch(() => {});
+    invoke<AudioDeviceInfo[]>("list_audio_input_devices")
+      .then(setMics)
+      .catch(() => {});
+    invoke<YouTubeStatus>("get_youtube_status")
+      .then(setYtStatus)
+      .catch(() => {});
+    invoke<boolean>("get_autostart_enabled")
+      .then((enabled) => {
+        setDraft((d) => ({ ...d, start_with_windows: enabled }));
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    invoke<FfmpegStatus>("check_ffmpeg_status", {
+      overridePath: draft.ffmpeg_path ?? null,
+    })
+      .then(setFfmpegStatus)
+      .catch(() => {});
+  }, [draft.ffmpeg_path]);
+
+  useEffect(() => {
+    if (!capturingKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setCapturingKey(null);
+        return;
+      }
+      const parsed = formatHotkeyFromEvent(e);
+      if (parsed.hint) {
+        setHotkeyNotice(parsed.hint);
+        return;
+      }
+      if (!parsed.combo) return;
+      const combo = parsed.combo;
+      let swapMsg: string | null = null;
+      setDraft((d) => {
+        const { nextHotkeys, swappedWithLabel } = assignExclusiveHotkey(
+          d.hotkeys,
+          capturingKey,
+          combo
+        );
+        if (swappedWithLabel) {
+          swapMsg = `Swapped "${combo}" with ${swappedWithLabel} so every hotkey stays unique.`;
+        }
+        return { ...d, hotkeys: nextHotkeys };
+      });
+      setHotkeyNotice(swapMsg);
+      setCapturingKey(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [capturingKey]);
+
+  const addWebhook = async () => {
+    if (!whName.trim() || !whUrl.trim()) return;
+    setErrMsg(null);
+    setMsg(null);
+    try {
+      const target = await invoke<DiscordWebhookTarget>("save_discord_webhook", {
+        name: whName.trim(),
+        webhookUrl: whUrl.trim(),
+      });
+      setDraft((d) => ({
+        ...d,
+        upload: {
+          ...d.upload,
+          discord_webhooks: [...d.upload.discord_webhooks, target],
+        },
+      }));
+      setWhName("");
+      setWhUrl("");
+      setMsg("Discord webhook saved securely in Windows Credential Manager.");
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const removeWebhook = async (id: string) => {
+    setErrMsg(null);
+    try {
+      await invoke("delete_discord_webhook", { id });
+      setDraft((d) => ({
+        ...d,
+        upload: {
+          ...d.upload,
+          discord_webhooks: d.upload.discord_webhooks.filter((w) => w.id !== id),
+        },
+      }));
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const handleConnectYt = async () => {
+    const clientId = (draft.upload.youtube_client_id ?? "").trim();
+    if (!clientId) {
+      setErrMsg("Enter your Google Cloud Desktop OAuth Client ID first.");
+      return;
+    }
+    setErrMsg(null);
+    setMsg("Opening browser for Google sign-in...");
+    try {
+      await invoke("connect_youtube", { clientId });
+      setDraft((d) => ({
+        ...d,
+        upload: { ...d.upload, youtube_client_id: clientId },
+      }));
+      const st = await invoke<YouTubeStatus>("get_youtube_status");
+      setYtStatus(st);
+      setMsg("YouTube connected! Refresh token stored in Windows Credential Manager.");
+    } catch (e) {
+      setMsg(null);
+      setErrMsg(String(e));
+    }
+  };
+
+  const handleDisconnectYt = async () => {
+    setErrMsg(null);
+    try {
+      await invoke("disconnect_youtube");
+      const st = await invoke<YouTubeStatus>("get_youtube_status");
+      setYtStatus(st);
+      setMsg("YouTube account disconnected.");
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const handlePickClipsFolder = async () => {
+    try {
+      const picked = await invoke<string | null>("pick_folder", {
+        title: "Select Clips Output Folder",
+      });
+      if (picked) {
+        setDraft((d) => ({
+          ...d,
+          buffer: { ...d.buffer, clips_dir: picked },
+        }));
+      }
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const handlePickBufferFolder = async () => {
+    try {
+      const picked = await invoke<string | null>("pick_folder", {
+        title: "Select Temporary Buffer Folder",
+      });
+      if (picked) {
+        setDraft((d) => ({
+          ...d,
+          buffer: { ...d.buffer, ring_dir: picked },
+        }));
+      }
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const handlePickFfmpeg = async () => {
+    try {
+      const picked = await invoke<string | null>("pick_ffmpeg_binary");
+      if (picked) {
+        setDraft((d) => ({
+          ...d,
+          ffmpeg_path: picked,
+        }));
+      }
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const handleSave = async () => {
+    const dupErr = findDuplicateHotkeys(draft.hotkeys);
+    if (dupErr) {
+      setTab("audio");
+      setErrMsg(dupErr);
+      return;
+    }
+
+    setSaving(true);
+    setErrMsg(null);
+    try {
+      const finalDraft: AppConfig = {
+        ...draft,
+        audio: {
+          ...draft.audio,
+          voice_app_executables: splitCsv(voiceAppsText),
+        },
+        privacy: {
+          ...draft.privacy,
+          blocked_executables: splitCsv(blockedExesText),
+          blocked_title_substrings: splitCsv(blockedTitlesText),
+        },
+        upload: {
+          ...draft.upload,
+          youtube_client_id: draft.upload.youtube_client_id?.trim() || null,
+        },
+        ffmpeg_path: draft.ffmpeg_path?.trim() || null,
+      };
+      await invoke("set_autostart_enabled", { enabled: finalDraft.start_with_windows });
+      await onSave(finalDraft);
+      onClose();
+    } catch (e) {
+      setErrMsg(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const ignoredExes = draft.video.ignored_game_executables ?? [];
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="modal-box"
+      aria-labelledby="settings-modal-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!saving && !capturingKey) onClose();
+      }}
+    >
+      <div className="editor-header">
+        <strong id="settings-modal-title">LumaClip Settings</strong>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button
+            type="button"
+            className="btn"
+            style={{ padding: "4px 9px", fontSize: 11.5 }}
+            onClick={() => {
+              onClose();
+              onOpenWizard();
+            }}
+          >
+            <Sparkles size={12} /> Setup Wizard
+          </button>
+          <button
+            type="button"
+            className="btn btn-icon"
+            aria-label="Close settings"
+            onClick={onClose}
+          >
+            <X size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className="modal-body">
+        <div className="tab-strip tab-strip-4" role="tablist" aria-label="Settings sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "video"}
+            className={`tab-btn ${tab === "video" ? "active" : ""}`}
+            onClick={() => setTab("video")}
+          >
+            Video & Capture
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "audio"}
+            className={`tab-btn ${tab === "audio" ? "active" : ""}`}
+            onClick={() => setTab("audio")}
+          >
+            Audio & Hotkeys
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "buffer"}
+            className={`tab-btn ${tab === "buffer" ? "active" : ""}`}
+            onClick={() => setTab("buffer")}
+          >
+            Buffer & Privacy
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "sharing"}
+            className={`tab-btn ${tab === "sharing" ? "active" : ""}`}
+            onClick={() => setTab("sharing")}
+          >
+            Sharing & System
+          </button>
+        </div>
+
+        {tab === "video" && (
+          <>
+            <div className="panel-card">
+              <div className="panel-label">Capture Basics</div>
+              <div className="grid-2">
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Monitor
+                    <HelpTip
+                      text="Choose which display LumaClip captures when a game isn't pinned to a specific window."
+                      recommendation="Pick your main gaming monitor."
+                    />
+                  </span>
+                  {hardware && hardware.monitors.length > 0 ? (
+                    <select
+                      value={draft.video.monitor_index}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          video: { ...draft.video, monitor_index: Number(e.target.value) },
+                        })
+                      }
+                    >
+                      {hardware.monitors.map((m) => (
+                        <option key={m.monitor_index} value={m.monitor_index}>
+                          #{m.monitor_index + 1} · {m.width}x{m.height}@{m.refresh_hz}Hz{" "}
+                          {m.is_hdr ? "(HDR)" : "(SDR)"}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="number"
+                      min={0}
+                      max={8}
+                      style={{ width: 80 }}
+                      value={draft.video.monitor_index}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          video: { ...draft.video, monitor_index: Number(e.target.value) || 0 },
+                        })
+                      }
+                    />
+                  )}
+                </label>
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Resolution
+                    <HelpTip
+                      text="Output video height. Native matches your game/monitor resolution without upscaling."
+                      recommendation="Native (or 1440p to shrink 4K file sizes)."
+                    />
+                  </span>
+                  <select
+                    value={draft.video.resolution}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: { ...draft.video, resolution: e.target.value as ResolutionPreset },
+                      })
+                    }
+                  >
+                    <option value="native">Native</option>
+                    <option value="p2160">4K</option>
+                    <option value="p1440">1440p</option>
+                    <option value="p1080">1080p</option>
+                  </select>
+                </label>
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Framerate
+                    <HelpTip
+                      text="Frames per second recorded to your clips. 120 FPS looks extra smooth in fast shooters but uses ~50% more space."
+                      recommendation="60 FPS for most games; 120 FPS for competitive shooters."
+                    />
+                  </span>
+                  <select
+                    value={draft.video.fps}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: { ...draft.video, fps: Number(e.target.value) },
+                      })
+                    }
+                  >
+                    <option value={60}>60 FPS</option>
+                    <option value={120}>120 FPS</option>
+                  </select>
+                </label>
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Quality
+                    <HelpTip
+                      text="Controls sharpness vs. disk size. Balanced gives crisp 4K replays at roughly 100–180 MB per 2 minutes."
+                      recommendation="Balanced (Recommended)."
+                    />
+                  </span>
+                  <select
+                    value={draft.video.quality_tier}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: { ...draft.video, quality_tier: e.target.value as QualityTier },
+                      })
+                    }
+                  >
+                    <option value="compact">Compact (Smallest Files)</option>
+                    <option value="balanced">Balanced (Recommended)</option>
+                    <option value="archival">Archival (Max Detail)</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                </label>
+
+                {draft.video.quality_tier === "custom" && (
+                  <>
+                    <label className="field-row">
+                      <span className="field-label-with-tip">
+                        Custom Quality (12–40)
+                        <HelpTip
+                          text="Lower numbers mean sharper video and larger files. 26 is Balanced; 20 is Archival."
+                          recommendation="24–28 for everyday gaming."
+                        />
+                      </span>
+                      <input
+                        type="number"
+                        min={12}
+                        max={40}
+                        style={{ width: 84 }}
+                        value={draft.video.custom_cq}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            video: {
+                              ...draft.video,
+                              custom_cq: Math.min(40, Math.max(12, Number(e.target.value) || 26)),
+                            },
+                          })
+                        }
+                      />
+                    </label>
+
+                    <label className="field-row">
+                      <span className="field-label-with-tip">
+                        Max Bitrate Cap (Mbps)
+                        <HelpTip
+                          text="Upper ceiling on video bitrate during busy action scenes."
+                          recommendation="12–35 Mbps depending on resolution."
+                        />
+                      </span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={200}
+                        style={{ width: 84 }}
+                        value={draft.video.custom_max_bitrate_mbps}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            video: {
+                              ...draft.video,
+                              custom_max_bitrate_mbps: Math.min(
+                                200,
+                                Math.max(5, Number(e.target.value) || 32)
+                              ),
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Capture Mouse Cursor
+                    <HelpTip
+                      text="Include your Windows mouse pointer in recorded game windows."
+                      recommendation="OFF for gameplay; ON for desktop tutorials."
+                    />
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.video.capture_cursor}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: { ...draft.video, capture_cursor: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Record Desktop (Not Just Games)
+                    <HelpTip
+                      text="When OFF, LumaClip stays in 0% GPU Standby until a game opens. Turn ON if you want Instant Replay active on your desktop."
+                      recommendation="OFF so your GPU sleeps outside games."
+                    />
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.video.allow_desktop_recording}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: { ...draft.video, allow_desktop_recording: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+              </div>
+            </div>
+
+            <details className="advanced-accordion">
+              <summary className="advanced-summary">
+                <ChevronRight size={14} className="advanced-chevron" />
+                <span>Advanced Video & Detection Options</span>
+              </summary>
+              <div className="advanced-body">
+                <div className="grid-2">
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      Capture Engine
+                      <HelpTip
+                        text="Game Window locks directly onto your game so alt-tabbing never records Discord or your browser. Full Monitor records whatever is on screen."
+                        recommendation="Game Window."
+                      />
+                    </span>
+                    <select
+                      value={draft.video.capture_mode}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          video: { ...draft.video, capture_mode: e.target.value as CaptureMode },
+                        })
+                      }
+                    >
+                      <option value="wgc_game_window">Game Window (Survives Alt-Tab)</option>
+                      <option value="dxgi_monitor">Full Monitor</option>
+                    </select>
+                  </label>
+
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      Video Format
+                      <HelpTip
+                        text="AV1 produces smaller, sharper clips on RTX 40/50 GPUs. Choose HEVC only if older video editors won't open AV1."
+                        recommendation="AV1."
+                      />
+                    </span>
+                    <select
+                      value={draft.video.codec}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          video: { ...draft.video, codec: e.target.value as VideoCodec },
+                        })
+                      }
+                    >
+                      <option value="av110_bit">AV1 (Smallest + Best Quality)</option>
+                      <option value="hevc10_bit">HEVC (Legacy Editor Compatibility)</option>
+                    </select>
+                  </label>
+
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      Zero-CUDA Contention
+                      <HelpTip
+                        text="Keeps encoding strictly on dedicated NVENC media silicon so your in-game FPS is untouched."
+                        recommendation="ON."
+                      />
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={draft.video.zero_cuda_contention}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          video: { ...draft.video, zero_cuda_contention: e.target.checked },
+                        })
+                      }
+                    />
+                  </label>
+
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      Dual-NVENC Split-Frame
+                      <HelpTip
+                        text="Uses both hardware encoder engines on RTX 4070 Ti / 4080 / 4090 / 5080 / 5090 for faster 1440p/4K encoding."
+                        recommendation="ON."
+                      />
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={draft.video.dual_nvenc_split_frame}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          video: { ...draft.video, dual_nvenc_split_frame: e.target.checked },
+                        })
+                      }
+                    />
+                  </label>
+
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      10-Bit SDR
+                      <HelpTip
+                        text="Records standard (non-HDR) games in 10-bit color to prevent sky/fog gradient banding and improve AV1 efficiency."
+                        recommendation="ON."
+                      />
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={draft.video.ten_bit_sdr}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          video: { ...draft.video, ten_bit_sdr: e.target.checked },
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+
+                {ignoredExes.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      Ignored Non-Game Apps (click × to re-enable auto-detection):
+                    </span>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {ignoredExes.map((exe) => (
+                        <button
+                          key={exe}
+                          type="button"
+                          className="pill pill-idle"
+                          style={{ cursor: "pointer" }}
+                          title={`Remove ${exe} from ignore list`}
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              video: {
+                                ...draft.video,
+                                ignored_game_executables: ignoredExes.filter((x) => x !== exe),
+                              },
+                            })
+                          }
+                        >
+                          <span>{exe}</span>
+                          <X size={11} />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </details>
+          </>
+        )}
+
+        {tab === "audio" && (
+          <>
+            <div className="panel-card">
+              <div className="panel-label">Audio Tracks & Highlights</div>
+              <div className="grid-2">
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Game Audio
+                    <HelpTip
+                      text="Automatically isolates and records sound only from the active game onto its own timeline track."
+                      recommendation="ON."
+                    />
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.audio.capture_game_track}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        audio: { ...draft.audio, capture_game_track: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Voice Chat
+                    <HelpTip
+                      text="Separates Discord or TeamSpeak voices onto a dedicated track so you can mute or adjust teammates later."
+                      recommendation="ON."
+                    />
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.audio.capture_voice_track}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        audio: { ...draft.audio, capture_voice_track: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Microphone
+                    <HelpTip
+                      text="Records your microphone onto a separate lane with optional one-click noise reduction in the editor."
+                      recommendation="ON."
+                    />
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.audio.capture_mic_track}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        audio: { ...draft.audio, capture_mic_track: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Other Desktop Audio (Music & Browser)
+                    <HelpTip
+                      text="Captures Spotify, YouTube, or browser audio on a 4th track so you can mute copyrighted music before uploading."
+                      recommendation="OFF unless you want background music recorded."
+                    />
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.audio.capture_other_desktop_track}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        audio: { ...draft.audio, capture_other_desktop_track: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+              </div>
+
+              {draft.audio.capture_mic_track && (
+                <label className="field-row">
+                  <span>Microphone Device</span>
+                  <select
+                    style={{ maxWidth: 380 }}
+                    value={draft.audio.mic_device_id ?? ""}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        audio: {
+                          ...draft.audio,
+                          mic_device_id: e.target.value ? e.target.value : null,
+                        },
+                      })
+                    }
+                  >
+                    <option value="">System Default Microphone</option>
+                    {mics.map((mic) => (
+                      <option key={mic.id} value={mic.id}>
+                        {mic.name} {mic.is_default ? "(Default)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              <div className="grid-2">
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Auto-Highlight Pins
+                    <HelpTip
+                      text="Automatically drops timeline markers whenever loud audio moments (explosions, cheering, callouts) occur."
+                      recommendation="ON."
+                    />
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.audio.auto_highlight_audio_spikes}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        audio: { ...draft.audio, auto_highlight_audio_spikes: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+
+                {draft.audio.auto_highlight_audio_spikes && (
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      Sensitivity
+                      <HelpTip
+                        text="How loud a moment must be to drop an automatic highlight pin."
+                        recommendation="Medium."
+                      />
+                    </span>
+                    <select
+                      value={spikeSensitivityValue(draft.audio.spike_threshold_db)}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          audio: {
+                            ...draft.audio,
+                            spike_threshold_db: sensitivityToDb(
+                              e.target.value as "low" | "medium" | "high"
+                            ),
+                          },
+                        })
+                      }
+                    >
+                      <option value="low">Low (Only Very Loud Peaks)</option>
+                      <option value="medium">Medium (Recommended)</option>
+                      <option value="high">High (More Frequent Pins)</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+
+              <details className="advanced-accordion">
+                <summary className="advanced-summary">
+                  <ChevronRight size={14} className="advanced-chevron" />
+                  <span>Advanced Audio Settings</span>
+                </summary>
+                <div className="advanced-body">
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      Voice Chat Apps
+                      <HelpTip
+                        text="Comma-separated executable names isolated onto the Voice Chat track."
+                        recommendation="Discord.exe, DiscordPTB.exe, DiscordCanary.exe, ts3client_win64.exe"
+                      />
+                    </span>
+                    <input
+                      type="text"
+                      style={{ width: 320 }}
+                      value={voiceAppsText}
+                      onChange={(e) => setVoiceAppsText(e.target.value)}
+                    />
+                  </label>
+
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      Audio Bitrate
+                      <HelpTip
+                        text="AAC encoding quality per track. 192 kbps is transparent for games and voice."
+                        recommendation="192 kbps."
+                      />
+                    </span>
+                    <select
+                      value={draft.audio.aac_bitrate_kbps}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          audio: { ...draft.audio, aac_bitrate_kbps: Number(e.target.value) },
+                        })
+                      }
+                    >
+                      <option value={128}>128 kbps</option>
+                      <option value={192}>192 kbps (Recommended)</option>
+                      <option value={256}>256 kbps</option>
+                      <option value={320}>320 kbps</option>
+                    </select>
+                  </label>
+                </div>
+              </details>
+            </div>
+
+            <div className="panel-card">
+              <div className="field-row">
+                <span className="field-label-with-tip">
+                  <span className="panel-label">Global Hotkeys</span>
+                  <HelpTip
+                    text="Works while playing fullscreen games. Single keys work for F1–F12, PageUp/Down, Insert, Home, End, Pause, and Numpad 0–9. Duplicate hotkeys automatically swap cleanly."
+                    recommendation="F9 / F10 or Alt+F9 / Alt+F10."
+                  />
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  onClick={() => {
+                    setHotkeyNotice(null);
+                    setDraft((d) => ({
+                      ...d,
+                      hotkeys: {
+                        save_replay: "Alt+F10",
+                        drop_marker: "Alt+F9",
+                        toggle_manual_record: "Alt+F8",
+                        toggle_replay: null,
+                      },
+                    }));
+                  }}
+                >
+                  Reset Defaults
+                </button>
+              </div>
+              <div className="field-row">
+                <span>Save Instant Replay</span>
+                <button
+                  type="button"
+                  className={`btn hotkey-btn ${capturingKey === "save_replay" ? "recording" : ""}`}
+                  onClick={() => {
+                    setHotkeyNotice(null);
+                    setCapturingKey("save_replay");
+                  }}
+                >
+                  <span>
+                    {capturingKey === "save_replay"
+                      ? "Press key..."
+                      : draft.hotkeys.save_replay}
+                  </span>
+                  <Keyboard size={12} />
+                </button>
+              </div>
+              <div className="field-row">
+                <span>Drop Highlight Pin</span>
+                <button
+                  type="button"
+                  className={`btn hotkey-btn ${capturingKey === "drop_marker" ? "recording" : ""}`}
+                  onClick={() => {
+                    setHotkeyNotice(null);
+                    setCapturingKey("drop_marker");
+                  }}
+                >
+                  <span>
+                    {capturingKey === "drop_marker"
+                      ? "Press key..."
+                      : draft.hotkeys.drop_marker}
+                  </span>
+                  <Keyboard size={12} />
+                </button>
+              </div>
+              <div className="field-row">
+                <span>Toggle Manual Recording</span>
+                <button
+                  type="button"
+                  className={`btn hotkey-btn ${
+                    capturingKey === "toggle_manual_record" ? "recording" : ""
+                  }`}
+                  onClick={() => {
+                    setHotkeyNotice(null);
+                    setCapturingKey("toggle_manual_record");
+                  }}
+                >
+                  <span>
+                    {capturingKey === "toggle_manual_record"
+                      ? "Press key..."
+                      : draft.hotkeys.toggle_manual_record}
+                  </span>
+                  <Keyboard size={12} />
+                </button>
+              </div>
+              <div className="field-row">
+                <span>Toggle Instant Replay ON/OFF (Optional)</span>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`btn hotkey-btn ${
+                      capturingKey === "toggle_replay" ? "recording" : ""
+                    }`}
+                    onClick={() => {
+                      setHotkeyNotice(null);
+                      setCapturingKey("toggle_replay");
+                    }}
+                  >
+                    <span>
+                      {capturingKey === "toggle_replay"
+                        ? "Press key..."
+                        : draft.hotkeys.toggle_replay || "Not Set"}
+                    </span>
+                    <Keyboard size={12} />
+                  </button>
+                  {draft.hotkeys.toggle_replay && (
+                    <button
+                      type="button"
+                      className="btn btn-icon"
+                      title="Clear hotkey"
+                      aria-label="Clear toggle replay hotkey"
+                      onClick={() =>
+                        setDraft((d) => ({
+                          ...d,
+                          hotkeys: { ...d.hotkeys, toggle_replay: null },
+                        }))
+                      }
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+              {hotkeyNotice && (
+                <div style={{ fontSize: 11.5, color: "var(--accent-amber)" }}>{hotkeyNotice}</div>
+              )}
+            </div>
+          </>
+        )}
+
+        {tab === "buffer" && (
+          <>
+            <div className="panel-card">
+              <div className="panel-label">Replay Buffer & Storage</div>
+              <div className="grid-2">
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Temporary Buffer Location
+                    <HelpTip
+                      text="Where rolling replay footage waits before you press Save. Disk keeps RAM under 25 MB; System RAM avoids SSD writes."
+                      recommendation="SSD / Disk — Saves RAM."
+                    />
+                  </span>
+                  <select
+                    value={draft.buffer.storage_mode}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        buffer: { ...draft.buffer, storage_mode: e.target.value as RingStorageMode },
+                      })
+                    }
+                  >
+                    <option value="disk_circular">SSD / Disk — Saves RAM (Recommended)</option>
+                    <option value="ram_only">System RAM — Zero SSD Writes</option>
+                  </select>
+                </label>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <label className="field-row">
+                    <span className="field-label-with-tip">
+                      Auto-Delete Old Clips Above (GB)
+                      <HelpTip
+                        text="Automatically cleans oldest unstarred replays once your folder exceeds this limit. Set 0 to disable auto-cleanup."
+                        recommendation="50 GB (Starred ★ clips are never deleted)."
+                      />
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={2000}
+                      style={{ width: 90 }}
+                      value={draft.buffer.max_unstarred_storage_gb}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          buffer: {
+                            ...draft.buffer,
+                            max_unstarred_storage_gb: Number(e.target.value) || 0,
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    Starred ★ clips are always protected · 0 = off
+                  </div>
+                </div>
+              </div>
+
+              <div className="duration-control-block">
+                <div className="field-row" style={{ flexWrap: "wrap" }}>
+                  <span className="field-label-with-tip">
+                    Replay Length (15s–20m)
+                    <HelpTip
+                      text="How far back Instant Replay saves when you press your Save hotkey."
+                      recommendation="2 minutes (120s)."
+                    />
+                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div className="duration-preset-row" role="group" aria-label="Replay duration presets">
+                      {REPLAY_DURATION_PRESETS.map((p) => (
+                        <button
+                          key={p.secs}
+                          type="button"
+                          className={`duration-preset-pill ${
+                            draft.buffer.replay_duration_secs === p.secs ? "active" : ""
+                          }`}
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              buffer: { ...draft.buffer, replay_duration_secs: p.secs },
+                            })
+                          }
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="number"
+                      aria-label="Replay Length in seconds"
+                      min={MIN_REPLAY_DURATION_SECS}
+                      max={MAX_REPLAY_DURATION_SECS}
+                      style={{ width: 78 }}
+                      value={draft.buffer.replay_duration_secs}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          buffer: {
+                            ...draft.buffer,
+                            replay_duration_secs: Math.min(
+                              MAX_REPLAY_DURATION_SECS,
+                              Math.max(MIN_REPLAY_DURATION_SECS, Number(e.target.value) || 120)
+                            ),
+                          },
+                        })
+                      }
+                    />
+                    <span className="ring-estimate-badge">
+                      ~{formatBytes(estimateRingFootprintBytes(draft, hardware))}{" "}
+                      {draft.buffer.storage_mode === "ram_only" ? "RAM" : "on disk"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="field-row">
+                <span>Clips Output Folder</span>
+                <div style={{ display: "flex", gap: 6, flex: 1, maxWidth: 440 }}>
+                  <input
+                    type="text"
+                    style={{ flex: 1 }}
+                    value={draft.buffer.clips_dir}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        buffer: { ...draft.buffer, clips_dir: e.target.value },
+                      })
+                    }
+                  />
+                  <button type="button" className="btn" onClick={handlePickClipsFolder}>
+                    <FolderOpen size={13} /> Browse...
+                  </button>
+                </div>
+              </div>
+
+              {draft.buffer.storage_mode === "disk_circular" && (
+                <div className="field-row">
+                  <span className="field-label-with-tip">
+                    Temporary Buffer Folder
+                    <HelpTip
+                      text="Optional custom folder for the rolling buffer scratch file (useful if your C: drive is small)."
+                      recommendation="Leave blank to use default LocalAppData cache."
+                    />
+                  </span>
+                  <div style={{ display: "flex", gap: 6, flex: 1, maxWidth: 440 }}>
+                    <input
+                      type="text"
+                      style={{ flex: 1 }}
+                      placeholder="Default (LocalAppData cache)"
+                      value={draft.buffer.ring_dir ?? ""}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          buffer: {
+                            ...draft.buffer,
+                            ring_dir: e.target.value.trim() ? e.target.value : null,
+                          },
+                        })
+                      }
+                    />
+                    <button type="button" className="btn" onClick={handlePickBufferFolder}>
+                      <FolderOpen size={13} /> Browse...
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="panel-card">
+              <div className="field-row">
+                <span className="field-label-with-tip">
+                  <span className="panel-label">Privacy Guard</span>
+                  <HelpTip
+                    text="Automatically pauses recording whenever password managers or private browser windows are on screen."
+                    recommendation="ON."
+                  />
+                </span>
+              </div>
+              <label className="field-row">
+                <span>Pause Capture on Sensitive Windows</span>
+                <input
+                  type="checkbox"
+                  checked={draft.privacy.enabled}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      privacy: { ...draft.privacy, enabled: e.target.checked },
+                    })
+                  }
+                />
+              </label>
+              {draft.privacy.enabled && (
+                <>
+                  <label className="field-row">
+                    <span>Blocked Apps</span>
+                    <input
+                      type="text"
+                      style={{ width: 380 }}
+                      value={blockedExesText}
+                      onChange={(e) => setBlockedExesText(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-row">
+                    <span>Blocked Window Titles</span>
+                    <input
+                      type="text"
+                      style={{ width: 380 }}
+                      value={blockedTitlesText}
+                      onChange={(e) => setBlockedTitlesText(e.target.value)}
+                    />
+                  </label>
+                </>
+              )}
+            </div>
+          </>
+        )}
+
+        {tab === "sharing" && (
+          <>
+            <div className="panel-card">
+              <div className="panel-label">Discord Webhooks & Defaults</div>
+              <div className="grid-2">
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Default Discord Size Cap
+                    <HelpTip
+                      text="Automatically fits clip bitrate and resolution under your Discord server upload limit."
+                      recommendation="10 MB for free Discord accounts; 50 or 500 MB for Nitro."
+                    />
+                  </span>
+                  <select
+                    value={draft.upload.default_discord_limit_mb}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        upload: {
+                          ...draft.upload,
+                          default_discord_limit_mb: Number(e.target.value),
+                        },
+                      })
+                    }
+                  >
+                    <option value={10}>10 MB (Free)</option>
+                    <option value={25}>25 MB</option>
+                    <option value={50}>50 MB (Nitro Basic)</option>
+                    <option value={500}>500 MB (Nitro)</option>
+                  </select>
+                </label>
+
+                <label className="field-row">
+                  <span className="field-label-with-tip">
+                    Use AV1 for Discord Exports
+                    <HelpTip
+                      text="AV1 packs sharper detail into 10 MB clips. Turn OFF if mobile/older Discord clients don't play AV1."
+                      recommendation="OFF for maximum compatibility; ON for desktop Discord."
+                    />
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.upload.default_discord_use_av1}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        upload: {
+                          ...draft.upload,
+                          default_discord_use_av1: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </label>
+              </div>
+
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  type="text"
+                  placeholder="Channel Name"
+                  value={whName}
+                  onChange={(e) => setWhName(e.target.value)}
+                  style={{ width: 150 }}
+                />
+                <input
+                  type="password"
+                  placeholder="https://discord.com/api/webhooks/..."
+                  value={whUrl}
+                  onChange={(e) => setWhUrl(e.target.value)}
+                  style={{ flex: 1 }}
+                />
+                <button type="button" className="btn" onClick={addWebhook}>
+                  <Plus size={13} /> Add
+                </button>
+              </div>
+
+              {draft.upload.discord_webhooks.map((w) => (
+                <div key={w.id} className="field-row" style={{ padding: "2px 4px" }}>
+                  <span>{w.name}</span>
+                  <button
+                    type="button"
+                    className="btn btn-icon btn-danger"
+                    aria-label={`Remove webhook ${w.name}`}
+                    onClick={() => removeWebhook(w.id)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="panel-card">
+              <div className="field-row">
+                <span className="field-label-with-tip">
+                  <span className="panel-label">YouTube</span>
+                  <HelpTip
+                    text="Create a free Desktop App OAuth Client ID in Google Cloud Console (YouTube Data API v3), paste it here, and click Connect YouTube to sign in via browser."
+                    recommendation="Use Unlisted visibility when sharing clips with friends."
+                  />
+                </span>
+                <span className={`pill ${ytStatus?.connected ? "pill-live" : "pill-idle"}`}>
+                  {ytStatus?.connected ? "CONNECTED" : "NOT CONNECTED"}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  type="text"
+                  placeholder="Google Cloud Desktop OAuth Client ID"
+                  value={draft.upload.youtube_client_id ?? ""}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      upload: { ...draft.upload, youtube_client_id: e.target.value },
+                    })
+                  }
+                  style={{ flex: 1 }}
+                />
+                <button type="button" className="btn btn-amber" onClick={handleConnectYt}>
+                  <Youtube size={14} /> {ytStatus?.connected ? "Reconnect" : "Connect YouTube"}
+                </button>
+                {ytStatus?.connected && (
+                  <button type="button" className="btn btn-danger" onClick={handleDisconnectYt}>
+                    Disconnect
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="panel-card">
+              <div className="panel-label">System</div>
+              <label className="field-row">
+                <span className="field-label-with-tip">
+                  Start automatically with Windows
+                  <HelpTip
+                    text="Launches LumaClip quietly in your system tray at logon with 0 MB Studio window RAM until opened."
+                    recommendation="OFF unless you want Instant Replay ready right after boot."
+                  />
+                </span>
+                <input
+                  type="checkbox"
+                  checked={draft.start_with_windows}
+                  onChange={(e) =>
+                    setDraft({ ...draft, start_with_windows: e.target.checked })
+                  }
+                />
+              </label>
+              <label className="field-row">
+                <span>Show Windows Notification on Replay Save</span>
+                <input
+                  type="checkbox"
+                  checked={draft.show_save_toast}
+                  onChange={(e) =>
+                    setDraft({ ...draft, show_save_toast: e.target.checked })
+                  }
+                />
+              </label>
+
+              <details className="advanced-accordion">
+                <summary className="advanced-summary">
+                  <ChevronRight size={14} className="advanced-chevron" />
+                  <span>Advanced Tooling</span>
+                </summary>
+                <div className="advanced-body">
+                  <div className="field-row" style={{ flexWrap: "wrap" }}>
+                    <span className="field-label-with-tip">
+                      Custom FFmpeg Binary Path
+                      <HelpTip
+                        text="FFmpeg powers exports, trimming, thumbnails, and audio tracks. LumaClip auto-detects ffmpeg.exe on your PATH."
+                        recommendation="Leave blank unless using a custom FFmpeg build."
+                      />
+                    </span>
+                    <span
+                      className={`pill ${ffmpegStatus?.found ? "pill-live" : "pill-warn"}`}
+                      title={ffmpegStatus?.version ?? ffmpegStatus?.path ?? undefined}
+                    >
+                      {ffmpegStatus?.found ? (
+                        <>
+                          <CheckCircle2 size={11} /> FFmpeg Detected ✓
+                        </>
+                      ) : (
+                        "FFmpeg Not Found"
+                      )}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      type="text"
+                      style={{ flex: 1 }}
+                      placeholder="Auto-detect ffmpeg.exe on PATH"
+                      value={draft.ffmpeg_path ?? ""}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          ffmpeg_path: e.target.value ? e.target.value : null,
+                        })
+                      }
+                    />
+                    <button type="button" className="btn" onClick={handlePickFfmpeg}>
+                      <FolderOpen size={13} /> Browse...
+                    </button>
+                  </div>
+
+                  <div className="field-row" style={{ marginTop: 10 }}>
+                    <span className="field-label-with-tip">
+                      Troubleshooting Bundle
+                      <HelpTip
+                        text="Creates a sanitized .zip containing your GPU/monitor info, FFmpeg status, recent logs, and redacted config (usernames, webhooks, and OAuth client IDs stripped)."
+                        recommendation="Attach when reporting an issue on GitHub."
+                      />
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={exportingDiag}
+                      onClick={async () => {
+                        setExportingDiag(true);
+                        setMsg(null);
+                        setErrMsg(null);
+                        try {
+                          const zipPath = await invoke<string>("export_diagnostics_zip");
+                          setMsg(`Diagnostics saved -> ${zipPath}`);
+                        } catch (e) {
+                          setErrMsg(`Diagnostics export failed: ${e}`);
+                        } finally {
+                          setExportingDiag(false);
+                        }
+                      }}
+                    >
+                      <Download size={13} />
+                      {exportingDiag ? "Exporting..." : "Export Diagnostics"}
+                    </button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </>
+        )}
+
+        {msg && (
+          <div className="status-text" style={{ color: "var(--accent-cyan)", fontSize: 12 }}>
+            {msg}
+          </div>
+        )}
+        {errMsg && (
+          <div className="error-text" style={{ color: "#fb7185", fontSize: 12 }}>
+            {errMsg}
+          </div>
+        )}
+      </div>
+
+      <div
+        className="editor-header"
+        style={{
+          borderTop: "1px solid var(--border-hairline)",
+          borderBottom: "none",
+          justifyContent: "flex-end",
+        }}
+      >
+        <button type="button" className="btn" disabled={saving} onClick={onClose}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={saving}
+          onClick={handleSave}
+        >
+          {saving ? "Saving..." : "Save & Apply"}
+        </button>
+      </div>
+    </dialog>
+  );
+}

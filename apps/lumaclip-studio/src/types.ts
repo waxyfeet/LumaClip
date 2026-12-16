@@ -1,0 +1,371 @@
+export type VideoCodec = "av110_bit" | "hevc10_bit";
+export type CaptureMode = "wgc_game_window" | "dxgi_monitor";
+export type ResolutionPreset = "native" | "p1080" | "p1440" | "p2160";
+export type QualityTier = "compact" | "balanced" | "archival" | "custom";
+export type RingStorageMode = "disk_circular" | "ram_only";
+export type ToneMapAlgorithm = "bt2390" | "aces" | "mobius";
+export type AspectPreset = "original" | "ratio16x9" | "ratio9x16" | "ratio1x1";
+export type RecorderState =
+  | "off"
+  | "idle"
+  | "buffering"
+  | "manual_recording"
+  | "paused"
+  | "privacy_blanked";
+
+export interface HdrLightStats {
+  max_cll: number;
+  max_fall: number;
+}
+
+export interface PerSecondNitSample {
+  sec_offset: number;
+  peak_nits: number;
+  avg_nits: number;
+}
+
+export interface HighlightMarker {
+  id: string;
+  timestamp_ms: number;
+  kind: "manual_pin" | "auto_audio_spike";
+  label?: string | null;
+}
+
+export interface AudioTrackMeta {
+  index: number;
+  name: string;
+  sample_rate: number;
+  channels: number;
+}
+
+export interface UploadRecord {
+  id: string;
+  provider: string;
+  url: string;
+  uploaded_at: string;
+}
+
+export interface ClipRecord {
+  id: string;
+  title: string;
+  game_name: string;
+  game_exe: string;
+  file_path: string;
+  thumbnail_path?: string | null;
+  created_at: string;
+  duration_ms: number;
+  width: number;
+  height: number;
+  fps: number;
+  codec: VideoCodec;
+  is_hdr: boolean;
+  hdr_stats: HdrLightStats;
+  file_size_bytes: number;
+  starred: boolean;
+  tracks: AudioTrackMeta[];
+  markers: HighlightMarker[];
+  nit_timeline: PerSecondNitSample[];
+  uploads: UploadRecord[];
+}
+
+export interface DaemonTelemetry {
+  state: RecorderState;
+  active_game?: string | null;
+  active_game_exe?: string | null;
+  capture_mode: CaptureMode;
+  width: number;
+  height: number;
+  fps: number;
+  codec: VideoCodec;
+  is_hdr: boolean;
+  current_peak_nits: number;
+  sdr_white_level_nits: number;
+  gpu_shader_ms: number;
+  nvenc_encode_ms: number;
+  dropped_frames: number;
+  buffered_secs: number;
+  daemon_ram_mb: number;
+  ring_disk_mb: number;
+  active_audio_tracks: string[];
+  hotkey_warnings: string[];
+  dropped_gops: number;
+  replay_enabled: boolean;
+  audio_peak_db: number;
+}
+
+export type RecorderUiEvent =
+  | {
+      kind: "replay_saved";
+      clip_id: string;
+      file_path: string;
+      game_name: string;
+      duration_ms: number;
+    }
+  | { kind: "thumbnail_ready"; clip_id: string; thumbnail_path: string }
+  | { kind: "marker_dropped"; label: string }
+  | { kind: "manual_record_toggled"; recording: boolean }
+  | { kind: "replay_toggled"; enabled: boolean }
+  | { kind: "status_changed" }
+  | { kind: "pipeline_error"; message: string };
+
+export interface PreparedAudioLane {
+  track_index: number;
+  name: string;
+  audio_url: string;
+  peaks: number[];
+}
+
+export interface PreparedEditorBundle {
+  clip: ClipRecord;
+  video_url: string;
+  proxy_url?: string | null;
+  audio_tracks: PreparedAudioLane[];
+  audio_ready: boolean;
+  filmstrip_urls: string[];
+}
+
+export interface CropSettings {
+  aspect: AspectPreset;
+  pan_x: number;
+  pan_y: number;
+}
+
+export interface CutRangeMs {
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface EditOptions {
+  cut_ranges: CutRangeMs[];
+  speed: number;
+  crop?: CropSettings | null;
+  audio_fade: boolean;
+}
+
+export interface FfmpegStatus {
+  found: boolean;
+  path?: string | null;
+  version?: string | null;
+}
+
+export interface ToneMapParams {
+  algorithm: ToneMapAlgorithm;
+  target_peak_nits: number;
+  exposure: number;
+  saturation: number;
+  contrast: number;
+}
+
+export interface TrackMixSetting {
+  track_index: number;
+  muted: boolean;
+  gain: number;
+  noise_reduction: boolean;
+}
+
+export interface ExportResult {
+  output_path: string;
+  file_size_bytes: number;
+  copied_to_clipboard: boolean;
+}
+
+export interface DiscordWebhookTarget {
+  id: string;
+  name: string;
+  has_secret: boolean;
+}
+
+export interface YouTubeStatus {
+  has_client_id: boolean;
+  connected: boolean;
+}
+
+export interface DiscordFitPlan {
+  out_width: number;
+  out_height: number;
+  out_fps: number;
+  video_bitrate_kbps: number;
+  audio_bitrate_kbps: number;
+  estimated_size_bytes: number;
+}
+
+export interface MonitorCapabilityInfo {
+  monitor_index: number;
+  device_name: string;
+  width: number;
+  height: number;
+  refresh_hz: number;
+  is_hdr: boolean;
+  max_luminance_nits: number;
+  sdr_white_level_nits: number;
+}
+
+export interface HardwareCapabilities {
+  gpu_name: string;
+  dedicated_vram_mb: number;
+  is_rtx_40_plus: boolean;
+  supports_av1_10bit: boolean;
+  supports_hevc_10bit: boolean;
+  supports_split_frame: boolean;
+  monitors: MonitorCapabilityInfo[];
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface AppConfig {
+  video: {
+    capture_mode: CaptureMode;
+    resolution: ResolutionPreset;
+    fps: number;
+    codec: VideoCodec;
+    quality_tier: QualityTier;
+    custom_cq: number;
+    custom_max_bitrate_mbps: number;
+    zero_cuda_contention: boolean;
+    dual_nvenc_split_frame: boolean;
+    ten_bit_sdr: boolean;
+    capture_cursor: boolean;
+    monitor_index: number;
+    allow_desktop_recording: boolean;
+    ignored_game_executables?: string[];
+  };
+  audio: {
+    capture_game_track: boolean;
+    capture_voice_track: boolean;
+    capture_mic_track: boolean;
+    capture_other_desktop_track: boolean;
+    voice_app_executables: string[];
+    mic_device_id?: string | null;
+    aac_bitrate_kbps: number;
+    auto_highlight_audio_spikes: boolean;
+    spike_threshold_db: number;
+  };
+  buffer: {
+    storage_mode: RingStorageMode;
+    replay_duration_secs: number;
+    ring_dir?: string | null;
+    clips_dir: string;
+    max_unstarred_storage_gb: number;
+  };
+  hotkeys: {
+    save_replay: string;
+    drop_marker: string;
+    toggle_manual_record: string;
+    toggle_replay?: string | null;
+  };
+  privacy: {
+    enabled: boolean;
+    blocked_executables: string[];
+    blocked_title_substrings: string[];
+  };
+  upload: {
+    discord_webhooks: DiscordWebhookTarget[];
+    youtube_client_id?: string | null;
+    default_discord_limit_mb: number;
+    default_discord_use_av1: boolean;
+  };
+  ffmpeg_path?: string | null;
+  start_with_windows: boolean;
+  show_save_toast: boolean;
+  replay_enabled: boolean;
+  onboarding_completed: boolean;
+  game_profiles: Record<string, unknown>;
+}
+
+export function formatTimecode(ms: number): string {
+  const totalSec = Math.max(0, ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.floor(totalSec % 60);
+  const cs = Math.floor((totalSec * 100) % 100);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
+
+export const MIN_REPLAY_DURATION_SECS = 15;
+export const MAX_REPLAY_DURATION_SECS = 1200;
+
+export const REPLAY_DURATION_PRESETS: ReadonlyArray<{ secs: number; label: string }> = [
+  { secs: 30, label: "30s" },
+  { secs: 60, label: "1m" },
+  { secs: 120, label: "2m" },
+  { secs: 300, label: "5m" },
+  { secs: 600, label: "10m" },
+  { secs: 1200, label: "20m" },
+];
+
+export function estimateRingFootprintBytes(
+  config: AppConfig,
+  hardware: HardwareCapabilities | null
+): number {
+  const monH =
+    hardware?.monitors.find((m) => m.monitor_index === config.video.monitor_index)?.height ?? 2160;
+  let outH = monH;
+  if (config.video.resolution === "p1080") outH = Math.min(monH, 1080);
+  else if (config.video.resolution === "p1440") outH = Math.min(monH, 1440);
+  else if (config.video.resolution === "p2160") outH = Math.min(monH, 2160);
+
+  const isHighFps = config.video.fps >= 100;
+  const hevcMult = config.video.codec === "hevc10_bit" ? 1.3 : 1.0;
+
+  let baseMaxMbps: number;
+  if (config.video.quality_tier === "compact") {
+    baseMaxMbps =
+      outH >= 2000
+        ? isHighFps
+          ? 33
+          : 22
+        : outH >= 1350
+        ? isHighFps
+          ? 21
+          : 14
+        : isHighFps
+        ? 12
+        : 8;
+  } else if (config.video.quality_tier === "balanced") {
+    baseMaxMbps =
+      outH >= 2000
+        ? isHighFps
+          ? 48
+          : 32
+        : outH >= 1350
+        ? isHighFps
+          ? 30
+          : 20
+        : isHighFps
+        ? 18
+        : 12;
+  } else if (config.video.quality_tier === "archival") {
+    baseMaxMbps =
+      outH >= 2000
+        ? isHighFps
+          ? 82
+          : 55
+        : outH >= 1350
+        ? isHighFps
+          ? 52
+          : 35
+        : isHighFps
+        ? 33
+        : 22;
+  } else {
+    baseMaxMbps = Math.min(200, Math.max(5, config.video.custom_max_bitrate_mbps));
+  }
+
+  const maxBitrateKbps = Math.round(Math.fround(baseMaxMbps * Math.fround(hevcMult))) * 1000;
+  const durationSecs = Math.min(
+    MAX_REPLAY_DURATION_SECS,
+    Math.max(MIN_REPLAY_DURATION_SECS, config.buffer.replay_duration_secs || 120)
+  );
+  const estBytes = durationSecs * (((maxBitrateKbps + 1024) * 1000) / 8);
+  return Math.max(64 * 1024 * 1024, Math.floor((estBytes * 135) / 100));
+}

@@ -1,0 +1,2035 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(all(not(debug_assertions), dev))]
+compile_error!("Release builds must enable Tauri `custom-protocol` feature so frontend assets are embedded instead of loading localhost:1420.");
+
+mod diagnostics;
+mod media_server;
+mod tray;
+
+use lumaclip_audio::{list_input_devices, AudioDeviceInfo};
+use lumaclip_capture::{probe_system_hardware, HardwareCapabilities};
+use lumaclip_core::{
+    chrono, is_safe_id, AppConfig, AudioTrackMeta, ClipCatalog, ClipQuery, ClipRecord,
+    DaemonTelemetry, DiscordWebhookTarget, LumaClipPaths,
+};
+use lumaclip_daemon::{smoke_test::run_smoke_test, DaemonUiEvent, RecorderHandle};
+use lumaclip_export::{
+    compute_crop_rect, compute_discord_fit_plan, compute_kept_segments_ms,
+    copy_file_to_clipboard, delete_original_after_trim, extract_audio_tracks_and_peaks,
+    generate_filmstrip_frames, generate_preview_proxy, generate_tonemapped_thumbnail,
+    grab_still_frame_to_clipboard, probe_ffmpeg_status, run_export_cancellable,
+    try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
+    CropSettings, DiscordFitPlan, EditOptions, ExportMode, ExportRequest, ExportResult,
+    ToneMapParams, TrackMixSetting,
+};
+use lumaclip_upload::{
+    authorize_youtube_pkce, delete_secret, disconnect_youtube as clear_youtube_auth,
+    has_youtube_auth, load_secret, save_secret, upload_to_discord_webhook,
+    upload_youtube_resumable, YouTubeUploadMetadata,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, State};
+use uuid::Uuid;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM,
+    WPARAM,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
+    HWND_BROADCAST, MB_ICONERROR, MB_OK, SW_RESTORE, SW_SHOWNORMAL,
+};
+
+struct StudioState {
+    paths: LumaClipPaths,
+    media_port: u16,
+    recorder: Arc<RecorderHandle>,
+    db: Arc<Mutex<ClipCatalog>>,
+    last_reconcile_ms: Arc<AtomicU64>,
+    active_export_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    active_upload_abort: tokio::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+struct OwnedMutexHandle(HANDLE);
+
+impl Drop for OwnedMutexHandle {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PreparedEditorBundle {
+    clip: ClipRecord,
+    video_url: String,
+    proxy_url: Option<String>,
+    audio_tracks: Vec<PreparedAudioLane>,
+    audio_ready: bool,
+    filmstrip_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PreparedAudioLane {
+    track_index: u8,
+    name: String,
+    audio_url: String,
+    peaks: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FfmpegStatus {
+    found: bool,
+    path: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StorageStats {
+    unstarred_bytes: u64,
+    cap_gb: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct YouTubeStatus {
+    has_client_id: bool,
+    connected: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StudioExportPayload {
+    clip_id: String,
+    start_ms: u64,
+    end_ms: u64,
+    tracks: Vec<TrackMixSetting>,
+    mode: ExportMode,
+    normalize_loudness: bool,
+    delete_original: bool,
+    output_filename: Option<String>,
+    #[serde(default)]
+    edits: EditOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SaveTrimmedPayload {
+    clip_id: String,
+    start_ms: u64,
+    end_ms: u64,
+    tracks: Vec<TrackMixSetting>,
+    #[serde(default)]
+    edits: EditOptions,
+    tonemap: ToneMapParams,
+    keep_hdr: bool,
+    normalize_loudness: bool,
+}
+
+fn show_fatal_error(msg: &str) {
+    let wide_msg: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(wide_msg.as_ptr()),
+            w!("LumaClip Error"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn acquire_single_instance_mutex(wake_existing: bool) -> Option<OwnedMutexHandle> {
+    unsafe {
+        match CreateMutexW(None, false, w!("Local\\LumaClipMutex")) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    if wake_existing {
+                        let wm_show = RegisterWindowMessageW(tray::WAKE_STUDIO_MSG_NAME);
+                        if wm_show != 0 {
+                            let _ =
+                                PostMessageW(HWND_BROADCAST, wm_show, WPARAM(0), LPARAM(0));
+                        }
+                        if let Ok(hwnd) = FindWindowW(None, w!("LumaClip")) {
+                            if !hwnd.0.is_null() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                            }
+                        }
+                    }
+                    return None;
+                }
+                Some(OwnedMutexHandle(handle))
+            }
+            Err(_) => Some(OwnedMutexHandle(HANDLE::default())),
+        }
+    }
+}
+
+fn open_url_shell(url: &str) -> anyhow::Result<()> {
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let res = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+        if (res.0 as isize) <= 32 {
+            anyhow::bail!("ShellExecuteW failed with code {}", res.0 as isize);
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_id(id: &str, label: &str) -> Result<(), String> {
+    if !is_safe_id(id) {
+        return Err(format!("Invalid {label}"));
+    }
+    Ok(())
+}
+
+fn validate_output_filename(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err("Invalid output filename".into());
+    }
+    let p = Path::new(trimmed);
+    let mut comps = p.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err("Output filename must not contain path separators".into()),
+    }
+    if !trimmed.to_ascii_lowercase().ends_with(".mp4") {
+        return Err("Output filename must end with .mp4".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_allowed_file_path(
+    file_path: &str,
+    clip: Option<&ClipRecord>,
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+) -> Result<PathBuf, String> {
+    let raw = Path::new(file_path);
+    let canonical = std::fs::canonicalize(raw)
+        .map_err(|e| format!("File path does not exist ({file_path}): {e}"))?;
+    if !canonical.is_file() {
+        return Err("Target path is not a file".into());
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::fs::canonicalize(&cfg.buffer.clips_dir) {
+        allowed_roots.push(p);
+    }
+    if let Ok(p) = std::fs::canonicalize(&paths.default_clips_dir) {
+        allowed_roots.push(p);
+    }
+    if let Some(c) = clip {
+        if let Some(parent) = c.file_path.parent() {
+            if let Ok(p) = std::fs::canonicalize(parent) {
+                allowed_roots.push(p);
+            }
+        }
+    }
+
+    if allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        Ok(canonical)
+    } else {
+        Err("Access denied: file path is outside allowed LumaClip clips folders".into())
+    }
+}
+
+fn load_config_for(paths: &LumaClipPaths) -> Result<AppConfig, String> {
+    AppConfig::load_or_create(&paths.config_file, paths.default_clips_dir.clone())
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn get_media_base_url(state: State<'_, StudioState>) -> String {
+    format!("http://127.0.0.1:{}", state.media_port)
+}
+
+#[tauri::command]
+async fn get_daemon_telemetry(state: State<'_, StudioState>) -> Result<DaemonTelemetry, String> {
+    let rec = Arc::clone(&state.recorder);
+    Ok(rec.telemetry_snapshot())
+}
+
+#[tauri::command]
+async fn daemon_save_replay(
+    state: State<'_, StudioState>,
+    duration_secs: Option<u32>,
+) -> Result<String, String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || rec.save_replay_blocking(duration_secs))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|(clip_id, _)| clip_id)
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn daemon_set_paused(state: State<'_, StudioState>, paused: bool) -> Result<(), String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || rec.set_paused(paused).map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn daemon_drop_marker(state: State<'_, StudioState>, label: Option<String>) -> Result<(), String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || rec.drop_marker(label).map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn daemon_toggle_manual_record(state: State<'_, StudioState>) -> Result<(), String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || rec.toggle_manual_record().map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn daemon_set_replay_enabled(state: State<'_, StudioState>, enabled: bool) -> Result<(), String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || rec.set_replay_enabled(enabled).map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn ignore_game_exe(state: State<'_, StudioState>, exe_name: String) -> Result<(), String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || rec.ignore_game_exe(exe_name).map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn capture_test_clip(state: State<'_, StudioState>) -> Result<String, String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || rec.capture_test_clip_blocking(4))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|(clip_id, _)| clip_id)
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn get_config(state: State<'_, StudioState>) -> Result<AppConfig, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || load_config_for(&paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_config(state: State<'_, StudioState>, config: AppConfig) -> Result<(), String> {
+    let rec = Arc::clone(&state.recorder);
+    let autostart = config.start_with_windows;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        rec.update_config(config).map_err(|e| format!("{e:#}"))?;
+        let _ = set_autostart_registry(autostart);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn list_clips(state: State<'_, StudioState>, query: ClipQuery) -> Result<Vec<ClipRecord>, String> {
+    let db_arc = Arc::clone(&state.db);
+    let last_reconcile = Arc::clone(&state.last_reconcile_ms);
+    let db_file = state.paths.db_file.clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<ClipRecord>, String> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let prev = last_reconcile.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 60_000
+            && last_reconcile
+                .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            std::thread::Builder::new()
+                .name("lumaclip-reconcile".into())
+                .spawn(move || {
+                    if let Ok(cat) = ClipCatalog::open(&db_file) {
+                        let _ = cat.reconcile_missing_files();
+                    }
+                })
+                .ok();
+        }
+
+        let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.list_clips(&query).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn star_clip(state: State<'_, StudioState>, clip_id: String, starred: bool) -> Result<(), String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.set_starred(&clip_id, starred).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_clip(state: State<'_, StudioState>, clip_id: String, title: String) -> Result<(), String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let trimmed = title.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Clip title cannot be empty".into());
+    }
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.rename_clip(&clip_id, &trimmed).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_clip(state: State<'_, StudioState>, clip_id: String) -> Result<(), String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let db_arc = Arc::clone(&state.db);
+    let preview_dir = state.paths.previews_dir.join(&clip_id);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        {
+            let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+            db.delete_clip(&clip_id, true).map_err(|e| format!("{e:#}"))?;
+        }
+        let _ = std::fs::remove_dir_all(preview_dir);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_storage_stats(state: State<'_, StudioState>) -> Result<StorageStats, String> {
+    let paths = state.paths.clone();
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || -> Result<StorageStats, String> {
+        let cfg = load_config_for(&paths)?;
+        let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        let unstarred_bytes = db.unstarred_storage_bytes().map_err(|e| format!("{e:#}"))?;
+        Ok(StorageStats {
+            unstarred_bytes,
+            cap_gb: cfg.buffer.max_unstarred_storage_gb,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prune_unstarred(state: State<'_, StudioState>) -> Result<usize, String> {
+    let paths = state.paths.clone();
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let cfg = load_config_for(&paths)?;
+        let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.prune_unstarred_to_cap(cfg.buffer.max_unstarred_storage_gb)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn build_audio_lanes_from_previews(
+    clip: &ClipRecord,
+    media_port: u16,
+    extracted: Vec<AudioTrackPreview>,
+) -> Vec<PreparedAudioLane> {
+    extracted
+        .into_iter()
+        .map(|t| {
+            let name = clip
+                .tracks
+                .get(t.track_index as usize)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| format!("Track {}", t.track_index + 1));
+            PreparedAudioLane {
+                track_index: t.track_index,
+                name,
+                audio_url: format!(
+                    "http://127.0.0.1:{media_port}/audio/{}/{}?v={}",
+                    clip.id, t.track_index, clip.file_size_bytes
+                ),
+                peaks: t.peaks,
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn prepare_clip_editor(
+    state: State<'_, StudioState>,
+    clip_id: String,
+) -> Result<PreparedEditorBundle, String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let paths = state.paths.clone();
+    let media_port = state.media_port;
+    let db_arc = Arc::clone(&state.db);
+
+    tokio::task::spawn_blocking(move || -> Result<PreparedEditorBundle, String> {
+        let clip = {
+            let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+            db.get_clip(&clip_id)
+                .map_err(|e| format!("{e:#}"))?
+                .ok_or_else(|| format!("Clip {clip_id} not found"))?
+        };
+
+        if !clip.file_path.is_file() {
+            return Err(format!(
+                "Clip video file is missing from disk: {}",
+                clip.file_path.display()
+            ));
+        }
+
+        let cache_dir = paths.previews_dir.join(&clip.id);
+        let proxy_path = cache_dir.join("proxy.mp4");
+        let proxy_url = proxy_path.is_file().then(|| {
+            format!(
+                "http://127.0.0.1:{media_port}/proxy/{}?v={}",
+                clip.id, clip.file_size_bytes
+            )
+        });
+        let video_url = format!(
+            "http://127.0.0.1:{media_port}/video/{}?v={}",
+            clip.id, clip.file_size_bytes
+        );
+
+        let track_count = clip.tracks.len().max(1);
+        let (audio_tracks, audio_ready) =
+            if let Some(cached) = try_load_cached_audio_tracks_and_peaks(&cache_dir, track_count) {
+                (build_audio_lanes_from_previews(&clip, media_port, cached), true)
+            } else {
+                let stubs = if clip.tracks.is_empty() {
+                    vec![PreparedAudioLane {
+                        track_index: 0,
+                        name: "Audio".into(),
+                        audio_url: String::new(),
+                        peaks: Vec::new(),
+                    }]
+                } else {
+                    clip.tracks
+                        .iter()
+                        .map(|t| PreparedAudioLane {
+                            track_index: t.index,
+                            name: t.name.clone(),
+                            audio_url: String::new(),
+                            peaks: Vec::new(),
+                        })
+                        .collect()
+                };
+                (stubs, false)
+            };
+
+        let filmstrip_urls = try_load_cached_filmstrip_frames(&cache_dir, 12)
+            .map(|frames| {
+                (0..frames.len())
+                    .map(|idx| {
+                        format!(
+                            "http://127.0.0.1:{media_port}/filmstrip/{}/{}?v={}",
+                            clip.id, idx, clip.file_size_bytes
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(PreparedEditorBundle {
+            clip,
+            video_url,
+            proxy_url,
+            audio_tracks,
+            audio_ready,
+            filmstrip_urls,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prepare_editor_audio(
+    state: State<'_, StudioState>,
+    clip_id: String,
+) -> Result<Vec<PreparedAudioLane>, String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let paths = state.paths.clone();
+    let media_port = state.media_port;
+    let cfg = load_config_for(&paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| format!("Clip {clip_id} not found"))?
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<Vec<PreparedAudioLane>, String> {
+        let cache_dir = paths.previews_dir.join(&clip.id);
+        let extracted = extract_audio_tracks_and_peaks(
+            &clip.file_path,
+            &cache_dir,
+            clip.tracks.len().max(1),
+            cfg.ffmpeg_path.as_deref(),
+        )
+        .map_err(|e| format!("Audio demux failed: {e:#}"))?;
+        Ok(build_audio_lanes_from_previews(&clip, media_port, extracted))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prepare_editor_filmstrip(
+    state: State<'_, StudioState>,
+    clip_id: String,
+) -> Result<Vec<String>, String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let paths = state.paths.clone();
+    let media_port = state.media_port;
+    let cfg = load_config_for(&paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| format!("Clip {clip_id} not found"))?
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let cache_dir = paths.previews_dir.join(&clip.id);
+        let frames = generate_filmstrip_frames(
+            &clip.file_path,
+            &cache_dir,
+            clip.duration_ms,
+            clip.is_hdr,
+            clip.hdr_stats.max_cll,
+            12,
+            cfg.ffmpeg_path.as_deref(),
+        )
+        .map_err(|e| format!("Filmstrip generation failed: {e:#}"))?;
+        Ok((0..frames.len())
+            .map(|idx| {
+                format!(
+                    "http://127.0.0.1:{media_port}/filmstrip/{}/{}?v={}",
+                    clip.id, idx, clip.file_size_bytes
+                )
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn generate_hdr_preview_proxy(
+    state: State<'_, StudioState>,
+    clip_id: String,
+) -> Result<String, String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let paths = state.paths.clone();
+    let media_port = state.media_port;
+    let cfg = load_config_for(&paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| format!("Clip {clip_id} not found"))?
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let proxy_path = paths.previews_dir.join(&clip.id).join("proxy.mp4");
+        generate_preview_proxy(
+            &clip.file_path,
+            &proxy_path,
+            clip.is_hdr,
+            clip.hdr_stats.max_cll,
+            cfg.ffmpeg_path.as_deref(),
+        )
+        .map_err(|e| format!("Preview proxy failed: {e:#}"))?;
+        Ok(format!(
+            "http://127.0.0.1:{media_port}/proxy/{}?v={}",
+            clip.id, clip.file_size_bytes
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_clip(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    payload: StudioExportPayload,
+) -> Result<ExportResult, String> {
+    validate_safe_id(&payload.clip_id, "clip_id")?;
+    let safe_override_name = payload
+        .output_filename
+        .as_deref()
+        .map(validate_output_filename)
+        .transpose()?;
+
+    let paths = state.paths.clone();
+    let cfg = load_config_for(&paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&payload.clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = state
+            .active_export_cancel
+            .lock()
+            .map_err(|_| "Export cancel lock poisoned".to_string())?;
+        if let Some(prev) = active.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let cancel_for_blocking = Arc::clone(&cancel_flag);
+    let clip_for_blocking = clip.clone();
+    let paths_for_blocking = paths.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<ExportResult, String> {
+        let out_dir = clip_for_blocking
+            .file_path
+            .parent()
+            .unwrap_or(&cfg.buffer.clips_dir)
+            .join("Exports");
+        let suffix = match &payload.mode {
+            ExportMode::LosslessHdr => "trimmed_hdr",
+            ExportMode::GpuToneMapSdr { .. } => "sdr",
+            ExportMode::DiscordAutoFit { limit_mb, .. } => {
+                if *limit_mb <= 10 {
+                    "discord_10mb"
+                } else {
+                    "discord"
+                }
+            }
+        };
+        let fname = safe_override_name.unwrap_or_else(|| {
+            let stem = clip_for_blocking
+                .file_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| clip_for_blocking.id.clone());
+            format!("{stem}_{suffix}.mp4")
+        });
+        let output_path = out_dir.join(fname);
+
+        let req = ExportRequest {
+            input_path: clip_for_blocking.file_path.clone(),
+            output_path,
+            start_ms: payload.start_ms,
+            end_ms: payload.end_ms,
+            src_width: clip_for_blocking.width,
+            src_height: clip_for_blocking.height,
+            src_fps: clip_for_blocking.fps,
+            src_is_hdr: clip_for_blocking.is_hdr,
+            src_max_cll: clip_for_blocking.hdr_stats.max_cll,
+            tracks: payload.tracks,
+            mode: payload.mode,
+            normalize_loudness: payload.normalize_loudness,
+            ffmpeg_override: cfg.ffmpeg_path.clone(),
+            edits: payload.edits,
+        };
+
+        let result = run_export_cancellable(&req, &cancel_for_blocking, |p| {
+            let _ = app.emit("export-progress", p);
+        })
+        .map_err(|e| format!("{e:#}"))?;
+
+        if payload.delete_original {
+            delete_original_after_trim(&clip_for_blocking.file_path)
+                .map_err(|e| format!("Failed to delete original clip file: {e:#}"))?;
+            if let Some(ref thumb) = clip_for_blocking.thumbnail_path {
+                if thumb.exists() {
+                    let _ = std::fs::remove_file(thumb);
+                }
+            }
+            let _ =
+                std::fs::remove_dir_all(paths_for_blocking.previews_dir.join(&clip_for_blocking.id));
+        }
+
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Ok(mut active) = state.active_export_cancel.lock() {
+        *active = None;
+    }
+
+    let export_res = result?;
+    if payload.delete_original {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.delete_clip(&clip.id, false)
+            .map_err(|e| format!("Failed to remove original clip from catalog: {e:#}"))?;
+    }
+
+    Ok(export_res)
+}
+
+#[tauri::command]
+async fn save_trimmed_clip(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    payload: SaveTrimmedPayload,
+) -> Result<ClipRecord, String> {
+    validate_safe_id(&payload.clip_id, "clip_id")?;
+    let paths = state.paths.clone();
+    let cfg = load_config_for(&paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&payload.clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = state
+            .active_export_cancel
+            .lock()
+            .map_err(|_| "Export cancel lock poisoned".to_string())?;
+        if let Some(prev) = active.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let kept_segments =
+        compute_kept_segments_ms(payload.start_ms, payload.end_ms, &payload.edits.cut_ranges);
+    if kept_segments.is_empty() {
+        return Err("All footage inside the selection was snipped out".into());
+    }
+    let speed = payload.edits.speed.clamp(0.5, 2.0);
+    let kept_ms_raw: u64 = kept_segments.iter().map(|&(s, e)| e - s).sum();
+    let out_duration_ms = ((kept_ms_raw as f64 / speed as f64).round() as u64).max(100);
+    let (out_w, out_h) = payload
+        .edits
+        .crop
+        .as_ref()
+        .and_then(|c| compute_crop_rect(clip.width, clip.height, c))
+        .map(|(w, h, _, _)| (w, h))
+        .unwrap_or((clip.width, clip.height));
+
+    let new_id = Uuid::new_v4().to_string();
+    let short_id = &new_id[..8];
+    let parent_dir = clip.file_path.parent().unwrap_or(&cfg.buffer.clips_dir);
+    let stem = clip
+        .file_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| clip.id.clone());
+    let output_path = parent_dir.join(format!("{stem}_trim_{short_id}.mp4"));
+
+    let out_is_hdr = clip.is_hdr && payload.keep_hdr;
+    let mode = if !clip.is_hdr || payload.keep_hdr {
+        ExportMode::LosslessHdr
+    } else {
+        ExportMode::GpuToneMapSdr {
+            tonemap: payload.tonemap,
+            use_av1: false,
+        }
+    };
+
+    let any_audio = payload.tracks.iter().any(|t| !t.muted && t.gain > 0.001);
+    let req = ExportRequest {
+        input_path: clip.file_path.clone(),
+        output_path: output_path.clone(),
+        start_ms: payload.start_ms,
+        end_ms: payload.end_ms,
+        src_width: clip.width,
+        src_height: clip.height,
+        src_fps: clip.fps,
+        src_is_hdr: clip.is_hdr,
+        src_max_cll: clip.hdr_stats.max_cll,
+        tracks: payload.tracks,
+        mode,
+        normalize_loudness: payload.normalize_loudness,
+        ffmpeg_override: cfg.ffmpeg_path.clone(),
+        edits: payload.edits,
+    };
+
+    let cancel_for_blocking = Arc::clone(&cancel_flag);
+    let thumb_path = paths.thumbnails_dir.join(format!("{new_id}.webp"));
+    let ffmpeg_override = cfg.ffmpeg_path.clone();
+    let max_cll = clip.hdr_stats.max_cll;
+    let res = tokio::task::spawn_blocking(move || -> Result<(ExportResult, bool), String> {
+        let exp = run_export_cancellable(&req, &cancel_for_blocking, |p| {
+            let _ = app.emit("export-progress", p);
+        })
+        .map_err(|e| format!("{e:#}"))?;
+        let thumb_ok = generate_tonemapped_thumbnail(
+            &exp.output_path,
+            &thumb_path,
+            out_duration_ms,
+            out_is_hdr,
+            max_cll,
+            ffmpeg_override.as_deref(),
+        )
+        .is_ok();
+        Ok((exp, thumb_ok))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Ok(mut active) = state.active_export_cancel.lock() {
+        *active = None;
+    }
+
+    let (exp, thumb_ok) = res?;
+    let new_tracks = if any_audio {
+        vec![AudioTrackMeta {
+            index: 0,
+            name: "Mixed Audio".into(),
+            sample_rate: 48_000,
+            channels: 2,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let new_clip = ClipRecord {
+        id: new_id.clone(),
+        title: format!("{} (Trim)", clip.title),
+        game_name: clip.game_name.clone(),
+        game_exe: clip.game_exe.clone(),
+        file_path: exp.output_path,
+        thumbnail_path: thumb_ok.then(|| paths.thumbnails_dir.join(format!("{new_id}.webp"))),
+        created_at: chrono::Utc::now(),
+        duration_ms: out_duration_ms,
+        width: out_w,
+        height: out_h,
+        fps: clip.fps,
+        codec: clip.codec,
+        is_hdr: out_is_hdr,
+        hdr_stats: clip.hdr_stats,
+        mastering_display: if out_is_hdr {
+            clip.mastering_display
+        } else {
+            None
+        },
+        file_size_bytes: exp.file_size_bytes,
+        starred: clip.starred,
+        tracks: new_tracks,
+        markers: Vec::new(),
+        nit_timeline: Vec::new(),
+        uploads: Vec::new(),
+    };
+
+    let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+    db.insert_clip(&new_clip).map_err(|e| format!("{e:#}"))?;
+    Ok(new_clip)
+}
+
+#[tauri::command]
+async fn overwrite_original_clip(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    payload: SaveTrimmedPayload,
+) -> Result<ClipRecord, String> {
+    validate_safe_id(&payload.clip_id, "clip_id")?;
+    let paths = state.paths.clone();
+    let cfg = load_config_for(&paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&payload.clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = state
+            .active_export_cancel
+            .lock()
+            .map_err(|_| "Export cancel lock poisoned".to_string())?;
+        if let Some(prev) = active.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let kept_segments =
+        compute_kept_segments_ms(payload.start_ms, payload.end_ms, &payload.edits.cut_ranges);
+    if kept_segments.is_empty() {
+        return Err("All footage inside the selection was snipped out".into());
+    }
+    let speed = payload.edits.speed.clamp(0.5, 2.0);
+    let kept_ms_raw: u64 = kept_segments.iter().map(|&(s, e)| e - s).sum();
+    let out_duration_ms = ((kept_ms_raw as f64 / speed as f64).round() as u64).max(100);
+    let (out_w, out_h) = payload
+        .edits
+        .crop
+        .as_ref()
+        .and_then(|c| compute_crop_rect(clip.width, clip.height, c))
+        .map(|(w, h, _, _)| (w, h))
+        .unwrap_or((clip.width, clip.height));
+
+    let parent_dir = clip.file_path.parent().unwrap_or(&cfg.buffer.clips_dir);
+    let tmp_dest = parent_dir.join(format!(".overwrite_{}.mp4", Uuid::new_v4().simple()));
+
+    let out_is_hdr = clip.is_hdr && payload.keep_hdr;
+    let mode = if !clip.is_hdr || payload.keep_hdr {
+        ExportMode::LosslessHdr
+    } else {
+        ExportMode::GpuToneMapSdr {
+            tonemap: payload.tonemap,
+            use_av1: false,
+        }
+    };
+
+    let any_audio = payload.tracks.iter().any(|t| !t.muted && t.gain > 0.001);
+    let req = ExportRequest {
+        input_path: clip.file_path.clone(),
+        output_path: tmp_dest.clone(),
+        start_ms: payload.start_ms,
+        end_ms: payload.end_ms,
+        src_width: clip.width,
+        src_height: clip.height,
+        src_fps: clip.fps,
+        src_is_hdr: clip.is_hdr,
+        src_max_cll: clip.hdr_stats.max_cll,
+        tracks: payload.tracks,
+        mode,
+        normalize_loudness: payload.normalize_loudness,
+        ffmpeg_override: cfg.ffmpeg_path.clone(),
+        edits: payload.edits,
+    };
+
+    let cancel_for_blocking = Arc::clone(&cancel_flag);
+    let orig_path = clip.file_path.clone();
+    let preview_dir = paths.previews_dir.join(&clip.id);
+    let thumb_path = paths.thumbnails_dir.join(format!("{}.webp", clip.id));
+    let ffmpeg_override = cfg.ffmpeg_path.clone();
+    let max_cll = clip.hdr_stats.max_cll;
+
+    let res = tokio::task::spawn_blocking(move || -> Result<(u64, bool), String> {
+        let exp = run_export_cancellable(&req, &cancel_for_blocking, |p| {
+            let _ = app.emit("export-progress", p);
+        })
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_dest);
+            format!("{e:#}")
+        })?;
+
+        if orig_path.exists() {
+            std::fs::remove_file(&orig_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_dest);
+                format!(
+                    "Failed to replace original file (close any external player locking it): {e}"
+                )
+            })?;
+        }
+        std::fs::rename(&tmp_dest, &orig_path)
+            .map_err(|e| format!("Failed to rename trimmed file into place: {e}"))?;
+
+        let _ = std::fs::remove_dir_all(&preview_dir);
+        let thumb_ok = generate_tonemapped_thumbnail(
+            &orig_path,
+            &thumb_path,
+            out_duration_ms,
+            out_is_hdr,
+            max_cll,
+            ffmpeg_override.as_deref(),
+        )
+        .is_ok();
+
+        Ok((exp.file_size_bytes, thumb_ok))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Ok(mut active) = state.active_export_cancel.lock() {
+        *active = None;
+    }
+
+    let (file_size_bytes, thumb_ok) = res?;
+    let new_tracks = if any_audio {
+        vec![AudioTrackMeta {
+            index: 0,
+            name: "Mixed Audio".into(),
+            sample_rate: 48_000,
+            channels: 2,
+        }]
+    } else {
+        Vec::new()
+    };
+    let final_thumb = thumb_ok.then(|| paths.thumbnails_dir.join(format!("{}.webp", clip.id)));
+
+    let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+    db.update_clip_after_overwrite(
+        &clip.id,
+        out_duration_ms,
+        out_w,
+        out_h,
+        file_size_bytes,
+        &new_tracks,
+        final_thumb.as_deref(),
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    let updated = db
+        .get_clip(&clip.id)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| "Clip disappeared after overwrite".to_string())?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn grab_still_frame(
+    state: State<'_, StudioState>,
+    clip_id: String,
+    timestamp_ms: u64,
+    tonemap: ToneMapParams,
+    crop: Option<CropSettings>,
+) -> Result<(), String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let cfg = load_config_for(&state.paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+
+    let crop_filter = crop
+        .as_ref()
+        .and_then(|c| compute_crop_rect(clip.width, clip.height, c))
+        .map(|(w, h, x, y)| format!("crop={w}:{h}:{x}:{y}"));
+
+    tokio::task::spawn_blocking(move || {
+        grab_still_frame_to_clipboard(
+            &clip.file_path,
+            timestamp_ms,
+            clip.is_hdr,
+            clip.hdr_stats.max_cll,
+            &tonemap,
+            crop_filter.as_deref(),
+            cfg.ffmpeg_path.as_deref(),
+        )
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cancel_active_job(state: State<'_, StudioState>) -> Result<(), String> {
+    if let Ok(mut active_export) = state.active_export_cancel.lock() {
+        if let Some(flag) = active_export.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    let mut active_upload = state.active_upload_abort.lock().await;
+    if let Some(handle) = active_upload.take() {
+        handle.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn preview_discord_fit_plan(
+    state: State<'_, StudioState>,
+    clip_id: String,
+    start_ms: u64,
+    end_ms: u64,
+    limit_mb: u32,
+    use_av1: bool,
+    edits: Option<EditOptions>,
+) -> Result<DiscordFitPlan, String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || -> Result<DiscordFitPlan, String> {
+        let clip = {
+            let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+            db.get_clip(&clip_id)
+                .map_err(|e| format!("{e:#}"))?
+                .ok_or_else(|| "Clip not found".to_string())?
+        };
+        let ed = edits.unwrap_or_default();
+        let kept = compute_kept_segments_ms(start_ms, end_ms, &ed.cut_ranges);
+        let kept_ms: u64 = if kept.is_empty() {
+            end_ms.saturating_sub(start_ms)
+        } else {
+            kept.iter().map(|&(s, e)| e - s).sum()
+        };
+        let speed = ed.speed.clamp(0.5, 2.0) as f64;
+        let duration_secs = ((kept_ms as f64 / 1000.0) / speed).max(0.5);
+        let (eff_w, eff_h) = ed
+            .crop
+            .as_ref()
+            .and_then(|c| compute_crop_rect(clip.width, clip.height, c))
+            .map(|(w, h, _, _)| (w, h))
+            .unwrap_or((clip.width, clip.height));
+
+        Ok(compute_discord_fit_plan(
+            limit_mb,
+            duration_secs,
+            eff_w,
+            eff_h,
+            clip.fps,
+            use_av1,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn copy_exported_file_to_clipboard(
+    state: State<'_, StudioState>,
+    file_path: String,
+) -> Result<(), String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let cfg = load_config_for(&paths)?;
+        let validated = validate_allowed_file_path(&file_path, None, &cfg, &paths)?;
+        copy_file_to_clipboard(&validated).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_discord_webhook(
+    state: State<'_, StudioState>,
+    name: String,
+    webhook_url: String,
+) -> Result<DiscordWebhookTarget, String> {
+    let mut cfg = load_config_for(&state.paths)?;
+    let id = Uuid::new_v4().to_string();
+    save_secret(&format!("discord_webhook_{id}"), &webhook_url).map_err(|e| format!("{e:#}"))?;
+    let target = DiscordWebhookTarget {
+        id,
+        name: name.trim().to_string(),
+        has_secret: true,
+    };
+    cfg.upload.discord_webhooks.push(target.clone());
+    if let Err(e) = state.recorder.update_config(cfg) {
+        let _ = delete_secret(&format!("discord_webhook_{}", target.id));
+        return Err(format!("{e:#}"));
+    }
+    Ok(target)
+}
+
+#[tauri::command]
+async fn delete_discord_webhook(state: State<'_, StudioState>, id: String) -> Result<(), String> {
+    validate_safe_id(&id, "webhook_id")?;
+    let mut cfg = load_config_for(&state.paths)?;
+    cfg.upload.discord_webhooks.retain(|w| w.id != id);
+    let _ = delete_secret(&format!("discord_webhook_{id}"));
+    state
+        .recorder
+        .update_config(cfg)
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn share_to_discord_webhook(
+    state: State<'_, StudioState>,
+    clip_id: String,
+    webhook_id: String,
+    file_path: String,
+    caption: String,
+) -> Result<String, String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    validate_safe_id(&webhook_id, "webhook_id")?;
+    let cfg = load_config_for(&state.paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&clip_id).map_err(|e| format!("{e:#}"))?
+    };
+    let validated_path =
+        validate_allowed_file_path(&file_path, clip.as_ref(), &cfg, &state.paths)?;
+
+    let url = load_secret(&format!("discord_webhook_{webhook_id}"))
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| "Webhook secret not found in Windows Credential Manager".to_string())?;
+    let res = upload_to_discord_webhook(&url, &validated_path, &caption)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let link = res.attachment_url.unwrap_or(res.message_id);
+    if let Ok(db) = state.db.lock() {
+        let _ = db.add_upload_record(&clip_id, "discord", &link);
+    }
+    Ok(link)
+}
+
+#[tauri::command]
+async fn get_youtube_status(state: State<'_, StudioState>) -> Result<YouTubeStatus, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<YouTubeStatus, String> {
+        let cfg = load_config_for(&paths)?;
+        let has_client_id = cfg
+            .upload
+            .youtube_client_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let connected = has_youtube_auth().map_err(|e| format!("{e:#}"))?;
+        Ok(YouTubeStatus {
+            has_client_id,
+            connected,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn connect_youtube(state: State<'_, StudioState>, client_id: String) -> Result<(), String> {
+    let trimmed = client_id.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Enter your Google Cloud Desktop OAuth Client ID first".into());
+    }
+    let mut cfg = load_config_for(&state.paths)?;
+    cfg.upload.youtube_client_id = Some(trimmed.clone());
+    state
+        .recorder
+        .update_config(cfg)
+        .map_err(|e| format!("{e:#}"))?;
+
+    authorize_youtube_pkce(&trimmed, open_url_shell)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn disconnect_youtube() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| clear_youtube_auth().map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn upload_to_youtube(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    clip_id: String,
+    file_path: String,
+    title: String,
+    description: String,
+    privacy_status: String,
+    tracks: Option<Vec<TrackMixSetting>>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    normalize_loudness: Option<bool>,
+) -> Result<String, String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let authed = has_youtube_auth().map_err(|e| format!("{e:#}"))?;
+    if !authed {
+        return Err(
+            "YouTube is not signed in yet. Connect your YouTube account in Settings first.".into(),
+        );
+    }
+
+    let cfg = load_config_for(&state.paths)?;
+    let client_id = cfg
+        .upload
+        .youtube_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Configure your YouTube OAuth Client ID in Settings first".to_string())?
+        .to_string();
+
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+
+    let validated_path = validate_allowed_file_path(&file_path, Some(&clip), &cfg, &state.paths)?;
+    let raw_clip_canon = std::fs::canonicalize(&clip.file_path).ok();
+    let is_raw_multi_track =
+        raw_clip_canon.as_ref() == Some(&validated_path) && clip.tracks.len() > 1;
+
+    let mut temp_mixed_path: Option<PathBuf> = None;
+    let upload_path = if is_raw_multi_track {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut active) = state.active_export_cancel.lock() {
+            *active = Some(Arc::clone(&cancel_flag));
+        }
+        let exports_dir = clip
+            .file_path
+            .parent()
+            .unwrap_or(&cfg.buffer.clips_dir)
+            .join("Exports");
+        let tmp_out = exports_dir.join(format!(".yt_mix_{}.mp4", Uuid::new_v4().simple()));
+        let mix_tracks = tracks.unwrap_or_else(|| {
+            clip.tracks
+                .iter()
+                .map(|t| TrackMixSetting {
+                    track_index: t.index,
+                    muted: false,
+                    gain: 1.0,
+                    noise_reduction: t.name.to_ascii_lowercase().contains("mic"),
+                })
+                .collect()
+        });
+        let req = ExportRequest {
+            input_path: clip.file_path.clone(),
+            output_path: tmp_out.clone(),
+            start_ms: start_ms.unwrap_or(0),
+            end_ms: end_ms.unwrap_or(clip.duration_ms.max(500)),
+            src_width: clip.width,
+            src_height: clip.height,
+            src_fps: clip.fps,
+            src_is_hdr: clip.is_hdr,
+            src_max_cll: clip.hdr_stats.max_cll,
+            tracks: mix_tracks,
+            mode: ExportMode::LosslessHdr,
+            normalize_loudness: normalize_loudness.unwrap_or(false),
+            ffmpeg_override: cfg.ffmpeg_path.clone(),
+            edits: EditOptions::default(),
+        };
+        let app_c = app.clone();
+        let mix_res = tokio::task::spawn_blocking(move || {
+            run_export_cancellable(&req, &cancel_flag, |p| {
+                let _ = app_c.emit("export-progress", p);
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Ok(mut active) = state.active_export_cancel.lock() {
+            *active = None;
+        }
+        mix_res.map_err(|e| format!("{e:#}"))?;
+        temp_mixed_path = Some(tmp_out.clone());
+        tmp_out
+    } else {
+        validated_path
+    };
+
+    let mut tags = vec!["LumaClip".to_string(), "Gameplay".to_string()];
+    if clip.is_hdr {
+        tags.push("HDR".to_string());
+    }
+    let meta = YouTubeUploadMetadata {
+        title,
+        description,
+        privacy_status,
+        tags,
+    };
+
+    let upload_path_c = upload_path.clone();
+    let app_u = app.clone();
+    let task = tokio::spawn(async move {
+        upload_youtube_resumable(&client_id, &upload_path_c, &meta, |p| {
+            let _ = app_u.emit("upload-progress", p);
+        })
+        .await
+    });
+    let abort_handle = task.abort_handle();
+    {
+        let mut active_up = state.active_upload_abort.lock().await;
+        if let Some(prev) = active_up.replace(abort_handle) {
+            prev.abort();
+        }
+    }
+
+    let join_res = task.await;
+    {
+        let mut active_up = state.active_upload_abort.lock().await;
+        *active_up = None;
+    }
+
+    if let Some(tmp) = temp_mixed_path {
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    let res = match join_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(format!("{e:#}")),
+        Err(join_err) if join_err.is_cancelled() => return Err("YouTube upload cancelled".into()),
+        Err(join_err) => return Err(join_err.to_string()),
+    };
+
+    if let Ok(db) = state.db.lock() {
+        let _ = db.add_upload_record(&clip_id, "youtube", &res.url);
+    }
+    Ok(res.url)
+}
+
+#[tauri::command]
+async fn get_system_hardware() -> Result<HardwareCapabilities, String> {
+    tokio::task::spawn_blocking(probe_system_hardware)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn list_audio_input_devices() -> Result<Vec<AudioDeviceInfo>, String> {
+    tokio::task::spawn_blocking(list_input_devices)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
+async fn pick_native_path(pick_folder: bool, title: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = com_hr.is_ok();
+            let result = (|| -> Result<Option<String>, String> {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|e| format!("Failed to open dialog: {e}"))?;
+                let opts = dialog
+                    .GetOptions()
+                    .map_err(|e| format!("Failed to read dialog options: {e}"))?;
+                let flags = if pick_folder {
+                    opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+                } else {
+                    opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+                };
+                dialog
+                    .SetOptions(flags)
+                    .map_err(|e| format!("Failed to set dialog options: {e}"))?;
+                let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+                dialog
+                    .SetTitle(PCWSTR(wide_title.as_ptr()))
+                    .map_err(|e| format!("Failed to set dialog title: {e}"))?;
+
+                match dialog.Show(None) {
+                    Ok(()) => {
+                        let item = dialog
+                            .GetResult()
+                            .map_err(|e| format!("Failed to get selected path: {e}"))?;
+                        let pwstr = item
+                            .GetDisplayName(SIGDN_FILESYSPATH)
+                            .map_err(|e| format!("Failed to read selected path: {e}"))?;
+                        let path = pwstr.to_string().map_err(|e| e.to_string())?;
+                        CoTaskMemFree(Some(pwstr.0 as *const _));
+                        Ok(Some(path))
+                    }
+                    Err(_) => Ok(None),
+                }
+            })();
+            if should_uninit {
+                CoUninitialize();
+            }
+            result
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_clips_folder() -> Result<Option<String>, String> {
+    pick_native_path(true, "Select LumaClip Clips Output Folder".into()).await
+}
+
+#[tauri::command]
+async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
+    pick_native_path(true, title.unwrap_or_else(|| "Select Folder".into())).await
+}
+
+#[tauri::command]
+async fn pick_ffmpeg_binary() -> Result<Option<String>, String> {
+    pick_native_path(false, "Select ffmpeg.exe".into()).await
+}
+
+#[tauri::command]
+async fn check_ffmpeg_status(
+    state: State<'_, StudioState>,
+    override_path: Option<String>,
+) -> Result<FfmpegStatus, String> {
+    let paths = state.paths.clone();
+    let cfg_override = if override_path.is_some() {
+        override_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    } else {
+        load_config_for(&paths)
+            .ok()
+            .and_then(|c| c.ffmpeg_path)
+    };
+    tokio::task::spawn_blocking(move || {
+        let (found, path, version) = probe_ffmpeg_status(cfg_override.as_deref());
+        FfmpegStatus {
+            found,
+            path: path.map(|p| p.to_string_lossy().into_owned()),
+            version,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+const RUN_KEY_PATH: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE_NAME: PCWSTR = w!("LumaClip");
+const LEGACY_RUN_VALUE_NAME: PCWSTR = w!("LumaClipDaemon");
+
+#[tauri::command]
+async fn get_autostart_enabled() -> Result<bool, String> {
+    tokio::task::spawn_blocking(|| unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_READ, &mut hkey);
+        if status.is_err() {
+            return Ok(false);
+        }
+        let query = RegQueryValueExW(hkey, RUN_VALUE_NAME, None, None, None, None);
+        let _ = RegCloseKey(hkey);
+        Ok(query.is_ok())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn set_autostart_registry(enabled: bool) -> Result<(), String> {
+    unsafe {
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to locate LumaClip executable: {e}"))?;
+            let cmd = format!("\"{}\" --minimized", exe.display());
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = wide.len() * 2;
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, byte_len);
+
+            let mut hkey = HKEY::default();
+            let res = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_KEY_PATH,
+                0,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if let Err(e) = res.ok() {
+                return Err(format!("Failed to open HKCU Run registry key: {e}"));
+            }
+            let set_res = RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes));
+            let _ = RegDeleteValueW(hkey, LEGACY_RUN_VALUE_NAME);
+            let _ = RegCloseKey(hkey);
+            set_res
+                .ok()
+                .map_err(|e| format!("Failed to write HKCU Run value: {e}"))?;
+        } else {
+            let mut hkey = HKEY::default();
+            let res = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_WRITE, &mut hkey);
+            if res.is_ok() {
+                let del_res = RegDeleteValueW(hkey, RUN_VALUE_NAME);
+                let _ = RegDeleteValueW(hkey, LEGACY_RUN_VALUE_NAME);
+                let _ = RegCloseKey(hkey);
+                if del_res != ERROR_FILE_NOT_FOUND {
+                    del_res
+                        .ok()
+                        .map_err(|e| format!("Failed to remove HKCU Run value: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || set_autostart_registry(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_clips_folder(state: State<'_, StudioState>) -> Result<(), String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let cfg = load_config_for(&paths)?;
+        let _ = std::fs::create_dir_all(&cfg.buffer.clips_dir);
+        let url = cfg.buffer.clips_dir.to_string_lossy().into_owned();
+        open_url_shell(&url).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn default_tonemap_params() -> ToneMapParams {
+    ToneMapParams::default()
+}
+
+#[tauri::command]
+async fn export_diagnostics_zip(state: State<'_, StudioState>) -> Result<String, String> {
+    let paths = state.paths.clone();
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cfg = load_config_for(&paths)?;
+        let tel = rec.telemetry_snapshot();
+        let zip_path = diagnostics::create_sanitized_diagnostics_zip(&paths, &cfg, &tel)
+            .map_err(|e| format!("{e:#}"))?;
+        let select_arg = format!("/select,\"{}\"", zip_path.display());
+        let wide_exe: Vec<u16> = "explorer.exe".encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_arg: Vec<u16> = select_arg.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide_exe.as_ptr()),
+                PCWSTR(wide_arg.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+        Ok(zip_path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn init_gui_file_logging(paths: &LumaClipPaths) {
+    let log_path = paths.data_dir.join("lumaclip.log");
+    let _ = std::fs::create_dir_all(&paths.data_dir);
+    let truncate = std::fs::metadata(&log_path)
+        .map(|m| m.len() > 2 * 1024 * 1024)
+        .unwrap_or(false);
+    let file_res = if truncate {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+    };
+    if let Ok(file) = file_res {
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().try_init();
+    }
+}
+
+fn spawn_ui_stall_watchdog(
+    app_handle: AppHandle,
+    recorder: Arc<RecorderHandle>,
+    shutting_down: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("lumaclip-ui-watchdog".into())
+        .spawn(move || {
+            while !shutting_down.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                if shutting_down.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ack = Arc::new(AtomicBool::new(false));
+                let ack_cb = Arc::clone(&ack);
+                let sent_at = Instant::now();
+                if app_handle
+                    .run_on_main_thread(move || {
+                        ack_cb.store(true, Ordering::Release);
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+
+                let mut warned = false;
+                while !ack.load(Ordering::Acquire) && !shutting_down.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let elapsed_ms = sent_at.elapsed().as_millis();
+                    if elapsed_ms >= 2000 && !warned {
+                        warned = true;
+                        let tel = recorder.telemetry_snapshot();
+                        tracing::warn!(
+                            "MAIN_THREAD_STALL elapsed_ms={} state={:?} active_game={:?}",
+                            elapsed_ms,
+                            tel.state,
+                            tel.active_game
+                        );
+                    }
+                }
+                if warned && ack.load(Ordering::Acquire) {
+                    tracing::warn!(
+                        "MAIN_THREAD_RECOVERED total_stall_ms={}",
+                        sent_at.elapsed().as_millis()
+                    );
+                }
+            }
+        });
+}
+
+fn main() {
+    // Required by Windows 11 for IDXGIOutput5::DuplicateOutput1 (HDR) & crisp WGC capture
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+
+    // Headless live GPU smoke test mode: `LumaClip.exe --smoke-test 4` (zero WebView2!)
+    if let Some(pos) = args.iter().position(|a| a == "--smoke-test") {
+        tracing_subscriber::fmt().init();
+        let Some(_instance_guard) = acquire_single_instance_mutex(false) else {
+            eprintln!("Another LumaClip instance is already running");
+            std::process::exit(1);
+        };
+        let secs: u64 = args
+            .get(pos + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let paths = match LumaClipPaths::resolve() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Failed to resolve LumaClip paths: {e:#}");
+                std::process::exit(1);
+            }
+        };
+        let cfg = match AppConfig::load_or_create(&paths.config_file, paths.default_clips_dir.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Failed to load LumaClip config: {e:#}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = run_smoke_test(paths, cfg, secs) {
+            eprintln!("Smoke test failed: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let minimized = args.iter().any(|a| a == "--minimized");
+    let Some(_instance_guard) = acquire_single_instance_mutex(!minimized) else {
+        return;
+    };
+
+    // Prevent Windows 11 EcoQoS / Chromium occlusion throttling from freezing WebView2 while behind a fullscreen game
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-features=UseEcoQoSForBackgroundProcess,CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding",
+        );
+    }
+
+    let paths = match LumaClipPaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            show_fatal_error(&format!(
+                "Failed to initialize LumaClip directories:\n{e:#}"
+            ));
+            std::process::exit(1);
+        }
+    };
+
+    init_gui_file_logging(&paths);
+    tracing::info!("Starting LumaClip Studio GUI (log={})", paths.data_dir.join("lumaclip.log").display());
+
+    let config = match AppConfig::load_or_create(&paths.config_file, paths.default_clips_dir.clone())
+    {
+        Ok(c) => c,
+        Err(e) => {
+            show_fatal_error(&format!(
+                "Failed to load LumaClip configuration ({}):\n{e:#}",
+                paths.config_file.display()
+            ));
+            std::process::exit(1);
+        }
+    };
+
+    let db = match ClipCatalog::open(&paths.db_file) {
+        Ok(catalog) => catalog,
+        Err(e) => {
+            show_fatal_error(&format!(
+                "Failed to open LumaClip clip catalog ({}):\n{e:#}",
+                paths.db_file.display()
+            ));
+            std::process::exit(1);
+        }
+    };
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            show_fatal_error(&format!("Failed to start async runtime:\n{e}"));
+            std::process::exit(1);
+        }
+    };
+
+    let media_port = match rt.block_on(media_server::start_media_server(paths.clone())) {
+        Ok(port) => port,
+        Err(e) => {
+            show_fatal_error(&format!("Failed to start local media server:\n{e:#}"));
+            std::process::exit(1);
+        }
+    };
+
+    // Keep runtime alive in background for the local media server
+    std::thread::spawn(move || {
+        rt.block_on(std::future::pending::<()>());
+    });
+
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<DaemonUiEvent>();
+    let recorder = match RecorderHandle::start(paths.clone(), config, Some(ui_tx)) {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            show_fatal_error(&format!("Failed to start LumaClip capture engine:\n{e:#}"));
+            std::process::exit(1);
+        }
+    };
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let tray_recorder = Arc::clone(&recorder);
+    let tray_shutting_down = Arc::clone(&shutting_down);
+    let ui_rx_slot = Mutex::new(Some(ui_rx));
+
+    let app_builder = tauri::Builder::default()
+        .manage(StudioState {
+            paths,
+            media_port,
+            recorder: Arc::clone(&recorder),
+            db: Arc::new(Mutex::new(db)),
+            last_reconcile_ms: Arc::new(AtomicU64::new(0)),
+            active_export_cancel: Mutex::new(None),
+            active_upload_abort: tokio::sync::Mutex::new(None),
+        })
+        .setup(move |app| {
+            let ui_rx = ui_rx_slot
+                .lock()
+                .ok()
+                .and_then(|mut s| s.take())
+                .ok_or_else(|| anyhow::anyhow!("UI event receiver already consumed"))?;
+            tray::spawn_tray_thread(
+                app.handle().clone(),
+                Arc::clone(&tray_recorder),
+                ui_rx,
+                Arc::clone(&tray_shutting_down),
+            )?;
+            spawn_ui_stall_watchdog(
+                app.handle().clone(),
+                Arc::clone(&tray_recorder),
+                Arc::clone(&tray_shutting_down),
+            );
+            if !minimized {
+                tray::open_or_focus_main_window(app.handle());
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_media_base_url,
+            get_daemon_telemetry,
+            daemon_save_replay,
+            daemon_set_paused,
+            daemon_drop_marker,
+            daemon_toggle_manual_record,
+            daemon_set_replay_enabled,
+            ignore_game_exe,
+            capture_test_clip,
+            get_config,
+            update_config,
+            list_clips,
+            star_clip,
+            rename_clip,
+            delete_clip,
+            get_storage_stats,
+            prune_unstarred,
+            prepare_clip_editor,
+            prepare_editor_audio,
+            prepare_editor_filmstrip,
+            generate_hdr_preview_proxy,
+            export_clip,
+            save_trimmed_clip,
+            overwrite_original_clip,
+            grab_still_frame,
+            cancel_active_job,
+            preview_discord_fit_plan,
+            copy_exported_file_to_clipboard,
+            save_discord_webhook,
+            delete_discord_webhook,
+            share_to_discord_webhook,
+            get_youtube_status,
+            connect_youtube,
+            disconnect_youtube,
+            upload_to_youtube,
+            get_system_hardware,
+            list_audio_input_devices,
+            pick_clips_folder,
+            pick_folder,
+            pick_ffmpeg_binary,
+            check_ffmpeg_status,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            open_clips_folder,
+            default_tonemap_params,
+            export_diagnostics_zip,
+        ]);
+
+    let app = match app_builder.build(tauri::generate_context!()) {
+        Ok(a) => a,
+        Err(e) => {
+            recorder.shutdown();
+            show_fatal_error(&format!("LumaClip failed to initialize UI:\n{e:#}"));
+            std::process::exit(1);
+        }
+    };
+
+    let exit_recorder = Arc::clone(&recorder);
+    let exit_flag = Arc::clone(&shutting_down);
+    app.run(move |_app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            if !exit_flag.load(Ordering::Acquire) {
+                // Closing the Studio window destroys WebView2 (0 MB UI RAM) while tray + engine stay alive.
+                api.prevent_exit();
+            }
+        }
+        tauri::RunEvent::Exit => {
+            exit_recorder.shutdown();
+        }
+        _ => {}
+    });
+}
