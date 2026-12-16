@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LumaClip — 10-Bit HDR Replay &amp; Inline Clipper</title>
+  <meta name="description" content="A lightweight Windows 11 HDR gameplay recorder and inline clip trimmer built for NVIDIA RTX 40-series AV1 NVENC.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@300;400&family=Sofia+Sans+Extra+Condensed:wght@200;400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="wordmark" href="#top">LumaClip</a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#hdr">HDR Lab</a>
+        <a href="#trim">Inline Trim</a>
+        <a href="#sheet">Specification</a>
+        <a href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="hero-top">
+          <h1>Ten-bit HDR replay, zero bloat.</h1>
+          <div class="hero-side">
+            <p class="lead">Built for RTX 40-series AV1 capture, inline trimming, and one-click Discord fitting.</p>
+            <div class="actions">
+              <a class="btn btn--primary" href="https://github.com/waxyfeet/LumaClip/releases" target="_blank" rel="noopener">Download Alpha</a>
+              <a class="btn" href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub Repo</a>
+            </div>
+          </div>
+        </div>
+
+        <figure>
+          <div class="print-frame">
+            <div class="print-crop">
+              <img class="print-img" src="assets/hero-library.png" alt="LumaClip Replay Library showing 10-bit HDR clips with peak nit badges and live AV1 NVENC telemetry">
+            </div>
+          </div>
+          <figcaption class="print-caption">
+            <span class="plate-num">Plate 01 — Replay Library with per-clip HDR peak nit metadata and live AV1 10-bit telemetry</span>
+            <span>Early Alpha for Windows 11</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section well grained">
+      <div class="container">
+        <div class="figures-grid">
+          <div class="figure-cell">
+            <div class="figure">10-BIT</div>
+            <p class="small">AV1 P010 hardware encode on RTX 40-series NVENC, with HEVC 10-bit fallback on 20 and 30-series.</p>
+          </div>
+          <div class="figure-cell">
+            <div class="figure">0 MB</div>
+            <p class="small">WebView2 UI memory while gaming. Closing Clip Studio leaves only the native Rust capture loop.</p>
+          </div>
+          <div class="figure-cell">
+            <div class="figure">20 MIN</div>
+            <p class="small">Configurable circular disk ring buffer (15 seconds to 20 minutes) without bloating system RAM.</p>
+          </div>
+          <div class="figure-cell">
+            <div class="figure">10 MB</div>
+            <p class="small">Discord free-tier size-fitter calculates bitrate once and copies the finished MP4 to your clipboard.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="hdr">
+      <div class="container">
+        <div class="section-head">
+          <h2>HDR that stays true to the screen.</h2>
+          <p class="lead">ShadowPlay washes out highlights when you toggle HDR per game. LumaClip reads scRGB FP16, Direct Flip PQ, and SDR seamlessly.</p>
+        </div>
+
+        <div class="picker-layout">
+          <div>
+            <div class="plate-cells" role="group" aria-label="HDR color pipeline modes">
+              <button type="button" class="plate-btn" data-plate="pq" aria-pressed="true">
+                <span class="plate-code">01 Native Archive</span>
+                <span class="plate-name">Rec.2020 PQ</span>
+              </button>
+              <button type="button" class="plate-btn" data-plate="bt2390" aria-pressed="false">
+                <span class="plate-code">02 Default SDR</span>
+                <span class="plate-name">BT.2390</span>
+              </button>
+              <button type="button" class="plate-btn" data-plate="aces" aria-pressed="false">
+                <span class="plate-code">03 Filmic Roll-Off</span>
+                <span class="plate-name">ACES</span>
+              </button>
+              <button type="button" class="plate-btn" data-plate="mobius" aria-pressed="false">
+                <span class="plate-code">04 Linear Match</span>
+                <span class="plate-name">Mobius</span>
+              </button>
+            </div>
+
+            <div class="plate-notes">
+              <h3 id="plate-heading">Rec.2020 PQ Native HDR</h3>
+              <p class="muted" id="plate-copy">Preserves 10-bit PQ luminance with GPU 64-bin nit histograms computing p99.9 MaxCLL and MaxFALL for YouTube Unlisted native HDR uploads.</p>
+            </div>
+          </div>
+
+          <figure>
+            <div class="print-frame">
+              <div class="print-crop">
+                <img class="print-img" src="assets/hdr-split.png" alt="LumaClip HDR Lab split-screen comparing original HDR against GPU BT.2390 100-nit SDR tone-mapping">
+              </div>
+            </div>
+            <figcaption class="print-caption">
+              <span class="plate-num">Plate 02 — HDR Lab Split (Original vs. BT.2390 100-nit tone-map, MaxCLL 622 nits)</span>
+              <span>3-way HLSL capture shader</span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section well grained" id="trim">
+      <div class="container split-grid">
+        <div class="split-copy">
+          <h2>Cut inline, paste in Discord.</h2>
+          <p class="lead">No second editor and no bitrate guesswork. Split and remove dead sections right on the timeline, mute Discord chatter on its own audio lane, and fit to 10, 20, 25, 50, or 500 MB in one click.</p>
+          <p class="muted">WASAPI Process Loopback captures Game, Voice, Mic, and Other Desktop on separate tracks so you can pull a loud voice call out of a clean clutch clip.</p>
+        </div>
+
+        <figure>
+          <div class="print-frame">
+            <div class="print-crop">
+              <img class="print-img" src="assets/trim-discord.png" alt="LumaClip multi-cut inline timeline editing Path of Exile 2 with Discord Smart Size-Fitter exporting to 20 MB">
+            </div>
+          </div>
+          <figcaption class="print-caption">
+            <span class="plate-num">Plate 03 — Multi-cut inline timeline and Discord Smart Size-Fitter</span>
+            <span>Ctrl+V straight into chat</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="sheet">
+      <div class="container">
+        <div class="section-head">
+          <h2>Technical sheet.</h2>
+          <p class="lead">Single installer with FFmpeg bundled. Open-source Early Alpha on GitHub — contributors welcome.</p>
+        </div>
+
+        <div class="sheet">
+          <div class="sheet-row">
+            <span class="small">Capture Engine</span>
+            <div>
+              <div class="sheet-value">Windows Graphics Capture (Game-Only Standby)</div>
+              <p class="sheet-sub">Alt-tab resilient, zero DLL injection, anti-cheat safe. Ignores desktop apps unless explicitly toggled.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Video Hardware</span>
+            <div>
+              <div class="sheet-value">NVIDIA RTX 40-Series+ AV1 10-Bit Dual-NVENC</div>
+              <p class="sheet-sub">Zero CUDA contention with Split-Frame encode; automatic HEVC 10-bit fallback on RTX 20 and 30-series.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Replay Buffer</span>
+            <div>
+              <div class="sheet-value">Circular Disk Ring (15s to 20m)</div>
+              <p class="sheet-sub">Pre-allocated ring file keeps replay capture off system RAM and prevents runaway disk fills.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Audio Routing</span>
+            <div>
+              <div class="sheet-value">4-Track WASAPI Process Loopback</div>
+              <p class="sheet-sub">Independent Game, Discord/Voice, Mic, and Other Desktop tracks with mute, solo, and gain.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Distribution</span>
+            <div>
+              <div class="sheet-value">LumaClipSetup.exe (Early Alpha)</div>
+              <p class="sheet-sub">Single Windows 11 installer with FFmpeg included. Source code and issue tracker on GitHub.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <div>
+        <div class="wordmark">LumaClip</div>
+        <p class="small">Built for RTX 40+ HDR gameplay capture on Windows 11.</p>
+      </div>
+      <div class="nav-links">
+        <a href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/waxyfeet/LumaClip/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/waxyfeet/LumaClip/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const plates = {
+        pq: {
+          heading: 'Rec.2020 PQ Native HDR',
+          copy: 'Preserves 10-bit PQ luminance with GPU 64-bin nit histograms computing p99.9 MaxCLL and MaxFALL for YouTube Unlisted native HDR uploads.'
+        },
+        bt2390: {
+          heading: 'BT.2390 Broadcast Tone-Map',
+          copy: 'Default GPU HDR-to-SDR mapping for Discord exports. Compresses bright specular highlights smoothly without crushing shadow detail.'
+        },
+        aces: {
+          heading: 'ACES Filmic Roll-Off',
+          copy: 'High-contrast highlight roll-off suited to bright neon HUDs and sunlit scenes when sharing SDR clips with friends.'
+        },
+        mobius: {
+          heading: 'Mobius Linear Preservation',
+          copy: 'Keeps mid-tones linear and faithful to SDR reference while gently rolling off peak HDR highlights above display white.'
+        }
+      };
+
+      const buttons = document.querySelectorAll('.plate-btn');
+      const heading = document.getElementById('plate-heading');
+      const copy = document.getElementById('plate-copy');
+
+      buttons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const key = btn.dataset.plate;
+          buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+          heading.textContent = plates[key].heading;
+          copy.textContent = plates[key].copy;
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
