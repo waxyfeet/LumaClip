@@ -10,8 +10,8 @@ mod tray;
 use lumaclip_audio::{list_input_devices, AudioDeviceInfo};
 use lumaclip_capture::{probe_system_hardware, HardwareCapabilities};
 use lumaclip_core::{
-    chrono, is_safe_id, AppConfig, AudioTrackMeta, ClipCatalog, ClipQuery, ClipRecord,
-    DaemonTelemetry, DiscordWebhookTarget, LumaClipPaths,
+    chrono, is_safe_id, resolve_storage_layout, AppConfig, AudioTrackMeta, ClipCatalog, ClipQuery,
+    ClipRecord, DaemonTelemetry, DiscordWebhookTarget, LumaClipPaths,
 };
 use lumaclip_daemon::{smoke_test::run_smoke_test, DaemonUiEvent, RecorderHandle};
 use lumaclip_export::{
@@ -243,11 +243,16 @@ fn validate_allowed_file_path(
     }
 
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::fs::canonicalize(&cfg.buffer.clips_dir) {
-        allowed_roots.push(p);
-    }
-    if let Ok(p) = std::fs::canonicalize(&paths.default_clips_dir) {
-        allowed_roots.push(p);
+    for base in [&cfg.buffer.clips_dir, &paths.default_clips_dir] {
+        if let Ok(p) = std::fs::canonicalize(base) {
+            allowed_roots.push(p);
+        }
+        let layout = resolve_storage_layout(base);
+        for sub in [&layout.root, &layout.clips_dir, &layout.exports_dir] {
+            if let Ok(p) = std::fs::canonicalize(sub) {
+                allowed_roots.push(p);
+            }
+        }
     }
     if let Some(c) = clip {
         if let Some(parent) = c.file_path.parent() {
@@ -365,7 +370,11 @@ async fn update_config(state: State<'_, StudioState>, config: AppConfig) -> Resu
 }
 
 #[tauri::command]
-async fn list_clips(state: State<'_, StudioState>, query: ClipQuery) -> Result<Vec<ClipRecord>, String> {
+async fn list_clips(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    query: ClipQuery,
+) -> Result<Vec<ClipRecord>, String> {
     let db_arc = Arc::clone(&state.db);
     let last_reconcile = Arc::clone(&state.last_reconcile_ms);
     let db_file = state.paths.db_file.clone();
@@ -384,7 +393,11 @@ async fn list_clips(state: State<'_, StudioState>, query: ClipQuery) -> Result<V
                 .name("lumaclip-reconcile".into())
                 .spawn(move || {
                     if let Ok(cat) = ClipCatalog::open(&db_file) {
-                        let _ = cat.reconcile_missing_files();
+                        if let Ok(removed) = cat.reconcile_missing_files() {
+                            if removed > 0 {
+                                let _ = app.emit("library-reconciled", removed);
+                            }
+                        }
                     }
                 })
                 .ok();
@@ -392,6 +405,41 @@ async fn list_clips(state: State<'_, StudioState>, query: ClipQuery) -> Result<V
 
         let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
         db.list_clips(&query).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reconcile_library(
+    state: State<'_, StudioState>,
+    force: Option<bool>,
+) -> Result<usize, String> {
+    let force_now = force.unwrap_or(false);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let prev = state.last_reconcile_ms.load(Ordering::Relaxed);
+    if !force_now && now_ms.saturating_sub(prev) < 2_000 {
+        return Ok(0);
+    }
+    if !force_now
+        && state
+            .last_reconcile_ms
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return Ok(0);
+    }
+    if force_now {
+        state.last_reconcile_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    let db_file = state.paths.db_file.clone();
+    tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let cat = ClipCatalog::open(&db_file).map_err(|e| format!("{e:#}"))?;
+        cat.reconcile_missing_files().map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -733,20 +781,13 @@ async fn export_clip(
     let clip_for_blocking = clip.clone();
     let paths_for_blocking = paths.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<ExportResult, String> {
-        let out_dir = clip_for_blocking
-            .file_path
-            .parent()
-            .unwrap_or(&cfg.buffer.clips_dir)
-            .join("Exports");
-        let suffix = match &payload.mode {
-            ExportMode::LosslessHdr => "trimmed_hdr",
-            ExportMode::GpuToneMapSdr { .. } => "sdr",
+        let out_dir = resolve_storage_layout(&cfg.buffer.clips_dir).exports_dir;
+        let _ = std::fs::create_dir_all(&out_dir);
+        let suffix: std::borrow::Cow<'static, str> = match &payload.mode {
+            ExportMode::LosslessHdr => std::borrow::Cow::Borrowed("trimmed_hdr"),
+            ExportMode::GpuToneMapSdr { .. } => std::borrow::Cow::Borrowed("sdr"),
             ExportMode::DiscordAutoFit { limit_mb, .. } => {
-                if *limit_mb <= 10 {
-                    "discord_10mb"
-                } else {
-                    "discord"
-                }
+                std::borrow::Cow::Owned(format!("discord_{limit_mb}mb"))
             }
         };
         let fname = safe_override_name.unwrap_or_else(|| {
@@ -857,13 +898,14 @@ async fn save_trimmed_clip(
 
     let new_id = Uuid::new_v4().to_string();
     let short_id = &new_id[..8];
-    let parent_dir = clip.file_path.parent().unwrap_or(&cfg.buffer.clips_dir);
+    let clips_dir = resolve_storage_layout(&cfg.buffer.clips_dir).clips_dir;
+    let _ = std::fs::create_dir_all(&clips_dir);
     let stem = clip
         .file_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| clip.id.clone());
-    let output_path = parent_dir.join(format!("{stem}_trim_{short_id}.mp4"));
+    let output_path = clips_dir.join(format!("{stem}_trim_{short_id}.mp4"));
 
     let out_is_hdr = clip.is_hdr && payload.keep_hdr;
     let mode = if !clip.is_hdr || payload.keep_hdr {
@@ -1393,11 +1435,8 @@ async fn upload_to_youtube(
         if let Ok(mut active) = state.active_export_cancel.lock() {
             *active = Some(Arc::clone(&cancel_flag));
         }
-        let exports_dir = clip
-            .file_path
-            .parent()
-            .unwrap_or(&cfg.buffer.clips_dir)
-            .join("Exports");
+        let exports_dir = resolve_storage_layout(&cfg.buffer.clips_dir).exports_dir;
+        let _ = std::fs::create_dir_all(&exports_dir);
         let tmp_out = exports_dir.join(format!(".yt_mix_{}.mp4", Uuid::new_v4().simple()));
         let mix_tracks = tracks.unwrap_or_else(|| {
             clip.tracks
@@ -1685,8 +1724,10 @@ async fn open_clips_folder(state: State<'_, StudioState>) -> Result<(), String> 
     let paths = state.paths.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let cfg = load_config_for(&paths)?;
-        let _ = std::fs::create_dir_all(&cfg.buffer.clips_dir);
-        let url = cfg.buffer.clips_dir.to_string_lossy().into_owned();
+        let layout = resolve_storage_layout(&cfg.buffer.clips_dir);
+        let _ = std::fs::create_dir_all(&layout.clips_dir);
+        let _ = std::fs::create_dir_all(&layout.exports_dir);
+        let url = layout.root.to_string_lossy().into_owned();
         open_url_shell(&url).map_err(|e| format!("{e:#}"))
     })
     .await
@@ -1752,6 +1793,51 @@ fn init_gui_file_logging(paths: &LumaClipPaths) {
     } else {
         let _ = tracing_subscriber::fmt().try_init();
     }
+}
+
+fn install_panic_hook(log_file: PathBuf) {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown location>".to_string());
+        let current = std::thread::current();
+        let thread_name = current.name().unwrap_or("<unnamed>");
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+
+        let entry = format!(
+            "\n[PANIC] {timestamp} thread='{thread_name}' at {location}: {payload}\nBacktrace:\n{backtrace}\n"
+        );
+
+        tracing::error!(
+            thread = thread_name,
+            location = %location,
+            payload = %payload,
+            "Unhandled Rust panic captured"
+        );
+        if let Some(parent) = log_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_file)
+        {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+            let _ = f.flush();
+        }
+        prev_hook(info);
+    }));
 }
 
 fn spawn_ui_stall_watchdog(
@@ -1868,6 +1954,7 @@ fn main() {
     };
 
     init_gui_file_logging(&paths);
+    install_panic_hook(paths.data_dir.join("lumaclip.log"));
     tracing::info!("Starting LumaClip Studio GUI (log={})", paths.data_dir.join("lumaclip.log").display());
 
     let config = match AppConfig::load_or_create(&paths.config_file, paths.default_clips_dir.clone())
@@ -1973,6 +2060,7 @@ fn main() {
             get_config,
             update_config,
             list_clips,
+            reconcile_library,
             star_clip,
             rename_clip,
             delete_clip,

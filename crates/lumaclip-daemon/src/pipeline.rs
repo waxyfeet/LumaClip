@@ -1,6 +1,6 @@
 use crate::game_detect::{
-    clean_game_name, current_process_ram_mb, find_active_game_window, is_privacy_blocked_window,
-    is_user_ignored_exe, is_window_still_alive,
+    current_process_ram_mb, find_active_game_window, is_privacy_blocked_window,
+    is_user_ignored_exe, is_window_still_alive, resolve_game_name,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -1216,7 +1216,12 @@ fn run_pipeline_thread(
 
             if let Some(ref f) = detected {
                 if f.is_likely_game {
-                    let gname = clean_game_name(&f.exe_name, &f.window_title);
+                    let gname = resolve_game_name(
+                        f.pid,
+                        &f.exe_name,
+                        f.full_path.as_deref(),
+                        &f.window_title,
+                    );
                     if active_game_pid != f.pid || active_game_name != gname {
                         active_game_name = gname.clone();
                         active_game_exe = f.exe_name.clone();
@@ -2459,39 +2464,56 @@ fn spawn_manual_save_job(
         .ok()
 }
 
+fn sanitize_clip_stem(game_name: &str) -> String {
+    let mut collapsed = String::new();
+    let mut prev_sep = false;
+    for ch in game_name.trim().chars() {
+        let mapped = if ch.is_alphanumeric() || ch == '-' {
+            prev_sep = false;
+            ch
+        } else {
+            if prev_sep {
+                continue;
+            }
+            prev_sep = true;
+            '_'
+        };
+        collapsed.push(mapped);
+    }
+    let trimmed = collapsed.trim_matches(|c| c == '_' || c == '-');
+    let capped = if trimmed.chars().count() > 40 {
+        trimmed
+            .chars()
+            .take(40)
+            .collect::<String>()
+            .trim_end_matches(|c| c == '_' || c == '-')
+            .to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if capped.is_empty() {
+        "Desktop".to_string()
+    } else {
+        capped
+    }
+}
+
 fn build_unique_clip_dest(
     clip_id: &str,
     game_name: &str,
     cfg: &AppConfig,
 ) -> Result<(chrono::DateTime<Utc>, PathBuf)> {
     let now = Utc::now();
-    let safe_game: String = game_name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == ' ' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_string();
-    let folder_name = if safe_game.is_empty() {
-        "Desktop"
-    } else {
-        &safe_game
-    };
-    let game_dir = cfg.buffer.clips_dir.join(folder_name);
-    std::fs::create_dir_all(&game_dir)?;
+    let layout = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir);
+    std::fs::create_dir_all(&layout.clips_dir)?;
 
-    let stem = folder_name.replace(' ', "_");
+    let stem = sanitize_clip_stem(game_name);
     let short_id = &clip_id[..8.min(clip_id.len())];
     let filename = format!(
         "{stem}_{}_{short_id}.mp4",
         now.format("%Y-%m-%d_%H-%M-%S_%3f")
     );
-    Ok((now, game_dir.join(filename)))
+    Ok((now, layout.clips_dir.join(filename)))
 }
 
 fn execute_replay_save_job(
@@ -2907,5 +2929,31 @@ mod tests {
             VideoCodec::Hevc10Bit
         );
         assert!(select_effective_codec(VideoCodec::Av110Bit, false, false).is_err());
+    }
+
+    #[test]
+    fn build_unique_clip_dest_saves_flat_under_lumaclip_clips_with_clean_stem() {
+        let root = std::env::temp_dir().join(format!("lumaclip_flat_dest_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = AppConfig::default_with_clips_dir(root.clone());
+
+        let (_, path) = build_unique_clip_dest(
+            "12345678-aaaa-bbbb-cccc-000000000000",
+            "Americas | larp 29 fps 34.8 ms/frame 6591 draws/frame",
+            &cfg,
+        )
+        .unwrap();
+
+        let expected_clips_dir = root.join("LumaClip").join("Clips");
+        assert_eq!(path.parent().unwrap(), expected_clips_dir.as_path());
+        let fname = path.file_name().unwrap().to_string_lossy();
+        assert!(fname.starts_with("Americas_larp_29_fps_34_8_ms_frame_6591_"));
+        assert!(fname.ends_with("_12345678.mp4"));
+
+        // Stem collapses repeated punctuation, trims edges, and stays bounded
+        assert_eq!(sanitize_clip_stem("   "), "Desktop");
+        assert_eq!(sanitize_clip_stem("Path of Exile 2!!"), "Path_of_Exile_2");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

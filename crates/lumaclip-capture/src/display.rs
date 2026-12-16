@@ -5,8 +5,9 @@ use windows::core::{Interface, PCWSTR};
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -285,10 +286,36 @@ fn is_valid_cie_xy(xy: [f32; 2]) -> bool {
         && xy[1] <= 1.0
 }
 
+/// Windows 11 24H2+ `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` (`type = 15`).
+/// Distinguishes SDR (`0`), Automatic Color Management / WCG (`1`), and HDR (`2`) so ACM-managed
+/// SDR displays using `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` do not false-trigger HDR capture.
+const DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2_TYPE: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const ADVANCED_COLOR_MODE_HDR: u32 = 2;
+
+#[repr(C)]
+#[derive(Default)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: i32,
+    bits_per_color_channel: u32,
+    active_color_mode: u32,
+}
+
+fn resolve_hdr_active(os_hdr_active: Option<bool>, dxgi_color_space_is_hdr: bool) -> bool {
+    match os_hdr_active {
+        Some(active) => active,
+        None => dxgi_color_space_is_hdr,
+    }
+}
+
 fn desc_to_color_epoch(desc: &DXGI_OUTPUT_DESC1, device_name: &str) -> ColorSpaceEpoch {
-    if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-        || desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-    {
+    let dxgi_hdr = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        || desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    let (os_hdr_active, sdr_white_opt) = query_display_color_state(device_name);
+
+    if resolve_hdr_active(os_hdr_active, dxgi_hdr) {
         let mut md = MasteringDisplayMetadata {
             red_primary: desc.RedPrimary,
             green_primary: desc.GreenPrimary,
@@ -318,7 +345,7 @@ fn desc_to_color_epoch(desc: &DXGI_OUTPUT_DESC1, device_name: &str) -> ColorSpac
             md.blue_primary = def.blue_primary;
             md.white_point = def.white_point;
         }
-        let sdr_white_level_nits = query_sdr_white_level_nits(device_name).unwrap_or(240.0);
+        let sdr_white_level_nits = sdr_white_opt.unwrap_or(240.0);
         ColorSpaceEpoch::HdrRec2020Pq {
             mastering_display: md,
             sdr_white_level_nits,
@@ -328,16 +355,20 @@ fn desc_to_color_epoch(desc: &DXGI_OUTPUT_DESC1, device_name: &str) -> ColorSpac
     }
 }
 
-/// Queries Windows Settings -> HDR -> "SDR content brightness" in nits for a given GDI device name
-/// (e.g., `\\.\DISPLAY1`). Windows reports `SDRWhiteLevel` where `1000 == 80 nits`.
-pub fn query_sdr_white_level_nits(gdi_device_name: &str) -> Option<f32> {
+/// Queries `(os_hdr_active, sdr_white_level_nits)` for a GDI display name (e.g., `\\.\DISPLAY1`).
+/// `os_hdr_active` uses `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` when available (Win11 24H2+),
+/// returning `None` on earlier OS builds so callers fall back to `DXGI_OUTPUT_DESC1::ColorSpace`.
+pub fn query_display_color_state(gdi_device_name: &str) -> (Option<bool>, Option<f32>) {
+    if gdi_device_name.is_empty() {
+        return (None, None);
+    }
     unsafe {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).0
             != 0
         {
-            return None;
+            return (None, None);
         }
 
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
@@ -352,7 +383,7 @@ pub fn query_sdr_white_level_nits(gdi_device_name: &str) -> Option<f32> {
         )
         .0 != 0
         {
-            return None;
+            return (None, None);
         }
 
         for path in paths.iter().take(path_count as usize) {
@@ -370,19 +401,43 @@ pub fn query_sdr_white_level_nits(gdi_device_name: &str) -> Option<f32> {
                 continue;
             }
 
+            let mut color_info2 = DisplayConfigGetAdvancedColorInfo2::default();
+            color_info2.header.r#type = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2_TYPE;
+            color_info2.header.size =
+                std::mem::size_of::<DisplayConfigGetAdvancedColorInfo2>() as u32;
+            color_info2.header.adapterId = path.targetInfo.adapterId;
+            color_info2.header.id = path.targetInfo.id;
+
+            let os_hdr_active = if DisplayConfigGetDeviceInfo(&mut color_info2.header) == 0 {
+                Some(color_info2.active_color_mode == ADVANCED_COLOR_MODE_HDR)
+            } else {
+                None
+            };
+
             let mut sdr_white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
             sdr_white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
             sdr_white.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
             sdr_white.header.adapterId = path.targetInfo.adapterId;
             sdr_white.header.id = path.targetInfo.id;
 
-            if DisplayConfigGetDeviceInfo(&mut sdr_white.header) == 0 && sdr_white.SDRWhiteLevel > 0
-            {
-                return Some((sdr_white.SDRWhiteLevel as f32) * 80.0 / 1000.0);
-            }
+            let sdr_white_nits =
+                if DisplayConfigGetDeviceInfo(&mut sdr_white.header) == 0 && sdr_white.SDRWhiteLevel > 0
+                {
+                    Some((sdr_white.SDRWhiteLevel as f32) * 80.0 / 1000.0)
+                } else {
+                    None
+                };
+
+            return (os_hdr_active, sdr_white_nits);
         }
-        None
+        (None, None)
     }
+}
+
+/// Queries Windows Settings -> HDR -> "SDR content brightness" in nits for a given GDI device name
+/// (e.g., `\\.\DISPLAY1`). Windows reports `SDRWhiteLevel` where `1000 == 80 nits`.
+pub fn query_sdr_white_level_nits(gdi_device_name: &str) -> Option<f32> {
+    query_display_color_state(gdi_device_name).1
 }
 
 pub fn monitor_gdi_name(hmon: HMONITOR) -> Option<String> {
@@ -524,5 +579,17 @@ mod tests {
         assert!(av1);
         assert!(hevc);
         assert!(split);
+    }
+
+    #[test]
+    fn win11_acm_color_mode_guards_false_hdr_and_preserves_dxgi_fallback() {
+        assert_eq!(std::mem::size_of::<DisplayConfigGetAdvancedColorInfo2>(), 36);
+        // Win11 24H2 ACM (WCG) / SDR overrides G10_NONE_P709 -> false
+        assert!(!resolve_hdr_active(Some(false), true));
+        // Explicit HDR mode -> true
+        assert!(resolve_hdr_active(Some(true), false));
+        // Pre-24H2 (None) falls back to DXGI ColorSpace
+        assert!(resolve_hdr_active(None, true));
+        assert!(!resolve_hdr_active(None, false));
     }
 }

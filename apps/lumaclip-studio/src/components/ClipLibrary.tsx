@@ -5,6 +5,7 @@ import {
   Film,
   Flame,
   Power,
+  RefreshCw,
   Settings,
   Sparkles,
   Star,
@@ -40,6 +41,7 @@ interface ClipLibraryProps {
   onFilterChange: (f: string) => void;
   onSearchChange: (s: string) => void;
   onOpenClip: (clip: ClipRecord) => void;
+  onRefreshLibrary: () => void;
   onOpenSettings: () => void;
   onToggleStar: (clip: ClipRecord) => void;
   onDeleteClip: (clip: ClipRecord) => void;
@@ -66,6 +68,7 @@ export function ClipLibrary({
   onFilterChange,
   onSearchChange,
   onOpenClip,
+  onRefreshLibrary,
   onOpenSettings,
   onToggleStar,
   onDeleteClip,
@@ -83,11 +86,14 @@ export function ClipLibrary({
         e.preventDefault();
         searchRef.current?.focus();
         searchRef.current?.select();
+      } else if (e.key === "F5") {
+        e.preventDefault();
+        onRefreshLibrary();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [onRefreshLibrary]);
 
   const { games, hdrCount, starredCount, filtered } = useMemo(() => {
     const gameCounts = new Map<string, number>();
@@ -239,26 +245,37 @@ export function ClipLibrary({
             </span>
           </div>
 
-          <div className="search-wrap">
-            <input
-              ref={searchRef}
-              className="search-input"
-              type="text"
-              aria-label="Search clips or games"
-              placeholder="Search clips or games (Ctrl+F)..."
-              value={search}
-              onChange={(e) => onSearchChange(e.target.value)}
-            />
-            {search && (
-              <button
-                type="button"
-                className="search-clear-btn"
-                aria-label="Clear search"
-                onClick={() => onSearchChange("")}
-              >
-                <X size={13} />
-              </button>
-            )}
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="search-wrap">
+              <input
+                ref={searchRef}
+                className="search-input"
+                type="text"
+                aria-label="Search clips or games"
+                placeholder="Search clips or games (Ctrl+F)..."
+                value={search}
+                onChange={(e) => onSearchChange(e.target.value)}
+              />
+              {search && (
+                <button
+                  type="button"
+                  className="search-clear-btn"
+                  aria-label="Clear search"
+                  onClick={() => onSearchChange("")}
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn btn-icon"
+              title="Refresh clip library (F5)"
+              aria-label="Refresh clip library"
+              onClick={onRefreshLibrary}
+            >
+              <RefreshCw size={14} />
+            </button>
           </div>
         </div>
 

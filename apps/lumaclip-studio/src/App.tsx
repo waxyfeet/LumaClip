@@ -32,6 +32,8 @@ export function App() {
   const autoOpenedWizardRef = useRef(false);
 
   const [activeBundle, setActiveBundle] = useState<PreparedEditorBundle | null>(null);
+  const activeBundleRef = useRef<PreparedEditorBundle | null>(null);
+  activeBundleRef.current = activeBundle;
   const [thumbVersions, setThumbVersions] = useState<Record<string, number>>({});
   const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
   const [hardwareError, setHardwareError] = useState<string | null>(null);
@@ -87,6 +89,23 @@ export function App() {
     }
   }, []);
 
+  const reconcileAndRefresh = useCallback(
+    async (force: boolean) => {
+      try {
+        const removed = await invoke<number>("reconcile_library", { force });
+        if (removed > 0 || force) {
+          await refreshLibrary();
+        }
+      } catch (e) {
+        console.warn("Library reconcile failed:", e);
+        if (force) {
+          await refreshLibrary();
+        }
+      }
+    },
+    [refreshLibrary]
+  );
+
   const telemetryInFlightRef = useRef(false);
   const lastUnfocusedPollRef = useRef(0);
   const pollTelemetry = useCallback((force = false) => {
@@ -117,6 +136,7 @@ export function App() {
       }
       if (mounted) {
         await refreshLibrary();
+        void reconcileAndRefresh(false);
         pollTelemetry(true);
         invoke<HardwareCapabilities>("get_system_hardware")
           .then((hw) => {
@@ -133,7 +153,12 @@ export function App() {
 
     const timer = window.setInterval(() => pollTelemetry(false), 1200);
     const onVisibility = () => {
-      if (!document.hidden && document.hasFocus()) pollTelemetry(true);
+      if (!document.hidden && document.hasFocus()) {
+        pollTelemetry(true);
+        if (!activeBundleRef.current) {
+          void reconcileAndRefresh(false);
+        }
+      }
     };
     const onFocus = () => {
       // Gentle compositor wakeup after DWM/fullscreen game transitions on multi-monitor setups
@@ -142,6 +167,9 @@ export function App() {
         document.documentElement.style.transform = "";
       });
       pollTelemetry(true);
+      if (!activeBundleRef.current) {
+        void reconcileAndRefresh(false);
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("focus", onFocus);
@@ -152,9 +180,12 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("focus", onFocus);
     };
-  }, [refreshLibrary, pollTelemetry]);
+  }, [refreshLibrary, reconcileAndRefresh, pollTelemetry]);
 
   useEffect(() => {
+    const unlistenReconcilePromise = listen<number>("library-reconciled", () => {
+      void refreshLibrary();
+    });
     const unlistenPromise = listen<RecorderUiEvent>("recorder-event", (event) => {
       const ev = event.payload;
       if (ev.kind === "replay_saved") {
@@ -195,6 +226,7 @@ export function App() {
       }
     });
     return () => {
+      unlistenReconcilePromise.then((unlisten) => unlisten());
       unlistenPromise.then((unlisten) => unlisten());
     };
   }, [pollTelemetry, refreshLibrary, showToast]);
@@ -349,6 +381,7 @@ export function App() {
           onFilterChange={setFilter}
           onSearchChange={setSearch}
           onOpenClip={handleOpenClip}
+          onRefreshLibrary={() => void reconcileAndRefresh(true)}
           onOpenSettings={() => setShowSettings(true)}
           onToggleStar={async (clip) => {
             try {

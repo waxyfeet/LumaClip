@@ -366,38 +366,82 @@ impl ClipCatalog {
         Ok(record)
     }
 
-    /// Removes stale DB rows whose backing `file_path` no longer exists on disk.
+    /// Checks whether the backing volume/drive root of `path` (e.g. `F:\`) is currently mounted.
+    /// Prevents wiping library entries when a removable SD card or external drive is unplugged.
+    fn is_volume_root_available(path: &Path) -> bool {
+        use std::path::Component;
+        let mut prefix_root = PathBuf::new();
+        let mut has_prefix = false;
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(_) => {
+                    prefix_root.push(comp);
+                    has_prefix = true;
+                }
+                Component::RootDir if has_prefix => {
+                    prefix_root.push(comp);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if !has_prefix {
+            return true;
+        }
+        matches!(prefix_root.try_exists(), Ok(true))
+    }
+
+    /// Removes stale DB rows whose backing `file_path` no longer exists on disk (plus orphaned thumbnails).
     pub fn reconcile_missing_files(&self) -> Result<usize> {
-        let mut stmt = self.conn.prepare("SELECT id, file_path FROM clips")?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, file_path, thumbnail_path FROM clips")?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
 
-        let missing_ids: Vec<String> = rows
+        let missing: Vec<(String, Option<String>)> = rows
             .into_iter()
-            .filter_map(|(id, path_str)| match Path::new(&path_str).try_exists() {
-                Ok(false) => Some(id),
-                Ok(true) => None,
-                Err(err) => {
-                    tracing::warn!("Skipping reconcile check for '{}': {err}", path_str);
-                    None
+            .filter_map(|(id, path_str, thumb_str)| {
+                let path = Path::new(&path_str);
+                if !Self::is_volume_root_available(path) {
+                    return None;
+                }
+                match path.try_exists() {
+                    Ok(false) => Some((id, thumb_str)),
+                    Ok(true) => None,
+                    Err(err) => {
+                        tracing::warn!("Skipping reconcile check for '{}': {err}", path_str);
+                        None
+                    }
                 }
             })
             .collect();
 
-        if missing_ids.is_empty() {
+        if missing.is_empty() {
             return Ok(0);
         }
 
         let tx = ImmediateTxGuard::begin(&self.conn)?;
         let mut removed = 0usize;
-        for id in missing_ids {
-            removed += self
+        let mut orphaned_thumbs: Vec<String> = Vec::new();
+        for (id, thumb_opt) in missing {
+            let deleted = self
                 .conn
                 .execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+            if deleted > 0 {
+                removed += deleted;
+                if let Some(t) = thumb_opt.filter(|s| !s.trim().is_empty()) {
+                    orphaned_thumbs.push(t);
+                }
+            }
         }
         tx.commit()?;
+
+        for thumb_path in orphaned_thumbs {
+            let _ = remove_file_if_exists(Path::new(&thumb_path));
+        }
         Ok(removed)
     }
 
@@ -996,5 +1040,55 @@ mod tests {
         assert_eq!(overwritten.tracks.len(), 1);
         assert_eq!(overwritten.tracks[0].name, "Mixed");
         assert_eq!(overwritten.thumbnail_path.as_deref(), Some(new_thumb.as_path()));
+    }
+
+    #[test]
+    fn reconcile_missing_files_removes_orphaned_thumbs_and_guards_unmounted_volumes() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_reconcile_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+
+        let existing_mp4 = dir.join("keep.mp4");
+        let existing_thumb = dir.join("keep.webp");
+        std::fs::write(&existing_mp4, b"video").unwrap();
+        std::fs::write(&existing_thumb, b"thumb").unwrap();
+
+        let deleted_mp4 = dir.join("gone.mp4");
+        let orphaned_thumb = dir.join("gone.webp");
+        std::fs::write(&deleted_mp4, b"video").unwrap();
+        std::fs::write(&orphaned_thumb, b"thumb").unwrap();
+
+        let mut c1 = make_test_clip("keep1", "Keep", "Game", existing_mp4.clone());
+        c1.thumbnail_path = Some(existing_thumb.clone());
+        let mut c2 = make_test_clip("gone1", "Gone", "Game", deleted_mp4.clone());
+        c2.thumbnail_path = Some(orphaned_thumb.clone());
+        let unmounted = make_test_clip(
+            "unmounted1",
+            "Unmounted",
+            "Game",
+            PathBuf::from(r"\\nonexistent-lumaclip-share-0000\clips\test.mp4"),
+        );
+
+        db.insert_clip(&c1).unwrap();
+        db.insert_clip(&c2).unwrap();
+        db.insert_clip(&unmounted).unwrap();
+
+        // Simulate user deleting gone.mp4 externally in Windows Explorer
+        std::fs::remove_file(&deleted_mp4).unwrap();
+        assert!(ClipCatalog::is_volume_root_available(&dir));
+        assert!(!ClipCatalog::is_volume_root_available(Path::new(
+            r"\\nonexistent-lumaclip-share-0000\clips\test.mp4"
+        )));
+
+        let removed = db.reconcile_missing_files().unwrap();
+        assert_eq!(removed, 1);
+        assert!(db.get_clip("keep1").unwrap().is_some());
+        assert!(db.get_clip("gone1").unwrap().is_none());
+        assert!(db.get_clip("unmounted1").unwrap().is_some());
+        assert!(existing_thumb.exists());
+        assert!(!orphaned_thumb.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,6 +23,52 @@ pub fn is_safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Canonical flat folder layout resolved from a user-configured capture location.
+///
+/// - If `configured_dir` already ends with `LumaClip` (case-insensitive), it is used directly as `root`.
+/// - Otherwise (e.g. `F:\` or `D:\Recordings`), nests inside `<configured_dir>\LumaClip`.
+/// - Stores all captured/trimmed clips in `root\Clips` and shared/transcoded exports in `root\Exports`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageLayout {
+    pub root: PathBuf,
+    pub clips_dir: PathBuf,
+    pub exports_dir: PathBuf,
+}
+
+pub fn resolve_storage_layout(configured_dir: &Path) -> StorageLayout {
+    use std::path::Component;
+
+    let mut meaningful = configured_dir
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir));
+    let is_already_lumaclip = meaningful
+        .next_back()
+        .and_then(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().eq_ignore_ascii_case("lumaclip")),
+            _ => None,
+        })
+        .unwrap_or(false);
+
+    let root = if is_already_lumaclip {
+        // Strip trailing separator artifacts while keeping exact casing if possible
+        let mut clean = PathBuf::new();
+        for comp in configured_dir.components() {
+            if !matches!(comp, Component::CurDir) {
+                clean.push(comp);
+            }
+        }
+        clean
+    } else {
+        configured_dir.join("LumaClip")
+    };
+
+    StorageLayout {
+        clips_dir: root.join("Clips"),
+        exports_dir: root.join("Exports"),
+        root,
+    }
+}
+
 /// Standard directories used by both `lumaclip-daemon` and `lumaclip-studio`.
 #[derive(Debug, Clone)]
 pub struct LumaClipPaths {
@@ -270,5 +316,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_storage_layout_normalizes_root_and_avoids_double_nesting() {
+        let drive_root = resolve_storage_layout(Path::new(r"F:\"));
+        assert_eq!(drive_root.root, PathBuf::from(r"F:\LumaClip"));
+        assert_eq!(drive_root.clips_dir, PathBuf::from(r"F:\LumaClip\Clips"));
+        assert_eq!(drive_root.exports_dir, PathBuf::from(r"F:\LumaClip\Exports"));
+
+        let already_named = resolve_storage_layout(Path::new(r"F:\LumaClip"));
+        assert_eq!(already_named.root, PathBuf::from(r"F:\LumaClip"));
+        assert_eq!(already_named.clips_dir, PathBuf::from(r"F:\LumaClip\Clips"));
+        assert_eq!(already_named.exports_dir, PathBuf::from(r"F:\LumaClip\Exports"));
+
+        let trailing_slash = resolve_storage_layout(Path::new(r"F:\lumaclip\"));
+        assert_eq!(trailing_slash.root, PathBuf::from(r"F:\lumaclip"));
+        assert_eq!(trailing_slash.clips_dir, PathBuf::from(r"F:\lumaclip\Clips"));
+        assert_eq!(trailing_slash.exports_dir, PathBuf::from(r"F:\lumaclip\Exports"));
+
+        let custom_dir = resolve_storage_layout(Path::new(r"D:\Recordings"));
+        assert_eq!(custom_dir.root, PathBuf::from(r"D:\Recordings\LumaClip"));
+        assert_eq!(custom_dir.clips_dir, PathBuf::from(r"D:\Recordings\LumaClip\Clips"));
+        assert_eq!(custom_dir.exports_dir, PathBuf::from(r"D:\Recordings\LumaClip\Exports"));
+
+        let videos_default = resolve_storage_layout(Path::new(r"C:\Users\Alice\Videos\LumaClip"));
+        assert_eq!(
+            videos_default.root,
+            PathBuf::from(r"C:\Users\Alice\Videos\LumaClip")
+        );
+        assert_eq!(
+            videos_default.clips_dir,
+            PathBuf::from(r"C:\Users\Alice\Videos\LumaClip\Clips")
+        );
+        assert_eq!(
+            videos_default.exports_dir,
+            PathBuf::from(r"C:\Users\Alice\Videos\LumaClip\Exports")
+        );
     }
 }

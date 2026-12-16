@@ -185,6 +185,17 @@ export function ClipEditor({
   const [curtainPct, setCurtainPct] = useState(50);
   const [confirmBackWhileBusy, setConfirmBackWhileBusy] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+
+  useEffect(() => {
+    if (!confirmOverwrite) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setConfirmOverwrite(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmOverwrite]);
   const [hoverNit, setHoverNit] = useState<{
     sec: number;
     peak: number;
@@ -1268,30 +1279,6 @@ export function ClipEditor({
           </div>
         )}
 
-        {confirmOverwrite && (
-          <div className="delete-confirm-bar" style={{ padding: "8px 14px" }}>
-            <span>
-              Overwrite the original replay file on disk? This permanently replaces the raw recording to save space.
-            </span>
-            <div style={{ display: "flex", gap: 6 }}>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setConfirmOverwrite(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={handleOverwriteOriginal}
-              >
-                Confirm Overwrite
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* Video Monitor + Live Dual-Layer HDR Lab Split-Screen + Draggable Crop Overlay */}
         <div className="monitor-stage">
           <div
@@ -1598,15 +1585,51 @@ export function ClipEditor({
             >
               <Save size={13} /> Save as New Clip
             </button>
-            <button
-              type="button"
-              className="btn btn-amber"
-              disabled={!!busyLabel}
-              title="Replace the raw replay file on disk with your trimmed edit to save space"
-              onClick={() => setConfirmOverwrite(true)}
-            >
-              <Scissors size={13} /> Overwrite Original
-            </button>
+            {confirmOverwrite ? (
+              <div
+                role="alertdialog"
+                aria-label="Confirm overwrite original"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "3px 4px 3px 10px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(251, 113, 133, 0.72)",
+                  background: "rgba(127, 29, 29, 0.45)",
+                  boxShadow: "0 0 0 1px rgba(251, 113, 133, 0.2)",
+                }}
+              >
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: "#fecdd3" }}>
+                  Replace original ({formatTimecode(effectiveKeptMs)} kept)?
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={!!busyLabel}
+                  onClick={handleOverwriteOriginal}
+                >
+                  Confirm Overwrite
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setConfirmOverwrite(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-amber"
+                disabled={!!busyLabel}
+                title="Replace the raw replay file on disk with your trimmed edit to save space"
+                onClick={() => setConfirmOverwrite(true)}
+              >
+                <Scissors size={13} /> Overwrite Original
+              </button>
+            )}
           </div>
         </div>
 
@@ -2152,7 +2175,7 @@ export function ClipEditor({
               </span>
             </div>
             <div className="size-pills">
-              {[10, 25, 50, 500].map((mb) => (
+              {[10, 20, 25, 50, 500].map((mb) => (
                 <button
                   type="button"
                   key={mb}

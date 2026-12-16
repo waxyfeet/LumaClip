@@ -1354,6 +1354,7 @@ export function SettingsModal({
                     }
                   >
                     <option value={10}>10 MB (Free)</option>
+                    <option value={20}>20 MB</option>
                     <option value={25}>25 MB</option>
                     <option value={50}>50 MB (Nitro Basic)</option>
                     <option value={500}>500 MB (Nitro)</option>
