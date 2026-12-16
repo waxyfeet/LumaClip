@@ -10,7 +10,7 @@ LumaClip is a native Windows 11 zero-copy D3D11 + HLSL + NVENC gameplay recorder
 - **0% GPU Game-Only Standby**: Automatically sleeps at 0% GPU/NVENC/disk until a detected game launches, using positive game signals plus a 1-click **Not a Game (Ignore)** toggle.
 - **3-Second GOP Compact Replays**: Recalibrated CQ-VBR tiers (`Compact`, `Balanced`, `Archival`) and 3-second IDR intervals target ~100–180 MB for a 2-minute 1440p60 clip instead of 500+ MB raw dumps.
 - **Final Cut-Style Inline Clip Editor**: Opens clips instantaneously via direct Range-capable streaming with async waveform + 12-frame filmstrip hydration, hover skimming, chunky bracket handles, `B` blade middle-snipping, speed (`0.5×` / `1×` / `2×`), crop presets (`Original`, `16:9`, `9:16`, `1:1`), `0.3s` audio fades, live HDR Lab split-screen tone mapping, and 1-click **Grab Still Frame** to clipboard.
-- **Discord 10 MB Auto-Fit & Multi-Track Audio**: Captures isolated Game, Voice Chat, Microphone, and Other Desktop audio tracks into separate AAC lanes, and fits clips cleanly into Discord's **10 MB free tier** (or 25 / 50 / 500 MB) with GPU `libplacebo` HDR->SDR tone mapping and automatic clipboard copy — **without trial-and-error re-encodes**.
+- **Discord 10 MB Auto-Fit & Multi-Track Audio**: Captures isolated Game, Voice Chat, Microphone, and Other Desktop audio tracks into separate AAC lanes, and fits clips cleanly into Discord's **10 MB free tier** (or 20 / 25 / 50 / 500 MB) with GPU `libplacebo` HDR->SDR tone mapping and automatic clipboard copy — **without trial-and-error re-encodes**.
 - **Sanitized 1-Click Diagnostics**: Export a redacted `.zip` (`Settings → Sharing & System → Advanced Tooling`) containing GPU/monitor specs, FFmpeg status, recent logs, and redacted config (zero usernames, webhooks, or OAuth tokens).
 
 ## Requirements
@@ -34,11 +34,11 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 ## Alpha Status & Contributing
 
-LumaClip is in **early alpha** (`v0.1.0`) and actively evolving through real-world gameplay testing — especially multi-monitor HDR capture, automated clip sizing for Discord's 10 MB free tier without trial-and-error re-encodes, and hardware compatibility across RTX 20/30/40/50 cards.
+LumaClip is in **early alpha** and actively evolving through real-world gameplay testing — especially multi-monitor HDR capture, automated clip sizing for Discord's 10 MB free tier without trial-and-error re-encodes, and hardware compatibility across RTX 20/30/40/50 cards.
 
-Bug reports, PRs, and feature suggestions are welcome! If you hit an issue, open Settings → **Sharing & System** → **Advanced Tooling** → **Export Diagnostics** and attach the generated sanitized `.zip` to your GitHub issue.
+Bug reports, PRs, and feature suggestions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local build/test setup and PR guidelines, or export a sanitized diagnostics bundle from Settings → **Sharing & System** → **Advanced Tooling** → **Export Diagnostics** and attach the `.zip` to your GitHub issue.
 
 ## License & FFmpeg Notice
 
-- **LumaClip** source code is licensed under the MIT License.
+- **LumaClip** source code is licensed under the [MIT License](LICENSE).
 - **FFmpeg Bundling Notice**: Official installer builds bundle unmodified **FFmpeg** shared binaries (`ffmpeg.exe`, `ffprobe.exe`, and associated `*.dll` libraries) alongside `LumaClip.exe`, invoking them out-of-process as separate CLI executables. Depending on the FFmpeg build configuration (`Gyan.FFmpeg.Shared`), those FFmpeg binaries are distributed under the **GNU LGPL v2.1+** or **GNU GPL v3+**, with corresponding upstream source code and build notices available from [FFmpeg.org](https://ffmpeg.org/download.html) and [gyan.dev/ffmpeg/builds](https://www.gyan.dev/ffmpeg/builds/).
