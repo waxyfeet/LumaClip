@@ -15,6 +15,7 @@ import type {
   RecorderUiEvent,
   SettingsTab,
 } from "./types";
+import { exeEntryFileName } from "./types";
 
 export function App() {
   const [mediaBaseUrl, setMediaBaseUrl] = useState("");
@@ -313,7 +314,14 @@ export function App() {
   const handleIgnoreGameExe = async (exeName: string) => {
     try {
       await invoke("ignore_game_exe", { exeName });
-      showToast(`Ignored "${exeName}" — returning to 0% GPU Standby.`);
+      showToast(
+        `Ignored "${exeEntryFileName(exeName)}" — returning to 0% GPU Standby. Undo under Settings > Video > Advanced.`
+      );
+      // The recorder changed the lists in the settings. Without this, Settings would open
+      // on the old lists (no entry to undo) and saving there would write them back.
+      invoke<AppConfig>("get_config")
+        .then(setConfig)
+        .catch(() => {});
       pollTelemetry(true);
       await refreshLibrary();
     } catch (e) {

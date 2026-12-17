@@ -229,6 +229,20 @@ pub struct ExportResult {
     /// `true` when the video stream was copied bit-exact (no re-encode).
     #[serde(default)]
     pub video_stream_copied: bool,
+    /// `true` when an HDR clip was tone-mapped by the CPU (`zscale`) fallback because the GPU
+    /// tone-mapper (`libplacebo`) failed on this machine. The two do not use the same curves,
+    /// so the picture differs from a GPU export of the same clip; the user is told.
+    #[serde(default)]
+    pub tonemap_cpu_fallback: bool,
+}
+
+/// Shown to the user when [`ExportResult::tonemap_cpu_fallback`] is set.
+pub const TONEMAP_CPU_FALLBACK_NOTICE: &str = "The GPU tone-mapper (libplacebo) did not work on this PC, so this clip was tone-mapped on the CPU instead. It uses a different tone curve, so brightness and colour can differ from a GPU export of the same clip.";
+
+/// Whether the finished export was tone-mapped by the CPU fallback: the source is HDR, the
+/// output is SDR, and the GPU tone-mapper is not what produced it.
+fn tonemap_fell_back_to_cpu(src_is_hdr: bool, mode: &ExportMode, used_libplacebo: bool) -> bool {
+    src_is_hdr && !matches!(mode, ExportMode::LosslessHdr) && !used_libplacebo
 }
 
 impl ExportResult {
@@ -524,6 +538,7 @@ where
         kept_segments_ms,
         speed,
         video_stream_copied,
+        tonemap_cpu_fallback: tonemap_fell_back_to_cpu(req.src_is_hdr, &req.mode, used_libplacebo),
     })
 }
 
@@ -1215,6 +1230,27 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let err = run_export_cancellable(&req, &cancel, |_| {}).unwrap_err();
         assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn a_cpu_tonemap_fallback_is_reported_only_when_it_changed_the_picture() {
+        let sdr = ExportMode::GpuToneMapSdr {
+            tonemap: ToneMapParams::default(),
+            use_av1: false,
+        };
+        // HDR -> SDR that ended up on the CPU path: the user is told.
+        assert!(tonemap_fell_back_to_cpu(true, &sdr, false));
+        // The GPU path worked.
+        assert!(!tonemap_fell_back_to_cpu(true, &sdr, true));
+        // Nothing was tone-mapped: an SDR source, or HDR kept as HDR.
+        assert!(!tonemap_fell_back_to_cpu(false, &sdr, false));
+        assert!(!tonemap_fell_back_to_cpu(true, &ExportMode::LosslessHdr, false));
+        // An older saved result without the field reads as "no fallback".
+        let old: ExportResult = serde_json::from_str(
+            r#"{"output_path":"a.mp4","file_size_bytes":1,"copied_to_clipboard":false}"#,
+        )
+        .unwrap();
+        assert!(!old.tonemap_cpu_fallback);
     }
 
     #[test]

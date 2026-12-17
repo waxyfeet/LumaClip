@@ -425,6 +425,10 @@ pub fn create_sanitized_diagnostics_zip(
             *title = serde_json::Value::String("[title redacted]".into());
         }
     }
+    // Where the game is installed is nobody else's business; the executable name is enough.
+    if let Some(obj) = tel_value.as_object_mut() {
+        obj.remove("active_game_path");
+    }
     let tel_json = scrub(&serde_json::to_string_pretty(&tel_value)?);
     let cfg_json = redact_config_json(cfg, userprofile.as_deref(), username.as_deref());
 

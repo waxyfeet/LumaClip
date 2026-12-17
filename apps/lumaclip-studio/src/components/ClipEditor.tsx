@@ -348,6 +348,9 @@ export function ClipEditor({
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  // Something the user should know about a finished export that is not an error, e.g. that
+  // the tone-mapping fell back to the CPU and looks different. Sent by the host.
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const editOptions: EditOptions = useMemo(
@@ -558,9 +561,11 @@ export function ClipEditor({
   useEffect(() => {
     const un1 = listen<number>("export-progress", (e) => setProgress(e.payload));
     const un2 = listen<number>("upload-progress", (e) => setProgress(e.payload));
+    const un3 = listen<string>("export-notice", (e) => setExportNotice(e.payload));
     return () => {
       un1.then((f) => f());
       un2.then((f) => f());
+      un3.then((f) => f());
     };
   }, []);
 
@@ -1003,6 +1008,7 @@ export function ClipEditor({
   const nothingKept = () => {
     if (keptSegments.length > 0) return false;
     setStatusMsg(null);
+    setExportNotice(null);
     setErrorMsg(
       "Nothing is selected: the trim range is entirely inside a removed section. Move a trim handle or undo the last cut."
     );
@@ -1015,6 +1021,7 @@ export function ClipEditor({
     setProgress(0);
     setErrorMsg(null);
     setStatusMsg(null);
+    setExportNotice(null);
     try {
       const created = await invoke<ClipRecord>("save_trimmed_clip", {
         payload: {
@@ -1049,6 +1056,7 @@ export function ClipEditor({
     setProgress(0);
     setErrorMsg(null);
     setStatusMsg(null);
+    setExportNotice(null);
     if (playing) {
       videoRef.current?.pause();
       for (const a of audioElsRef.current) a.pause();
@@ -1165,6 +1173,7 @@ export function ClipEditor({
     setProgress(0);
     setErrorMsg(null);
     setStatusMsg(null);
+    setExportNotice(null);
     setClipboardFailed(false);
     try {
       const mode =
@@ -1185,12 +1194,15 @@ export function ClipEditor({
       });
       const requestedStartMs = keptSegments.length > 0 ? keptSegments[0][0] : Math.round(startMs);
       const actualStartMs = res.kept_segments_ms?.[0]?.[0] ?? requestedStartMs;
+      // The host keeps the original after a CPU tone-map fallback: the export does not
+      // look like the preview, and the original is the only way to redo it.
+      const originalKept = deleteOriginal && !!res.tonemap_cpu_fallback;
       setStatusMsg(
         `Exported (${formatBytes(res.file_size_bytes)}) -> ${res.output_path}${
           res.video_stream_copied ? keyframeLeadInNote(requestedStartMs - actualStartMs) : ""
-        }`
+        }${originalKept ? " — the original clip was not deleted, so you can export it again" : ""}`
       );
-      if (deleteOriginal) {
+      if (deleteOriginal && !originalKept) {
         onClipChanged();
         onBack();
       }
@@ -1215,6 +1227,7 @@ export function ClipEditor({
     setProgress(0);
     setErrorMsg(null);
     setStatusMsg(null);
+    setExportNotice(null);
     setClipboardFailed(false);
     try {
       const res = await invoke<ExportResult>("export_clip", {
@@ -1278,6 +1291,7 @@ export function ClipEditor({
     setProgress(0);
     setErrorMsg(null);
     setStatusMsg(null);
+    setExportNotice(null);
     setClipboardFailed(false);
     try {
       const exp = await invoke<ExportResult>("export_clip", {
@@ -2973,6 +2987,16 @@ export function ClipEditor({
               <Check size={14} style={{ flexShrink: 0, marginTop: 1 }} />
               <span style={{ wordBreak: "break-word" }}>{statusMsg}</span>
             </div>
+          </div>
+        )}
+
+        {exportNotice && !busyLabel && (
+          <div
+            className="panel-card"
+            role="status"
+            style={{ borderColor: "rgba(251, 191, 36, 0.45)", color: "var(--accent-amber)", fontSize: 11.5 }}
+          >
+            <span style={{ wordBreak: "break-word" }}>{exportNotice}</span>
           </div>
         )}
 
