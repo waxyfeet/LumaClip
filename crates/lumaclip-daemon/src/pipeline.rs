@@ -12,7 +12,7 @@ use lumaclip_buffer::{
     GopSpillIter, RingSnapshotter, RingWriter, SpillReadFailure, SpillScan, StoredAudioPacket,
     StoredVideoPacket,
 };
-use crate::game_detect::GameQualifier;
+use crate::game_detect::{desktop_ui_framework_now, GameQualifier};
 use lumaclip_capture::{
     qpc_now_us, CfrFramePacer, ColorConvertPipeline, DxgiOutputCapturer, GpuDeviceContext,
     WgcWindowCapturer,
@@ -1610,7 +1610,19 @@ fn run_pipeline_thread(
                             &cfg.video.forced_game_executables,
                         )
                 });
-                game_qualifier.admit(likely.map(|f| (f.hwnd_raw, f.pid)), trusted, poll_at)
+                game_qualifier.admit_confirmed(
+                    likely.map(|f| (f.hwnd_raw, f.pid)),
+                    trusted,
+                    poll_at,
+                    // The detector remembers for some seconds whether a program is a
+                    // desktop program built on a UI framework. Before a new window
+                    // becomes the game, that is asked afresh.
+                    || {
+                        likely.is_some_and(|f| {
+                            !desktop_ui_framework_now(f.pid, f.full_path.as_deref())
+                        })
+                    },
+                )
             };
 
             if let Some(ref f) = detected {
