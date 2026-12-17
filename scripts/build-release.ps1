@@ -6,7 +6,15 @@ param(
     [switch]$Offline,
     # Build an installer without FFmpeg (development only: exports will not work
     # unless the user has FFmpeg on PATH).
-    [switch]$NoFfmpeg
+    [switch]$NoFfmpeg,
+    # Record the FFmpeg build found now in scripts\ffmpeg-pin.json as the one releases
+    # are made with. Do this on purpose after updating FFmpeg, and commit the file.
+    [switch]$WriteFfmpegPin,
+    # Build although the FFmpeg found is not the pinned one (development only).
+    [switch]$IgnoreFfmpegPin,
+    # Build although the FFmpeg found lacks a filter or encoder LumaClip uses
+    # (development only).
+    [switch]$AllowIncompleteFfmpeg
 )
 
 $ErrorActionPreference = "Stop"
@@ -117,6 +125,9 @@ try {
         }
     }
 
+    if ($NoFfmpeg -and $WriteFfmpegPin) {
+        throw "[build-release] -WriteFfmpegPin needs an FFmpeg to pin: do not combine it with -NoFfmpeg."
+    }
     $ffBinDir = if ($NoFfmpeg) { $null } else { Find-FfmpegBinDir -ExplicitDir $FfmpegDir -AllowStatic:$AllowStaticFfmpeg }
     if ($ffBinDir) {
         Write-Host "[build-release] Bundling FFmpeg + ffprobe (+ shared DLLs) from: $ffBinDir"
@@ -126,6 +137,45 @@ try {
         # The installer tells users FFmpeg is bundled and removes any FFmpeg already in the
         # install folder, so a release without it must not be produced by accident.
         throw "[build-release] Shared FFmpeg build (ffmpeg.exe + ffprobe.exe + avcodec-*.dll) not found. Install 'winget install Gyan.FFmpeg.Shared', pass -FfmpegDir <shared-bin>, or pass -NoFfmpeg for a development build without FFmpeg."
+    }
+
+    # Before anything is built: is this an FFmpeg that can do what LumaClip asks of it,
+    # and is it the build releases are meant to be made with? Before, whatever FFmpeg was
+    # found went into the installer as long as it started.
+    if ($ffBinDir) {
+        . (Join-Path $PSScriptRoot "ffmpeg-checks.ps1")
+        $ffMissing = Get-FfmpegMissingFeatures (Join-Path $ffBinDir "ffmpeg.exe")
+        if ($ffMissing.Count -gt 0) {
+            $ffMissingText = "The FFmpeg in '$ffBinDir' lacks: $($ffMissing -join ', '). What needs these (exports, thumbnails, previews) would fail or fall back to a slower path."
+            if ($AllowIncompleteFfmpeg) {
+                Write-Warning "[build-release] $ffMissingText"
+            } else {
+                throw "[build-release] $ffMissingText Use a full shared build (winget install Gyan.FFmpeg.Shared), or pass -AllowIncompleteFfmpeg for a development build."
+            }
+        }
+
+        $ffIdentity = Get-FfmpegBuildIdentity $ffBinDir
+        $ffPinFile = Join-Path $PSScriptRoot "ffmpeg-pin.json"
+        Write-Host "[build-release] FFmpeg: $($ffIdentity.version)"
+        Write-Host "[build-release] ffmpeg.exe SHA-256: $($ffIdentity.files['ffmpeg.exe'])"
+        if ($WriteFfmpegPin) {
+            Write-FfmpegPin $ffIdentity $ffPinFile
+            Write-Host "[build-release] Pinned this FFmpeg build in $ffPinFile. Commit that file."
+        } elseif (Test-Path $ffPinFile) {
+            $ffPinDiff = Compare-FfmpegPin $ffIdentity $ffPinFile
+            if ($ffPinDiff.Count -gt 0) {
+                $ffPinText = "The FFmpeg in '$ffBinDir' is not the pinned build: $($ffPinDiff -join '; ')."
+                if ($IgnoreFfmpegPin) {
+                    Write-Warning "[build-release] $ffPinText"
+                } else {
+                    throw "[build-release] $ffPinText If the change is intended, run again with -WriteFfmpegPin and commit scripts\ffmpeg-pin.json; pass -IgnoreFfmpegPin for a development build."
+                }
+            } else {
+                Write-Host "[build-release] FFmpeg matches the pinned build."
+            }
+        } else {
+            Write-Warning "[build-release] No scripts\ffmpeg-pin.json: the FFmpeg build is not pinned. Run with -WriteFfmpegPin to pin this one."
+        }
     }
 
     Ensure-MsvcEnv
@@ -181,7 +231,9 @@ try {
         $bundleItems.Add(@{ Path = $distFfmpeg; Entry = "ffmpeg.exe" })
         $bundleItems.Add(@{ Path = $distFfprobe; Entry = "ffprobe.exe" })
 
-        foreach ($dll in (Get-ChildItem -Path $ffBinDir -Filter "*.dll" -File -ErrorAction SilentlyContinue)) {
+        # The same files the pin covers (in Windows PowerShell, -Filter "*.dll" alone also
+        # matches names such as x.dll_old).
+        foreach ($dll in (Get-ChildItem -Path $ffBinDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq ".dll" })) {
             $dstDll = Join-Path $distDir $dll.Name
             Copy-Item -Force -Path $dll.FullName -Destination $dstDll
             $bundleItems.Add(@{ Path = $dstDll; Entry = $dll.Name })

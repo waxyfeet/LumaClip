@@ -20,7 +20,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW,
+    SetPropW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP,
@@ -34,6 +35,21 @@ const WM_APP_UI_EVENT: u32 = WM_APP + 11;
 const TRAY_ICON_UID: u32 = 1;
 const IDT_TOOLTIP_REFRESH: usize = 1;
 pub const WAKE_STUDIO_MSG_NAME: PCWSTR = w!("LumaClipShowStudio");
+
+/// The installer and uninstaller find the tray window by its class, see from the
+/// property that this version understands the request, and post the registered message.
+/// LumaClip then quits as it does for "Quit" in the tray menu: capture stops, a
+/// recording in progress is written, running saves finish. (They used to end the process
+/// after 0.9 s.) The three names are repeated in the installer; a test compares them.
+///
+/// The window and its property stay until that is done, so an installer started while
+/// LumaClip is already quitting still finds it and waits.
+pub const TRAY_WINDOW_CLASS: PCWSTR = w!("LumaClipUnifiedTrayWindow");
+pub const QUIT_MSG_NAME: PCWSTR = w!("LumaClipQuit");
+pub const ACCEPTS_QUIT_PROP: PCWSTR = w!("LumaClipAcceptsQuit");
+
+/// The id Windows gave [`QUIT_MSG_NAME`]; 0 until the tray thread has registered it.
+static QUIT_MSG_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 const IDM_OPEN_STUDIO: usize = 1001;
 const IDM_TOGGLE_REPLAY: usize = 1002;
@@ -176,6 +192,17 @@ pub fn spawn_tray_thread(
 
             let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
             let wm_show_studio = unsafe { RegisterWindowMessageW(WAKE_STUDIO_MSG_NAME) };
+            let wm_quit_request = unsafe { RegisterWindowMessageW(QUIT_MSG_NAME) };
+            if wm_quit_request != 0 {
+                QUIT_MSG_ID.store(wm_quit_request, Ordering::Release);
+                unsafe {
+                    let _ = SetPropW(
+                        tray_hwnd,
+                        ACCEPTS_QUIT_PROP,
+                        windows::Win32::Foundation::HANDLE(1 as *mut _),
+                    );
+                }
+            }
 
             if !add_tray_icon(tray_hwnd, hicon, &initial_tip) {
                 tracing::warn!(
@@ -380,6 +407,10 @@ pub fn spawn_tray_thread(
                 let _ = KillTimer(tray_hwnd, IDT_TOOLTIP_REFRESH);
                 hotkeys::unregister_hotkeys();
                 remove_tray_icon(tray_hwnd);
+                // Stops capture and waits for the recording and running saves to be
+                // written. The window is still there meanwhile: see `TRAY_WINDOW_CLASS`.
+                (*tray_ctx_ptr).recorder.shutdown();
+                let _ = RemovePropW(tray_hwnd, ACCEPTS_QUIT_PROP);
                 let _ = DestroyWindow(tray_hwnd);
                 let ctx_box = Box::from_raw(tray_ctx_ptr);
                 let _ = DestroyIcon(ctx_box.hicon);
@@ -421,7 +452,7 @@ fn tray_menu_status_text(tel: &DaemonTelemetry) -> String {
 fn create_hidden_tray_window() -> Result<HWND> {
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
-        let class_name = w!("LumaClipUnifiedTrayWindow");
+        let class_name = TRAY_WINDOW_CLASS;
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
             hInstance: hinstance.into(),
@@ -557,6 +588,14 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
+        // An installer or uninstaller asks LumaClip to quit: the same as "Quit" in the
+        // tray menu. Answered here and not in the thread's message loop, because while
+        // the tray menu is open its own loop delivers messages straight to this function.
+        _ if msg != 0 && msg == QUIT_MSG_ID.load(Ordering::Acquire) => {
+            ctx.shutting_down.store(true, Ordering::Release);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }

@@ -32,6 +32,11 @@ Build and package `dist\LumaClip.exe` + `dist\LumaClipSetup.exe`:
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
+The script checks the FFmpeg it is about to bundle: it must have the filters and encoders
+LumaClip uses, and it must be the build pinned in `scripts/ffmpeg-pin.json` (version and
+SHA-256 of each file). After updating FFmpeg on purpose, run once with `-WriteFfmpegPin`
+and commit the file. For a development build with another FFmpeg, pass `-IgnoreFfmpegPin`.
+
 ## Alpha Status & Contributing
 
 LumaClip is in **early alpha** and actively evolving through real-world gameplay testing — especially multi-monitor HDR capture, automated clip sizing for Discord's 10 MB free tier, and hardware compatibility across RTX 20/30/40/50 cards.

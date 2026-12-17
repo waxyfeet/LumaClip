@@ -558,6 +558,41 @@ impl AppConfig {
         })
     }
 
+    /// Refuses a folder or file setting that is not a full path. A relative one means a
+    /// different place depending on where LumaClip was started from: clips would land in
+    /// the install folder, or in System32 when Windows starts LumaClip at sign-in.
+    ///
+    /// Only settings that differ from `current` are checked, so a settings file that
+    /// already holds such a value can still be saved with other changes.
+    pub fn check_changed_paths(&self, current: &AppConfig) -> Result<()> {
+        fn check(what: &str, example: &str, path: &Path) -> Result<()> {
+            if path.as_os_str().is_empty() {
+                anyhow::bail!("{what} is empty.");
+            }
+            if !path.is_absolute() {
+                anyhow::bail!(
+                    "{what} must be a full path such as {example}, without quotes, not \"{}\".",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        if self.buffer.clips_dir != current.buffer.clips_dir {
+            check("The clips folder", r"D:\Videos\LumaClip", &self.buffer.clips_dir)?;
+        }
+        if self.buffer.ring_dir != current.buffer.ring_dir {
+            if let Some(dir) = self.buffer.ring_dir.as_deref() {
+                check("The buffer folder", r"D:\LumaClipBuffer", dir)?;
+            }
+        }
+        if self.ffmpeg_path != current.ffmpeg_path {
+            if let Some(file) = self.ffmpeg_path.as_deref() {
+                check("The FFmpeg location", r"C:\ffmpeg\bin\ffmpeg.exe", file)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -601,6 +636,43 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_path_setting_has_to_be_a_full_path() {
+        let current = AppConfig::default_with_clips_dir(PathBuf::from(r"C:\Videos\LumaClip"));
+        let with = |edit: &dyn Fn(&mut AppConfig)| {
+            let mut cfg = current.clone();
+            edit(&mut cfg);
+            cfg.check_changed_paths(&current)
+        };
+        // Nothing changed, and full paths of every kind: accepted.
+        assert!(with(&|_| {}).is_ok());
+        assert!(with(&|c| c.buffer.clips_dir = PathBuf::from(r"D:\Clips")).is_ok());
+        assert!(with(&|c| c.buffer.clips_dir = PathBuf::from(r"\\nas\share\Clips")).is_ok());
+        assert!(with(&|c| c.buffer.ring_dir = Some(PathBuf::from(r"E:\Buffer"))).is_ok());
+        assert!(with(&|c| c.ffmpeg_path = Some(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"))).is_ok());
+        assert!(with(&|c| c.buffer.ring_dir = None).is_ok());
+
+        // Relative, drive-relative, rooted without a drive, and empty: refused, and the
+        // message names the setting.
+        for bad in ["Clips", r"..\Clips", "C:Clips", r"\Clips", "", "\"D:\\Clips\""] {
+            let err = with(&|c| c.buffer.clips_dir = PathBuf::from(bad)).unwrap_err();
+            assert!(format!("{err}").starts_with("The clips folder"), "{bad}: {err}");
+        }
+        let err = with(&|c| c.buffer.ring_dir = Some(PathBuf::from("buffer"))).unwrap_err();
+        assert!(format!("{err}").starts_with("The buffer folder"), "{err}");
+        let err = with(&|c| c.ffmpeg_path = Some(PathBuf::from("ffmpeg.exe"))).unwrap_err();
+        assert!(format!("{err}").starts_with("The FFmpeg location"), "{err}");
+
+        // A value that is already in the settings file is not a reason to refuse other
+        // changes.
+        let mut old = current.clone();
+        old.buffer.clips_dir = PathBuf::from("Clips");
+        old.ffmpeg_path = Some(PathBuf::from("ffmpeg.exe"));
+        let mut edited = old.clone();
+        edited.replay_enabled = !edited.replay_enabled;
+        assert!(edited.check_changed_paths(&old).is_ok());
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("lumaclip_cfg_{tag}_{}", uuid::Uuid::new_v4()));

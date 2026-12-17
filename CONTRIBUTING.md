@@ -60,6 +60,11 @@ The same three commands run on every pull request (`.github/workflows/ci.yml`). 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
+
+The script checks the FFmpeg it is about to bundle: it must have the filters and encoders
+LumaClip uses, and it must be the build pinned in `scripts/ffmpeg-pin.json` (version and
+SHA-256 of each file). After updating FFmpeg on purpose, run once with `-WriteFfmpegPin`
+and commit the file. For a development build with another FFmpeg, pass `-IgnoreFfmpegPin`.
 - Release builds must keep `--features custom-protocol` enabled so the UI assets embed directly inside `LumaClip.exe` without requiring a Vite dev server.
 - To point to a custom shared FFmpeg `bin\` folder, pass `-FfmpegDir <path>`.
 
