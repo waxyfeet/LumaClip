@@ -25,7 +25,6 @@ use lumaclip_export::{
     run_export_cancellable,
     try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
     CropSettings, DiscordFitPlan, EditOptions, ExportMode, ExportRequest, ExportResult,
-    TONEMAP_CPU_FALLBACK_NOTICE,
     ToneMapParams, TrackMixSetting,
 };
 use lumaclip_upload::{
@@ -977,8 +976,8 @@ async fn export_clip(
             let _ = app.emit("export-progress", p);
         })
         .map_err(|e| format!("{e:#}"))?;
-        if result.tonemap_cpu_fallback {
-            let _ = app.emit("export-notice", TONEMAP_CPU_FALLBACK_NOTICE);
+        if let Some(notice) = result.tonemap_fallback_notice() {
+            let _ = app.emit("export-notice", notice);
         }
 
         // After a CPU tone-map fallback the export does not look like what the user was
@@ -1104,8 +1103,8 @@ async fn save_trimmed_clip(
             let _ = app.emit("export-progress", p);
         })
         .map_err(|e| format!("{e:#}"))?;
-        if exp.tonemap_cpu_fallback {
-            let _ = app.emit("export-notice", TONEMAP_CPU_FALLBACK_NOTICE);
+        if let Some(notice) = exp.tonemap_fallback_notice() {
+            let _ = app.emit("export-notice", notice);
         }
         let thumb_ok = generate_tonemapped_thumbnail(
             &exp.output_path,

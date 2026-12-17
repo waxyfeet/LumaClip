@@ -994,12 +994,68 @@ impl GopSpillIter {
             eof_reached: false,
         })
     }
+
+    /// Opens the file positioned after its first `skip` records. Unlike `Iterator::skip`,
+    /// which drops errors along with the records, a record that cannot be read or is
+    /// damaged on the way there is an error: the caller must not take "could not get
+    /// that far" for "nothing follows".
+    pub fn open_skipping(path: &Path, skip: usize) -> Result<Self> {
+        let mut records = Self::open(path)?;
+        for index in 0..skip {
+            match records.next() {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    return Err(e.context(format!(
+                        "Failed to read record {index} of GOP spill file {}",
+                        path.display()
+                    )))
+                }
+                None => {
+                    return Err(anyhow!(
+                        "GOP spill file {} ends after {index} records; {skip} were expected to precede the rest",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        Ok(records)
+    }
+}
+
+/// Marks an error of [`GopSpillIter`] as "the file could not be read" (the drive, a lock,
+/// a network share), as opposed to "the file ends here or holds damaged data". Find it with
+/// `err.downcast_ref::<SpillReadFailure>()`. The difference decides whether what was read
+/// so far is all there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpillReadFailure;
+
+impl std::fmt::Display for SpillReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the recording's spill file could not be read")
+    }
 }
 
 /// Number of intact GOP records at the start of a spill file. A spill cut short by a crash or
 /// a full disk ends in a damaged record; everything before it is still perfectly usable.
+///
+/// A read that fails is an error, not the end of the recording: counting only up to it
+/// would let the caller save a part (or nothing) and then delete footage that is still
+/// there and readable once the drive is.
 pub fn count_readable_spill_gops(path: &Path) -> Result<usize> {
-    Ok(GopSpillIter::open(path)?.take_while(|r| r.is_ok()).count())
+    count_readable(GopSpillIter::open(path)?)
+        .with_context(|| format!("Failed to read GOP spill file {}", path.display()))
+}
+
+fn count_readable(records: impl Iterator<Item = Result<GopChunk>>) -> Result<usize> {
+    let mut readable = 0;
+    for record in records {
+        match record {
+            Ok(_) => readable += 1,
+            Err(e) if e.downcast_ref::<SpillReadFailure>().is_some() => return Err(e),
+            Err(_) => break, // damaged or cut short: the recording ends before this record
+        }
+    }
+    Ok(readable)
 }
 
 impl Iterator for GopSpillIter {
@@ -1018,7 +1074,10 @@ impl Iterator for GopSpillIter {
             Ok(true) => {}
             Err(e) => {
                 self.eof_reached = true;
-                return Some(Err(e));
+                // An I/O error is the read failing; the file merely ending inside the
+                // prefix is reported without one.
+                let read_failed = e.downcast_ref::<std::io::Error>().is_some();
+                return Some(Err(if read_failed { e.context(SpillReadFailure) } else { e }));
             }
         }
 
@@ -1038,6 +1097,9 @@ impl Iterator for GopSpillIter {
         buf[0..8].copy_from_slice(&prefix);
         if let Err(e) = self.reader.read_exact(&mut buf[8..]) {
             self.eof_reached = true;
+            if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                return Some(Err(anyhow::Error::new(e).context(SpillReadFailure)));
+            }
             return Some(Err(anyhow!("Truncated LGOP record in spill file: {e}")));
         }
 
@@ -1488,6 +1550,57 @@ mod tests {
         std::fs::write(&path, b"not a spill file").unwrap();
         assert_eq!(count_readable_spill_gops(&path).unwrap(), 0);
         assert!(count_readable_spill_gops(&dir.join("missing.luma")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Windows byte-range locks are mandatory: a second handle's reads really fail.
+    #[cfg(windows)]
+    #[test]
+    fn a_spill_that_cannot_be_read_is_an_error_not_an_empty_recording() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_spill_locked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manual_x.luma");
+        let mut spill = GopSpillFile::create(&path).unwrap();
+        for id in 0..3 {
+            spill.push_gop(&make_gop(id, false)).unwrap();
+        }
+        spill.flush().unwrap();
+        drop(spill);
+
+        // Another program holds the file locked: opening works, every read fails.
+        let holder = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        holder.lock().unwrap();
+        let err = count_readable_spill_gops(&path).expect_err("a failed read is not a count");
+        assert!(err.downcast_ref::<SpillReadFailure>().is_some(), "{err:#}");
+        assert!(
+            err.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some()),
+            "the I/O error itself is kept for the caller: {err:#}"
+        );
+        let first = GopSpillIter::open(&path).unwrap().next().unwrap();
+        assert!(first.unwrap_err().downcast_ref::<SpillReadFailure>().is_some());
+        // Skipping over records that cannot be read fails too, instead of yielding nothing.
+        let skipped = GopSpillIter::open_skipping(&path, 1).err().expect("not an empty stream");
+        assert!(skipped.downcast_ref::<SpillReadFailure>().is_some(), "{skipped:#}");
+        holder.unlock().unwrap();
+        drop(holder);
+        assert_eq!(count_readable_spill_gops(&path).unwrap(), 3, "readable again, all there");
+        let rest: Vec<u64> = GopSpillIter::open_skipping(&path, 1)
+            .unwrap()
+            .map(|gop| gop.unwrap().gop_id)
+            .collect();
+        assert_eq!(rest, vec![1, 2]);
+        assert!(GopSpillIter::open_skipping(&path, 4).is_err(), "fewer records than skipped");
+
+        // A read that fails part-way does not turn into "the recording is this long".
+        let read_error = || {
+            anyhow::Error::new(std::io::Error::other("drive went away")).context(SpillReadFailure)
+        };
+        let records = vec![Ok(make_gop(0, false)), Ok(make_gop(1, false)), Err(read_error())];
+        assert!(count_readable(records.into_iter()).is_err());
+        // Damaged data does: what came before it is the recording.
+        let records = vec![Ok(make_gop(0, false)), Err(anyhow!("Corrupt LGOP magic")), Ok(make_gop(2, false))];
+        assert_eq!(count_readable(records.into_iter()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

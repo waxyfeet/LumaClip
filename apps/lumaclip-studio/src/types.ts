@@ -323,6 +323,8 @@ export interface ExportResult {
   video_stream_copied: boolean;
   /** True when an HDR clip was tone-mapped by the CPU fallback instead of the GPU. */
   tonemap_cpu_fallback?: boolean;
+  /** Why the GPU attempt failed, when the export fell back to the CPU tone-mapper. */
+  tonemap_fallback_cause?: "filter_missing" | "attempt_failed" | null;
 }
 
 export interface DiscordWebhookTarget {
