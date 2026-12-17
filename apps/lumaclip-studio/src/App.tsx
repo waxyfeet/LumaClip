@@ -13,6 +13,7 @@ import type {
   HardwareCapabilities,
   PreparedEditorBundle,
   RecorderUiEvent,
+  SettingsTab,
 } from "./types";
 
 export function App() {
@@ -28,8 +29,14 @@ export function App() {
   const [capturingTest, setCapturingTest] = useState(false);
   const [togglingReplay, setTogglingReplay] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("video");
   const [showWizard, setShowWizard] = useState(false);
   const autoOpenedWizardRef = useRef(false);
+
+  const openSettings = useCallback((initialTab: SettingsTab = "video") => {
+    setSettingsInitialTab(initialTab);
+    setShowSettings(true);
+  }, []);
 
   const [activeBundle, setActiveBundle] = useState<PreparedEditorBundle | null>(null);
   const activeBundleRef = useRef<PreparedEditorBundle | null>(null);
@@ -339,7 +346,7 @@ export function App() {
         onOpenFolder={() =>
           invoke("open_clips_folder").catch((e) => showToast(String(e)))
         }
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => openSettings("video")}
       />
 
       {activeBundle && config ? (
@@ -360,7 +367,7 @@ export function App() {
             }));
             refreshLibrary();
           }}
-          onOpenSettings={() => setShowSettings(true)}
+          onOpenSettings={openSettings}
           onNotify={showToast}
         />
       ) : (
@@ -382,7 +389,7 @@ export function App() {
           onSearchChange={setSearch}
           onOpenClip={handleOpenClip}
           onRefreshLibrary={() => void reconcileAndRefresh(true)}
-          onOpenSettings={() => setShowSettings(true)}
+          onOpenSettings={() => openSettings("video")}
           onToggleStar={async (clip) => {
             try {
               await invoke("star_clip", { clipId: clip.id, starred: !clip.starred });
@@ -420,6 +427,7 @@ export function App() {
       {showSettings && config && (
         <SettingsModal
           config={config}
+          initialTab={settingsInitialTab}
           onClose={() => setShowSettings(false)}
           onSave={async (newCfg) => {
             await invoke("update_config", { config: newCfg });

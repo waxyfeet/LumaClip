@@ -183,11 +183,7 @@ export interface DiscordWebhookTarget {
   has_secret: boolean;
 }
 
-export interface YouTubeStatus {
-  has_client_id: boolean;
-  has_client_secret: boolean;
-  connected: boolean;
-}
+export type SettingsTab = "video" | "audio" | "buffer" | "sharing";
 
 export interface DiscordFitPlan {
   out_width: number;
@@ -279,7 +275,6 @@ export interface AppConfig {
   };
   upload: {
     discord_webhooks: DiscordWebhookTarget[];
-    youtube_client_id?: string | null;
     default_discord_limit_mb: number;
     default_discord_use_av1: boolean;
   };

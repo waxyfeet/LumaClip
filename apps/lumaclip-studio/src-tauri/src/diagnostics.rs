@@ -285,17 +285,14 @@ fn redact_absolute_paths(line: &str) -> String {
     out
 }
 
-/// Returns a redacted copy of `AppConfig` serialized as pretty JSON (zero OAuth client IDs,
-/// webhook names/IDs, or local user profile paths).
+/// Returns a redacted copy of `AppConfig` serialized as pretty JSON (zero webhook names/IDs
+/// or local user profile paths).
 pub fn redact_config_json(
     cfg: &AppConfig,
     userprofile: Option<&str>,
     username: Option<&str>,
 ) -> String {
     let mut sanitized = cfg.clone();
-    if sanitized.upload.youtube_client_id.is_some() {
-        sanitized.upload.youtube_client_id = Some("[REDACTED]".into());
-    }
     for (idx, wh) in sanitized.upload.discord_webhooks.iter_mut().enumerate() {
         wh.id = format!("redacted-{}", idx + 1);
         wh.name = format!("Webhook #{}", idx + 1);
@@ -470,7 +467,7 @@ mod tests {
     fn redacts_user_paths_and_secrets_in_config_and_logs() {
         let mut cfg = AppConfig::default_with_clips_dir(PathBuf::from(r"C:\Users\Alice\Videos\LumaClip"));
         cfg.ffmpeg_path = Some(PathBuf::from(r"C:\Users\Alice\Tools\ffmpeg.exe"));
-        cfg.upload.youtube_client_id = Some("123456-secret.apps.googleusercontent.com".into());
+        cfg.audio.mic_device_id = Some("secret-mic-device-id".into());
         cfg.upload.discord_webhooks.push(DiscordWebhookTarget {
             id: "secret-wh-id".into(),
             name: "Private Raid Channel".into(),
@@ -479,7 +476,7 @@ mod tests {
 
         let cfg_out = redact_config_json(&cfg, Some(r"C:\Users\Alice"), Some("Alice"));
         assert!(!cfg_out.contains("Alice"));
-        assert!(!cfg_out.contains("123456-secret"));
+        assert!(!cfg_out.contains("secret-mic-device-id"));
         assert!(!cfg_out.contains("secret-wh-id"));
         assert!(!cfg_out.contains("Private Raid Channel"));
         assert!(cfg_out.contains("[REDACTED]"));
