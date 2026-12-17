@@ -1406,13 +1406,61 @@ where
     Ok(paths)
 }
 
-/// `cmd` arguments that repeat `action` once a second (for up to ten minutes: the GUI stays
-/// open until the user clicks Finish) until `gone` no longer exists.
-fn self_delete_command(action: &str, gone: &Path) -> String {
+/// The environment variables the self-delete helper reads its targets from.
+const SELF_DELETE_FILE_VAR: &str = "LUMACLIP_REMOVE";
+const SELF_DELETE_FOLDER_VAR: &str = "LUMACLIP_REMOVE_DIR";
+
+/// `cmd` arguments that try once a second, `tries` times, to delete the file named by
+/// [`SELF_DELETE_FILE_VAR`]. Once it is gone the helper stops; with `then_remove_folder`
+/// it first removes the folder named by [`SELF_DELETE_FOLDER_VAR`] if that is empty.
+///
+/// The targets are not part of the command text. `cmd` rewrites `%i` (the loop variable),
+/// `%TEMP%` and the like inside it, quoted or not, so an install folder with such text in
+/// its name was never removed: the helper looked for a path that does not exist, took
+/// that for "gone" and stopped. A variable read with delayed expansion (`/V:ON`, `!NAME!`)
+/// is put in as it is and not read again, whatever characters it holds.
+///
+/// The folder is removed only when empty (`rmdir` without `/S`). The helper used to run
+/// `rmdir /S /Q` on the install folder every second for as long as the uninstaller's
+/// window stayed open, which would have deleted a LumaClip installed again into the same
+/// folder in that time.
+fn self_delete_command(then_remove_folder: bool, tries: u32) -> String {
+    let when_gone = if then_remove_folder {
+        format!("(rmdir \"!{SELF_DELETE_FOLDER_VAR}!\" 2>nul & exit)")
+    } else {
+        "exit".to_string()
+    };
     format!(
-        "/C for /L %i in (1,1,600) do @(ping 127.0.0.1 -n 2 >nul & {action} 2>nul & if not exist \"{}\" exit)",
-        gone.display()
+        "/V:ON /C for /L %i in (1,1,{tries}) do @(ping 127.0.0.1 -n 2 >nul & del /F /Q \"!{file}!\" 2>nul & if not exist \"!{file}!\" {when_gone})",
+        file = SELF_DELETE_FILE_VAR
     )
+}
+
+/// The helper process for [`self_delete_command`], ready to be started. It runs from
+/// %TEMP% so that its own working directory does not keep the install folder alive.
+fn self_delete_helper(file: &Path, then_remove_folder: Option<&Path>, tries: u32) -> Command {
+    let mut helper = Command::new("cmd");
+    helper
+        .raw_arg(self_delete_command(then_remove_folder.is_some(), tries))
+        .env(SELF_DELETE_FILE_VAR, file)
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW.0);
+    if let Some(folder) = then_remove_folder {
+        helper.env(SELF_DELETE_FOLDER_VAR, folder);
+    }
+    helper
+}
+
+/// The folder that the text in the window's install-folder box stands for: what
+/// [`perform_install`] will use, so the box can show it before the install starts. Empty
+/// text stays empty (the install refuses it).
+fn install_dir_from_text(text: &str) -> PathBuf {
+    let cleaned = text.trim().trim_matches('"').trim();
+    if cleaned.is_empty() {
+        PathBuf::new()
+    } else {
+        normalize_install_dir(Path::new(cleaned))
+    }
 }
 
 fn perform_uninstall<F>(install_dir: &Path, mut on_progress: F) -> Result<()>
@@ -1501,24 +1549,10 @@ where
 
             // This program cannot delete itself while it runs, and in the GUI it keeps
             // running until the user clicks Finish. Retry once a second for ten minutes
-            // instead of once after one second, and run from %TEMP% so the helper's own
-            // working directory does not keep the install folder alive.
-            let raw_cmd = if only_self_remains {
-                self_delete_command(&format!(
-                    "rmdir /S /Q \"{}\"",
-                    paths.install_dir.display()
-                ), &paths.install_dir)
-            } else {
-                self_delete_command(
-                    &format!("del /F /Q \"{}\"", self_exe.display()),
-                    &self_exe,
-                )
-            };
-            let _ = Command::new("cmd")
-                .raw_arg(&raw_cmd)
-                .current_dir(std::env::temp_dir())
-                .creation_flags(CREATE_NO_WINDOW.0)
-                .spawn();
+            // instead of once after one second.
+            const TRIES: u32 = 600;
+            let folder = only_self_remains.then_some(paths.install_dir.as_path());
+            let _ = self_delete_helper(&self_exe, folder, TRIES).spawn();
         }
     } else if paths.install_dir.exists() {
         let _ = fs::remove_dir(&paths.install_dir);
@@ -2409,10 +2443,17 @@ unsafe extern "system" fn wnd_proc(
                             }
                         });
                     } else {
-                        let dir_text = get_edit_text(hwnd, IDC_EDIT_DIR);
-                        let cleaned_dir = dir_text.trim().trim_matches('"');
+                        // A folder that holds other things gets a `LumaClip` subfolder.
+                        // Work that out here and put it in the box, so the window shows
+                        // the folder that is really used (it used to keep showing what
+                        // was typed, e.g. `D:\Games` for an install in `D:\Games\LumaClip`).
+                        let install_dir =
+                            install_dir_from_text(&get_edit_text(hwnd, IDC_EDIT_DIR));
+                        if !install_dir.as_os_str().is_empty() {
+                            set_control_text(hwnd, IDC_EDIT_DIR, &install_dir.to_string_lossy());
+                        }
                         let cfg = InstallConfig {
-                            install_dir: PathBuf::from(cleaned_dir),
+                            install_dir,
                             create_desktop_shortcut: is_checked(hwnd, IDC_CHK_DESKTOP),
                             create_start_menu_shortcuts: is_checked(hwnd, IDC_CHK_STARTMENU),
                             autostart_app: is_checked(hwnd, IDC_CHK_AUTOSTART),
@@ -2809,10 +2850,105 @@ mod tests {
     }
 
     #[test]
-    fn self_delete_retries_until_the_target_is_gone() {
-        let cmd = self_delete_command(r#"del /F /Q "C:\A (x86)\u.exe""#, Path::new(r"C:\A (x86)\u.exe"));
-        assert!(cmd.starts_with("/C for /L %i in (1,1,600) do @("));
-        assert!(cmd.contains(r#"if not exist "C:\A (x86)\u.exe" exit)"#));
+    fn self_delete_command_names_no_path() {
+        let cmd = self_delete_command(false, 600);
+        assert!(cmd.starts_with("/V:ON /C for /L %i in (1,1,600) do @("), "{cmd}");
+        assert!(cmd.contains(r#"del /F /Q "!LUMACLIP_REMOVE!" 2>nul"#), "{cmd}");
+        assert!(cmd.ends_with(r#"if not exist "!LUMACLIP_REMOVE!" exit)"#), "{cmd}");
+        let cmd = self_delete_command(true, 3);
+        assert!(cmd.contains("(1,1,3) do @("), "{cmd}");
+        assert!(
+            cmd.ends_with(r#"if not exist "!LUMACLIP_REMOVE!" (rmdir "!LUMACLIP_REMOVE_DIR!" 2>nul & exit))"#),
+            "{cmd}"
+        );
+        assert!(!cmd.contains("/S"), "the folder is never emptied: {cmd}");
+    }
+
+    /// Runs the real helper (`cmd`), on files in the temp folder.
+    #[test]
+    fn self_delete_removes_a_target_whose_path_cmd_would_rewrite() {
+        let root = std::env::temp_dir().join(format!("lumaclip_selfdel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Every character here is allowed in a Windows folder name and means something
+        // to cmd: the loop variable, an environment variable, delayed expansion, command
+        // separators, the brackets of the loop body, the escape character.
+        let odd = root.join("odd %i %TEMP% !x! & (x86) ^ 100%");
+        fs::create_dir_all(&odd).unwrap();
+        let exe = odd.join("u %i.exe");
+        fs::write(&exe, b"x").unwrap();
+        fs::write(odd.join("other.txt"), b"x").unwrap();
+
+        // The uninstaller's own file while other files remain: only that file goes.
+        self_delete_helper(&exe, None, 5).status().unwrap();
+        assert!(!exe.exists(), "the file was not removed");
+        assert!(odd.join("other.txt").exists(), "nothing else was touched");
+
+        // Only the uninstaller remains: it goes, then the empty folder, and nothing next
+        // to that.
+        fs::write(&exe, b"x").unwrap();
+        fs::remove_file(odd.join("other.txt")).unwrap();
+        fs::write(root.join("neighbour.txt"), b"x").unwrap();
+        self_delete_helper(&exe, Some(&odd), 5).status().unwrap();
+        assert!(!odd.exists(), "the folder was not removed");
+        assert!(root.join("neighbour.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What the helper is for: the uninstaller's file cannot be deleted while it runs.
+    #[test]
+    fn self_delete_waits_for_a_file_that_is_in_use_and_spares_what_was_put_next_to_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("lumaclip_selfwait_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("LumaClip");
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Uninstall LumaClip.exe");
+        fs::write(&exe, b"x").unwrap();
+
+        const FILE_SHARE_READ: u32 = 1; // no FILE_SHARE_DELETE, like a running program
+        let running = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&exe)
+            .unwrap();
+        let mut helper = self_delete_helper(&exe, Some(&dir), 30).spawn().unwrap();
+        // While the "uninstaller" still runs, LumaClip is installed into the folder again.
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(exe.exists(), "it cannot be deleted while it is in use");
+        assert!(helper.try_wait().unwrap().is_none(), "the helper keeps trying");
+        fs::write(dir.join("LumaClip.exe"), b"new install").unwrap();
+        drop(running);
+
+        helper.wait().unwrap();
+        assert!(!exe.exists(), "deleted once it was no longer in use");
+        assert_eq!(
+            fs::read(dir.join("LumaClip.exe")).unwrap(),
+            b"new install",
+            "the folder is not empty, so it and its other files stay"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_install_folder_box_is_read_as_the_folder_that_will_be_used() {
+        let root = std::env::temp_dir().join(format!("lumaclip_dirbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let games = root.join("My Games");
+        fs::create_dir_all(&games).unwrap();
+        fs::write(games.join("other.dll"), b"x").unwrap();
+
+        // Spaces and the quotes of a path pasted from Explorer are dropped; a folder that
+        // holds other things is shown with the subfolder it will get.
+        let typed = format!("  \"{}\"  ", games.display());
+        assert_eq!(install_dir_from_text(&typed), games.join("LumaClip"));
+        // Reading the box again once it shows that folder changes nothing.
+        let shown = install_dir_from_text(&typed).to_string_lossy().into_owned();
+        assert_eq!(install_dir_from_text(&shown), games.join("LumaClip"));
+        // A new folder is used as typed. Nothing typed stays nothing.
+        assert_eq!(install_dir_from_text(&root.join("New").to_string_lossy()), root.join("New"));
+        assert_eq!(install_dir_from_text("  \"\" "), PathBuf::new());
+        assert_eq!(install_dir_from_text(""), PathBuf::new());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

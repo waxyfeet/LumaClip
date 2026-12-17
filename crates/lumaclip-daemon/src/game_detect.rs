@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_BAD_LENGTH, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -332,7 +332,7 @@ unsafe fn inspect_window_hwnd(
     let is_ui_framework = !is_privacy_blocked
         && !non_game_candidate
         && !is_forced
-        && has_desktop_ui_framework(pid, full_path.as_deref());
+        && cached_desktop_ui_framework(pid, full_path.as_deref());
 
     let is_likely_game = classify_likely_game(
         &exe_name,
@@ -979,6 +979,119 @@ pub fn is_desktop_ui_framework_name(name: &str) -> bool {
         .any(|fw| fw.eq_ignore_ascii_case(&base))
 }
 
+/// A "no" for a process first seen less than this long ago is checked again after
+/// [`UI_FRAMEWORK_RECHECK_NEW`], an older one after [`UI_FRAMEWORK_RECHECK_SETTLED`].
+const UI_FRAMEWORK_SETTLED_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+const UI_FRAMEWORK_RECHECK_NEW: std::time::Duration = std::time::Duration::from_secs(1);
+const UI_FRAMEWORK_RECHECK_SETTLED: std::time::Duration = std::time::Duration::from_secs(10);
+const UI_FRAMEWORK_RECHECK_YES: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct UiFrameworkAnswer {
+    is_ui_framework: bool,
+    /// When the process was first seen, or last went from "yes" to "no".
+    first_seen: std::time::Instant,
+    checked: std::time::Instant,
+}
+
+/// Remembers per process whether it is a desktop program built on a UI framework.
+/// [`has_desktop_ui_framework`] looks for nine files and lists every module the process
+/// has loaded. That ran four times a second for the whole of a game session, on the game.
+///
+/// A remembered answer can be out of date: a program may load its UI libraries after it
+/// was looked at. So a window is never made the game on a remembered answer alone: the
+/// recorder asks afresh at that moment ([`desktop_ui_framework_now`], through
+/// [`GameQualifier::admit_confirmed`]).
+#[derive(Default)]
+struct UiFrameworkCache {
+    answers: HashMap<(u32, String), UiFrameworkAnswer>,
+}
+
+impl UiFrameworkCache {
+    fn key(pid: u32, full_path: Option<&str>) -> (u32, String) {
+        (pid, full_path.unwrap_or("").to_ascii_lowercase())
+    }
+
+    /// `check` is [`has_desktop_ui_framework`] outside tests.
+    fn lookup(
+        &mut self,
+        pid: u32,
+        full_path: Option<&str>,
+        now: std::time::Instant,
+        check: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Some(known) = self.answers.get(&Self::key(pid, full_path)) {
+            let recheck_after = if known.is_ui_framework {
+                UI_FRAMEWORK_RECHECK_YES
+            } else if now.saturating_duration_since(known.first_seen) < UI_FRAMEWORK_SETTLED_AFTER
+            {
+                UI_FRAMEWORK_RECHECK_NEW
+            } else {
+                UI_FRAMEWORK_RECHECK_SETTLED
+            };
+            if now.saturating_duration_since(known.checked) < recheck_after {
+                return known.is_ui_framework;
+            }
+        }
+        let is_ui_framework = check();
+        self.remember(pid, full_path, now, is_ui_framework);
+        is_ui_framework
+    }
+
+    /// Stores an answer that was just obtained.
+    fn remember(
+        &mut self,
+        pid: u32,
+        full_path: Option<&str>,
+        now: std::time::Instant,
+        is_ui_framework: bool,
+    ) {
+        let key = Self::key(pid, full_path);
+        let first_seen = match self.answers.get(&key) {
+            // "Yes" that turns into "no" is most likely a look that failed (the module
+            // list cannot be read while the process loads a module): look again as soon
+            // as for a new process, not ten seconds later.
+            Some(known) if known.is_ui_framework && !is_ui_framework => now,
+            Some(known) => known.first_seen,
+            None => now,
+        };
+        if self.answers.len() >= 64 && !self.answers.contains_key(&key) {
+            self.answers.clear();
+        }
+        self.answers.insert(
+            key,
+            UiFrameworkAnswer {
+                is_ui_framework,
+                first_seen,
+                checked: now,
+            },
+        );
+    }
+}
+
+fn ui_framework_cache() -> &'static Mutex<UiFrameworkCache> {
+    static CACHE: OnceLock<Mutex<UiFrameworkCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(UiFrameworkCache::default()))
+}
+
+fn cached_desktop_ui_framework(pid: u32, full_path: Option<&str>) -> bool {
+    match ui_framework_cache().lock() {
+        Ok(mut cache) => cache.lookup(pid, full_path, std::time::Instant::now(), || {
+            has_desktop_ui_framework(pid, full_path)
+        }),
+        Err(_) => has_desktop_ui_framework(pid, full_path),
+    }
+}
+
+/// [`has_desktop_ui_framework`], asked now and not answered from memory. For the moment a
+/// window is about to become the game.
+pub fn desktop_ui_framework_now(pid: u32, full_path: Option<&str>) -> bool {
+    let is_ui_framework = has_desktop_ui_framework(pid, full_path);
+    if let Ok(mut cache) = ui_framework_cache().lock() {
+        cache.remember(pid, full_path, std::time::Instant::now(), is_ui_framework);
+    }
+    is_ui_framework
+}
+
 pub fn has_desktop_ui_framework(pid: u32, full_path: Option<&str>) -> bool {
     if let Some(path) = full_path {
         if let Some(dir) = Path::new(path).parent() {
@@ -1008,8 +1121,21 @@ pub fn has_desktop_ui_framework(pid: u32, full_path: Option<&str>) -> bool {
     }
 
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
-        else {
+        // Listing the modules fails with ERROR_BAD_LENGTH while the process loads or
+        // unloads one; Windows documents "try again" for it. Without that, a busy desktop
+        // program looked like "no UI framework" for that poll.
+        let mut snap = None;
+        for _ in 0..4 {
+            match CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) {
+                Ok(handle) => {
+                    snap = Some(handle);
+                    break;
+                }
+                Err(e) if e.code() == ERROR_BAD_LENGTH.to_hresult() => continue,
+                Err(_) => break,
+            }
+        }
+        let Some(snap) = snap else {
             return false;
         };
         let mut entry = MODULEENTRY32W {
@@ -1111,15 +1237,31 @@ impl GameQualifier {
         }
     }
 
-    /// Call once per poll. `window`: the window that looks like a game in this poll, if
-    /// any, as (window handle, process id). `trusted`: no waiting for it (it is the game
-    /// already, or the user listed its program as a game). Returns whether that window may
-    /// be treated as the game now.
-    pub fn admit(
+    /// [`Self::admit_confirmed`] with nothing left to ask.
+    #[cfg(test)]
+    fn admit(
         &mut self,
         window: Option<(isize, u32)>,
         trusted: bool,
         now: std::time::Instant,
+    ) -> bool {
+        self.admit_confirmed(window, trusted, now, || true)
+    }
+
+    /// Call once per poll. `window`: the window that looks like a game in this poll, if
+    /// any, as (window handle, process id). `trusted`: no waiting for it (it is the game
+    /// already, or the user listed its program as a game). Returns whether that window may
+    /// be treated as the game now.
+    ///
+    /// `still_a_game` is asked once a new window has waited long enough, before it is let
+    /// through: the place for a check that is too costly for every poll. If it says no,
+    /// the wait starts over.
+    pub fn admit_confirmed(
+        &mut self,
+        window: Option<(isize, u32)>,
+        trusted: bool,
+        now: std::time::Instant,
+        still_a_game: impl FnOnce() -> bool,
     ) -> bool {
         let Some((hwnd, pid)) = window else {
             self.candidate = None; // the wait starts over when it stops looking like one
@@ -1134,7 +1276,15 @@ impl GameQualifier {
         }
         match self.candidate {
             Some((watched, since)) if watched == hwnd => {
-                now.saturating_duration_since(since) >= GAME_QUALIFY_FOR
+                if now.saturating_duration_since(since) < GAME_QUALIFY_FOR {
+                    return false;
+                }
+                if still_a_game() {
+                    true
+                } else {
+                    self.candidate = Some((hwnd, now));
+                    false
+                }
             }
             _ => {
                 self.candidate = Some((hwnd, now));
@@ -1273,6 +1423,137 @@ unsafe fn query_window_geometry_and_coverage(hwnd: HWND) -> (i32, i32, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktop_framework_check_is_not_repeated_on_every_poll() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        const GAME: &str = r"C:\Games\g.exe";
+
+        // A game (the answer is always "no"), polled four times a second.
+        let checks = std::cell::Cell::new(0u32);
+        let mut cache = UiFrameworkCache::default();
+        let mut poll = |cache: &mut UiFrameworkCache, pid: u32, path: &str, ms: u64| {
+            cache.lookup(pid, Some(path), at(ms), || {
+                checks.set(checks.get() + 1);
+                false
+            })
+        };
+        // Its first ten seconds: looked at once a second.
+        for ms in (0..10_000).step_by(250) {
+            assert!(!poll(&mut cache, 7, GAME, ms));
+        }
+        assert_eq!(checks.get(), 10, "40 polls");
+        // After that: once every ten seconds.
+        for ms in (10_000..130_000).step_by(250) {
+            assert!(!poll(&mut cache, 7, GAME, ms));
+        }
+        assert_eq!(checks.get(), 10 + 12, "480 polls in those two minutes");
+
+        // Another process, or the same id running another program, is looked at afresh;
+        // the same program's path written in another case is not.
+        let before = checks.get();
+        assert!(!poll(&mut cache, 8, GAME, 130_000));
+        assert!(!poll(&mut cache, 7, r"C:\Games\other.exe", 130_000));
+        assert!(!poll(&mut cache, 7, r"c:\games\G.EXE", 130_000));
+        assert_eq!(checks.get() - before, 2);
+    }
+
+    #[test]
+    fn a_remembered_desktop_framework_answer_is_corrected_within_a_second_while_new() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let checks = std::cell::Cell::new(0u32);
+        let answer = std::cell::Cell::new(false);
+        let mut cache = UiFrameworkCache::default();
+        let mut poll = |ms: u64| {
+            cache.lookup(7, Some("app.exe"), at(ms), || {
+                checks.set(checks.get() + 1);
+                answer.get()
+            })
+        };
+
+        // A program that loads its UI libraries a moment after its window is up.
+        assert!(!poll(0));
+        answer.set(true);
+        assert!(!poll(250), "remembered");
+        assert!(!poll(750), "remembered");
+        assert!(poll(1000), "looked at again after a second");
+        assert_eq!(checks.get(), 2);
+
+        // "Yes" is kept for a minute.
+        answer.set(false); // one look that fails
+        assert!(poll(60_750));
+        assert_eq!(checks.get(), 2);
+        assert!(!poll(61_000));
+        answer.set(true);
+        // The "no" that replaced a "yes" is not trusted for ten seconds, although the
+        // program has been known for a minute: it is looked at again after one.
+        assert!(!poll(61_750));
+        assert!(poll(62_000));
+        assert_eq!(checks.get(), 4);
+    }
+
+    #[test]
+    fn a_fresh_desktop_framework_answer_replaces_the_remembered_one() {
+        let now = std::time::Instant::now();
+        let mut cache = UiFrameworkCache::default();
+        assert!(!cache.lookup(7, Some("app.exe"), now, || false));
+        // What `desktop_ui_framework_now` does with its answer.
+        cache.remember(7, Some("APP.EXE"), now, true);
+        assert!(cache.lookup(7, Some("app.exe"), now, || panic!("asked again")));
+        assert_eq!(cache.answers.len(), 1);
+    }
+
+    #[test]
+    fn a_window_is_asked_about_once_more_before_it_becomes_the_game() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let asked = std::cell::Cell::new(0u32);
+        let mut gate = GameQualifier::default();
+        let mut poll = |gate: &mut GameQualifier, ms: u64, trusted: bool, still_a_game: bool| {
+            gate.admit_confirmed(Some((7, 42)), trusted, at(ms), || {
+                asked.set(asked.get() + 1);
+                still_a_game
+            })
+        };
+
+        // Not asked while the window is still waiting.
+        assert!(!poll(&mut gate, 0, false, false));
+        assert!(!poll(&mut gate, 1750, false, false));
+        assert_eq!(asked.get(), 0);
+        // Its two seconds are over, but it turns out not to be a game: the wait starts over.
+        assert!(!poll(&mut gate, 2000, false, false));
+        assert_eq!(asked.get(), 1);
+        assert!(!poll(&mut gate, 2250, false, true));
+        assert!(!poll(&mut gate, 3750, false, true));
+        assert_eq!(asked.get(), 1);
+        // Two seconds later it is asked again, and let through.
+        assert!(poll(&mut gate, 4000, false, true));
+        assert_eq!(asked.get(), 2);
+
+        // The current game, and a new window of the process that just was the game, are
+        // let through without asking.
+        assert!(poll(&mut gate, 4250, true, false));
+        gate.note_active_game(42, at(4250));
+        assert!(poll(&mut gate, 4500, false, false));
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn the_desktop_framework_cache_does_not_grow_without_limit() {
+        let now = std::time::Instant::now();
+        let mut cache = UiFrameworkCache::default();
+        for pid in 0..500u32 {
+            cache.lookup(pid, None, now, || pid % 2 == 0);
+            assert!(cache.answers.len() <= 64);
+        }
+        // What was asked last is still known.
+        assert!(!cache.lookup(499, None, now, || panic!("asked again")));
+    }
 
     #[test]
     fn a_window_has_to_look_like_a_game_for_two_seconds_without_a_gap() {
