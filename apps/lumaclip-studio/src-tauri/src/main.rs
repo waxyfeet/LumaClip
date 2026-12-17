@@ -10,15 +10,17 @@ mod tray;
 use lumaclip_audio::{list_input_devices, AudioDeviceInfo};
 use lumaclip_capture::{probe_system_hardware, HardwareCapabilities};
 use lumaclip_core::{
-    chrono, is_safe_id, resolve_storage_layout, AppConfig, AudioTrackMeta, ClipCatalog, ClipQuery,
-    ClipRecord, DaemonTelemetry, DiscordWebhookTarget, LumaClipPaths,
+    chrono, is_safe_id, resolve_storage_layout, AppConfig, AudioTrackMeta, ClipCatalog,
+    ClipOverwriteUpdate, ClipQuery, ClipRecord, DaemonTelemetry, DiscordWebhookTarget,
+    HighlightMarker, LumaClipPaths, PerSecondNitSample, VideoCodec,
 };
 use lumaclip_daemon::{smoke_test::run_smoke_test, DaemonUiEvent, RecorderHandle};
 use lumaclip_export::{
     compute_crop_rect, compute_discord_fit_plan, compute_kept_segments_ms,
     copy_file_to_clipboard, delete_original_after_trim, extract_audio_tracks_and_peaks,
     generate_filmstrip_frames, generate_preview_proxy, generate_tonemapped_thumbnail,
-    grab_still_frame_to_clipboard, probe_ffmpeg_status, run_export_cancellable,
+    grab_still_frame_to_clipboard, probe_ffmpeg_status, replace_file_with_rollback,
+    run_export_cancellable,
     try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
     CropSettings, DiscordFitPlan, EditOptions, ExportMode, ExportRequest, ExportResult,
     ToneMapParams, TrackMixSetting,
@@ -58,7 +60,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
-    HWND_BROADCAST, MB_ICONERROR, MB_OK, SW_RESTORE, SW_SHOWNORMAL,
+    HWND_BROADCAST, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_RESTORE, SW_SHOWNORMAL,
 };
 
 struct StudioState {
@@ -145,6 +147,18 @@ struct SaveTrimmedPayload {
     tonemap: ToneMapParams,
     keep_hdr: bool,
     normalize_loudness: bool,
+}
+
+fn show_warning(msg: &str) {
+    let wide_msg: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(wide_msg.as_ptr()),
+            w!("LumaClip"),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
 }
 
 fn show_fatal_error(msg: &str) {
@@ -744,6 +758,66 @@ async fn generate_hdr_preview_proxy(
     .map_err(|e| e.to_string())?
 }
 
+/// Catalog metadata for the audio streams written by an export that keeps lanes separate
+/// (`preserve_audio_tracks`): one stream per unmuted lane, in mixer order, re-indexed from 0.
+fn library_audio_tracks(src: &[AudioTrackMeta], mix: &[TrackMixSetting]) -> Vec<AudioTrackMeta> {
+    mix.iter()
+        .filter(|t| !t.muted && t.gain > 0.001)
+        .enumerate()
+        .map(|(out_idx, t)| AudioTrackMeta {
+            index: out_idx as u8,
+            name: src
+                .iter()
+                .find(|s| s.index == t.track_index)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| format!("Audio {}", out_idx + 1)),
+            sample_rate: 48_000,
+            channels: 2,
+        })
+        .collect()
+}
+
+/// Moves highlight markers onto the timeline of an exported file, dropping the ones whose
+/// moment was trimmed or snipped out.
+fn remap_markers(markers: &[HighlightMarker], exp: &ExportResult) -> Vec<HighlightMarker> {
+    markers
+        .iter()
+        .filter_map(|m| {
+            exp.map_source_ms(m.timestamp_ms).map(|ts| HighlightMarker {
+                timestamp_ms: ts.min(exp.duration_ms),
+                ..m.clone()
+            })
+        })
+        .collect()
+}
+
+/// Same as [`remap_markers`] for the 1 Hz HDR luminance timeline.
+fn remap_nit_timeline(samples: &[PerSecondNitSample], exp: &ExportResult) -> Vec<PerSecondNitSample> {
+    let mut out: Vec<PerSecondNitSample> = Vec::with_capacity(samples.len());
+    for s in samples {
+        let Some(ms) = exp.map_source_ms(s.sec_offset as u64 * 1000) else {
+            continue;
+        };
+        let sec = ((ms + 500) / 1000) as u32;
+        if out.last().is_some_and(|prev| prev.sec_offset >= sec) {
+            continue;
+        }
+        out.push(PerSecondNitSample { sec_offset: sec, ..*s });
+    }
+    out
+}
+
+/// Codec the catalog should record for a Library clip produced by `run_export`.
+fn exported_library_codec(src: VideoCodec, mode: &ExportMode, exp: &ExportResult) -> VideoCodec {
+    if exp.video_stream_copied || !matches!(mode, ExportMode::LosslessHdr) {
+        src
+    } else if cached_supports_av1_hw() {
+        VideoCodec::Av110Bit
+    } else {
+        VideoCodec::Hevc10Bit
+    }
+}
+
 #[tauri::command]
 async fn export_clip(
     app: AppHandle,
@@ -816,6 +890,7 @@ async fn export_clip(
             ffmpeg_override: cfg.ffmpeg_path.clone(),
             edits: payload.edits,
             supports_av1_hw: cached_supports_av1_hw(),
+            preserve_audio_tracks: false,
         };
 
         let result = run_export_cancellable(&req, &cancel_for_blocking, |p| {
@@ -886,9 +961,6 @@ async fn save_trimmed_clip(
     if kept_segments.is_empty() {
         return Err("All footage inside the selection was snipped out".into());
     }
-    let speed = payload.edits.speed.clamp(0.5, 2.0);
-    let kept_ms_raw: u64 = kept_segments.iter().map(|&(s, e)| e - s).sum();
-    let out_duration_ms = ((kept_ms_raw as f64 / speed as f64).round() as u64).max(100);
     let (out_w, out_h) = payload
         .edits
         .crop
@@ -918,7 +990,9 @@ async fn save_trimmed_clip(
         }
     };
 
-    let any_audio = payload.tracks.iter().any(|t| !t.muted && t.gain > 0.001);
+    // A Library clip keeps its lanes separate so the mixer still works when it is reopened.
+    let new_tracks = library_audio_tracks(&clip.tracks, &payload.tracks);
+    let mode_for_codec = mode.clone();
     let req = ExportRequest {
         input_path: clip.file_path.clone(),
         output_path: output_path.clone(),
@@ -935,6 +1009,7 @@ async fn save_trimmed_clip(
         ffmpeg_override: cfg.ffmpeg_path.clone(),
         edits: payload.edits,
         supports_av1_hw: cached_supports_av1_hw(),
+        preserve_audio_tracks: true,
     };
 
     let cancel_for_blocking = Arc::clone(&cancel_flag);
@@ -949,7 +1024,7 @@ async fn save_trimmed_clip(
         let thumb_ok = generate_tonemapped_thumbnail(
             &exp.output_path,
             &thumb_path,
-            out_duration_ms,
+            exp.duration_ms,
             out_is_hdr,
             max_cll,
             ffmpeg_override.as_deref(),
@@ -965,16 +1040,13 @@ async fn save_trimmed_clip(
     }
 
     let (exp, thumb_ok) = res?;
-    let new_tracks = if any_audio {
-        vec![AudioTrackMeta {
-            index: 0,
-            name: "Mixed Audio".into(),
-            sample_rate: 48_000,
-            channels: 2,
-        }]
+    let new_markers = remap_markers(&clip.markers, &exp);
+    let new_nit_timeline = if out_is_hdr {
+        remap_nit_timeline(&clip.nit_timeline, &exp)
     } else {
         Vec::new()
     };
+    let new_codec = exported_library_codec(clip.codec, &mode_for_codec, &exp);
 
     let new_clip = ClipRecord {
         id: new_id.clone(),
@@ -984,11 +1056,13 @@ async fn save_trimmed_clip(
         file_path: exp.output_path,
         thumbnail_path: thumb_ok.then(|| paths.thumbnails_dir.join(format!("{new_id}.webp"))),
         created_at: chrono::Utc::now(),
-        duration_ms: out_duration_ms,
+        // The real duration of the written file: a stream-copied trim starts on a keyframe and
+        // can be longer than the selection.
+        duration_ms: exp.duration_ms,
         width: out_w,
         height: out_h,
         fps: clip.fps,
-        codec: clip.codec,
+        codec: new_codec,
         is_hdr: out_is_hdr,
         hdr_stats: clip.hdr_stats,
         mastering_display: if out_is_hdr {
@@ -999,8 +1073,8 @@ async fn save_trimmed_clip(
         file_size_bytes: exp.file_size_bytes,
         starred: clip.starred,
         tracks: new_tracks,
-        markers: Vec::new(),
-        nit_timeline: Vec::new(),
+        markers: new_markers,
+        nit_timeline: new_nit_timeline,
         uploads: Vec::new(),
     };
 
@@ -1041,9 +1115,6 @@ async fn overwrite_original_clip(
     if kept_segments.is_empty() {
         return Err("All footage inside the selection was snipped out".into());
     }
-    let speed = payload.edits.speed.clamp(0.5, 2.0);
-    let kept_ms_raw: u64 = kept_segments.iter().map(|&(s, e)| e - s).sum();
-    let out_duration_ms = ((kept_ms_raw as f64 / speed as f64).round() as u64).max(100);
     let (out_w, out_h) = payload
         .edits
         .crop
@@ -1055,17 +1126,12 @@ async fn overwrite_original_clip(
     let parent_dir = clip.file_path.parent().unwrap_or(&cfg.buffer.clips_dir);
     let tmp_dest = parent_dir.join(format!(".overwrite_{}.mp4", Uuid::new_v4().simple()));
 
-    let out_is_hdr = clip.is_hdr && payload.keep_hdr;
-    let mode = if !clip.is_hdr || payload.keep_hdr {
-        ExportMode::LosslessHdr
-    } else {
-        ExportMode::GpuToneMapSdr {
-            tonemap: payload.tonemap,
-            use_av1: false,
-        }
-    };
-
-    let any_audio = payload.tracks.iter().any(|t| !t.muted && t.gain > 0.001);
+    // Overwriting replaces the only copy of the recording, so it never degrades it: the HDR
+    // master stays HDR (the Export tab's "Keep HDR" toggle and loudness normalisation are
+    // export-only choices and are deliberately ignored here) and unmuted lanes stay separate.
+    let out_is_hdr = clip.is_hdr;
+    let mode = ExportMode::LosslessHdr;
+    let new_tracks = library_audio_tracks(&clip.tracks, &payload.tracks);
     let req = ExportRequest {
         input_path: clip.file_path.clone(),
         output_path: tmp_dest.clone(),
@@ -1078,10 +1144,11 @@ async fn overwrite_original_clip(
         src_max_cll: clip.hdr_stats.max_cll,
         tracks: payload.tracks,
         mode,
-        normalize_loudness: payload.normalize_loudness,
+        normalize_loudness: false,
         ffmpeg_override: cfg.ffmpeg_path.clone(),
         edits: payload.edits,
         supports_av1_hw: cached_supports_av1_hw(),
+        preserve_audio_tracks: true,
     };
 
     let cancel_for_blocking = Arc::clone(&cancel_flag);
@@ -1091,7 +1158,7 @@ async fn overwrite_original_clip(
     let ffmpeg_override = cfg.ffmpeg_path.clone();
     let max_cll = clip.hdr_stats.max_cll;
 
-    let res = tokio::task::spawn_blocking(move || -> Result<(u64, bool), String> {
+    let res = tokio::task::spawn_blocking(move || -> Result<(ExportResult, bool), String> {
         let exp = run_export_cancellable(&req, &cancel_for_blocking, |p| {
             let _ = app.emit("export-progress", p);
         })
@@ -1100,29 +1167,36 @@ async fn overwrite_original_clip(
             format!("{e:#}")
         })?;
 
-        if orig_path.exists() {
-            std::fs::remove_file(&orig_path).map_err(|e| {
+        // Never delete the original before the replacement is in place: swap with rollback so
+        // a locked file or a failed move leaves the recording exactly as it was.
+        replace_file_with_rollback(&tmp_dest, &orig_path).map_err(|e| {
+            if orig_path.exists() {
                 let _ = std::fs::remove_file(&tmp_dest);
                 format!(
-                    "Failed to replace original file (close any external player locking it): {e}"
+                    "Could not replace the original clip, so it was left unchanged (close any external player that has it open): {e:#}"
                 )
-            })?;
-        }
-        std::fs::rename(&tmp_dest, &orig_path)
-            .map_err(|e| format!("Failed to rename trimmed file into place: {e}"))?;
+            } else {
+                // Extremely unlikely double failure: the original is parked next to its old
+                // location (see the error text). Keep the new file too; delete nothing.
+                format!(
+                    "Could not finish replacing the original clip: {e:#}. The edited version is at {}.",
+                    tmp_dest.display()
+                )
+            }
+        })?;
 
         let _ = std::fs::remove_dir_all(&preview_dir);
         let thumb_ok = generate_tonemapped_thumbnail(
             &orig_path,
             &thumb_path,
-            out_duration_ms,
+            exp.duration_ms,
             out_is_hdr,
             max_cll,
             ffmpeg_override.as_deref(),
         )
         .is_ok();
 
-        Ok((exp.file_size_bytes, thumb_ok))
+        Ok((exp, thumb_ok))
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1131,28 +1205,27 @@ async fn overwrite_original_clip(
         *active = None;
     }
 
-    let (file_size_bytes, thumb_ok) = res?;
-    let new_tracks = if any_audio {
-        vec![AudioTrackMeta {
-            index: 0,
-            name: "Mixed Audio".into(),
-            sample_rate: 48_000,
-            channels: 2,
-        }]
-    } else {
-        Vec::new()
-    };
+    let (exp, thumb_ok) = res?;
+    let new_markers = remap_markers(&clip.markers, &exp);
+    let new_nit_timeline = remap_nit_timeline(&clip.nit_timeline, &exp);
+    let new_codec = exported_library_codec(clip.codec, &ExportMode::LosslessHdr, &exp);
     let final_thumb = thumb_ok.then(|| paths.thumbnails_dir.join(format!("{}.webp", clip.id)));
 
     let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
     db.update_clip_after_overwrite(
         &clip.id,
-        out_duration_ms,
-        out_w,
-        out_h,
-        file_size_bytes,
-        &new_tracks,
-        final_thumb.as_deref(),
+        &ClipOverwriteUpdate {
+            duration_ms: exp.duration_ms,
+            width: out_w,
+            height: out_h,
+            codec: new_codec,
+            is_hdr: out_is_hdr,
+            file_size_bytes: exp.file_size_bytes,
+            tracks: &new_tracks,
+            markers: &new_markers,
+            nit_timeline: &new_nit_timeline,
+            thumbnail_path: final_thumb.as_deref(),
+        },
     )
     .map_err(|e| format!("{e:#}"))?;
     let updated = db
@@ -1468,6 +1541,7 @@ async fn upload_to_youtube(
             ffmpeg_override: cfg.ffmpeg_path.clone(),
             edits: EditOptions::default(),
             supports_av1_hw: cached_supports_av1_hw(),
+            preserve_audio_tracks: false,
         };
         let app_c = app.clone();
         let mix_res = tokio::task::spawn_blocking(move || {
@@ -1984,9 +2058,19 @@ fn main() {
     install_panic_hook(paths.data_dir.join("lumaclip.log"));
     tracing::info!("Starting LumaClip Studio GUI (log={})", paths.data_dir.join("lumaclip.log").display());
 
-    let config = match AppConfig::load_or_create(&paths.config_file, paths.default_clips_dir.clone())
+    let config = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
     {
-        Ok(c) => c,
+        Ok(loaded) => {
+            for note in &loaded.notes {
+                tracing::warn!("Config load: {note}");
+            }
+            // A reset settings file is a one-time event worth interrupting for; an unplugged
+            // clips drive is not (it would nag on every login) and is only logged.
+            if loaded.config_was_reset {
+                show_warning(&loaded.notes.join("\n\n"));
+            }
+            loaded.config
+        }
         Err(e) => {
             show_fatal_error(&format!(
                 "Failed to load LumaClip configuration ({}):\n{e:#}",

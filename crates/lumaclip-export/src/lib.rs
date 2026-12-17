@@ -201,6 +201,11 @@ pub struct ExportRequest {
     pub edits: EditOptions,
     #[serde(default = "default_true")]
     pub supports_av1_hw: bool,
+    /// Keep every unmuted audio lane as its own output audio stream instead of mixing them
+    /// down to a single stereo track. Used when the output stays in the Library (Save as New
+    /// Clip / Overwrite Original) so the per-lane mixer keeps working on the result.
+    #[serde(default)]
+    pub preserve_audio_tracks: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +213,48 @@ pub struct ExportResult {
     pub output_path: PathBuf,
     pub file_size_bytes: u64,
     pub copied_to_clipboard: bool,
+    /// Real duration of the written file (probed with ffprobe; falls back to the computed
+    /// duration when ffprobe is unavailable).
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Source ranges that actually ended up in the output. For a stream-copied "lossless" trim
+    /// the first range starts at the keyframe at/before the requested in-point, so it can begin
+    /// up to one GOP earlier than `start_ms`.
+    #[serde(default)]
+    pub kept_segments_ms: Vec<(u64, u64)>,
+    /// Playback speed applied to the kept ranges.
+    #[serde(default = "default_speed_one")]
+    pub speed: f32,
+    /// `true` when the video stream was copied bit-exact (no re-encode).
+    #[serde(default)]
+    pub video_stream_copied: bool,
+}
+
+impl ExportResult {
+    /// Maps a timestamp of the source clip to its position in the exported file, or `None`
+    /// when that moment was trimmed or snipped out.
+    pub fn map_source_ms(&self, source_ms: u64) -> Option<u64> {
+        map_source_ms_to_output_ms(&self.kept_segments_ms, self.speed, source_ms)
+    }
+}
+
+/// Maps `source_ms` through sorted, non-overlapping kept `(start_ms, end_ms)` ranges played at
+/// `speed`. Returns `None` if `source_ms` falls outside every kept range.
+pub fn map_source_ms_to_output_ms(
+    kept_segments_ms: &[(u64, u64)],
+    speed: f32,
+    source_ms: u64,
+) -> Option<u64> {
+    let speed = if speed.is_finite() && speed > 0.0 { speed as f64 } else { 1.0 };
+    let mut elapsed_ms = 0u64;
+    for &(s, e) in kept_segments_ms {
+        if source_ms >= s && source_ms <= e {
+            let kept = elapsed_ms + (source_ms - s);
+            return Some((kept as f64 / speed).round() as u64);
+        }
+        elapsed_ms += e.saturating_sub(s);
+    }
+    None
 }
 
 /// Executes a hardware-accelerated export job (Smart-Cut HDR, GPU `libplacebo` SDR, or Discord Auto-Fit)
@@ -285,6 +332,7 @@ where
         .map(|&(s, e)| (e - s).max(0.05))
         .sum();
     let effective_dur_secs = (total_kept_secs / speed as f64).max(0.1);
+    let video_stream_copied = matches!(req.mode, ExportMode::LosslessHdr) && !needs_video_reencode;
 
     let (copied_to_clipboard_requested, discord_fit_limit_mb, discord_initial_kbps) =
         match &req.mode {
@@ -429,11 +477,25 @@ where
         }
     }
 
+    // Report what was really written: a stream-copied trim starts on a keyframe, so both its
+    // start and its duration can differ from the requested selection.
+    let duration_ms = ffmpeg::probe_media_duration_ms(&ffmpeg_bin, &req.output_path)
+        .unwrap_or_else(|| (effective_dur_secs * 1000.0).round() as u64)
+        .max(1);
+    let kept_segments_ms: Vec<(u64, u64)> = aligned_segments
+        .iter()
+        .map(|&(s, e)| ((s * 1000.0).round() as u64, (e * 1000.0).round() as u64))
+        .collect();
+
     on_progress(1.0);
     Ok(ExportResult {
         output_path: req.output_path.clone(),
         file_size_bytes,
         copied_to_clipboard,
+        duration_ms,
+        kept_segments_ms,
+        speed,
+        video_stream_copied,
     })
 }
 
@@ -494,6 +556,15 @@ pub(crate) fn build_export_args(
     )
 }
 
+/// `-ss` value for a stream-copied trim: never before the keyframe at `keyframe_secs`.
+fn format_stream_copy_seek(keyframe_secs: f64) -> String {
+    if keyframe_secs <= 0.0 {
+        "0.000000".to_string()
+    } else {
+        format!("{:.6}", keyframe_secs + 0.0005)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_export_args_for_segments(
     req: &ExportRequest,
@@ -543,16 +614,33 @@ pub(crate) fn build_export_args_for_segments(
         let (seek_secs, end_secs) = segments_secs[0];
         let duration_secs = (end_secs - seek_secs).max(0.1);
         if stream_copy_hdr {
-            args.push("-noaccurate_seek".into());
+            // Stream copy: `-t` as an output option measured from the keyframe we seek to.
+            // The seek target is nudged half a millisecond PAST the probed keyframe and printed
+            // with microsecond precision: rounding e.g. 3.033333 s down to "3.033" lands before
+            // the keyframe, and FFmpeg then starts from the previous one (a whole GOP early).
+            args.extend([
+                "-noaccurate_seek".into(),
+                "-ss".into(),
+                format_stream_copy_seek(seek_secs),
+                "-i".into(),
+                req.input_path.to_string_lossy().into_owned(),
+                "-t".into(),
+                format!("{duration_secs:.3}"),
+            ]);
+        } else {
+            // Filtered path: `-t` MUST be an input option (before `-i`). As an output option it
+            // is applied after `setpts`/`atempo`, i.e. in sped-up/slowed-down output time, which
+            // exported the wrong amount of footage (2x ran past the out-point, 0.5x stopped at
+            // half the selection).
+            args.extend([
+                "-ss".into(),
+                format!("{seek_secs:.3}"),
+                "-t".into(),
+                format!("{duration_secs:.3}"),
+                "-i".into(),
+                req.input_path.to_string_lossy().into_owned(),
+            ]);
         }
-        args.extend([
-            "-ss".into(),
-            format!("{seek_secs:.3}"),
-            "-i".into(),
-            req.input_path.to_string_lossy().into_owned(),
-            "-t".into(),
-            format!("{duration_secs:.3}"),
-        ]);
     } else {
         let span = (segments_secs.last().map(|&(_, e)| e).unwrap_or(base_seek) - base_seek)
             .max(0.1)
@@ -570,9 +658,14 @@ pub(crate) fn build_export_args_for_segments(
     let mut filter_parts: Vec<String> = Vec::new();
     let has_audio = !active_tracks.is_empty();
 
-    let append_audio_post = |src_label: &str, parts: &mut Vec<String>| -> String {
+    // Per-lane output is only meaningful with 2+ audible lanes. Loudness normalisation is a
+    // mixdown feature: applied to each lane separately it would wreck the balance between them.
+    let preserve_tracks = req.preserve_audio_tracks && active_tracks.len() > 1;
+    let apply_loudnorm = req.normalize_loudness && !preserve_tracks;
+
+    let append_audio_post = |src_label: &str, out_label: &str, parts: &mut Vec<String>| -> String {
         let mut ops: Vec<String> = Vec::new();
-        if req.normalize_loudness {
+        if apply_loudnorm {
             ops.push("loudnorm=I=-16:TP=-1.5:LRA=11".into());
         }
         if speed_changed {
@@ -588,13 +681,14 @@ pub(crate) fn build_export_args_for_segments(
         if ops.is_empty() {
             src_label.to_string()
         } else {
-            parts.push(format!("{src_label}{}[aout]", ops.join(",")));
-            "[aout]".to_string()
+            parts.push(format!("{src_label}{}[{out_label}]", ops.join(",")));
+            format!("[{out_label}]")
         }
     };
 
-    let mixed_raw_label: Option<String> = if !has_audio {
-        None
+    // Audio streams entering the cut/concat stage: one mixed stream, or one per lane.
+    let pre_cut_labels: Vec<String> = if !has_audio {
+        Vec::new()
     } else {
         let mut lane_labels = Vec::new();
         for (i, t) in active_tracks.iter().enumerate() {
@@ -608,30 +702,34 @@ pub(crate) fn build_export_args_for_segments(
             lane_labels.push(format!("[{lbl}]"));
         }
 
-        if lane_labels.len() == 1 {
-            Some(lane_labels[0].clone())
+        if preserve_tracks || lane_labels.len() == 1 {
+            lane_labels
         } else {
             let mix_in = lane_labels.join("");
             filter_parts.push(format!(
                 "{mix_in}amix=inputs={}:duration=longest:normalize=0[amixraw]",
                 lane_labels.len()
             ));
-            Some("[amixraw]".into())
+            vec!["[amixraw]".into()]
         }
     };
+    let n_audio = pre_cut_labels.len();
+    // Label helpers keep the historical single-stream names (`[asp0]`, `[acat]`, `[aout]`) and
+    // add a lane index only when several lanes are carried through.
+    let seg_tag = |t: usize| if n_audio > 1 { format!("{t}_") } else { String::new() };
+    let lane_tag = |t: usize| if n_audio > 1 { t.to_string() } else { String::new() };
 
-    let (video_base_label, audio_map_label): (String, Option<String>) = if multi_segment {
+    let (video_base_label, audio_map_labels): (String, Vec<String>) = if multi_segment {
         let k = segments_secs.len();
         let v_splits: Vec<String> = (0..k).map(|i| format!("[vsp{i}]")).collect();
         filter_parts.push(format!("[0:v:0]split={k}{}", v_splits.join("")));
 
-        let a_splits: Option<Vec<String>> = mixed_raw_label.as_ref().map(|amix_lbl| {
-            let lbls: Vec<String> = (0..k).map(|i| format!("[asp{i}]")).collect();
-            filter_parts.push(format!("{amix_lbl}asplit={k}{}", lbls.join("")));
-            lbls
-        });
+        for (t, src_lbl) in pre_cut_labels.iter().enumerate() {
+            let lbls: Vec<String> = (0..k).map(|i| format!("[asp{}{i}]", seg_tag(t))).collect();
+            filter_parts.push(format!("{src_lbl}asplit={k}{}", lbls.join("")));
+        }
 
-        let mut concat_inputs = Vec::with_capacity(k * 2);
+        let mut concat_inputs = Vec::with_capacity(k * (1 + n_audio));
         for (i, &(s, e)) in segments_secs.iter().enumerate() {
             let rel_s = (s - base_seek).max(0.0);
             let rel_e = (e - base_seek).max(rel_s + 0.05);
@@ -656,31 +754,40 @@ pub(crate) fn build_export_args_for_segments(
             v_chain.push_str(&format!("[vs{i}]"));
             filter_parts.push(v_chain);
             concat_inputs.push(format!("[vs{i}]"));
-            if let Some(ref albls) = a_splits {
+            for t in 0..n_audio {
+                let tag = seg_tag(t);
                 filter_parts.push(format!(
-                    "{}atrim=start={rel_s:.3}:end={rel_e:.3},asetpts=PTS-STARTPTS{a_suffix}[as{i}]",
-                    albls[i]
+                    "[asp{tag}{i}]atrim=start={rel_s:.3}:end={rel_e:.3},asetpts=PTS-STARTPTS{a_suffix}[as{tag}{i}]"
                 ));
-                concat_inputs.push(format!("[as{i}]"));
+                concat_inputs.push(format!("[as{tag}{i}]"));
             }
         }
 
-        if a_splits.is_some() {
-            filter_parts.push(format!(
-                "{}concat=n={k}:v=1:a=1[vcat][acat]",
-                concat_inputs.join("")
-            ));
-            let final_a = append_audio_post("[acat]", &mut filter_parts);
-            ("[vcat]".into(), Some(final_a))
-        } else {
-            filter_parts.push(format!("{}concat=n={k}:v=1:a=0[vcat]", concat_inputs.join("")));
-            ("[vcat]".into(), None)
-        }
+        let cat_labels: Vec<String> = (0..n_audio)
+            .map(|t| format!("[acat{}]", lane_tag(t)))
+            .collect();
+        filter_parts.push(format!(
+            "{}concat=n={k}:v=1:a={n_audio}[vcat]{}",
+            concat_inputs.join(""),
+            cat_labels.join("")
+        ));
+        let final_labels: Vec<String> = cat_labels
+            .iter()
+            .enumerate()
+            .map(|(t, lbl)| {
+                append_audio_post(lbl, &format!("aout{}", lane_tag(t)), &mut filter_parts)
+            })
+            .collect();
+        ("[vcat]".into(), final_labels)
     } else {
-        let final_a = mixed_raw_label
-            .as_deref()
-            .map(|lbl| append_audio_post(lbl, &mut filter_parts));
-        ("[0:v:0]".into(), final_a)
+        let final_labels: Vec<String> = pre_cut_labels
+            .iter()
+            .enumerate()
+            .map(|(t, lbl)| {
+                append_audio_post(lbl, &format!("aout{}", lane_tag(t)), &mut filter_parts)
+            })
+            .collect();
+        ("[0:v:0]".into(), final_labels)
     };
 
     let mut audio_bitrate_kbps = 192u32;
@@ -690,7 +797,7 @@ pub(crate) fn build_export_args_for_segments(
             args.extend(["-filter_complex".into(), filter_parts.join(";")]);
         }
         args.extend(["-map".into(), "0:v:0".into()]);
-        if let Some(ref amap) = audio_map_label {
+        for amap in &audio_map_labels {
             args.extend(["-map".into(), amap.clone()]);
         }
         args.extend([
@@ -722,7 +829,7 @@ pub(crate) fn build_export_args_for_segments(
                 filter_parts.push(format!("{video_base_label}{}[vout]", steps.join(",")));
                 args.extend(["-filter_complex".into(), filter_parts.join(";")]);
                 args.extend(["-map".into(), "[vout]".into()]);
-                if let Some(ref amap) = audio_map_label {
+                for amap in &audio_map_labels {
                     args.extend(["-map".into(), amap.clone()]);
                 }
                 let use_av1 = req.supports_av1_hw;
@@ -793,7 +900,7 @@ pub(crate) fn build_export_args_for_segments(
 
                 args.extend(["-filter_complex".into(), filter_parts.join(";")]);
                 args.extend(["-map".into(), "[vout]".into()]);
-                if let Some(ref amap) = audio_map_label {
+                for amap in &audio_map_labels {
                     args.extend(["-map".into(), amap.clone()]);
                 }
                 if *use_av1 {
@@ -887,7 +994,7 @@ pub(crate) fn build_export_args_for_segments(
 
                 args.extend(["-filter_complex".into(), filter_parts.join(";")]);
                 args.extend(["-map".into(), "[vout]".into()]);
-                if let Some(ref amap) = audio_map_label {
+                for amap in &audio_map_labels {
                     args.extend(["-map".into(), amap.clone()]);
                 }
 
@@ -935,7 +1042,7 @@ pub(crate) fn build_export_args_for_segments(
         }
     }
 
-    if audio_map_label.is_some() {
+    if !audio_map_labels.is_empty() {
         args.extend([
             "-c:a".into(),
             "aac".into(),
@@ -957,6 +1064,53 @@ pub(crate) fn build_export_args_for_segments(
     ]);
 
     args
+}
+
+/// Replaces `dest` with `replacement` without ever leaving `dest` missing.
+///
+/// A plain rename-over is tried first (atomic on NTFS). If that is refused, the original is
+/// parked next to itself, the replacement is moved in, and the parked original is restored
+/// should that second step fail. On any error `dest` still holds its original content and
+/// `replacement` is left in place for the caller to clean up.
+pub fn replace_file_with_rollback(replacement: &Path, dest: &Path) -> Result<()> {
+    if !replacement.is_file() {
+        return Err(anyhow!(
+            "Replacement file is missing: {}",
+            replacement.display()
+        ));
+    }
+    if !dest.exists() {
+        return std::fs::rename(replacement, dest)
+            .with_context(|| format!("Failed to move file into place: {}", dest.display()));
+    }
+    let direct_err = match std::fs::rename(replacement, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+
+    let mut parked = dest.as_os_str().to_owned();
+    parked.push(".lumaclip-old");
+    let parked = PathBuf::from(parked);
+    let _ = std::fs::remove_file(&parked);
+    std::fs::rename(dest, &parked).with_context(|| {
+        format!(
+            "Failed to replace {} (is it open in another program?): {direct_err}",
+            dest.display()
+        )
+    })?;
+    if let Err(e) = std::fs::rename(replacement, dest) {
+        // Put the original back so the clip is never lost.
+        let restore = std::fs::rename(&parked, dest);
+        return Err(match restore {
+            Ok(()) => anyhow!("Failed to move the new file into place ({e}); the original was restored"),
+            Err(restore_err) => anyhow!(
+                "Failed to move the new file into place ({e}) and could not restore the original ({restore_err}); it is preserved at {}",
+                parked.display()
+            ),
+        });
+    }
+    let _ = std::fs::remove_file(&parked);
+    Ok(())
 }
 
 pub fn delete_original_after_trim(original: &Path) -> Result<()> {
@@ -992,6 +1146,7 @@ mod tests {
             ffmpeg_override: None,
             edits: EditOptions::default(),
             supports_av1_hw: true,
+            preserve_audio_tracks: false,
         }
     }
 
@@ -1189,5 +1344,288 @@ mod tests {
         assert!(joined.contains(
             "[asp2]atrim=start=6.000:end=9.000,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.125[as2]"
         ));
+    }
+
+    fn two_lane_req(mode: ExportMode) -> ExportRequest {
+        let mut req = sample_req(mode);
+        req.tracks = vec![
+            TrackMixSetting { track_index: 0, muted: false, gain: 1.0, noise_reduction: false },
+            TrackMixSetting { track_index: 1, muted: true, gain: 1.0, noise_reduction: false },
+            TrackMixSetting { track_index: 2, muted: false, gain: 0.5, noise_reduction: true },
+        ];
+        req
+    }
+
+    fn arg_index(args: &[String], needle: &str) -> usize {
+        args.iter()
+            .position(|a| a == needle)
+            .unwrap_or_else(|| panic!("missing {needle} in {args:?}"))
+    }
+
+    /// Regression: `-t` after `-i` is an output option applied AFTER setpts/atempo, so a 2x
+    /// export ran past the out-point and a 0.5x export stopped at half the selection.
+    #[test]
+    fn single_segment_speed_change_limits_duration_on_the_input_side() {
+        for speed in [0.5_f32, 2.0] {
+            let mut req = sample_req(ExportMode::GpuToneMapSdr {
+                tonemap: ToneMapParams::default(),
+                use_av1: false,
+            });
+            req.edits.speed = speed;
+            let args = build_export_args(&req, &req.output_path, 1.0, 10.0, false, None);
+            let i = arg_index(&args, "-i");
+            assert_eq!(&args[i - 4..=i + 1], ["-ss", "1.000", "-t", "10.000", "-i", "in.mp4"]);
+            assert_eq!(
+                args.iter().filter(|a| *a == "-t").count(),
+                1,
+                "exactly one -t, and it must be an input option: {args:?}"
+            );
+            let joined = args.join(" ");
+            assert!(joined.contains(&format!("setpts=PTS/{speed:.4}")));
+            assert!(joined.contains(&format!("atempo={speed:.3}")));
+        }
+    }
+
+    #[test]
+    fn every_reencoded_single_segment_mode_uses_input_side_duration() {
+        let modes = [
+            ExportMode::GpuToneMapSdr { tonemap: ToneMapParams::default(), use_av1: true },
+            ExportMode::DiscordAutoFit {
+                limit_mb: 10,
+                use_av1: false,
+                tonemap: ToneMapParams::default(),
+                copy_to_clipboard: false,
+            },
+        ];
+        for mode in modes {
+            let req = sample_req(mode);
+            let args = build_export_args(&req, &req.output_path, 2.5, 4.0, false, None);
+            let i = arg_index(&args, "-i");
+            assert!(arg_index(&args, "-t") < i, "{args:?}");
+            assert!(arg_index(&args, "-ss") < i, "{args:?}");
+        }
+        // Cropped LosslessHdr re-encodes too.
+        let mut req = sample_req(ExportMode::LosslessHdr);
+        req.edits.crop = Some(CropSettings { aspect: AspectPreset::Ratio1x1, pan_x: 0.5, pan_y: 0.5 });
+        let args = build_export_args(&req, &req.output_path, 2.5, 4.0, false, None);
+        assert!(arg_index(&args, "-t") < arg_index(&args, "-i"), "{args:?}");
+    }
+
+    #[test]
+    fn lossless_stream_copy_golden_argv() {
+        let req = sample_req(ExportMode::LosslessHdr);
+        let args = build_export_args(&req, &req.output_path, 3.0, 8.0, false, None);
+        let expected: Vec<String> = [
+            "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1",
+            "-noaccurate_seek", "-ss", "3.000500", "-i", "in.mp4", "-t", "8.000",
+            "-filter_complex", "[0:a:0]volume=1.000[a0]",
+            "-map", "0:v:0", "-map", "[a0]",
+            "-c:v", "copy", "-avoid_negative_ts", "make_zero",
+            "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+            "-movflags", "+faststart", "out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn default_export_mixes_lanes_down_to_one_stream() {
+        let req = two_lane_req(ExportMode::LosslessHdr);
+        let args = build_export_args(&req, &req.output_path, 0.0, 5.0, false, None);
+        let joined = args.join(" ");
+        assert!(joined.contains("[a0][a1]amix=inputs=2:duration=longest:normalize=0[amixraw]"));
+        assert_eq!(args.iter().filter(|a| *a == "-map").count(), 2);
+    }
+
+    #[test]
+    fn preserve_audio_tracks_keeps_each_unmuted_lane_as_its_own_stream() {
+        let mut req = two_lane_req(ExportMode::LosslessHdr);
+        req.preserve_audio_tracks = true;
+        req.normalize_loudness = true; // must be ignored per-lane
+        let args = build_export_args(&req, &req.output_path, 0.0, 5.0, false, None);
+        let joined = args.join(" ");
+        assert!(!joined.contains("amix"));
+        assert!(!joined.contains("loudnorm"));
+        assert!(joined.contains("[0:a:0]volume=1.000[a0]"));
+        assert!(joined.contains("[0:a:2]volume=0.500,highpass=f=80,afftdn=nf=-25[a1]"));
+        assert!(joined.contains("-map 0:v:0 -map [a0] -map [a1] -c:v copy"));
+
+        // With a speed change each lane gets its own post chain.
+        req.edits.speed = 2.0;
+        let joined = build_export_args(&req, &req.output_path, 0.0, 5.0, false, None).join(" ");
+        assert!(joined.contains("[a0]atempo=2.000[aout0]"));
+        assert!(joined.contains("[a1]atempo=2.000[aout1]"));
+        assert!(joined.contains("-map [vout] -map [aout0] -map [aout1]"));
+    }
+
+    #[test]
+    fn preserve_audio_tracks_concats_every_lane_across_snipped_segments() {
+        let mut req = two_lane_req(ExportMode::LosslessHdr);
+        req.preserve_audio_tracks = true;
+        let args = build_export_args_for_segments(
+            &req,
+            &req.output_path,
+            &[(1.0, 4.0), (6.0, 11.0)],
+            None,
+            1.0,
+            false,
+            None,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("[a0]asplit=2[asp0_0][asp0_1]"));
+        assert!(joined.contains("[a1]asplit=2[asp1_0][asp1_1]"));
+        assert!(joined.contains("[asp1_1]atrim=start=5.000:end=10.000,asetpts=PTS-STARTPTS[as1_1]"));
+        assert!(joined.contains(
+            "[vs0][as0_0][as1_0][vs1][as0_1][as1_1]concat=n=2:v=1:a=2[vcat][acat0][acat1]"
+        ));
+        assert!(joined.contains("-map [vout] -map [acat0] -map [acat1]"));
+    }
+
+    #[test]
+    fn preserve_audio_tracks_with_one_audible_lane_matches_the_mixdown_path() {
+        let mut req = sample_req(ExportMode::LosslessHdr);
+        let mixed = build_export_args(&req, &req.output_path, 0.0, 5.0, false, None);
+        req.preserve_audio_tracks = true;
+        let preserved = build_export_args(&req, &req.output_path, 0.0, 5.0, false, None);
+        assert_eq!(mixed, preserved);
+    }
+
+    #[test]
+    fn muted_export_has_no_audio_stream() {
+        let mut req = sample_req(ExportMode::LosslessHdr);
+        req.tracks[0].muted = true;
+        let args = build_export_args_for_segments(
+            &req,
+            &req.output_path,
+            &[(1.0, 4.0), (6.0, 11.0)],
+            None,
+            1.0,
+            false,
+            None,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("concat=n=2:v=1:a=0[vcat]"));
+        assert!(args.iter().any(|a| a == "-an"));
+    }
+
+    #[test]
+    fn replace_file_with_rollback_swaps_content_and_never_loses_the_original() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_replace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("clip.mp4");
+        let tmp = dir.join(".overwrite.mp4");
+
+        std::fs::write(&dest, b"original").unwrap();
+        std::fs::write(&tmp, b"trimmed").unwrap();
+        replace_file_with_rollback(&tmp, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"trimmed");
+        assert!(!tmp.exists());
+        assert!(!dir.join("clip.mp4.lumaclip-old").exists());
+
+        // Missing replacement: the original must be left exactly as it was.
+        let err = replace_file_with_rollback(&tmp, &dest).unwrap_err();
+        assert!(err.to_string().contains("missing"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"trimmed");
+
+        // Destination that does not exist yet is a plain move.
+        std::fs::write(&tmp, b"fresh").unwrap();
+        let fresh_dest = dir.join("new.mp4");
+        replace_file_with_rollback(&tmp, &fresh_dest).unwrap();
+        assert_eq!(std::fs::read(&fresh_dest).unwrap(), b"fresh");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_source_ms_follows_trim_snips_and_speed() {
+        let kept = [(2_000, 5_000), (8_000, 10_000)];
+        assert_eq!(map_source_ms_to_output_ms(&kept, 1.0, 1_999), None);
+        assert_eq!(map_source_ms_to_output_ms(&kept, 1.0, 2_000), Some(0));
+        assert_eq!(map_source_ms_to_output_ms(&kept, 1.0, 4_500), Some(2_500));
+        assert_eq!(map_source_ms_to_output_ms(&kept, 1.0, 6_000), None);
+        assert_eq!(map_source_ms_to_output_ms(&kept, 1.0, 9_000), Some(4_000));
+        assert_eq!(map_source_ms_to_output_ms(&kept, 2.0, 9_000), Some(2_000));
+        assert_eq!(map_source_ms_to_output_ms(&kept, 0.5, 4_500), Some(5_000));
+        assert_eq!(map_source_ms_to_output_ms(&kept, 1.0, 10_001), None);
+        assert_eq!(map_source_ms_to_output_ms(&[], 1.0, 0), None);
+    }
+
+    /// End-to-end check against a real FFmpeg (skipped when FFmpeg is not installed): a
+    /// stream-copied trim must report the keyframe it really starts on and its real duration,
+    /// and must snap to the NEAREST preceding keyframe rather than one GOP earlier.
+    #[test]
+    fn lossless_trim_reports_real_start_and_duration() {
+        let Ok(ffmpeg_bin) = resolve_ffmpeg_binary(None) else {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("lumaclip_export_it_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mp4");
+        // 20 s, 30 fps, one keyframe roughly every 3 s (the GOP length the recorder uses).
+        let status = std::process::Command::new(&ffmpeg_bin)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x180:rate=30:duration=20")
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=20"])
+            // Keyframes every 91 frames -> 3.033333 s, 6.066667 s, 9.1 s: positions that are
+            // not whole milliseconds, like the GOPs Save Replay produces.
+            .args(["-c:v", "mpeg4", "-g", "91", "-bf", "0", "-sc_threshold", "1000000000"])
+            .args(["-c:a", "aac"])
+            .arg(&input)
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("skipping: could not synthesize a test clip with this ffmpeg build");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut req = sample_req(ExportMode::LosslessHdr);
+        req.input_path = input;
+        req.output_path = dir.join("out.mp4");
+        req.src_width = 320;
+        req.src_height = 180;
+        req.src_fps = 30;
+        req.src_is_hdr = false;
+        // In-point 10.2 s: nearest preceding keyframe is 9.1 s. The old probe window returned
+        // 6.067 s, and a seek rounded down to whole milliseconds started one more GOP early.
+        req.start_ms = 10_200;
+        req.end_ms = 14_000;
+        let first = run_export(&req, |_| {}).unwrap();
+
+        // In-point 7.0 s: keyframe 6.066667 s, whose millisecond rounding (6.067) happens to
+        // round up; 4.0 s -> keyframe 3.033333 s rounds DOWN (3.033) and used to start at 0.
+        req.start_ms = 4_000;
+        req.end_ms = 6_000;
+        let second = run_export(&req, |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(first.video_stream_copied);
+        assert_eq!(first.kept_segments_ms, vec![(9_100, 14_000)]);
+        assert!(
+            (4_700..=5_200).contains(&first.duration_ms),
+            "real duration should be ~4.9 s (9.1 -> 14.0), got {} ms",
+            first.duration_ms
+        );
+        assert_eq!(first.map_source_ms(10_200), Some(1_100));
+        assert_eq!(first.map_source_ms(8_000), None);
+
+        assert_eq!(second.kept_segments_ms, vec![(3_033, 6_000)]);
+        assert!(
+            (2_800..=3_300).contains(&second.duration_ms),
+            "trim must start at the 3.033 s keyframe (~3.0 s long), not at 0 (~6 s): got {} ms",
+            second.duration_ms
+        );
+    }
+
+    #[test]
+    fn stream_copy_seek_never_lands_before_the_keyframe() {
+        assert_eq!(format_stream_copy_seek(0.0), "0.000000");
+        // 182/60 s: "3.033" would be 0.33 ms BEFORE the keyframe.
+        let s: f64 = format_stream_copy_seek(182.0 / 60.0).parse().unwrap();
+        assert!(s > 182.0 / 60.0 && s < 182.0 / 60.0 + 0.001);
     }
 }

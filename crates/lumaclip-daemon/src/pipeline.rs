@@ -1,14 +1,14 @@
 use crate::game_detect::{
     current_process_ram_mb, find_active_game_window, is_privacy_blocked_window,
-    is_user_ignored_exe, is_window_still_alive, resolve_game_name,
+    is_user_forced_exe, is_user_ignored_exe, is_window_still_alive, resolve_game_name, GameLists,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket};
 use lumaclip_buffer::{
-    mux_gop_reader_to_mp4, open_split, GopChunk, GopSpillFile, GopSpillIter, RingSnapshotter,
-    RingWriter, StoredAudioPacket, StoredVideoPacket,
+    count_readable_spill_gops, mux_gop_reader_to_mp4, open_split, GopChunk, GopSpillFile,
+    GopSpillIter, RingSnapshotter, RingWriter, StoredAudioPacket, StoredVideoPacket,
 };
 use lumaclip_capture::{
     qpc_now_us, CfrFramePacer, ColorConvertPipeline, DxgiOutputCapturer, GpuDeviceContext,
@@ -224,8 +224,11 @@ impl RecorderHandle {
     }
 
     fn spawn_pipeline_locked(&self) -> Result<()> {
-        if self.runtime.lock().is_some() {
-            return Ok(());
+        {
+            let mut rt = self.runtime.lock();
+            if !reap_dead_pipeline(&mut rt) && rt.is_some() {
+                return Ok(());
+            }
         }
 
         let (cmd_tx, cmd_rx) = bounded(64);
@@ -250,12 +253,27 @@ impl RecorderHandle {
         let worker = thread::Builder::new()
             .name("lumaclip-capture-pipeline".into())
             .spawn(move || {
-                if let Err(e) =
-                    run_pipeline_thread(paths_c, cfg_c, tel_c.clone(), cmd_rx, stop_c, ui_c.clone())
-                {
-                    let msg = format!("{e:#}");
+                let tel_run = tel_c.clone();
+                let ui_run = ui_c.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    run_pipeline_thread(paths_c, cfg_c, tel_run, cmd_rx, stop_c, ui_run)
+                }));
+                let failure = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(format!("{e:#}")),
+                    Err(_) => Some("the capture pipeline crashed unexpectedly".to_string()),
+                };
+                if let Some(msg) = failure {
+                    // Without this the status bar kept showing a healthy, armed recorder while
+                    // nothing was being captured and every hotkey was silently dropped.
                     tracing::error!("Capture pipeline terminated with error: {msg}");
-                    ui_c.notify(DaemonUiEvent::PipelineError { message: msg });
+                    mark_pipeline_dead(&tel_c);
+                    ui_c.notify(DaemonUiEvent::PipelineError {
+                        message: format!(
+                            "Recording stopped: {msg}. Turn Instant Replay off and on again to restart it."
+                        ),
+                    });
+                    ui_c.notify(DaemonUiEvent::StatusChanged);
                 }
             })
             .context("Failed to spawn capture pipeline thread")?;
@@ -267,6 +285,14 @@ impl RecorderHandle {
         });
 
         Ok(())
+    }
+
+    /// Sender for the running pipeline thread, or `None` when Instant Replay is off or the
+    /// pipeline thread has died (which is reaped here so it can be restarted).
+    fn live_cmd_tx(&self) -> Option<Sender<PipelineCommand>> {
+        let mut rt = self.runtime.lock();
+        reap_dead_pipeline(&mut rt);
+        rt.as_ref().map(|r| r.cmd_tx.clone())
     }
 
     fn stop_pipeline_locked(&self) {
@@ -318,10 +344,7 @@ impl RecorderHandle {
 
     pub fn save_replay_blocking(&self, duration_secs: Option<u32>) -> Result<(String, String)> {
         let cmd_tx = self
-            .runtime
-            .lock()
-            .as_ref()
-            .map(|r| r.cmd_tx.clone())
+            .live_cmd_tx()
             .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
 
         let (tx, rx) = bounded(1);
@@ -336,14 +359,11 @@ impl RecorderHandle {
     }
 
     pub fn capture_test_clip_blocking(&self, secs: u32) -> Result<(String, String)> {
-        if !self.telemetry_snapshot().replay_enabled || self.runtime.lock().is_none() {
+        if !self.telemetry_snapshot().replay_enabled || self.live_cmd_tx().is_none() {
             self.set_replay_enabled(true)?;
         }
         let cmd_tx = self
-            .runtime
-            .lock()
-            .as_ref()
-            .map(|r| r.cmd_tx.clone())
+            .live_cmd_tx()
             .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
 
         let (tx, rx) = bounded(1);
@@ -358,21 +378,24 @@ impl RecorderHandle {
     }
 
     pub fn send_save_replay(&self, duration_secs: Option<u32>) {
-        let cmd_tx = self.runtime.lock().as_ref().map(|r| r.cmd_tx.clone());
-        if let Some(tx) = cmd_tx {
-            let _ = tx.send(PipelineCommand::SaveReplay {
+        let delivered = self.live_cmd_tx().is_some_and(|tx| {
+            tx.send(PipelineCommand::SaveReplay {
                 duration_secs,
                 reply: None,
+            })
+            .is_ok()
+        });
+        if !delivered {
+            // A save hotkey that does nothing must say so instead of failing silently.
+            self.ui_notifier.notify(DaemonUiEvent::PipelineError {
+                message: "Nothing was saved: Instant Replay is not running. Turn it on to start buffering.".into(),
             });
         }
     }
 
     pub fn drop_marker(&self, label: Option<String>) -> Result<()> {
         let cmd_tx = self
-            .runtime
-            .lock()
-            .as_ref()
-            .map(|r| r.cmd_tx.clone())
+            .live_cmd_tx()
             .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
         cmd_tx
             .send(PipelineCommand::DropMarker { label })
@@ -381,10 +404,7 @@ impl RecorderHandle {
 
     pub fn toggle_manual_record(&self) -> Result<()> {
         let cmd_tx = self
-            .runtime
-            .lock()
-            .as_ref()
-            .map(|r| r.cmd_tx.clone())
+            .live_cmd_tx()
             .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
         cmd_tx
             .send(PipelineCommand::ToggleManualRecord)
@@ -393,10 +413,7 @@ impl RecorderHandle {
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         let cmd_tx = self
-            .runtime
-            .lock()
-            .as_ref()
-            .map(|r| r.cmd_tx.clone())
+            .live_cmd_tx()
             .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
         cmd_tx
             .send(PipelineCommand::SetPaused(paused))
@@ -413,9 +430,12 @@ impl RecorderHandle {
         if prev_enabled != next_enabled {
             self.set_replay_enabled(next_enabled)?;
         } else {
-            let cmd_tx = self.runtime.lock().as_ref().map(|r| r.cmd_tx.clone());
-            if let Some(tx) = cmd_tx {
+            if let Some(tx) = self.live_cmd_tx() {
                 let _ = tx.send(PipelineCommand::UpdateConfig(Box::new(new_cfg)));
+            } else if next_enabled {
+                // Config says ON but the pipeline thread died earlier: bring it back.
+                let _guard = self.lifecycle_lock.lock();
+                self.spawn_pipeline_locked()?;
             }
         }
 
@@ -431,6 +451,12 @@ impl RecorderHandle {
             return Err(anyhow!("Executable name cannot be empty"));
         }
         let mut cfg = self.config.read().clone();
+        // Ignoring an app also takes it off the "always treat as a game" list.
+        let forced_before = cfg.video.forced_game_executables.len();
+        cfg.video
+            .forced_game_executables
+            .retain(|e| !e.trim().eq_ignore_ascii_case(&trimmed));
+        let mut changed = cfg.video.forced_game_executables.len() != forced_before;
         if !cfg
             .video
             .ignored_game_executables
@@ -438,6 +464,9 @@ impl RecorderHandle {
             .any(|e| e.eq_ignore_ascii_case(&trimmed))
         {
             cfg.video.ignored_game_executables.push(trimmed);
+            changed = true;
+        }
+        if changed {
             self.update_config(cfg)?;
         }
         Ok(())
@@ -465,6 +494,35 @@ impl Drop for RecorderHandle {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Joins and clears a pipeline thread that has already exited on its own (GPU init failure,
+/// fatal error, panic). Returns `true` if a dead thread was reaped. Leaving it in place made
+/// every later "enable" a no-op and sent all commands into a closed channel.
+fn reap_dead_pipeline(rt: &mut Option<PipelineRuntime>) -> bool {
+    if rt.as_ref().is_some_and(|r| r.worker.is_finished()) {
+        if let Some(dead) = rt.take() {
+            let _ = dead.worker.join();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Telemetry shown once the pipeline thread is gone: not armed, nothing buffered.
+fn mark_pipeline_dead(telemetry: &RwLock<DaemonTelemetry>) {
+    let mut tel = telemetry.write();
+    tel.state = RecorderState::Off;
+    tel.replay_enabled = false;
+    tel.active_game = None;
+    tel.active_game_exe = None;
+    tel.width = 0;
+    tel.height = 0;
+    tel.is_hdr = false;
+    tel.buffered_secs = 0;
+    tel.active_audio_tracks.clear();
+    tel.audio_peak_db = -96.0;
 }
 
 fn resolve_ring_path(cfg: &AppConfig, paths: &LumaClipPaths) -> PathBuf {
@@ -753,6 +811,17 @@ fn run_pipeline_thread(
     let mut last_tel_update = Instant::now();
 
     let mut save_workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut pipeline_start_failures = 0u32;
+
+    // Finish saving manual recordings that a crash or a failed save left on disk.
+    if let Some(h) = recover_orphaned_manual_spills(
+        cfg.clone(),
+        paths.clone(),
+        ui_notifier.clone(),
+        ORPHAN_SPILL_MIN_AGE,
+    ) {
+        save_workers.push(h);
+    }
 
     while !stop_flag.load(Ordering::Relaxed) {
         reap_finished_workers(&mut save_workers);
@@ -863,8 +932,44 @@ fn run_pipeline_thread(
                     } else {
                         (last_game_name.clone(), last_game_exe.clone())
                     };
+                    // Flush the in-progress GOP first: without this the clip would end at the
+                    // last 3-second GOP boundary and miss the 0-3 s right before the hotkey.
+                    // The next encoded frame is forced to IDR because `cur_video` is now empty.
+                    // If nothing needs flushing, still wait briefly for the newest GOP already
+                    // handed to the ring I/O thread (a second save in the same instant, or a
+                    // save right after the standby teardown flush).
+                    let mut wait_for_gop: Option<(u64, Duration)> = gop_counter
+                        .checked_sub(1)
+                        .map(|last_id| (last_id, Duration::from_millis(300)));
+                    if let Some(ap) = active_pipe.as_mut() {
+                        if !ap.cur_video.is_empty() {
+                            let flush_end_us = qpc_now_us().max(ap.cur_gop_start_us + 1);
+                            wait_for_gop = Some((gop_counter, Duration::from_millis(1500)));
+                            flush_current_gop(
+                                &mut gop_counter,
+                                ap.cur_gop_start_us,
+                                flush_end_us,
+                                ap.out_w,
+                                ap.out_h,
+                                cfg.video.fps,
+                                cfg.video.codec,
+                                ap.current_epoch,
+                                &ap.seq_header,
+                                ap.shader_pipe.as_mut(),
+                                &mut ap.cur_video,
+                                &mut ap.cur_audio,
+                                &mut ap.cur_markers,
+                                manual_recording,
+                                &mut manual_spill,
+                                &gop_tx,
+                                &dropped_gops,
+                            );
+                            ap.cur_gop_start_us = flush_end_us;
+                        }
+                    }
                     let handle = spawn_replay_save_job(
                         ring_snapshotter.clone(),
+                        wait_for_gop,
                         dur,
                         save_game,
                         save_exe,
@@ -1173,8 +1278,17 @@ fn run_pipeline_thread(
                         );
                     }
 
+                    // An app that was only being recorded because it was on the "always treat as
+                    // a game" list must stop being recorded when it is taken off that list.
+                    let no_longer_forced =
+                        is_user_forced_exe(&active_game_exe, &cfg.video.forced_game_executables)
+                            && !is_user_forced_exe(
+                                &active_game_exe,
+                                &new_cfg.video.forced_game_executables,
+                            );
                     if sticky_game.as_ref().is_some_and(|sg| {
-                        is_user_ignored_exe(&active_game_exe, &new_cfg.video.ignored_game_executables)
+                        no_longer_forced
+                            || is_user_ignored_exe(&active_game_exe, &new_cfg.video.ignored_game_executables)
                             || is_privacy_blocked_window(
                                 &new_cfg.privacy,
                                 &active_game_exe,
@@ -1210,8 +1324,13 @@ fn run_pipeline_thread(
         if last_game_poll.elapsed().as_millis() >= 250 {
             last_game_poll = Instant::now();
 
-            let detected =
-                find_active_game_window(&cfg.privacy, &cfg.video.ignored_game_executables);
+            let detected = find_active_game_window(
+                &cfg.privacy,
+                GameLists {
+                    ignored: &cfg.video.ignored_game_executables,
+                    forced: &cfg.video.forced_game_executables,
+                },
+            );
             privacy_blanked = detected.as_ref().is_some_and(|f| f.is_privacy_blocked);
 
             if let Some(ref f) = detected {
@@ -1427,10 +1546,35 @@ fn run_pipeline_thread(
                         tel.audio_peak_db = ap.audio_mgr.active_peak_db();
                     }
                     active_pipe = Some(ap);
+                    pipeline_start_failures = 0;
                     ui_notifier.notify(DaemonUiEvent::StatusChanged);
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to start active capture pipeline: {e:#}");
+                    pipeline_start_failures += 1;
+                    tracing::warn!(
+                        "Failed to start active capture pipeline (attempt {pipeline_start_failures}): {e:#}"
+                    );
+                    // The D3D11 device can be removed while we idle in Game-Only Standby (driver
+                    // update, GPU reset, sleep/resume). Nothing touches the device in standby, so
+                    // the loss went unnoticed and every later start failed on the dead device
+                    // forever. Recreate it when it reports lost, and periodically as a fallback.
+                    if gpu.is_device_lost() || pipeline_start_failures % 20 == 0 {
+                        match GpuDeviceContext::create_nvidia() {
+                            Ok(new_gpu) => {
+                                tracing::info!("Recreated D3D11 device after capture start failure");
+                                gpu = new_gpu;
+                            }
+                            Err(ge) => tracing::warn!("Waiting for GPU recovery: {ge:#}"),
+                        }
+                    }
+                    // ~3 s of consecutive failures: tell the user instead of failing silently.
+                    if pipeline_start_failures == 12 {
+                        ui_notifier.notify(DaemonUiEvent::PipelineError {
+                            message: format!(
+                                "Recording can't start: {e:#}. LumaClip keeps retrying in the background."
+                            ),
+                        });
+                    }
                     if let Some(ref tc) = test_capture {
                         if Instant::now() >= tc.deadline {
                             let tc = test_capture.take().unwrap();
@@ -1978,6 +2122,7 @@ fn run_pipeline_thread(
                     };
                     let handle = spawn_replay_save_job(
                         ring_snapshotter.clone(),
+                        None,
                         tc.target_secs,
                         save_game,
                         save_exe,
@@ -2364,6 +2509,7 @@ fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
 #[allow(clippy::too_many_arguments)]
 fn spawn_replay_save_job(
     snapshotter: RingSnapshotter,
+    wait_for_gop: Option<(u64, Duration)>,
     duration_secs: u32,
     game_name: String,
     game_exe: String,
@@ -2377,6 +2523,16 @@ fn spawn_replay_save_job(
     match thread::Builder::new()
         .name("lumaclip-save-muxer".into())
         .spawn(move || {
+            // The partial GOP flushed by the SaveReplay handler travels through the ring I/O
+            // thread; give it a moment to be committed so the snapshot includes it.
+            if let Some((gop_id, timeout)) = wait_for_gop {
+                if !snapshotter.wait_for_gop(gop_id, timeout) {
+                    tracing::warn!(
+                        "Save Replay: GOP {gop_id} was not committed to the ring within {} ms; saving what is already buffered",
+                        timeout.as_millis()
+                    );
+                }
+            }
             let res = execute_replay_save_job(
                 &snapshotter,
                 duration_secs,
@@ -2433,6 +2589,7 @@ fn spawn_manual_save_job(
     thread::Builder::new()
         .name("lumaclip-save-muxer".into())
         .spawn(move || {
+            let _claim = SpillSaveClaim::try_claim(&spill_path);
             let res = execute_spill_save_job(
                 &spill_path,
                 gop_count,
@@ -2442,9 +2599,10 @@ fn spawn_manual_save_job(
                 &paths,
                 &ui_notifier,
             );
-            let _ = std::fs::remove_file(&spill_path);
             match res {
                 Ok((id, path, dur_ms)) => {
+                    // Only now is the footage safely in an MP4: the spill can go.
+                    let _ = std::fs::remove_file(&spill_path);
                     tracing::info!("Saved manual recording {id} -> {}", path.display());
                     ui_notifier.notify(DaemonUiEvent::ReplaySaved {
                         clip_id: id,
@@ -2454,10 +2612,146 @@ fn spawn_manual_save_job(
                     });
                 }
                 Err(e) => {
-                    tracing::error!("Failed to save manual recording: {e:#}");
+                    // The spill file is the ONLY copy of the recording. Keep it so
+                    // `recover_orphaned_manual_spills` can retry the next time capture starts.
+                    tracing::error!(
+                        "Failed to save manual recording: {e:#} (footage kept at {})",
+                        spill_path.display()
+                    );
                     ui_notifier.notify(DaemonUiEvent::PipelineError {
-                        message: format!("Failed to save manual recording: {e:#}"),
+                        message: format!(
+                            "Failed to save manual recording: {e:#}. Your footage was kept and LumaClip will try to save it again the next time recording starts."
+                        ),
                     });
+                }
+            }
+        })
+        .ok()
+}
+
+/// Spill files a save worker in this process is muxing right now. A save worker can outlive
+/// the pipeline thread that started it; without this, recovery on the next pipeline start
+/// would mux the same spill a second time and produce a duplicate clip.
+static SPILLS_BEING_SAVED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+struct SpillSaveClaim(PathBuf);
+
+impl SpillSaveClaim {
+    /// Returns `None` when another worker already owns this spill.
+    fn try_claim(path: &Path) -> Option<Self> {
+        let mut claimed = SPILLS_BEING_SAVED.lock();
+        if claimed.iter().any(|p| p == path) {
+            return None;
+        }
+        claimed.push(path.to_path_buf());
+        Some(Self(path.to_path_buf()))
+    }
+}
+
+impl Drop for SpillSaveClaim {
+    fn drop(&mut self) {
+        SPILLS_BEING_SAVED.lock().retain(|p| p != &self.0);
+    }
+}
+
+/// Spill files younger than this may still be written by a live recording and are left alone.
+const ORPHAN_SPILL_MIN_AGE: Duration = Duration::from_secs(30);
+
+fn find_orphaned_manual_spills(cache_dir: &Path, min_age: Duration) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("manual_") && name.ends_with(".luma")
+        })
+        .filter(|e| {
+            e.metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= min_age)
+        })
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Saves manual recordings whose spill file was left behind by a crash, a power cut or a failed
+/// save (for example the clips drive was full or unplugged). Runs on a background worker.
+fn recover_orphaned_manual_spills(
+    cfg: AppConfig,
+    paths: LumaClipPaths,
+    ui_notifier: UiNotifier,
+    min_age: Duration,
+) -> Option<JoinHandle<()>> {
+    let orphans = find_orphaned_manual_spills(&paths.cache_dir, min_age);
+    if orphans.is_empty() {
+        return None;
+    }
+    thread::Builder::new()
+        .name("lumaclip-spill-recovery".into())
+        .spawn(move || {
+            for spill_path in orphans {
+                let Some(_claim) = SpillSaveClaim::try_claim(&spill_path) else {
+                    continue; // a save worker from an earlier pipeline run is still on it
+                };
+                let readable = match count_readable_spill_gops(&spill_path) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        // Could not even open it (locked, transient I/O error): keep it.
+                        tracing::warn!(
+                            "Could not inspect manual recording spill {} (kept, will retry): {e:#}",
+                            spill_path.display()
+                        );
+                        continue;
+                    }
+                };
+                if readable == 0 {
+                    tracing::warn!(
+                        "Discarding manual recording spill with no intact footage: {}",
+                        spill_path.display()
+                    );
+                    let _ = std::fs::remove_file(&spill_path);
+                    continue;
+                }
+                match execute_spill_save_job(
+                    &spill_path,
+                    readable,
+                    "Recovered Recording",
+                    "unknown.exe",
+                    &cfg,
+                    &paths,
+                    &ui_notifier,
+                ) {
+                    Ok((id, path, dur_ms)) => {
+                        let _ = std::fs::remove_file(&spill_path);
+                        tracing::info!(
+                            "Recovered manual recording {id} ({readable} GOPs) -> {}",
+                            path.display()
+                        );
+                        ui_notifier.notify(DaemonUiEvent::ReplaySaved {
+                            clip_id: id,
+                            file_path: path.to_string_lossy().into_owned(),
+                            game_name: "Recovered Recording".into(),
+                            duration_ms: dur_ms,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Could not recover manual recording {} yet (will retry next start): {e:#}",
+                            spill_path.display()
+                        );
+                        ui_notifier.notify(DaemonUiEvent::PipelineError {
+                            message: format!(
+                                "An earlier recording is still waiting to be saved and could not be recovered yet: {e:#}. LumaClip will try again the next time recording starts."
+                            ),
+                        });
+                    }
                 }
             }
         })
@@ -2590,14 +2884,17 @@ fn execute_spill_save_job(
     let clip_id = Uuid::new_v4().to_string();
     let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
 
+    // `take(gop_count)`: recovery passes the number of intact records so a spill cut short by a
+    // crash still yields everything recorded before the damaged tail.
     let mux = mux_gop_reader_to_mp4(
         gop_count,
-        || GopSpillIter::open(spill_path),
+        || Ok(GopSpillIter::open(spill_path)?.take(gop_count)),
         cfg.audio.aac_bitrate_kbps,
         &mp4_path,
     )?;
 
-    finalize_saved_clip(
+    let written_mp4 = mp4_path.clone();
+    let res = finalize_saved_clip(
         clip_id,
         now,
         mp4_path,
@@ -2607,7 +2904,13 @@ fn execute_spill_save_job(
         cfg,
         paths,
         ui_notifier,
-    )
+    );
+    if res.is_err() {
+        // The spill file is kept and will be muxed again, so drop this uncatalogued MP4
+        // instead of leaving one more full-size orphan behind on every retry.
+        let _ = std::fs::remove_file(&written_mp4);
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2780,6 +3083,14 @@ mod tests {
             PipelineCommand::CaptureTestClip { secs: 3, .. }
         ));
 
+        // Without an NVIDIA GPU the pipeline thread cannot start; it now reports that honestly
+        // (recorder OFF) instead of pretending to be armed, so the live part is skipped there.
+        if GpuDeviceContext::create_nvidia().is_err() {
+            eprintln!("skipping live standby roundtrip: no NVIDIA GPU in this session");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
         let rec = RecorderHandle::start(paths, cfg.clone(), None).expect("start in standby");
         std::thread::sleep(Duration::from_millis(350));
         let tel = rec.telemetry_snapshot();
@@ -2881,6 +3192,12 @@ mod tests {
         ));
 
         // Verify ToggleManualRecord while in Game-Only Standby emits PipelineError and stays Idle
+        // (needs a running pipeline thread, i.e. an NVIDIA GPU).
+        if GpuDeviceContext::create_nvidia().is_err() {
+            eprintln!("skipping live standby check: no NVIDIA GPU in this session");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let rec = RecorderHandle::start(paths, cfg, Some(tx)).expect("start in standby");
         std::thread::sleep(Duration::from_millis(350));
@@ -2908,6 +3225,204 @@ mod tests {
         }
 
         rec.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_paths(tag: &str) -> (PathBuf, LumaClipPaths, AppConfig) {
+        let root = std::env::temp_dir().join(format!("lumaclip_{tag}_{}", Uuid::new_v4()));
+        let clips = root.join("Clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let paths = LumaClipPaths {
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            cache_dir: root.clone(),
+            default_clips_dir: clips.clone(),
+            config_file: root.join("config.toml"),
+            db_file: root.join("clips.db"),
+            ring_file: root.join("ring.luma"),
+            thumbnails_dir: root.join("thumbs"),
+            previews_dir: root.join("previews"),
+        };
+        let cfg = AppConfig::default_with_clips_dir(clips);
+        (root, paths, cfg)
+    }
+
+    /// Regression (live GPU test, skipped where desktop capture is unavailable): Save Replay
+    /// only saw GOPs that had already been flushed, so the 0-3 s right before the hotkey - the
+    /// moment the user is trying to keep - was missing. Saving 1.5 s after capture starts, before
+    /// the first 3 s GOP boundary, used to fail with "buffer is still filling".
+    #[test]
+    fn save_replay_includes_the_in_progress_gop() {
+        let (root, paths, mut cfg) = temp_paths("save_flush");
+        cfg.buffer.storage_mode = RingStorageMode::RamOnly;
+        cfg.buffer.replay_duration_secs = 30;
+        cfg.video.allow_desktop_recording = true;
+
+        let can_capture_desktop = GpuDeviceContext::create_nvidia()
+            .and_then(|g| DxgiOutputCapturer::new(g, cfg.video.monitor_index))
+            .is_ok();
+        if !can_capture_desktop {
+            eprintln!("skipping: NVIDIA desktop capture is not available in this session");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let db_file = paths.db_file.clone();
+        let rec = RecorderHandle::start(paths, cfg, None).expect("start recorder");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while rec.telemetry_snapshot().state != RecorderState::Buffering {
+            assert!(Instant::now() < deadline, "capture never started");
+            thread::sleep(Duration::from_millis(25));
+        }
+        thread::sleep(Duration::from_millis(1500));
+
+        let (clip_id, path_str) = rec
+            .save_replay_blocking(Some(30))
+            .expect("save must include the partial GOP instead of reporting an empty buffer");
+        assert!(Path::new(&path_str).is_file());
+        let clip = ClipCatalog::open(&db_file)
+            .unwrap()
+            .get_clip(&clip_id)
+            .unwrap()
+            .expect("clip in catalog");
+        assert!(
+            (700..3_000).contains(&clip.duration_ms),
+            "expected ~1.5 s of footage from the in-progress GOP, got {} ms",
+            clip.duration_ms
+        );
+
+        // Capture keeps running after the flush and a second save still works.
+        thread::sleep(Duration::from_millis(700));
+        assert!(rec.save_replay_blocking(Some(30)).is_ok());
+
+        rec.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression: a pipeline thread that died on its own stayed registered, so re-enabling
+    /// Instant Replay was a no-op and commands went into a closed channel.
+    #[test]
+    fn dead_pipeline_thread_is_reaped_and_live_one_is_left_alone() {
+        let mut none: Option<PipelineRuntime> = None;
+        assert!(!reap_dead_pipeline(&mut none));
+
+        let (cmd_tx, _cmd_rx) = bounded(1);
+        let worker = thread::spawn(|| {});
+        while !worker.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut dead = Some(PipelineRuntime {
+            cmd_tx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            worker,
+        });
+        assert!(reap_dead_pipeline(&mut dead));
+        assert!(dead.is_none());
+
+        let (cmd_tx, _cmd_rx) = bounded(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let mut live = Some(PipelineRuntime {
+            cmd_tx,
+            stop_flag: Arc::clone(&stop),
+            worker,
+        });
+        assert!(!reap_dead_pipeline(&mut live));
+        assert!(live.is_some());
+        stop.store(true, Ordering::Relaxed);
+        let _ = live.take().unwrap().worker.join();
+    }
+
+    #[test]
+    fn mark_pipeline_dead_reports_an_unarmed_recorder() {
+        let tel = RwLock::new(DaemonTelemetry {
+            state: RecorderState::Buffering,
+            replay_enabled: true,
+            active_game: Some("Elden Ring".into()),
+            width: 3840,
+            height: 2160,
+            buffered_secs: 42,
+            ..Default::default()
+        });
+        mark_pipeline_dead(&tel);
+        let t = tel.read();
+        assert_eq!(t.state, RecorderState::Off);
+        assert!(!t.replay_enabled);
+        assert_eq!(t.active_game, None);
+        assert_eq!((t.width, t.height, t.buffered_secs), (0, 0, 0));
+    }
+
+    /// Regression: the spill file is the only copy of a manual recording and used to be deleted
+    /// before the mux result was even looked at.
+    #[test]
+    fn failed_manual_save_keeps_the_spill_file() {
+        let (root, paths, cfg) = temp_paths("spill_keep");
+        let spill_path = root.join("manual_failed.luma");
+        std::fs::write(&spill_path, b"LGOP but definitely not a valid record").unwrap();
+
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let handle = spawn_manual_save_job(
+            spill_path.clone(),
+            2,
+            "Elden Ring".into(),
+            "eldenring.exe".into(),
+            cfg,
+            paths,
+            UiNotifier::new(Some(ui_tx)),
+        )
+        .expect("spawn save job");
+        handle.join().unwrap();
+
+        assert!(spill_path.exists(), "failed save must not delete the recording");
+        match ui_rx.try_recv().unwrap() {
+            DaemonUiEvent::PipelineError { message } => {
+                assert!(message.contains("footage was kept"), "{message}");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_spill_can_only_be_claimed_by_one_save_worker_at_a_time() {
+        let path = std::env::temp_dir().join(format!("manual_claim_{}.luma", Uuid::new_v4()));
+        let first = SpillSaveClaim::try_claim(&path).expect("first claim");
+        assert!(SpillSaveClaim::try_claim(&path).is_none(), "already being saved");
+        drop(first);
+        assert!(SpillSaveClaim::try_claim(&path).is_some(), "released when the worker ends");
+    }
+
+    #[test]
+    fn orphaned_spill_scan_and_recovery_only_touch_stale_manual_spills() {
+        let (root, paths, cfg) = temp_paths("spill_orphans");
+        let unreadable = root.join("manual_aaaa.luma");
+        std::fs::write(&unreadable, b"garbage").unwrap();
+        std::fs::write(root.join("ring.luma"), b"ring").unwrap();
+        std::fs::write(root.join("manual_notes.txt"), b"x").unwrap();
+
+        // A file that may still be written by a live recording is never considered orphaned.
+        assert!(find_orphaned_manual_spills(&root, Duration::from_secs(3600)).is_empty());
+        assert_eq!(
+            find_orphaned_manual_spills(&root, Duration::ZERO),
+            vec![unreadable.clone()]
+        );
+        assert!(find_orphaned_manual_spills(&root.join("missing"), Duration::ZERO).is_empty());
+
+        // Nothing salvageable -> the dead file is cleaned up, unrelated files are untouched.
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        recover_orphaned_manual_spills(cfg, paths, UiNotifier::new(Some(ui_tx)), Duration::ZERO)
+            .expect("recovery worker")
+            .join()
+            .unwrap();
+        assert!(!unreadable.exists());
+        assert!(root.join("ring.luma").exists());
+        assert!(root.join("manual_notes.txt").exists());
+        assert!(ui_rx.try_recv().is_err(), "no clip event for an unreadable spill");
         let _ = std::fs::remove_dir_all(&root);
     }
 

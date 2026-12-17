@@ -697,6 +697,31 @@ impl RingSnapshotter {
         }
     }
 
+    /// Id of the newest GOP committed to the ring index (`None` while the ring is empty).
+    pub fn newest_gop_id(&self) -> Option<u64> {
+        let idx = self.index.lock();
+        match idx.mode {
+            RingStorageMode::DiskCircular => idx.slots.back().map(|s| s.gop_id),
+            RingStorageMode::RamOnly => idx.gops.back().map(|g| g.gop_id),
+        }
+    }
+
+    /// Waits until GOP `gop_id` (or a newer one) has been committed by the ring I/O thread.
+    /// Returns `false` if it did not arrive within `timeout` (e.g. the GOP was dropped because
+    /// the I/O channel was full); callers should then save whatever is already in the ring.
+    pub fn wait_for_gop(&self, gop_id: u64, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.newest_gop_id().is_some_and(|newest| newest >= gop_id) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// Snapshots metadata slots for the last `duration_secs` of the latest consistent epoch
     /// and contiguous post-gap run without reading disk payloads.
     pub fn snapshot_slots(&self, duration_secs: u32) -> Result<Vec<DiskSlot>> {
@@ -936,6 +961,12 @@ impl GopSpillIter {
             eof_reached: false,
         })
     }
+}
+
+/// Number of intact GOP records at the start of a spill file. A spill cut short by a crash or
+/// a full disk ends in a damaged record; everything before it is still perfectly usable.
+pub fn count_readable_spill_gops(path: &Path) -> Result<usize> {
+    Ok(GopSpillIter::open(path)?.take_while(|r| r.is_ok()).count())
 }
 
 impl Iterator for GopSpillIter {
@@ -1391,5 +1422,58 @@ mod tests {
         writer.push_gop(g1).unwrap();
         assert_eq!(snapshotter.buffered_secs(), 6);
         assert_eq!(snapshotter.snapshot_last(5).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn count_readable_spill_gops_salvages_everything_before_a_truncated_tail() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_spill_salvage_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manual_x.luma");
+
+        let mut spill = GopSpillFile::create(&path).unwrap();
+        for id in 0..3 {
+            spill.push_gop(&make_gop(id, false)).unwrap();
+        }
+        spill.flush().unwrap();
+        drop(spill);
+        assert_eq!(count_readable_spill_gops(&path).unwrap(), 3);
+
+        // Simulate a crash in the middle of writing the last record.
+        let full_len = std::fs::metadata(&path).unwrap().len();
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(full_len - 100).unwrap();
+        drop(f);
+        assert_eq!(count_readable_spill_gops(&path).unwrap(), 2);
+        let salvaged: Vec<GopChunk> = GopSpillIter::open(&path)
+            .unwrap()
+            .take(2)
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(salvaged.iter().map(|g| g.gop_id).collect::<Vec<_>>(), vec![0, 1]);
+
+        std::fs::write(&path, b"not a spill file").unwrap();
+        assert_eq!(count_readable_spill_gops(&path).unwrap(), 0);
+        assert!(count_readable_spill_gops(&dir.join("missing.luma")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_gop_sees_gops_committed_by_the_writer_and_times_out_otherwise() {
+        let (mut writer, snapshotter) =
+            open_split(RingStorageMode::RamOnly, Path::new("unused.luma"), 30, 20_000).unwrap();
+        assert_eq!(snapshotter.newest_gop_id(), None);
+        assert!(!snapshotter.wait_for_gop(0, Duration::from_millis(20)));
+
+        let snap = snapshotter.clone();
+        let waiter = std::thread::spawn(move || snap.wait_for_gop(1, Duration::from_secs(5)));
+        writer.push_gop(make_gop(0, false)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        writer.push_gop(make_gop(1, false)).unwrap();
+        assert!(waiter.join().unwrap());
+        assert_eq!(snapshotter.newest_gop_id(), Some(1));
+        // An older id is already satisfied; a future one times out.
+        assert!(snapshotter.wait_for_gop(0, Duration::from_millis(1)));
+        assert!(!snapshotter.wait_for_gop(2, Duration::from_millis(20)));
     }
 }

@@ -168,6 +168,13 @@ export interface ExportResult {
   output_path: string;
   file_size_bytes: number;
   copied_to_clipboard: boolean;
+  /** Real duration of the written file. */
+  duration_ms: number;
+  /** Source ranges actually written; a stream-copied trim starts on the keyframe before the in-point. */
+  kept_segments_ms: [number, number][];
+  speed: number;
+  /** True when the video was copied bit-exact (no re-encode). */
+  video_stream_copied: boolean;
 }
 
 export interface DiscordWebhookTarget {
@@ -233,6 +240,8 @@ export interface AppConfig {
     monitor_index: number;
     allow_desktop_recording: boolean;
     ignored_game_executables?: string[];
+    /** Executables always treated as games, bypassing automatic detection. */
+    forced_game_executables?: string[];
   };
   audio: {
     capture_game_track: boolean;

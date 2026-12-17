@@ -90,6 +90,7 @@ export function SettingsModal({
   const [ytStatus, setYtStatus] = useState<YouTubeStatus | null>(null);
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
 
+  const [forcedExeDraft, setForcedExeDraft] = useState("");
   const [whName, setWhName] = useState("");
   const [whUrl, setWhUrl] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
@@ -326,6 +327,24 @@ export function SettingsModal({
   };
 
   const ignoredExes = draft.video.ignored_game_executables ?? [];
+  const forcedExes = draft.video.forced_game_executables ?? [];
+  const addForcedExe = () => {
+    // Accept a bare name or a pasted full path; store just "Game.exe".
+    let name = forcedExeDraft.trim().replace(/^"+|"+$/g, "").split(/[\\/]/).pop()?.trim() ?? "";
+    if (!name) return;
+    if (!/\.exe$/i.test(name)) name += ".exe";
+    const same = (a: string) => a.trim().toLowerCase() === name.toLowerCase();
+    setDraft({
+      ...draft,
+      video: {
+        ...draft.video,
+        forced_game_executables: forcedExes.some(same) ? forcedExes : [...forcedExes, name],
+        // An app cannot be both "always a game" and "ignored".
+        ignored_game_executables: ignoredExes.filter((x) => !same(x)),
+      },
+    });
+    setForcedExeDraft("");
+  };
 
   return (
     <dialog
@@ -730,6 +749,65 @@ export function SettingsModal({
                       }
                     />
                   </label>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <span className="field-label-with-tip" style={{ fontSize: 11.5 }}>
+                    Always Treat as a Game
+                    <HelpTip
+                      text="If LumaClip never starts recording a game (common for games built on Qt, CEF or Electron, or ones running windowed outside a Steam/Epic/Xbox library folder), add its .exe here. It will be recorded whenever its window is open. Privacy Guard and the ignore list still take priority."
+                      recommendation="Leave empty unless a game isn't detected."
+                    />
+                  </span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      type="text"
+                      style={{ flex: 1, minWidth: 0 }}
+                      placeholder="e.g. MyGame.exe"
+                      aria-label="Executable name to always treat as a game"
+                      value={forcedExeDraft}
+                      onChange={(e) => setForcedExeDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addForcedExe();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!forcedExeDraft.trim()}
+                      onClick={addForcedExe}
+                    >
+                      Add
+                    </button>
+                  </div>
+                  {forcedExes.length > 0 && (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {forcedExes.map((exe) => (
+                        <button
+                          key={exe}
+                          type="button"
+                          className="pill pill-idle"
+                          style={{ cursor: "pointer" }}
+                          title={`Stop forcing ${exe} to be treated as a game`}
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              video: {
+                                ...draft.video,
+                                forced_game_executables: forcedExes.filter((x) => x !== exe),
+                              },
+                            })
+                          }
+                        >
+                          <span>{exe}</span>
+                          <X size={11} />
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {ignoredExes.length > 0 && (
