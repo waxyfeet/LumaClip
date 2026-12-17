@@ -29,11 +29,8 @@ use lumaclip_export::{
     ToneMapParams, TrackMixSetting,
 };
 use lumaclip_upload::{
-    authorize_youtube_pkce, delete_secret, disconnect_youtube as clear_youtube_auth,
-    has_youtube_auth, has_youtube_client_secret, load_secret, save_secret,
-    save_youtube_client_secret, upload_to_discord_webhook, upload_youtube_resumable,
-    validate_discord_webhook_url, verify_youtube_auth as check_youtube_auth,
-    YouTubeUploadMetadata,
+    delete_secret, load_secret, save_secret, upload_to_discord_webhook,
+    validate_discord_webhook_url,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -120,14 +117,6 @@ struct FfmpegStatus {
 struct StorageStats {
     unstarred_bytes: u64,
     cap_gb: u32,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct YouTubeStatus {
-    has_client_id: bool,
-    /// Whether a client secret is stored. The secret itself never leaves the keyring.
-    has_client_secret: bool,
-    connected: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1523,230 +1512,6 @@ async fn share_to_discord_webhook(
 }
 
 #[tauri::command]
-async fn get_youtube_status(state: State<'_, StudioState>) -> Result<YouTubeStatus, String> {
-    let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || -> Result<YouTubeStatus, String> {
-        let cfg = load_config_for(&paths)?;
-        let has_client_id = cfg
-            .upload
-            .youtube_client_id
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let connected = has_youtube_auth().map_err(|e| format!("{e:#}"))?;
-        let has_client_secret = has_youtube_client_secret().unwrap_or(false);
-        Ok(YouTubeStatus {
-            has_client_id,
-            has_client_secret,
-            connected,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn connect_youtube(
-    state: State<'_, StudioState>,
-    client_id: String,
-    client_secret: Option<String>,
-) -> Result<(), String> {
-    let trimmed = client_id.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("Enter your Google Cloud Desktop OAuth Client ID first".into());
-    }
-    // A blank field keeps the secret that is already stored (it is never sent back to the
-    // window, so "Reconnect" cannot re-supply it).
-    if let Some(secret) = client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        save_youtube_client_secret(secret).map_err(|e| format!("{e:#}"))?;
-    }
-    let mut cfg = load_config_for(&state.paths)?;
-    cfg.upload.youtube_client_id = Some(trimmed.clone());
-    state
-        .recorder
-        .update_config(cfg)
-        .map_err(|e| format!("{e:#}"))?;
-
-    authorize_youtube_pkce(&trimmed, open_url_shell)
-        .await
-        .map_err(|e| format!("{e:#}"))
-}
-
-/// Confirms the stored YouTube sign-in still works. The editor calls this before the export
-/// that precedes an upload, so an expired sign-in costs a second instead of a full export.
-#[tauri::command]
-async fn verify_youtube_auth(state: State<'_, StudioState>) -> Result<(), String> {
-    let cfg = load_config_for(&state.paths)?;
-    let client_id = cfg
-        .upload
-        .youtube_client_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Configure your YouTube OAuth Client ID in Settings first".to_string())?
-        .to_string();
-    check_youtube_auth(&client_id)
-        .await
-        .map_err(|e| format!("{e:#}"))
-}
-
-#[tauri::command]
-async fn disconnect_youtube() -> Result<(), String> {
-    tokio::task::spawn_blocking(|| clear_youtube_auth().map_err(|e| format!("{e:#}")))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn upload_to_youtube(
-    app: AppHandle,
-    state: State<'_, StudioState>,
-    clip_id: String,
-    file_path: String,
-    title: String,
-    description: String,
-    privacy_status: String,
-    tracks: Option<Vec<TrackMixSetting>>,
-    start_ms: Option<u64>,
-    end_ms: Option<u64>,
-    normalize_loudness: Option<bool>,
-) -> Result<String, String> {
-    validate_safe_id(&clip_id, "clip_id")?;
-    let authed = has_youtube_auth().map_err(|e| format!("{e:#}"))?;
-    if !authed {
-        return Err(
-            "YouTube is not signed in yet. Connect your YouTube account in Settings first.".into(),
-        );
-    }
-
-    let cfg = load_config_for(&state.paths)?;
-    let client_id = cfg
-        .upload
-        .youtube_client_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Configure your YouTube OAuth Client ID in Settings first".to_string())?
-        .to_string();
-
-    let clip = {
-        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
-        db.get_clip(&clip_id)
-            .map_err(|e| format!("{e:#}"))?
-            .ok_or_else(|| "Clip not found".to_string())?
-    };
-
-    let validated_path = validate_allowed_file_path(&file_path, Some(&clip), &cfg, &state.paths)?;
-    let raw_clip_canon = std::fs::canonicalize(&clip.file_path).ok();
-    let is_raw_multi_track =
-        raw_clip_canon.as_ref() == Some(&validated_path) && clip.tracks.len() > 1;
-
-    let mut temp_mixed_path: Option<PathBuf> = None;
-    let upload_path = if is_raw_multi_track {
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut active) = state.active_export_cancel.lock() {
-            *active = Some(Arc::clone(&cancel_flag));
-        }
-        let exports_dir = resolve_storage_layout(&cfg.buffer.clips_dir).exports_dir;
-        let _ = std::fs::create_dir_all(&exports_dir);
-        let tmp_out = exports_dir.join(format!(".yt_mix_{}.mp4", Uuid::new_v4().simple()));
-        let mix_tracks = tracks.unwrap_or_else(|| {
-            clip.tracks
-                .iter()
-                .map(|t| TrackMixSetting {
-                    track_index: t.index,
-                    muted: false,
-                    gain: 1.0,
-                    noise_reduction: t.name.to_ascii_lowercase().contains("mic"),
-                })
-                .collect()
-        });
-        let req = ExportRequest {
-            input_path: clip.file_path.clone(),
-            output_path: tmp_out.clone(),
-            start_ms: start_ms.unwrap_or(0),
-            end_ms: end_ms.unwrap_or(clip.duration_ms.max(500)),
-            src_width: clip.width,
-            src_height: clip.height,
-            src_fps: clip.fps,
-            src_is_hdr: clip.is_hdr,
-            src_max_cll: clip.hdr_stats.max_cll,
-            tracks: mix_tracks,
-            mode: ExportMode::LosslessHdr,
-            normalize_loudness: normalize_loudness.unwrap_or(false),
-            ffmpeg_override: cfg.ffmpeg_path.clone(),
-            edits: EditOptions::default(),
-            supports_av1_hw: cached_supports_av1_hw(),
-            preserve_audio_tracks: false,
-        };
-        let app_c = app.clone();
-        let cancel_for_mix = Arc::clone(&cancel_flag);
-        let mix_res = tokio::task::spawn_blocking(move || {
-            run_export_cancellable(&req, &cancel_for_mix, |p| {
-                let _ = app_c.emit("export-progress", p);
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        release_export_slot(&state, &cancel_flag);
-        mix_res.map_err(|e| format!("{e:#}"))?;
-        temp_mixed_path = Some(tmp_out.clone());
-        tmp_out
-    } else {
-        validated_path
-    };
-
-    let mut tags = vec!["LumaClip".to_string(), "Gameplay".to_string()];
-    if clip.is_hdr {
-        tags.push("HDR".to_string());
-    }
-    let meta = YouTubeUploadMetadata {
-        title,
-        description,
-        privacy_status,
-        tags,
-    };
-
-    let upload_path_c = upload_path.clone();
-    let app_u = app.clone();
-    let task = tokio::spawn(async move {
-        upload_youtube_resumable(&client_id, &upload_path_c, &meta, |p| {
-            let _ = app_u.emit("upload-progress", p);
-        })
-        .await
-    });
-    let abort_handle = task.abort_handle();
-    {
-        let mut active_up = state.active_upload_abort.lock().await;
-        if let Some(prev) = active_up.replace(abort_handle) {
-            prev.abort();
-        }
-    }
-
-    let join_res = task.await;
-    {
-        let mut active_up = state.active_upload_abort.lock().await;
-        *active_up = None;
-    }
-
-    if let Some(tmp) = temp_mixed_path {
-        let _ = std::fs::remove_file(tmp);
-    }
-
-    let res = match join_res {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return Err(format!("{e:#}")),
-        Err(join_err) if join_err.is_cancelled() => return Err("YouTube upload cancelled".into()),
-        Err(join_err) => return Err(join_err.to_string()),
-    };
-
-    if let Ok(db) = state.db.lock() {
-        let _ = db.add_upload_record(&clip_id, "youtube", &res.url);
-    }
-    Ok(res.url)
-}
-
-#[tauri::command]
 async fn get_system_hardware() -> Result<HardwareCapabilities, String> {
     tokio::task::spawn_blocking(probe_system_hardware)
         .await
@@ -2142,6 +1907,55 @@ async fn resolve_program_path(path: String) -> Result<ResolvedProgramPath, Strin
 }
 
 #[tauri::command]
+async fn open_youtube_studio() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        open_url_shell("https://studio.youtube.com/channel/UC/videos/upload?d=ud")
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reveal_exported_file(
+    state: State<'_, StudioState>,
+    path: String,
+) -> Result<(), String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let cfg = load_config_for(&paths)?;
+        let canonical = validate_allowed_file_path(&path, None, &cfg, &paths)?;
+        let raw_str = canonical.to_string_lossy();
+        let clean = if let Some(unc) = raw_str.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(local) = raw_str.strip_prefix(r"\\?\") {
+            local.to_string()
+        } else {
+            raw_str.into_owned()
+        };
+        let select_arg = format!("/select,\"{clean}\"");
+        let wide_exe: Vec<u16> = "explorer.exe".encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_arg: Vec<u16> = select_arg.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let res = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide_exe.as_ptr()),
+                PCWSTR(wide_arg.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            );
+            if (res.0 as isize) <= 32 {
+                return Err(format!("explorer.exe failed with code {}", res.0 as isize));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn default_tonemap_params() -> ToneMapParams {
     ToneMapParams::default()
 }
@@ -2499,11 +2313,6 @@ fn main() {
             save_discord_webhook,
             delete_discord_webhook,
             share_to_discord_webhook,
-            get_youtube_status,
-            connect_youtube,
-            verify_youtube_auth,
-            disconnect_youtube,
-            upload_to_youtube,
             get_system_hardware,
             list_audio_input_devices,
             pick_clips_folder,
@@ -2517,6 +2326,8 @@ fn main() {
             set_autostart_enabled,
             open_clips_folder,
             open_exports_folder,
+            open_youtube_studio,
+            reveal_exported_file,
             get_unsaved_recordings,
             open_unsaved_recordings_folder,
             retry_unsaved_recordings,
