@@ -7,7 +7,7 @@ use chrono::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket};
 use lumaclip_buffer::{
-    count_readable_spill_gops, mux_gop_reader_to_mp4, open_split, GopChunk, GopSpillFile,
+    count_readable_spill_gops, free_space_bytes, mux_gop_reader_to_mp4, open_split, GopChunk, GopSpillFile,
     GopSpillIter, RingSnapshotter, RingWriter, StoredAudioPacket, StoredVideoPacket,
 };
 use lumaclip_capture::{
@@ -525,6 +525,20 @@ fn mark_pipeline_dead(telemetry: &RwLock<DaemonTelemetry>) {
     tel.audio_peak_db = -96.0;
 }
 
+/// A manual recording is refused when its spill folder has less free space than this.
+const MANUAL_RECORD_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Folder for manual-recording spill files: the user's Temporary Buffer Folder when one is
+/// set (the setting exists precisely to keep large temporary files off a small system
+/// drive), otherwise the app cache folder.
+fn manual_spill_dir(cfg: &AppConfig, paths: &LumaClipPaths) -> PathBuf {
+    cfg.buffer
+        .ring_dir
+        .clone()
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| paths.cache_dir.clone())
+}
+
 fn resolve_ring_path(cfg: &AppConfig, paths: &LumaClipPaths) -> PathBuf {
     cfg.buffer
         .ring_dir
@@ -762,7 +776,15 @@ fn run_pipeline_thread(
         );
         cfg.video.codec = effective_codec;
         *config_arc.write() = cfg.clone();
-        let _ = cfg.save(&paths.config_file);
+        // Persist only the codec: `cfg` may carry in-memory overrides (the smoke test forces
+        // replay and desktop recording on) that must not leak into the user's config file.
+        match AppConfig::load_or_create(&paths.config_file, cfg.buffer.clips_dir.clone()) {
+            Ok(mut on_disk) => {
+                on_disk.video.codec = effective_codec;
+                let _ = on_disk.save(&paths.config_file);
+            }
+            Err(e) => tracing::warn!("Could not persist codec fallback: {e:#}"),
+        }
         telemetry_arc.write().codec = effective_codec;
         ui_notifier.notify(DaemonUiEvent::StatusChanged);
     }
@@ -812,6 +834,9 @@ fn run_pipeline_thread(
 
     let mut save_workers: Vec<JoinHandle<()>> = Vec::new();
     let mut pipeline_start_failures = 0u32;
+    let mut encoder_failures = 0u32;
+    let mut encoder_retry_at = Instant::now();
+    let mut last_hotkey_save_at: Option<Instant> = None;
 
     // Finish saving manual recordings that a crash or a failed save left on disk.
     if let Some(h) = recover_orphaned_manual_spills(
@@ -871,9 +896,20 @@ fn run_pipeline_thread(
                                 message: "No active game detected — launch a game or enable Allow Desktop Recording in Settings".into(),
                             });
                         } else {
-                            let spill_path = paths
-                                .cache_dir
+                            let spill_dir = manual_spill_dir(&cfg, &paths);
+                            let spill_path = spill_dir
                                 .join(format!("manual_{}.luma", Uuid::new_v4().simple()));
+                            let free = free_space_bytes(&spill_dir);
+                            if free.is_some_and(|b| b < MANUAL_RECORD_MIN_FREE_BYTES) {
+                                ui_notifier.notify(DaemonUiEvent::PipelineError {
+                                    message: format!(
+                                        "Not enough free space to start recording: {} has under {} GB free. Free up space or change the Temporary Buffer Folder in Settings.",
+                                        spill_dir.display(),
+                                        MANUAL_RECORD_MIN_FREE_BYTES / (1024 * 1024 * 1024)
+                                    ),
+                                });
+                                continue;
+                            }
                             match GopSpillFile::create(&spill_path) {
                                 Ok(spill) => {
                                     manual_spill = Some(spill);
@@ -905,6 +941,8 @@ fn run_pipeline_thread(
                         finalize_manual_recording(
                             active_pipe.as_mut(),
                             &mut gop_counter,
+                            &gop_tx,
+                            &dropped_gops,
                             &cfg,
                             &paths,
                             &mut manual_recording,
@@ -921,6 +959,17 @@ fn run_pipeline_thread(
                     duration_secs,
                     reply,
                 } => {
+                    // Hotkey-origin saves (no reply channel): mashing the key must not write
+                    // several full copies of the same footage.
+                    if reply.is_none() {
+                        if last_hotkey_save_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+                        {
+                            tracing::info!("Ignoring repeated Save Replay within 1.5 s");
+                            continue;
+                        }
+                        last_hotkey_save_at = Some(Instant::now());
+                    }
                     let dur = duration_secs.unwrap_or(cfg.buffer.replay_duration_secs);
                     let notify_event = reply.is_none();
                     let desktop_active = sticky_game.is_none()
@@ -1031,7 +1080,10 @@ fn run_pipeline_thread(
                         ui_notifier.notify(DaemonUiEvent::ReloadHotkeys);
                     }
 
-                    let mut target_ring_bitrate_kbps = ring_bitrate_hint_kbps(&new_cfg);
+                    // The ring is always sized from the config-level hint. Comparing it against
+                    // the live encoder's bitrate made every settings save look like a ring
+                    // change on non-4K outputs and wiped the whole replay buffer.
+                    let target_ring_bitrate_kbps = ring_bitrate_hint_kbps(&new_cfg);
 
                     if let Some(ref mut ap) = active_pipe {
                         // 1. Capture source / cursor / monitor changes
@@ -1130,7 +1182,6 @@ fn run_pipeline_thread(
                         let new_px_fmt = ap.capturer.pixel_format();
                         let target_p010 = new_epoch.is_hdr() || new_cfg.video.ten_bit_sdr;
                         let new_encode_params = new_cfg.video.resolve_encode_params(target_h);
-                        target_ring_bitrate_kbps = new_encode_params.max_bitrate_kbps;
 
                         let video_reconfig_needed = target_w != ap.out_w
                             || target_h != ap.out_h
@@ -1236,9 +1287,28 @@ fn run_pipeline_thread(
                                     new_gop_rx,
                                     Arc::clone(&dropped_gops),
                                 )?);
+                                // The previous pre-allocated ring file (up to several GB of
+                                // decodable footage) is no longer used: remove it.
+                                let old_ring_unused = old_cfg.buffer.storage_mode
+                                    == RingStorageMode::DiskCircular
+                                    && (new_ring_path != old_ring_path
+                                        || new_cfg.buffer.storage_mode
+                                            == RingStorageMode::RamOnly);
+                                if old_ring_unused {
+                                    save_workers.retain(|h| !h.is_finished());
+                                    if save_workers.is_empty() {
+                                        let _ = std::fs::remove_file(&old_ring_path);
+                                    }
+                                }
                             }
                             Err(e) => {
                                 tracing::error!("Failed to reopen ring on UpdateConfig: {e:#}");
+                                ui_notifier.notify(DaemonUiEvent::PipelineError {
+                                    message: format!(
+                                        "Could not use the replay buffer file at {} ({e:#}). Buffering in memory for now - check the Temporary Buffer Folder in Settings.",
+                                        new_ring_path.display()
+                                    ),
+                                });
                                 let (fallback_tx, fallback_rx) = bounded::<GopChunk>(8);
                                 gop_tx = fallback_tx;
                                 if let Ok((w, s)) = open_split(
@@ -1266,6 +1336,8 @@ fn run_pipeline_thread(
                         finalize_manual_recording(
                             active_pipe.as_mut(),
                             &mut gop_counter,
+                            &gop_tx,
+                            &dropped_gops,
                             &cfg,
                             &paths,
                             &mut manual_recording,
@@ -1420,6 +1492,8 @@ fn run_pipeline_thread(
                         finalize_manual_recording(
                             active_pipe.as_mut(),
                             &mut gop_counter,
+                            &gop_tx,
+                            &dropped_gops,
                             &cfg,
                             &paths,
                             &mut manual_recording,
@@ -1650,6 +1724,8 @@ fn run_pipeline_thread(
                         finalize_manual_recording(
                             active_pipe.as_mut(),
                             &mut gop_counter,
+                            &gop_tx,
+                            &dropped_gops,
                             &cfg,
                             &paths,
                             &mut manual_recording,
@@ -1805,6 +1881,8 @@ fn run_pipeline_thread(
                         finalize_manual_recording(
                             active_pipe.as_mut(),
                             &mut gop_counter,
+                            &gop_tx,
+                            &dropped_gops,
                             &cfg,
                             &paths,
                             &mut manual_recording,
@@ -1874,6 +1952,13 @@ fn run_pipeline_thread(
             || target_w != ap.out_w
             || target_h != ap.out_h
             || target_p010 != ap.use_p010;
+
+        // After repeated encoder failures, wait before building yet another NVENC session
+        // instead of opening and destroying one on every frame tick.
+        if ap.encoder.is_none() && Instant::now() < encoder_retry_at {
+            dropped_frames += 1;
+            continue;
+        }
 
         if need_reconfig {
             tracing::info!(
@@ -1966,10 +2051,16 @@ fn run_pipeline_thread(
                     tel.replay_enabled = true;
                 }
                 Err(e) => {
-                    tracing::warn!("NVENC reconfigure failed ({e:#}); retrying next frame");
+                    tracing::warn!("NVENC reconfigure failed ({e:#}); retrying");
                     if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
                         ap.needs_gpu_rebuild = true;
                     }
+                    note_encoder_failure(
+                        &mut encoder_failures,
+                        &mut encoder_retry_at,
+                        &ui_notifier,
+                        &format!("{e:#}"),
+                    );
                     dropped_frames += 1;
                     continue;
                 }
@@ -2172,11 +2263,18 @@ fn run_pipeline_thread(
                     ap.needs_gpu_rebuild = true;
                 } else {
                     ap.encoder = None;
+                    note_encoder_failure(
+                        &mut encoder_failures,
+                        &mut encoder_retry_at,
+                        &ui_notifier,
+                        &format!("{e:#}"),
+                    );
                 }
                 dropped_frames += 1;
                 continue;
             }
         };
+        encoder_failures = 0;
 
         if ap.first_video_pts_us.is_none() {
             ap.first_video_pts_us = Some(frame_pts_us);
@@ -2239,6 +2337,8 @@ fn run_pipeline_thread(
         finalize_manual_recording(
             active_pipe.as_mut(),
             &mut gop_counter,
+            &gop_tx,
+            &dropped_gops,
             &cfg,
             &paths,
             &mut manual_recording,
@@ -2270,6 +2370,8 @@ fn can_start_manual_recording(has_sticky_game: bool, allow_desktop_recording: bo
 fn finalize_manual_recording(
     active_pipe: Option<&mut ActivePipeline>,
     gop_counter: &mut u64,
+    gop_tx: &Sender<GopChunk>,
+    dropped_gops: &Arc<AtomicU64>,
     cfg: &AppConfig,
     paths: &LumaClipPaths,
     manual_recording: &mut bool,
@@ -2316,6 +2418,11 @@ fn finalize_manual_recording(
                 if let Err(e) = spill.push_gop(&partial_gop) {
                     tracing::warn!("Failed to push partial GOP to manual spill: {e:#}");
                 }
+            }
+            // The replay ring needs this GOP too: without it the ring has a gap here and
+            // Save Replay can no longer reach anything buffered before the recording stopped.
+            if gop_tx.try_send(partial_gop).is_err() {
+                dropped_gops.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -2629,6 +2736,37 @@ fn spawn_manual_save_job(
         .ok()
 }
 
+/// Consecutive encoder failures before retries are spaced out / the user is told.
+const ENCODER_FAILURES_BEFORE_BACKOFF: u32 = 3;
+const ENCODER_FAILURES_BEFORE_NOTICE: u32 = 6;
+
+/// Delay before the next NVENC rebuild after `failures` consecutive failures
+/// (none for the first few, then 250 ms doubling up to 5 s).
+fn encoder_retry_delay(failures: u32) -> Duration {
+    if failures < ENCODER_FAILURES_BEFORE_BACKOFF {
+        return Duration::ZERO;
+    }
+    let exp = (failures - ENCODER_FAILURES_BEFORE_BACKOFF).min(5);
+    Duration::from_millis((250u64 << exp).min(5_000))
+}
+
+fn note_encoder_failure(
+    failures: &mut u32,
+    retry_at: &mut Instant,
+    ui_notifier: &UiNotifier,
+    error: &str,
+) {
+    *failures = failures.saturating_add(1);
+    *retry_at = Instant::now() + encoder_retry_delay(*failures);
+    if *failures == ENCODER_FAILURES_BEFORE_NOTICE {
+        ui_notifier.notify(DaemonUiEvent::PipelineError {
+            message: format!(
+                "The video encoder keeps failing, so nothing is being recorded right now ({error}). LumaClip will keep retrying; updating the NVIDIA driver or lowering the recording quality may help."
+            ),
+        });
+    }
+}
+
 /// Spill files a save worker in this process is muxing right now. A save worker can outlive
 /// the pipeline thread that started it; without this, recovery on the next pipeline start
 /// would mux the same spill a second time and produce a duplicate clip.
@@ -2689,7 +2827,10 @@ fn recover_orphaned_manual_spills(
     ui_notifier: UiNotifier,
     min_age: Duration,
 ) -> Option<JoinHandle<()>> {
-    let orphans = find_orphaned_manual_spills(&paths.cache_dir, min_age);
+    let mut orphans = find_orphaned_manual_spills(&paths.cache_dir, min_age);
+    if let Some(ring_dir) = cfg.buffer.ring_dir.as_ref().filter(|d| **d != paths.cache_dir) {
+        orphans.extend(find_orphaned_manual_spills(ring_dir, min_age));
+    }
     if orphans.is_empty() {
         return None;
     }
@@ -2805,7 +2946,8 @@ fn build_unique_clip_dest(
     let short_id = &clip_id[..8.min(clip_id.len())];
     let filename = format!(
         "{stem}_{}_{short_id}.mp4",
-        now.format("%Y-%m-%d_%H-%M-%S_%3f")
+        now.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d_%H-%M-%S_%3f")
     );
     Ok((now, layout.clips_dir.join(filename)))
 }
@@ -2822,7 +2964,9 @@ fn execute_replay_save_job(
     let clip_id = Uuid::new_v4().to_string();
     let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
 
-    let mux = match cfg.buffer.storage_mode {
+    // Dispatch on the ring's real backend, not the configured one: after a failed disk-ring
+    // open the recorder buffers in RAM while the config still says DiskCircular.
+    let mux = match snapshotter.mode() {
         RingStorageMode::DiskCircular => {
             let slots = snapshotter.snapshot_slots(duration_secs)?;
             if slots.is_empty() {
@@ -2930,7 +3074,11 @@ fn finalize_saved_clip(
     // Optimistic Library insert: persist clip immediately after MP4 muxing without blocking on FFmpeg thumbnail!
     let record = ClipRecord {
         id: clip_id.clone(),
-        title: format!("{game_name} — {}", now.format("%b %d %H:%M")),
+        // Shown to the user, so local time (`created_at` stays UTC for ordering).
+        title: format!(
+            "{game_name} — {}",
+            now.with_timezone(&chrono::Local).format("%b %d %H:%M")
+        ),
         game_name: game_name.to_string(),
         game_exe: game_exe.to_string(),
         file_path: mp4_path.clone(),
@@ -2954,7 +3102,8 @@ fn finalize_saved_clip(
 
     let catalog = ClipCatalog::open(&paths.db_file)?;
     catalog.insert_clip(&record)?;
-    let _ = catalog.prune_unstarred_to_cap(cfg.buffer.max_unstarred_storage_gb);
+    let _ = catalog
+        .prune_unstarred_to_cap_keeping(cfg.buffer.max_unstarred_storage_gb, Some(&clip_id));
     drop(catalog);
 
     // Generate WebP thumbnail asynchronously and emit ThumbnailReady when done.
@@ -3167,12 +3316,16 @@ mod tests {
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
         let ui_notifier = UiNotifier::new(Some(ui_tx));
         let mut gop_counter = 0u64;
+        let (gop_tx, _gop_rx) = bounded::<GopChunk>(8);
+        let dropped_gops = Arc::new(AtomicU64::new(0));
         let mut manual_recording = true;
         let mut manual_spill = Some(spill);
         let mut save_workers = Vec::new();
         finalize_manual_recording(
             None,
             &mut gop_counter,
+            &gop_tx,
+            &dropped_gops,
             &cfg,
             &paths,
             &mut manual_recording,
@@ -3385,6 +3538,44 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encoder_retries_back_off_after_repeated_failures() {
+        let ms = |n| encoder_retry_delay(n).as_millis();
+        assert_eq!((ms(1), ms(2)), (0, 0), "the first failures retry immediately");
+        assert_eq!((ms(3), ms(4), ms(5), ms(8), ms(500)), (250, 500, 1000, 5000, 5000));
+
+        // The user is told exactly once, not on every failed frame.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ui = UiNotifier::new(Some(tx));
+        let mut failures = 0u32;
+        let mut retry_at = Instant::now();
+        for _ in 0..20 {
+            note_encoder_failure(&mut failures, &mut retry_at, &ui, "boom");
+        }
+        let notices = rx
+            .try_iter()
+            .filter(|e| matches!(e, DaemonUiEvent::PipelineError { .. }))
+            .count();
+        assert_eq!(notices, 1);
+        assert!(retry_at > Instant::now());
+    }
+
+    #[test]
+    fn manual_spill_goes_to_the_temporary_buffer_folder_when_one_is_set() {
+        let (root, paths, mut cfg) = temp_paths("spill_dir");
+        assert_eq!(manual_spill_dir(&cfg, &paths), paths.cache_dir);
+
+        let buffer_dir = root.join("buffer-drive");
+        std::fs::create_dir_all(&buffer_dir).unwrap();
+        cfg.buffer.ring_dir = Some(buffer_dir.clone());
+        assert_eq!(manual_spill_dir(&cfg, &paths), buffer_dir);
+
+        // A configured folder that does not exist (drive unplugged) falls back to the cache.
+        cfg.buffer.ring_dir = Some(root.join("missing-drive"));
+        assert_eq!(manual_spill_dir(&cfg, &paths), paths.cache_dir);
         let _ = std::fs::remove_dir_all(&root);
     }
 

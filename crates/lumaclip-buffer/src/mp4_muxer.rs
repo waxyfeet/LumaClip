@@ -420,7 +420,12 @@ where
             ));
         }
 
-        w.flush()?;
+        // Make the bytes durable before the file gets its final name and a catalog row:
+        // without this a power loss shortly after a save can leave a catalogued empty clip.
+        let file = w
+            .into_inner()
+            .map_err(|e| anyhow!("Failed to flush MP4 to disk: {}", e.error()))?;
+        file.sync_all()?;
         Ok(())
     })();
 
@@ -429,13 +434,24 @@ where
         return Err(e);
     }
 
-    std::fs::rename(&tmp_path, output_path).with_context(|| {
-        format!(
-            "Failed to atomically rename {} -> {}",
+    // A scanner or indexer can hold the brand-new file for a moment; retry before giving up,
+    // and never leave a full-size `.tmp` behind.
+    let mut rename_res = std::fs::rename(&tmp_path, output_path);
+    for attempt in 1..=4u64 {
+        if rename_res.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
+        rename_res = std::fs::rename(&tmp_path, output_path);
+    }
+    if let Err(e) = rename_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "Failed to atomically rename {} -> {}: {e}",
             tmp_path.display(),
             output_path.display()
-        )
-    })?;
+        ));
+    }
 
     let file_size_bytes = mdat_data_start + mdat_payload_size;
 
@@ -1542,8 +1558,9 @@ fn build_mdcv(md: &MasteringDisplayMetadata) -> Result<Vec<u8>> {
 
 fn build_clli(stats: HdrLightStats) -> Result<Vec<u8>> {
     let mut p = Vec::with_capacity(4);
-    p.extend_from_slice(&stats.max_cll.max(1).to_be_bytes());
-    p.extend_from_slice(&stats.max_fall.max(1).to_be_bytes());
+    // 0 means "unknown" in content light level signalling; never claim a 1-nit peak.
+    p.extend_from_slice(&stats.max_cll.to_be_bytes());
+    p.extend_from_slice(&stats.max_fall.to_be_bytes());
     mp4_box(b"clli", &p)
 }
 

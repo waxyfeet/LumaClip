@@ -483,6 +483,16 @@ impl ClipCatalog {
 
     /// Auto-prunes oldest unstarred clips until total unstarred storage is under `max_gb`.
     pub fn prune_unstarred_to_cap(&self, max_gb: u32) -> Result<usize> {
+        self.prune_unstarred_to_cap_keeping(max_gb, None)
+    }
+
+    /// Same as [`Self::prune_unstarred_to_cap`] but never deletes `keep_id`: the clip that was
+    /// just saved must survive even when it is larger than the whole cap on its own.
+    pub fn prune_unstarred_to_cap_keeping(
+        &self,
+        max_gb: u32,
+        keep_id: Option<&str>,
+    ) -> Result<usize> {
         if max_gb == 0 {
             return Ok(0);
         }
@@ -515,6 +525,9 @@ impl ClipCatalog {
         for (id, size, file_path, thumb_path) in candidates {
             if current <= cap_bytes {
                 break;
+            }
+            if keep_id == Some(id.as_str()) {
+                continue;
             }
             self.delete_clip(&id, false)?;
             files_to_remove.push(file_path);
@@ -878,6 +891,21 @@ mod tests {
         assert!(existing_new.exists());
         assert!(db.get_clip("star").unwrap().is_some());
         assert!(existing_starred.exists());
+
+        // Regression: a clip larger than the whole cap used to be deleted right after it was
+        // saved (and took every other unstarred clip with it). The just-saved clip is kept.
+        let huge_path = dir.join("huge.mp4");
+        std::fs::write(&huge_path, b"x").unwrap();
+        let mut huge = make_test_clip("huge", "Long recording", "Game", huge_path.clone());
+        huge.created_at = now;
+        huge.file_size_bytes = 5 * 1024 * 1024 * 1024;
+        db.insert_clip(&huge).unwrap();
+        let pruned = db.prune_unstarred_to_cap_keeping(1, Some("huge")).unwrap();
+        assert_eq!(pruned, 1, "only the older unstarred clip goes");
+        assert!(db.get_clip("new").unwrap().is_none());
+        assert!(db.get_clip("huge").unwrap().is_some());
+        assert!(huge_path.exists());
+        assert!(db.get_clip("star").unwrap().is_some());
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

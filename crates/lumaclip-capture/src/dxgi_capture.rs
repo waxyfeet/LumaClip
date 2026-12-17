@@ -54,7 +54,17 @@ pub struct DxgiOutputCapturer {
     width: u32,
     height: u32,
     using_legacy_dupl: bool,
+    /// Consecutive failed attempts to (re)create the duplication (locked PC, UAC prompt).
+    dupl_failures: u32,
+    /// Earliest time of the next attempt; avoids retrying and logging at capture frame rate.
+    dupl_retry_at: Instant,
     last_color_poll: Instant,
+}
+
+/// Backoff between attempts to re-create the desktop duplication: 250 ms doubling to 2 s.
+fn duplication_retry_delay(failures: u32) -> std::time::Duration {
+    let exp = failures.saturating_sub(1).min(3);
+    std::time::Duration::from_millis(250u64 << exp)
 }
 
 impl DxgiOutputCapturer {
@@ -72,6 +82,8 @@ impl DxgiOutputCapturer {
             width: info.width,
             height: info.height,
             using_legacy_dupl: false,
+            dupl_failures: 0,
+            dupl_retry_at: Instant::now(),
             last_color_poll: Instant::now(),
         };
         cap.recreate_duplication()?;
@@ -112,9 +124,11 @@ impl DxgiOutputCapturer {
             match output5.DuplicateOutput1(&self.gpu.device, 0, &formats) {
                 Ok(d) => (d, info.color_epoch, false),
                 Err(e) => {
-                    tracing::warn!(
-                        "DuplicateOutput1 failed ({e}), falling back to IDXGIOutput1::DuplicateOutput (SDR Rec.709)"
-                    );
+                    if self.dupl_failures == 0 {
+                        tracing::warn!(
+                            "DuplicateOutput1 failed ({e}), falling back to IDXGIOutput1::DuplicateOutput (SDR Rec.709)"
+                        );
+                    }
                     let output1: IDXGIOutput1 = output6.cast()?;
                     let d = output1
                         .DuplicateOutput(&self.gpu.device)
@@ -194,9 +208,32 @@ impl DxgiOutputCapturer {
         }
 
         if self.dupl.is_none() {
-            if let Err(e) = self.recreate_duplication() {
-                tracing::debug!("Waiting to re-acquire DXGI duplication: {e}");
+            // While the desktop cannot be duplicated (lock screen, UAC prompt) retry with a
+            // backoff and log once per outage instead of at capture frame rate.
+            if Instant::now() < self.dupl_retry_at {
                 return Ok(None);
+            }
+            match self.recreate_duplication() {
+                Ok(()) => {
+                    if self.dupl_failures > 0 {
+                        tracing::info!(
+                            "DXGI desktop duplication re-acquired after {} attempts",
+                            self.dupl_failures
+                        );
+                    }
+                    self.dupl_failures = 0;
+                }
+                Err(e) => {
+                    if self.dupl_failures == 0 {
+                        tracing::warn!(
+                            "DXGI desktop duplication unavailable ({e:#}); retrying in the background"
+                        );
+                    }
+                    self.dupl_failures = self.dupl_failures.saturating_add(1);
+                    self.dupl_retry_at =
+                        Instant::now() + duplication_retry_delay(self.dupl_failures);
+                    return Ok(None);
+                }
             }
         }
 
@@ -320,6 +357,12 @@ impl DxgiOutputCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplication_retry_backs_off_to_two_seconds() {
+        let ms = |n| duplication_retry_delay(n).as_millis();
+        assert_eq!((ms(1), ms(2), ms(3), ms(4), ms(50)), (250, 500, 1000, 2000, 2000));
+    }
     use lumaclip_core::MasteringDisplayMetadata;
 
     fn sample_hdr_epoch() -> ColorSpaceEpoch {
