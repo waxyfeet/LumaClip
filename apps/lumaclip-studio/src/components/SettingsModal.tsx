@@ -30,6 +30,7 @@ import {
   type VideoCodec,
   type ResolvedProgramPath,
   type UnsavedRecordingsInfo,
+  type UnsavedRetryInfo,
   exeEntriesOverlap,
   isUnidentifiedExeEntry,
   mergeAppLists,
@@ -147,6 +148,9 @@ export function SettingsModal({
     forced: [...(config.video.forced_game_executables ?? [])],
   });
   const [unsaved, setUnsaved] = useState<UnsavedRecordingsInfo | null>(null);
+  const [retryingUnsaved, setRetryingUnsaved] = useState(false);
+  // What the last "Try Again" did; keeps the card up after the last recording was saved.
+  const [unsavedNote, setUnsavedNote] = useState<string | null>(null);
   const [whName, setWhName] = useState("");
   const [whUrl, setWhUrl] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
@@ -163,6 +167,47 @@ export function SettingsModal({
     }
   }, []);
 
+  const refreshUnsaved = () =>
+    invoke<UnsavedRecordingsInfo>("get_unsaved_recordings")
+      .then(setUnsaved)
+      .catch(() => {});
+
+  // The files can be deleted in Explorer while this dialog is open (Open Folder invites
+  // it): look again when the window comes back to the front.
+  useEffect(() => {
+    const onFocus = () => void refreshUnsaved();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
+
+  const retryUnsaved = async () => {
+    setRetryingUnsaved(true);
+    setUnsavedNote("Saving the recordings again. Long recordings can take a few minutes.");
+    try {
+      const r = await invoke<UnsavedRetryInfo>("retry_unsaved_recordings");
+      const parts: string[] = [];
+      if (r.saved > 0) {
+        parts.push(`${r.saved} saved to your clips`);
+      }
+      if (r.discarded > 0) {
+        parts.push(
+          `${r.discarded} had already been saved before, so only the left-over ${r.discarded === 1 ? "file was" : "files were"} removed`
+        );
+      }
+      if (r.failed > 0) {
+        parts.push(
+          `${r.failed} still could not be saved${r.last_error ? ` (${r.last_error})` : ""} and ${r.failed === 1 ? "was" : "were"} left where ${r.failed === 1 ? "it is" : "they are"}`
+        );
+      }
+      setUnsavedNote(parts.length > 0 ? `${parts.join("; ")}.` : "There was nothing left to try.");
+    } catch (e) {
+      setUnsavedNote(`Trying again failed: ${String(e)}`);
+    } finally {
+      setRetryingUnsaved(false);
+      await refreshUnsaved();
+    }
+  };
+
   useEffect(() => {
     invoke<HardwareCapabilities>("get_system_hardware")
       .then(setHardware)
@@ -170,9 +215,7 @@ export function SettingsModal({
     invoke<AudioDeviceInfo[]>("list_audio_input_devices")
       .then(setMics)
       .catch(() => {});
-    invoke<UnsavedRecordingsInfo>("get_unsaved_recordings")
-      .then(setUnsaved)
-      .catch(() => {});
+    void refreshUnsaved();
     invoke<boolean>("get_autostart_enabled")
       .then((enabled) => {
         setDraft((d) => ({ ...d, start_with_windows: enabled }));
@@ -686,7 +729,7 @@ export function SettingsModal({
                   <span className="field-label-with-tip">
                     Capture Mouse Cursor
                     <HelpTip
-                      text="Include your Windows mouse pointer in recorded game windows."
+                      text="Include your Windows mouse pointer in recordings, in Game Window and in Full Monitor capture. Not drawn in Full Monitor capture of a rotated (portrait) display."
                       recommendation="OFF for gameplay; ON for desktop tutorials."
                     />
                   </span>
@@ -1320,30 +1363,46 @@ export function SettingsModal({
 
         {tab === "buffer" && (
           <>
-            {unsaved && unsaved.count > 0 && (
+            {((unsaved?.count ?? 0) > 0 || unsavedNote) && (
               <div className="panel-card" style={{ borderColor: "rgba(245, 158, 11, 0.45)" }}>
                 <div className="panel-label">Recordings That Could Not Be Saved</div>
-                <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                  {unsaved.count === 1
-                    ? "1 recording"
-                    : `${unsaved.count} recordings`}{" "}
-                  ({formatBytes(unsaved.total_bytes)}) could not be turned into{" "}
-                  {unsaved.count === 1 ? "a clip" : "clips"} after several attempts. LumaClip has
-                  stopped trying and kept the data. The README in the folder says how to have
-                  LumaClip try again; delete the files to free the space.
-                </span>
-                <div>
-                  <button
-                    type="button"
-                    className="btn"
-                    title={unsaved.folders.join("\n")}
-                    onClick={() =>
-                      invoke("open_unsaved_recordings_folder").catch((e) => setErrMsg(String(e)))
-                    }
-                  >
-                    <FolderOpen size={13} /> Open Folder
-                  </button>
-                </div>
+                {unsaved && unsaved.count > 0 && (
+                  <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                    {unsaved.count === 1 ? "1 recording" : `${unsaved.count} recordings`} (
+                    {formatBytes(unsaved.total_bytes)}) could not be turned into{" "}
+                    {unsaved.count === 1 ? "a clip" : "clips"} after several attempts. LumaClip
+                    has stopped trying and kept the data. Try Again makes one more attempt, for
+                    example after freeing disk space or after an update; delete the files to
+                    free the space.
+                  </span>
+                )}
+                {unsavedNote && (
+                  <span role="status" style={{ fontSize: 11.5, color: "var(--accent-amber)" }}>
+                    {unsavedNote}
+                  </span>
+                )}
+                {unsaved && unsaved.count > 0 && (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={retryingUnsaved}
+                      onClick={() => void retryUnsaved()}
+                    >
+                      {retryingUnsaved ? "Saving..." : "Try Again"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      title={unsaved.folders.join("\n")}
+                      onClick={() =>
+                        invoke("open_unsaved_recordings_folder").catch((e) => setErrMsg(String(e)))
+                      }
+                    >
+                      <FolderOpen size={13} /> Open Folder
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             <div className="panel-card">

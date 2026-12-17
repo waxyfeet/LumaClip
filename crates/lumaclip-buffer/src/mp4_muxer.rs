@@ -426,6 +426,18 @@ where
             .unwrap_or("clip.mp4")
     );
     let tmp_path = output_path.with_file_name(tmp_name);
+    // The error paths below remove the temporary file themselves; this covers a panic
+    // while writing it (caught by the callers' workers), which would otherwise leave a
+    // full-size `.tmp` in the clips folder each time. The file is closed by then.
+    struct RemoveOnPanic<'a>(&'a Path);
+    impl Drop for RemoveOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+    }
+    let _tmp_on_panic = RemoveOnPanic(&tmp_path);
 
     let write_res = (|| -> Result<()> {
         let file = File::create(&tmp_path)

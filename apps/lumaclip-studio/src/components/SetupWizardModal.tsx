@@ -23,6 +23,7 @@ import {
   type QualityTier,
   type ResolutionPreset,
   type VideoCodec,
+  mergeConfigEdits,
 } from "../types";
 import {
   assignExclusiveHotkey,
@@ -49,6 +50,10 @@ export function SetupWizardModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [draft, setDraft] = useState<AppConfig>(() => structuredClone(config));
+  // What `draft` started from. Not the `config` prop at save time: the window re-reads the
+  // settings while this dialog is open (a saved replay is enough), and compared with that
+  // every setting changed elsewhere would look like an edit made here.
+  const baseConfig = useRef<AppConfig>(structuredClone(config));
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
@@ -157,11 +162,16 @@ export function SetupWizardModal({
     setSaving(true);
     setError(null);
     try {
+      // The wizard works on the settings as they were when it opened. Only what was
+      // changed here is applied, on top of the settings as they are now: saving the whole
+      // snapshot would undo anything changed since (the app lists, for one).
+      const live = await invoke<AppConfig>("get_config").catch(() => null);
+      if (!live) {
+        setError("Could not read the current settings, so nothing was saved. Try again.");
+        return;
+      }
       const finalCfg: AppConfig = {
-        ...draft,
-        // The test clip turns the recorder on for a few seconds by itself; it must not
-        // override the "Enable Instant Replay" choice made right above the button.
-        replay_enabled: draft.replay_enabled,
+        ...mergeConfigEdits(baseConfig.current, draft, live),
         onboarding_completed: true,
       };
       await invoke("set_autostart_enabled", { enabled: finalCfg.start_with_windows });

@@ -1793,6 +1793,32 @@ async fn open_unsaved_recordings_folder(state: State<'_, StudioState>) -> Result
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct UnsavedRetryInfo {
+    saved: usize,
+    failed: usize,
+    discarded: usize,
+    last_error: Option<String>,
+}
+
+/// One more attempt at saving the set-aside recordings. Answers when all have been tried,
+/// which can take minutes for long recordings.
+#[tauri::command]
+async fn retry_unsaved_recordings(state: State<'_, StudioState>) -> Result<UnsavedRetryInfo, String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || {
+        let outcome = rec.retry_unsaved_recordings();
+        UnsavedRetryInfo {
+            saved: outcome.saved,
+            failed: outcome.failed,
+            discarded: outcome.discarded,
+            last_error: outcome.last_error,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// `\\?\C:\x` -> `C:\x` and `\\?\UNC\server\share\x` -> `\\server\share\x`: the form
 /// Windows reports for a running program, which is what list entries are compared with.
 fn strip_verbatim_prefix(path: &str) -> String {
@@ -2304,6 +2330,7 @@ fn main() {
             reveal_exported_file,
             get_unsaved_recordings,
             open_unsaved_recordings_folder,
+            retry_unsaved_recordings,
             resolve_program_path,
             default_tonemap_params,
             export_diagnostics_zip,

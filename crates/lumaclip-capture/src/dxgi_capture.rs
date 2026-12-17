@@ -1,3 +1,4 @@
+use crate::cursor_overlay::{decode_pointer_shape, CursorOverlay, MAX_POINTER_SHAPE_BYTES};
 use crate::display::{get_output6_by_index, is_adapter_factory_current, query_output_info};
 use crate::gpu_pipeline::GpuDeviceContext;
 use anyhow::{Context, Result};
@@ -7,12 +8,13 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
-    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
     DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 
 const COLOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -59,6 +61,12 @@ pub struct DxgiOutputCapturer {
     /// Earliest time of the next attempt; avoids retrying and logging at capture frame rate.
     dupl_retry_at: Instant,
     last_color_poll: Instant,
+    /// Present while "Capture Mouse Cursor" is on. Desktop duplication leaves the pointer
+    /// out of the desktop image, so it is drawn onto a copy of each frame.
+    cursor: Option<CursorOverlay>,
+    /// `false` on a rotated display: the pointer position is reported in the rotated
+    /// desktop's coordinates while the image is not rotated, so it would land elsewhere.
+    pointer_drawable: bool,
 }
 
 /// Backoff between attempts to re-create the desktop duplication: 250 ms doubling to 2 s.
@@ -84,7 +92,8 @@ fn duplication_formats(is_hdr: bool) -> &'static [DXGI_FORMAT] {
 }
 
 impl DxgiOutputCapturer {
-    pub fn new(gpu: GpuDeviceContext, monitor_index: u32) -> Result<Self> {
+    /// `capture_cursor`: draw the Windows mouse pointer into the recorded frames.
+    pub fn new(gpu: GpuDeviceContext, monitor_index: u32, capture_cursor: bool) -> Result<Self> {
         let output6 = get_output6_by_index(&gpu.adapter, monitor_index)?;
         let info = query_output_info(&output6, monitor_index)?;
         let mut cap = Self {
@@ -101,8 +110,25 @@ impl DxgiOutputCapturer {
             dupl_failures: 0,
             dupl_retry_at: Instant::now(),
             last_color_poll: Instant::now(),
+            cursor: None,
+            pointer_drawable: true,
         };
         cap.recreate_duplication()?;
+        // After the duplication: creating a capturer is retried several times a second
+        // while the desktop cannot be duplicated, and none of this is needed until it can.
+        if capture_cursor {
+            match CursorOverlay::new(&cap.gpu.device) {
+                Ok(overlay) => cap.cursor = Some(overlay),
+                Err(e) => tracing::warn!(
+                    "The mouse pointer cannot be drawn in Full Monitor capture ({e:#}); recording continues without it"
+                ),
+            }
+            if !cap.pointer_drawable {
+                tracing::info!(
+                    "The display is rotated; the mouse pointer is not drawn in Full Monitor capture"
+                );
+            }
+        }
         Ok(cap)
     }
 
@@ -163,6 +189,15 @@ impl DxgiOutputCapturer {
             &self.color_epoch,
             self.using_legacy_dupl,
         );
+        self.pointer_drawable = unsafe {
+            let rotation = dupl.GetDesc().Rotation;
+            rotation == DXGI_MODE_ROTATION_IDENTITY || rotation == DXGI_MODE_ROTATION_UNSPECIFIED
+        };
+        if let Some(overlay) = self.cursor.as_mut() {
+            // The old position may be wrong for the new mode, and the pointer may have been
+            // hidden while there was no duplication: wait for the new one to report it.
+            overlay.forget_position();
+        }
         self.dupl = Some(dupl);
         self.last_color_poll = Instant::now();
 
@@ -272,14 +307,16 @@ impl DxgiOutputCapturer {
                             }
                         }
                     }
+                    // The pointer shape can only be fetched while the frame is held.
+                    self.read_pointer_update(&dupl, &frame_info);
                     // Always release the DXGI frame on every Ok(()) path before propagating errors
                     let _ = dupl.ReleaseFrame();
                     update_res?;
-                    Ok(self.last_texture.clone())
+                    Ok(self.frame_with_pointer())
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     // Screen didn't change since last tick; reuse latest cached VRAM frame (CFR smooth!)
-                    Ok(self.last_texture.clone())
+                    Ok(self.frame_with_pointer())
                 }
                 Err(e)
                     if e.code() == DXGI_ERROR_DEVICE_REMOVED
@@ -309,6 +346,85 @@ impl DxgiOutputCapturer {
                     let _ = self.recreate_duplication();
                     Ok(None)
                 }
+            }
+        }
+    }
+
+    /// Takes the pointer's position and, when it changed, its shape from a held frame.
+    /// A mouse move arrives as a frame of its own, without a new desktop image.
+    unsafe fn read_pointer_update(
+        &mut self,
+        dupl: &IDXGIOutputDuplication,
+        frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+    ) {
+        let Some(overlay) = self.cursor.as_mut() else {
+            return;
+        };
+        if frame_info.LastMouseUpdateTime == 0 {
+            return; // nothing about the pointer in this frame
+        }
+        let at = frame_info.PointerPosition;
+        overlay.set_position(at.Position.x, at.Position.y, at.Visible.as_bool());
+
+        let size = frame_info.PointerShapeBufferSize;
+        if size == 0 || size > MAX_POINTER_SHAPE_BYTES {
+            return; // same shape as before (or a size no pointer has)
+        }
+        let mut buffer = vec![0u8; size as usize];
+        let mut needed = 0u32;
+        let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        if let Err(e) = dupl.GetFramePointerShape(
+            size,
+            buffer.as_mut_ptr() as *mut _,
+            &mut needed,
+            &mut info,
+        ) {
+            tracing::debug!("Could not read the mouse pointer shape ({e}); keeping the last one");
+            return;
+        }
+        let Some(image) =
+            decode_pointer_shape(info.Type, info.Width, info.Height, info.Pitch, &buffer)
+        else {
+            tracing::debug!(
+                "Unusable mouse pointer shape (type {}, {}x{}, pitch {}); keeping the last one",
+                info.Type,
+                info.Width,
+                info.Height,
+                info.Pitch
+            );
+            return;
+        };
+        if let Err(e) = overlay.set_shape(&self.gpu.device, &image) {
+            tracing::debug!("Could not upload the mouse pointer shape ({e:#}); keeping the last one");
+        }
+    }
+
+    /// The frame to hand on: the cached desktop image, with the mouse pointer drawn on a
+    /// copy of it when "Capture Mouse Cursor" is on and the pointer is on this display.
+    fn frame_with_pointer(&mut self) -> Option<ID3D11Texture2D> {
+        let desktop = self.last_texture.clone()?;
+        if !self.pointer_drawable {
+            return Some(desktop);
+        }
+        let Some(overlay) = self.cursor.as_mut() else {
+            return Some(desktop);
+        };
+        let sdr_white_nits = match self.color_epoch {
+            ColorSpaceEpoch::HdrRec2020Pq {
+                sdr_white_level_nits,
+                ..
+            } => sdr_white_level_nits,
+            ColorSpaceEpoch::SdrRec709 => 80.0,
+        };
+        match overlay.compose(&self.gpu.device, &self.gpu.context, &desktop, sdr_white_nits) {
+            Ok(frame) => Some(frame),
+            Err(e) => {
+                // Never worth losing footage over: stop drawing it for this capture.
+                tracing::warn!(
+                    "Could not draw the mouse pointer ({e:#}); recording continues without it"
+                );
+                self.cursor = None;
+                Some(desktop)
             }
         }
     }
@@ -360,6 +476,9 @@ impl DxgiOutputCapturer {
 
             if let Some(ref dst) = self.last_texture {
                 self.gpu.context.CopyResource(dst, src);
+                if let Some(overlay) = self.cursor.as_mut() {
+                    overlay.mark_desktop_changed();
+                }
             }
         }
         Ok(())
@@ -375,6 +494,73 @@ mod tests {
         assert_eq!(duplication_formats(false), &[DXGI_FORMAT_B8G8R8A8_UNORM]);
         assert_eq!(duplication_formats(true)[0], DXGI_FORMAT_R16G16B16A16_FLOAT);
         assert!(duplication_formats(true).contains(&DXGI_FORMAT_B8G8R8A8_UNORM));
+    }
+
+    /// Runs only where the recorder itself can run (NVIDIA adapter, a desktop to duplicate):
+    /// the real pointer of this desktop, drawn by the real driver.
+    #[test]
+    fn monitor_capture_draws_the_pointer_and_nothing_else() {
+        use crate::cursor_overlay::test_support::read_back;
+        use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
+
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return;
+        };
+        let Ok(mut cap) = DxgiOutputCapturer::new(gpu.clone(), 0, true) else {
+            eprintln!("skipped: the desktop cannot be duplicated here");
+            return;
+        };
+        assert!(cap.cursor.is_some(), "the pointer shaders must build on real hardware");
+        // Stop at the first frame that has the pointer drawn and compare it at once: both
+        // textures are updated in place by the next acquire.
+        let started = Instant::now();
+        let mut frames = 0u32;
+        let mut found = None;
+        while found.is_none() && started.elapsed() < Duration::from_millis(600) {
+            if let Some(frame) = cap.acquire_latest_texture().expect("acquire") {
+                frames += 1;
+                let desktop = cap.last_texture.clone().expect("a frame implies a desktop image");
+                if frame.as_raw() != desktop.as_raw() {
+                    let rect = cap.cursor.as_ref().and_then(|c| c.visible_pointer_rect());
+                    found = Some((frame, desktop, rect.expect("composited without a pointer")));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        assert!(cap.cursor.is_some(), "drawing the pointer failed and was switched off");
+        // The composited frame differs from the desktop image inside the pointer's
+        // rectangle and nowhere else.
+        let Some((frame, desktop, (x, y, w, h))) = found else {
+            eprintln!(
+                "not checked: {frames} frames, but the pointer is hidden or not on this display"
+            );
+            return;
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { frame.GetDesc(&mut desc) };
+        let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+        let a = read_back(&gpu.device, &gpu.context, &frame, bpp);
+        let b = read_back(&gpu.device, &gpu.context, &desktop, bpp);
+        let width = desc.Width as usize;
+        let (mut inside, mut outside) = (0u32, 0u32);
+        for (i, (pa, pb)) in a.chunks_exact(bpp).zip(b.chunks_exact(bpp)).enumerate() {
+            if pa != pb {
+                let (px, py) = ((i % width) as i32, (i / width) as i32);
+                if px >= x && px < x + w && py >= y && py < y + h {
+                    inside += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+        }
+        eprintln!(
+            "pointer {w}x{h} at ({x},{y}) on a {}x{} {:?} frame: {inside} pixels changed inside its rectangle, {outside} outside",
+            desc.Width, desc.Height, desc.Format
+        );
+        assert_eq!(outside, 0, "pixels outside the pointer rectangle were changed");
+        assert!(inside > 0, "the pointer left no mark on the frame");
+        assert!(inside < (w * h) as u32, "the whole rectangle was painted, not a pointer shape");
     }
 
     #[test]

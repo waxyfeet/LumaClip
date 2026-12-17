@@ -522,14 +522,20 @@ fn create_output_pool(
 }
 
 fn compile_hlsl_bytecode(entry: &str) -> Result<ID3DBlob> {
+    compile_hlsl(SHADER_SOURCE, entry, "cs_5_0")
+}
+
+/// Compiles one entry point of an HLSL source for the given target profile (`cs_5_0`,
+/// `vs_5_0`, `ps_5_0`).
+pub(crate) fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<ID3DBlob> {
     let entry_c = CString::new(entry)?;
-    let target_c = CString::new("cs_5_0")?;
+    let target_c = CString::new(target)?;
     unsafe {
         let mut code: Option<ID3DBlob> = None;
         let mut errs: Option<ID3DBlob> = None;
         let hr = D3DCompile(
-            SHADER_SOURCE.as_ptr() as *const _,
-            SHADER_SOURCE.len(),
+            source.as_ptr() as *const _,
+            source.len(),
             None,
             None,
             None,
