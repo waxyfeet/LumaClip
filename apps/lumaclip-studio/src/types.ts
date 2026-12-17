@@ -386,17 +386,202 @@ export const H264_MAX_DIMENSION = 4096;
 /**
  * The size an SDR export of a `width` x `height` picture comes out at under a height limit,
  * as the exporter computes it: never below 720p, never enlarged, even numbers.
+ *
+ * `cropRatio` is the ratio (width over height) of the crop that made this picture, or null
+ * when it was not cropped. A cropped picture is scaled to the crop's own shape: the crop
+ * box is cut to even numbers and is slightly off it.
  */
 export function exportPictureSize(
   width: number,
   height: number,
-  maxHeight: number | null
+  maxHeight: number | null,
+  cropRatio: number | null = null
 ): { width: number; height: number } {
   const cap = maxHeight === null ? null : Math.max(720, maxHeight);
   if (cap === null || height <= cap) return { width, height };
   const h = cap - (cap % 2);
+  if (cropRatio !== null) {
+    const nearestEven = Math.round((h * cropRatio) / 2) * 2;
+    return { width: Math.min(Math.max(2, nearestEven), Math.max(2, width)), height: h };
+  }
   const w = Math.max(2, Math.round((width * h) / Math.max(1, height)));
   return { width: w - (w % 2), height: h };
+}
+
+/** Whether a crop to `ratio` changes a `width` x `height` picture, as the exporter decides it. */
+export function cropApplies(width: number, height: number, ratio: number | null): boolean {
+  return ratio !== null && width >= 4 && height >= 4 && Math.abs(width / height - ratio) >= 0.01;
+}
+
+/**
+ * The size of the picture after a crop to `ratio` (width over height; null for none), as
+ * the exporter cuts it: the largest even-sized box of that shape inside the picture.
+ */
+export function exportCropSize(
+  width: number,
+  height: number,
+  ratio: number | null
+): { width: number; height: number } {
+  const even = (n: number) => n - (n % 2);
+  if (ratio === null || !cropApplies(width, height, ratio)) return { width, height };
+  if (width / height > ratio) {
+    const h = Math.max(2, even(height));
+    return { width: Math.min(Math.max(2, even(Math.round(h * ratio))), even(width)), height: h };
+  }
+  const w = Math.max(2, even(width));
+  return { width: w, height: Math.min(Math.max(2, even(Math.round(w / ratio))), even(height)) };
+}
+
+/** A resolution an export can be scaled down to: the height limit to send and its name. */
+export interface ResolutionChoice {
+  maxHeight: number;
+  label: string;
+}
+
+/**
+ * The resolutions a `width` x `height` picture can be scaled down to. A landscape or square
+ * picture is named by its height (1080p); an upright one is limited by its long side and
+ * named by its size (1080 x 1920), since "1080p" would be read as its width.
+ */
+export function resolutionChoices(
+  width: number,
+  height: number,
+  cropRatio: number | null = null
+): ResolutionChoice[] {
+  const upright = height > width;
+  return smallerChoices(upright ? [2560, 1920, 1280] : [1440, 1080, 720], height).map((h) => {
+    const size = exportPictureSize(width, height, h, cropRatio);
+    return { maxHeight: h, label: upright ? `${size.width} x ${size.height}` : `${h}p` };
+  });
+}
+
+/** A limit that is one of `choices`, or none: a limit that would change nothing is dropped. */
+/** A length for a sentence: "45 s", "2 min 20 s". Whole seconds, never "2 min 60 s". */
+export function formatFitDuration(secs: number): string {
+  const whole = Math.max(1, Math.round(secs));
+  if (whole < 90) return `${whole} s`;
+  return `${Math.floor(whole / 60)} min ${whole % 60} s`;
+}
+
+export function limitAmong(limit: number | null | undefined, choices: number[]): number | null {
+  return limit != null && choices.includes(limit) ? limit : null;
+}
+
+export type ExportPresetId = "vertical" | "x" | "youtube_sdr";
+
+/** A ready-made set of Export tab choices for one place a clip is posted. */
+export interface ExportPreset {
+  id: ExportPresetId;
+  label: string;
+  /** The crop the preset sets. `null` leaves the crop as it is. */
+  crop: AspectPreset | null;
+  quality: ExportQuality;
+  codec: ExportCodec;
+  /** Height limit for a landscape or square picture, and for an upright one. */
+  maxHeight: { landscape: number | null; upright: number | null };
+  maxFps: number | null;
+  /** The longest clip and largest file the target takes, where that is known. */
+  maxSeconds: number | null;
+  maxMb: number | null;
+  /** Offered only for HDR clips. */
+  hdrClipsOnly: boolean;
+  summary: string;
+  /** Said when the selection or the file is over a limit. */
+  limitNote: string;
+}
+
+export const EXPORT_PRESETS: ExportPreset[] = [
+  {
+    id: "vertical",
+    label: "Shorts / Reels / TikTok",
+    crop: "ratio9x16",
+    quality: "best",
+    codec: "auto",
+    maxHeight: { landscape: 1080, upright: 1920 },
+    maxFps: 60,
+    maxSeconds: 180,
+    maxMb: null,
+    hdrClipsOnly: false,
+    summary: "Upright 9:16, up to 1080 x 1920 and 60 fps, H.264, Best quality. Drag the picture to choose what the crop keeps.",
+    limitNote: "YouTube Shorts take up to 3 minutes (checked December 2026); Reels and TikTok have limits of their own.",
+  },
+  {
+    id: "x",
+    label: "X",
+    crop: null,
+    quality: "best",
+    codec: "auto",
+    maxHeight: { landscape: 1080, upright: 1920 },
+    maxFps: 60,
+    maxSeconds: 140,
+    maxMb: 512,
+    hdrClipsOnly: false,
+    summary: "Up to 1080p and 60 fps, H.264, Best quality.",
+    limitNote: "Without Premium, X takes up to 2 min 20 s and 512 MB (checked December 2026).",
+  },
+  {
+    id: "youtube_sdr",
+    label: "YouTube (SDR)",
+    crop: null,
+    quality: "best",
+    codec: "auto",
+    maxHeight: { landscape: null, upright: null },
+    maxFps: null,
+    maxSeconds: null,
+    maxMb: null,
+    hdrClipsOnly: true,
+    summary: "Standard-range picture at the recording's size and frame rate, H.264, Best quality. To upload in HDR, use the YouTube tab instead.",
+    limitNote: "",
+  },
+];
+
+/** The Export tab choices `preset` sets for a picture that is upright or not. */
+export function presetChoices(preset: ExportPreset, upright: boolean): OutputOptions {
+  return {
+    quality: preset.quality,
+    codec: preset.codec,
+    max_height: upright ? preset.maxHeight.upright : preset.maxHeight.landscape,
+    max_fps: preset.maxFps,
+  };
+}
+
+/**
+ * Whether what `preset` sets is what is in effect. `crop` is the crop in effect ("original"
+ * for none) and `sdr` says whether the export is a standard-range one.
+ *
+ * Two presets can set the same choices (X and the upright preset, for an upright picture),
+ * so this cannot say which preset is meant: the editor keeps the one that was clicked and
+ * asks here whether it still holds.
+ */
+export function presetInEffect(
+  preset: ExportPreset,
+  choices: OutputOptions,
+  crop: AspectPreset,
+  upright: boolean,
+  sdr: boolean
+): boolean {
+  const want = presetChoices(preset, upright);
+  return (
+    sdr &&
+    (preset.crop === null || preset.crop === crop) &&
+    want.quality === choices.quality &&
+    want.codec === choices.codec &&
+    want.max_height === choices.max_height &&
+    want.max_fps === choices.max_fps
+  );
+}
+
+/** What of `preset`'s limits a selection of `seconds`, or a file of `bytes`, is over. */
+export function presetLimitExceeded(
+  preset: ExportPreset,
+  seconds: number,
+  bytes: number | null
+): "length" | "size" | null {
+  // Half a second of slack: lengths are shown in whole seconds, and "2 min 20 s is over
+  // 2 min 20 s" helps no one. Sizes are counted the way the app shows them (1024 x 1024).
+  if (preset.maxSeconds !== null && seconds >= preset.maxSeconds + 0.5) return "length";
+  if (preset.maxMb !== null && bytes !== null && bytes > preset.maxMb * 1024 * 1024) return "size";
+  return null;
 }
 
 /** Heights (and frame rates) an export can be reduced to: those below the clip's own. */
@@ -432,6 +617,8 @@ export interface AudioDeviceInfo {
 }
 
 export interface AppConfig {
+  /** The Export tab's starting point: the choices last made there by hand. */
+  export_choices?: OutputOptions;
   video: {
     capture_mode: CaptureMode;
     resolution: ResolutionPreset;

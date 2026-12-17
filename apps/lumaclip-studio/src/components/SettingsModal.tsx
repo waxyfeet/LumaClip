@@ -400,6 +400,8 @@ export function SettingsModal({
       const finalDraft: AppConfig = {
         ...draft,
         replay_enabled: live.replay_enabled,
+        // Changed from the editor's Export tab, not here.
+        export_choices: live.export_choices,
         onboarding_completed: true,
         // The two app lists can change while this dialog is open or since the snapshot it
         // works on was taken (the recorder's control pipe): apply only what was edited here.

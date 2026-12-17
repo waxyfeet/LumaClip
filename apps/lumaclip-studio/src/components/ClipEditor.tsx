@@ -36,9 +36,18 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import {
   CUSTOM_SIZE_MAX_MB,
   CUSTOM_SIZE_MIN_MB,
+  EXPORT_PRESETS,
   H264_MAX_DIMENSION,
   SIZE_CHOICES_MB,
+  exportCropSize,
   exportPictureSize,
+  limitAmong,
+  cropApplies,
+  formatFitDuration,
+  presetInEffect,
+  presetChoices,
+  presetLimitExceeded,
+  resolutionChoices,
   formatBytes,
   formatTimecode,
   parseCustomSizeMb,
@@ -51,6 +60,7 @@ import {
   type DiscordFitPlan,
   type EditOptions,
   type ExportCodec,
+  type ExportPreset,
   type ExportQuality,
   type ExportResult,
   type OutputOptions,
@@ -154,6 +164,8 @@ interface ClipEditorProps {
   onBack: () => void;
   onClipChanged: () => void;
   onClipUpdated: (clip: ClipRecord) => void;
+  /** The Export tab's choices were written to the settings: keep the app's copy in step. */
+  onExportChoicesRemembered: (choices: OutputOptions) => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onNotify: (msg: string) => void;
 }
@@ -169,10 +181,6 @@ function frameStepTargetMs(currentMs: number, fps: number, dir: 1 | -1): number 
   return ((Math.max(0, frame) + 0.5) * 1000) / f;
 }
 
-function formatFitDuration(secs: number): string {
-  if (secs < 90) return `${Math.max(1, Math.round(secs))} s`;
-  return `${Math.floor(secs / 60)} min ${Math.round(secs % 60)} s`;
-}
 
 function keyframeLeadInNote(extraMs: number): string {
   if (!Number.isFinite(extraMs) || extraMs < 150) return "";
@@ -188,6 +196,7 @@ export function ClipEditor({
   onBack,
   onClipChanged,
   onClipUpdated,
+  onExportChoicesRemembered,
   onOpenSettings,
   onNotify,
 }: ClipEditorProps) {
@@ -346,10 +355,30 @@ export function ClipEditor({
     SIZE_CHOICES_MB.includes(discordLimitMb) ? "" : String(discordLimitMb)
   );
   // The Export tab's choices for an SDR export.
-  const [exportQuality, setExportQuality] = useState<ExportQuality>("balanced");
-  const [exportCodec, setExportCodec] = useState<ExportCodec>("auto");
-  const [exportMaxHeight, setExportMaxHeight] = useState<number | null>(null);
-  const [exportMaxFps, setExportMaxFps] = useState<number | null>(null);
+  // The Export tab starts with the choices last made there by hand.
+  const [exportQuality, setExportQuality] = useState<ExportQuality>(
+    config.export_choices?.quality ?? "balanced"
+  );
+  const [exportCodec, setExportCodec] = useState<ExportCodec>(
+    config.export_choices?.codec ?? "auto"
+  );
+  const [exportMaxHeight, setExportMaxHeight] = useState<number | null>(
+    config.export_choices?.max_height ?? null
+  );
+  const [exportMaxFps, setExportMaxFps] = useState<number | null>(
+    config.export_choices?.max_fps ?? null
+  );
+  // The preset that was clicked. Shown as active for as long as what it set is in effect.
+  const [clickedPresetId, setClickedPresetId] = useState<ExportPreset["id"] | null>(null);
+  // Writes to the settings go one after another, so an older choice cannot land last.
+  const rememberQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // What is kept for next time. A preset is for the export at hand and does not change it.
+  const rememberedChoicesRef = useRef<OutputOptions>({
+    quality: config.export_choices?.quality ?? "balanced",
+    codec: config.export_choices?.codec ?? "auto",
+    max_height: config.export_choices?.max_height ?? null,
+    max_fps: config.export_choices?.max_fps ?? null,
+  });
   const [discordAv1, setDiscordAv1] = useState(config.upload.default_discord_use_av1);
   const [discordPlan, setDiscordPlan] = useState<DiscordFitPlan | null>(null);
   const [av1Supported, setAv1Supported] = useState(true);
@@ -1216,7 +1245,7 @@ export function ClipEditor({
               quality: exportQuality,
               codec: exportCodec === "av1" && !av1Supported ? "auto" : exportCodec,
               max_height: exportHeightLimit,
-              max_fps: exportMaxFps,
+              max_fps: exportFpsLimit,
             };
       const res = await invoke<ExportResult>("export_clip", {
         payload: {
@@ -1236,10 +1265,17 @@ export function ClipEditor({
       // The host keeps the original after a CPU tone-map fallback: the export does not
       // look like the preview, and the original is the only way to redo it.
       const originalKept = deleteOriginal && !!res.tonemap_cpu_fallback;
+      const overPresetSize =
+        activePreset !== null &&
+        presetLimitExceeded(activePreset, 0, res.file_size_bytes) === "size";
       setStatusMsg(
         `Exported (${formatBytes(res.file_size_bytes)}) -> ${res.output_path}${
           res.video_stream_copied ? keyframeLeadInNote(requestedStartMs - actualStartMs) : ""
-        }${originalKept ? " — the original clip was not deleted, so you can export it again" : ""}`
+        }${originalKept ? " — the original clip was not deleted, so you can export it again" : ""}${
+          overPresetSize && activePreset
+            ? ` — this file is over the size limit. ${activePreset.limitNote} Pick a lower quality or resolution, or a shorter selection.`
+            : ""
+        }`
       );
       if (deleteOriginal && !originalKept) {
         onClipChanged();
@@ -1535,19 +1571,85 @@ export function ClipEditor({
     [clip.width, clip.height, crop]
   );
   // The picture an SDR export starts from (after the crop) and ends up with.
-  const exportSrcWidth = cropBoxPct
-    ? Math.round((clip.width * cropBoxPct.widthPct) / 100)
-    : clip.width;
-  const exportSrcHeight = cropBoxPct
-    ? Math.round((clip.height * cropBoxPct.heightPct) / 100)
-    : clip.height;
-  const exportHeightChoices = smallerChoices([1440, 1080, 720], exportSrcHeight);
-  // A limit picked before a crop made the picture smaller than it no longer does anything.
-  const exportHeightLimit =
-    exportMaxHeight !== null && exportHeightChoices.includes(exportMaxHeight)
-      ? exportMaxHeight
+  const cropRatioOf = (aspect: AspectPreset) =>
+    ASPECT_OPTIONS.find((o) => o.id === aspect)?.ratio ?? null;
+  const cropRatio = cropRatioOf(crop?.aspect ?? "original");
+  const exportSrc = exportCropSize(clip.width, clip.height, cropRatio);
+  // The crop's ratio, when the crop changes the picture: what a scaled export is shaped to.
+  const exportCropRatio = cropApplies(clip.width, clip.height, cropRatio) ? cropRatio : null;
+  const exportSrcWidth = exportSrc.width;
+  const exportSrcHeight = exportSrc.height;
+  const exportUpright = exportSrcHeight > exportSrcWidth;
+  const exportResolutions = resolutionChoices(exportSrcWidth, exportSrcHeight, exportCropRatio);
+  // A limit that does nothing for this picture (it is already smaller, or the limit was
+  // picked for a picture of another shape) counts as none.
+  const exportHeightLimit = limitAmong(
+    exportMaxHeight,
+    exportResolutions.map((r) => r.maxHeight)
+  );
+  const exportFpsChoices = smallerChoices([60, 30], clip.fps);
+  const exportFpsLimit = limitAmong(exportMaxFps, exportFpsChoices);
+  const exportSize = exportPictureSize(
+    exportSrcWidth,
+    exportSrcHeight,
+    exportHeightLimit,
+    exportCropRatio
+  );
+  const exportIsSdr = !(keepHdr && clip.is_hdr);
+  const exportPresets = EXPORT_PRESETS.filter((p) => clip.is_hdr || !p.hdrClipsOnly);
+  const clickedPreset = exportPresets.find((p) => p.id === clickedPresetId) ?? null;
+  const activePreset =
+    clickedPreset !== null &&
+    presetInEffect(
+      clickedPreset,
+      {
+        quality: exportQuality,
+        codec: exportCodec === "av1" && !av1Supported ? "auto" : exportCodec,
+        max_height: exportMaxHeight,
+        max_fps: exportMaxFps,
+      },
+      crop?.aspect ?? "original",
+      exportUpright,
+      exportIsSdr
+    )
+      ? clickedPreset
       : null;
-  const exportSize = exportPictureSize(exportSrcWidth, exportSrcHeight, exportHeightLimit);
+  const presetOverLength =
+    activePreset !== null &&
+    presetLimitExceeded(activePreset, effectiveKeptMs / 1000, null) === "length";
+
+  /** A choice made by hand: it applies now and is where the Export tab starts next time. */
+  const chooseByHand = (patch: Partial<OutputOptions>) => {
+    if (patch.quality !== undefined) setExportQuality(patch.quality);
+    if (patch.codec !== undefined) setExportCodec(patch.codec);
+    if (patch.max_height !== undefined) setExportMaxHeight(patch.max_height);
+    if (patch.max_fps !== undefined) setExportMaxFps(patch.max_fps);
+    setClickedPresetId(null);
+    const next = { ...rememberedChoicesRef.current, ...patch };
+    rememberedChoicesRef.current = next;
+    rememberQueueRef.current = rememberQueueRef.current.then(() =>
+      invoke<OutputOptions>("remember_export_choices", { choices: next })
+        .then(onExportChoicesRemembered)
+        // Not being able to remember a choice is no reason to interrupt an export.
+        .catch((e) => console.warn("Could not remember the export choices:", e))
+    );
+  };
+
+  /** Sets the Export tab up for one place a clip is posted. Nothing is remembered. */
+  const applyPreset = (preset: ExportPreset) => {
+    const aspect = preset.crop ?? crop?.aspect ?? "original";
+    if (preset.crop !== null && crop?.aspect !== preset.crop) {
+      setCrop({ aspect: preset.crop, pan_x: crop?.pan_x ?? 0.5, pan_y: crop?.pan_y ?? 0.5 });
+    }
+    const after = exportCropSize(clip.width, clip.height, cropRatioOf(aspect));
+    const choices = presetChoices(preset, after.height > after.width);
+    setExportQuality(choices.quality);
+    setExportCodec(choices.codec);
+    setExportMaxHeight(choices.max_height);
+    setExportMaxFps(choices.max_fps);
+    setKeepHdr(false);
+    setClickedPresetId(preset.id);
+  };
   const exportTooBigForH264 =
     Math.max(exportSize.width, exportSize.height) > H264_MAX_DIMENSION;
   const discordOverWarning =
@@ -2911,6 +3013,38 @@ export function ClipEditor({
         {tab === "local" && (
           <div className="panel-card">
             <div className="panel-label">Export to Exports Subfolder</div>
+            <div className="field-row" style={{ alignItems: "flex-start" }}>
+              <span className="field-label-with-tip">
+                Set up for
+                <HelpTip
+                  text="Sets the choices below (and the crop, for upright video) to suit the place you are posting to. A picture is never enlarged, so a small recording stays below the sizes named. You can still change any choice afterwards. What you pick yourself in a box below is remembered for next time; what a preset sets is not."
+                  recommendation="Leave alone for a file you keep or share directly."
+                />
+              </span>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                {exportPresets.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`size-pill ${activePreset?.id === preset.id ? "active" : ""}`}
+                    style={{ padding: "6px 10px" }}
+                    aria-pressed={activePreset?.id === preset.id}
+                    onClick={() => applyPreset(preset)}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {activePreset && (
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{activePreset.summary}</div>
+            )}
+            {activePreset && presetOverLength && (
+              <div style={{ fontSize: 11, color: "#fbbf24" }}>
+                This selection is {formatFitDuration(effectiveKeptMs / 1000)} long.{" "}
+                {activePreset.limitNote}
+              </div>
+            )}
             {clip.is_hdr && (
               <label className="field-row">
                 <span className="field-label-with-tip">
@@ -2946,7 +3080,7 @@ export function ClipEditor({
                   <select
                     aria-label="Export quality"
                     value={exportQuality}
-                    onChange={(e) => setExportQuality(e.target.value as ExportQuality)}
+                    onChange={(e) => chooseByHand({ quality: e.target.value as ExportQuality })}
                   >
                     <option value="smaller">Smaller file</option>
                     <option value="balanced">Balanced</option>
@@ -2964,7 +3098,7 @@ export function ClipEditor({
                   <select
                     aria-label="Export format"
                     value={exportCodec === "av1" && !av1Supported ? "auto" : exportCodec}
-                    onChange={(e) => setExportCodec(e.target.value as ExportCodec)}
+                    onChange={(e) => chooseByHand({ codec: e.target.value as ExportCodec })}
                   >
                     <option value="auto">H.264</option>
                     <option value="hevc">HEVC</option>
@@ -2981,7 +3115,7 @@ export function ClipEditor({
                     H.264.
                   </div>
                 )}
-                {exportHeightChoices.length > 0 && (
+                {exportResolutions.length > 0 && (
                   <div className="field-row">
                     <span className="field-label-with-tip">
                       Resolution
@@ -2994,19 +3128,27 @@ export function ClipEditor({
                       aria-label="Export resolution"
                       value={exportHeightLimit ?? ""}
                       onChange={(e) =>
-                        setExportMaxHeight(e.target.value === "" ? null : Number(e.target.value))
+                        chooseByHand({
+                          max_height: e.target.value === "" ? null : Number(e.target.value),
+                        })
                       }
                     >
-                      <option value="">Original ({exportSrcHeight}p)</option>
-                      {exportHeightChoices.map((h) => (
-                        <option key={h} value={h}>
-                          {h}p
+                      <option value="">
+                        Original (
+                        {exportUpright
+                          ? `${exportSrcWidth} x ${exportSrcHeight}`
+                          : `${exportSrcHeight}p`}
+                        )
+                      </option>
+                      {exportResolutions.map((r) => (
+                        <option key={r.maxHeight} value={r.maxHeight}>
+                          {r.label}
                         </option>
                       ))}
                     </select>
                   </div>
                 )}
-                {smallerChoices([60, 30], clip.fps).length > 0 && (
+                {exportFpsChoices.length > 0 && (
                   <div className="field-row">
                     <span className="field-label-with-tip">
                       Frame rate
@@ -3017,13 +3159,15 @@ export function ClipEditor({
                     </span>
                     <select
                       aria-label="Export frame rate"
-                      value={exportMaxFps ?? ""}
+                      value={exportFpsLimit ?? ""}
                       onChange={(e) =>
-                        setExportMaxFps(e.target.value === "" ? null : Number(e.target.value))
+                        chooseByHand({
+                          max_fps: e.target.value === "" ? null : Number(e.target.value),
+                        })
                       }
                     >
                       <option value="">Original ({clip.fps} fps)</option>
-                      {smallerChoices([60, 30], clip.fps).map((f) => (
+                      {exportFpsChoices.map((f) => (
                         <option key={f} value={f}>
                           Up to {f} fps
                         </option>

@@ -444,6 +444,22 @@ async fn mark_onboarding_completed(state: State<'_, StudioState>) -> Result<(), 
     .map_err(|e| e.to_string())?
 }
 
+/// Keeps the Export tab's choices for the next time the editor opens, without touching any
+/// other setting. Returns what was written.
+#[tauri::command]
+async fn remember_export_choices(
+    state: State<'_, StudioState>,
+    choices: OutputOptions,
+) -> Result<OutputOptions, String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || {
+        rec.remember_export_choices(choices)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Releases / restores the global hotkeys while Settings is capturing a new combination.
 #[tauri::command]
 fn set_hotkeys_suspended(state: State<'_, StudioState>, suspended: bool) {
@@ -2412,6 +2428,7 @@ fn main() {
             check_ffmpeg_status,
             get_autostart_enabled,
             mark_onboarding_completed,
+            remember_export_choices,
             supports_av1_export,
             set_hotkeys_suspended,
             set_autostart_enabled,

@@ -15,6 +15,7 @@ pub use tonemap::{ToneMapAlgorithm, ToneMapParams};
 
 use anyhow::{anyhow, Context, Result};
 use lumaclip_core::ClipCodec;
+pub use lumaclip_core::{ExportCodec, ExportQuality, OutputOptions};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,16 +121,21 @@ pub fn compute_kept_segments_ms(
 }
 
 /// Computes even-aligned `(crop_w, crop_h, x, y)` for `CropSettings` or `None` for `Original`.
+/// Width over height of a crop preset. `None` for no crop.
+fn aspect_ratio(aspect: AspectPreset) -> Option<f64> {
+    match aspect {
+        AspectPreset::Original => None,
+        AspectPreset::Ratio16x9 => Some(16.0 / 9.0),
+        AspectPreset::Ratio9x16 => Some(9.0 / 16.0),
+        AspectPreset::Ratio1x1 => Some(1.0),
+    }
+}
+
 pub fn compute_crop_rect(src_w: u32, src_h: u32, crop: &CropSettings) -> Option<(u32, u32, u32, u32)> {
     if src_w < 4 || src_h < 4 {
         return None;
     }
-    let target_ar = match crop.aspect {
-        AspectPreset::Original => return None,
-        AspectPreset::Ratio16x9 => 16.0_f64 / 9.0,
-        AspectPreset::Ratio9x16 => 9.0_f64 / 16.0,
-        AspectPreset::Ratio1x1 => 1.0_f64,
-    };
+    let target_ar = aspect_ratio(crop.aspect)?;
     let src_ar = (src_w as f64) / (src_h as f64);
     let (crop_w, crop_h) = if (src_ar - target_ar).abs() < 0.01 {
         return None;
@@ -184,63 +190,18 @@ fn default_true() -> bool {
     true
 }
 
-/// How hard an SDR export is compressed.
+/// Share of the bitrate ceiling a quality setting may use.
 ///
-/// Two things are set. The encoder's quality target ([`sdr_cq`]) decides the calm parts of a
-/// clip. The bitrate ceiling decides the busy parts, where every quality target asks for
-/// more than the ceiling allows, and each setting may use a share of it
-/// ([`ExportQuality::ceiling_share`]): all, three quarters or half of what the recording's
-/// busiest second takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExportQuality {
-    Smaller,
-    #[default]
-    Balanced,
-    Best,
-}
-
-impl ExportQuality {
-    /// Share of the bitrate ceiling this setting may use.
-    fn ceiling_share(self) -> f64 {
-        match self {
-            ExportQuality::Smaller => 0.5,
-            ExportQuality::Balanced => 0.75,
-            ExportQuality::Best => 1.0,
-        }
+/// A quality setting sets two things. The encoder's quality target ([`sdr_cq`]) decides the
+/// calm parts of a clip. The bitrate ceiling decides the busy parts, where every quality
+/// target asks for more than the ceiling allows: Best may use all of what the recording's
+/// busiest second takes, Balanced three quarters, Smaller half.
+fn ceiling_share(quality: ExportQuality) -> f64 {
+    match quality {
+        ExportQuality::Smaller => 0.5,
+        ExportQuality::Balanced => 0.75,
+        ExportQuality::Best => 1.0,
     }
-}
-
-/// The video format of an SDR export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExportCodec {
-    /// H.264, the one that plays everywhere (AV1 or HEVC when the picture is too large for it).
-    #[default]
-    Auto,
-    H264,
-    Hevc,
-    Av1,
-}
-
-/// The Export tab's choices for an SDR export ([`ExportMode::GpuToneMapSdr`]).
-///
-/// A request without them ([`ExportRequest::output`] is `None`: clips saved to the Library)
-/// is encoded as before these existed: one fixed quality at every size, the picture and the
-/// frame rate of the source, and a bitrate ceiling that does not look at the source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct OutputOptions {
-    #[serde(default)]
-    pub quality: ExportQuality,
-    #[serde(default)]
-    pub codec: ExportCodec,
-    /// Scale the picture down to this height if it is taller (never below
-    /// [`MIN_OUTPUT_HEIGHT`]). `None`: keep the size.
-    #[serde(default)]
-    pub max_height: Option<u32>,
-    /// Reduce the frame rate to this if it is higher (see [`reduced_fps`]). `None`: keep it.
-    #[serde(default)]
-    pub max_fps: Option<u32>,
 }
 
 /// What is known of the video that an export keeps of its source file.
@@ -872,10 +833,26 @@ fn sdr_video_plan(
         };
     };
 
+    // The shape of a cropped picture is the crop's own ratio. The crop box is cut to even
+    // numbers and is slightly off it (a 9:16 box in a 4K picture is 1214 x 2160), so scaling
+    // by the box's shape would give 1078 x 1920 where 1080 x 1920 is meant.
+    let crop_ratio = req
+        .edits
+        .crop
+        .as_ref()
+        .filter(|crop| compute_crop_rect(req.src_width, req.src_height, crop).is_some())
+        .and_then(|crop| aspect_ratio(crop.aspect));
     let (out_w, out_h) = match out.max_height.map(|h| h.max(MIN_OUTPUT_HEIGHT)) {
         Some(max_h) if eff_h > max_h => {
             let h = max_h & !1;
-            let w = ((eff_w as f64 * h as f64 / eff_h.max(1) as f64).round() as u32).max(2) & !1;
+            let w = match crop_ratio {
+                Some(ratio) => {
+                    (((h as f64 * ratio) / 2.0).round() as u32 * 2).clamp(2, eff_w.max(2))
+                }
+                None => {
+                    ((eff_w as f64 * h as f64 / eff_h.max(1) as f64).round() as u32).max(2) & !1
+                }
+            };
             (w, h)
         }
         _ => (eff_w, eff_h),
@@ -901,7 +878,10 @@ fn sdr_video_plan(
         }
     };
 
-    let table_cap = sdr_maxrate_cap_kbps(out_h, out_fps, encoder == "av1_nvenc");
+    // Quality and the ceiling for the picture size go by the short side: an upright
+    // 1080 x 1920 picture is a 1080p picture, not a 4K one.
+    let size_tier = out_w.min(out_h);
+    let table_cap = sdr_maxrate_cap_kbps(size_tier, out_fps, encoder == "av1_nvenc");
     let source_cap = req.src_video.map(|src| {
         let pixels = |w: u32, h: u32| w as f64 * h as f64;
         source_matched_maxrate_kbps(
@@ -915,10 +895,10 @@ fn sdr_video_plan(
         )
     });
     let ceiling = source_cap.map_or(table_cap, |cap| cap.min(table_cap));
-    let maxrate_kbps = (ceiling as f64 * out.quality.ceiling_share()).round() as u32;
+    let maxrate_kbps = (ceiling as f64 * ceiling_share(out.quality)).round() as u32;
     SdrVideoPlan {
         encoder,
-        cq: sdr_cq(encoder, out_h, out.quality),
+        cq: sdr_cq(encoder, size_tier, out.quality),
         scale_to: ((out_w, out_h) != (eff_w, eff_h)).then_some((out_w, out_h)),
         fps: (out_fps != req.src_fps).then_some(out_fps),
         maxrate_kbps,
@@ -1319,7 +1299,10 @@ pub(crate) fn build_export_args_for_segments(
                 append_crop_and_speed(&mut steps);
                 let plan = sdr_video_plan(req, eff_w, eff_h, *use_av1, speed, effective_dur_secs);
                 if let Some((w, h)) = plan.scale_to {
+                    // Square pixels are stated: the scaled shape can differ from the
+                    // source's by a pixel, and a player would otherwise stretch it back.
                     steps.push(format!("scale={w}:{h}:flags=lanczos"));
+                    steps.push("setsar=1".into());
                 }
                 if let Some(fps) = plan.fps {
                     steps.push(format!("fps={fps}"));
@@ -2014,7 +1997,7 @@ mod tests {
 
         // Size: scaled after the tone-map, before the pixel format; quality follows the result.
         let hd = sdr_args(&with(&|o| o.max_height = Some(1080)));
-        assert!(hd.contains(",scale=1920:1080:flags=lanczos,format=nv12[vout]"), "{hd}");
+        assert!(hd.contains(",scale=1920:1080:flags=lanczos,setsar=1,format=nv12[vout]"), "{hd}");
         assert!(hd.contains("-cq 21 "), "{hd}");
         assert!(sdr_args(&with(&|o| o.max_height = Some(1440))).contains("scale=2560:1440:flags=lanczos"));
         // Never below 720p, never enlarged.
@@ -2132,6 +2115,32 @@ mod tests {
         req.edits.speed = 1.0;
         let short = build_export_args(&req, &req.output_path, 1.0, 0.4, true, None).join(" ");
         assert_kbps(maxrate_of(&short), 20_000.0 / 1.6 * 0.95, "0.4 s");
+
+        // A vertical crop of a 4K picture limited to 1920 high is exactly 1080 wide, with
+        // square pixels, and is graded as the 1080p picture it is (cq 18 at Best, not 20).
+        req.edits.crop = Some(CropSettings { aspect: AspectPreset::Ratio9x16, pan_x: 0.5, pan_y: 0.5 });
+        req.output = Some(OutputOptions {
+            quality: ExportQuality::Best,
+            max_height: Some(1920),
+            ..Default::default()
+        });
+        let vertical = sdr_args(&req);
+        assert!(vertical.contains("crop=1214:2160:"), "{vertical}");
+        assert!(vertical.contains("scale=1080:1920:flags=lanczos,setsar=1"), "{vertical}");
+        assert!(vertical.contains("-cq 18 "), "{vertical}");
+        // The mirror image: a 16:9 crop of a 16:10 picture (1680 x 944) at 720p is 1280 wide.
+        let (w, h) = (req.src_width, req.src_height);
+        (req.src_width, req.src_height) = (1680, 1050);
+        req.edits.crop = Some(CropSettings { aspect: AspectPreset::Ratio16x9, pan_x: 0.5, pan_y: 0.5 });
+        req.output = Some(OutputOptions { max_height: Some(720), ..Default::default() });
+        let wide = sdr_args(&req);
+        assert!(wide.contains("crop=1680:944:"), "{wide}");
+        assert!(wide.contains("scale=1280:720:flags=lanczos"), "{wide}");
+        // Without a crop the picture's own shape is kept, to the even number below.
+        (req.src_width, req.src_height) = (4096, 2160);
+        req.edits.crop = None;
+        assert!(sdr_args(&req).contains("scale=1364:720:flags=lanczos"));
+        (req.src_width, req.src_height) = (w, h);
 
         // A frame-rate limit of 0 from a malformed request is no limit.
         req.output = Some(OutputOptions { max_fps: Some(0), ..Default::default() });
