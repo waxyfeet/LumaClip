@@ -268,11 +268,40 @@ export function mergeAppLists(base: AppLists, edited: AppLists, live: AppLists):
 }
 
 /** Recordings that could not be saved and were set aside by the recorder. */
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Three-way merge for settings objects: what was changed in `edited` (relative to `base`,
+ * the snapshot the editing started from) is applied on top of `live`, the settings as they
+ * are now. Everything that was not touched comes from `live`, so a dialog that worked on
+ * an old snapshot does not write the rest of it back. Lists and single values are taken
+ * whole.
+ */
+export function mergeConfigEdits<T>(base: T, edited: T, live: T): T {
+  if (isPlainObject(base) && isPlainObject(edited) && isPlainObject(live)) {
+    const out: Record<string, unknown> = { ...live };
+    for (const key of Object.keys(edited)) {
+      out[key] = mergeConfigEdits(base[key], edited[key], live[key]);
+    }
+    return out as T;
+  }
+  return JSON.stringify(base) === JSON.stringify(edited) ? live : edited;
+}
+
 /** Answer of the host's `resolve_program_path`. */
 export interface ResolvedProgramPath {
   path: string;
   /** False when the file could not be looked at and `path` is what was typed. */
   verified: boolean;
+}
+
+/** Answer of the host's `retry_unsaved_recordings`. */
+export interface UnsavedRetryInfo {
+  saved: number;
+  failed: number;
+  discarded: number;
+  last_error: string | null;
 }
 
 export interface UnsavedRecordingsInfo {

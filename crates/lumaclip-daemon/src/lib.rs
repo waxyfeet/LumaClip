@@ -6,5 +6,5 @@ pub mod smoke_test;
 
 pub use pipeline::{
     list_unsaved_recordings, DaemonUiEvent, PipelineCommand, RecorderHandle, SavedReplayInfo,
-    UnsavedRecordings,
+    UnsavedRecordings, UnsavedRetryOutcome,
 };

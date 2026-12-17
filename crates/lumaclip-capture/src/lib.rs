@@ -1,3 +1,4 @@
+pub mod cursor_overlay;
 pub mod display;
 pub mod dxgi_capture;
 pub mod gpu_pipeline;
