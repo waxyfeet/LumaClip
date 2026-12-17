@@ -438,14 +438,11 @@ export function App() {
           onClose={() => {
             setShowWizard(false);
             // Closing the first-run wizard counts as "seen": without this it re-opened
-            // every time the window was opened from the tray.
+            // every time the window was opened from the tray. Only that one flag is
+            // written: a whole-config save from here would also rewrite autostart.
             if (!config.onboarding_completed) {
-              invoke<AppConfig>("get_config")
-                .then(async (live) => {
-                  const next = { ...live, onboarding_completed: true };
-                  await invoke("update_config", { config: next });
-                  setConfig(next);
-                })
+              invoke("mark_onboarding_completed")
+                .then(() => setConfig((c) => (c ? { ...c, onboarding_completed: true } : c)))
                 .catch(() => {});
             }
           }}

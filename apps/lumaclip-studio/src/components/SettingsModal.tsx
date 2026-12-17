@@ -137,6 +137,10 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!capturingKey) return;
+    // A combination that is currently registered never reaches this window (Windows
+    // delivers it to the recorder, which would save a clip instead): release the global
+    // hotkeys for the duration of the capture.
+    void invoke("set_hotkeys_suspended", { suspended: true }).catch(() => {});
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -174,6 +178,7 @@ export function SettingsModal({
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
+      void invoke("set_hotkeys_suspended", { suspended: false }).catch(() => {});
     };
   }, [capturingKey]);
 

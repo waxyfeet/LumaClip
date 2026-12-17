@@ -109,10 +109,7 @@ pub async fn upload_to_discord_webhook(
         .multipart(form)
         .send()
         .await
-        // The webhook URL *is* the secret (id + token): never let it into an error message
-        // that ends up on screen or in a screenshot.
-        .map_err(|e| e.without_url())
-        .context("Discord webhook HTTP request failed")?;
+        .map_err(webhook_request_error)?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -138,6 +135,12 @@ pub async fn upload_to_discord_webhook(
         message_id,
         attachment_url,
     })
+}
+
+/// Turns a failed webhook request into an error that never contains the request URL: the
+/// webhook URL *is* the secret (id + token) and these messages end up on screen and in logs.
+fn webhook_request_error(e: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(e.without_url()).context("Discord webhook HTTP request failed")
 }
 
 #[cfg(test)]
@@ -182,5 +185,17 @@ mod tests {
             .unwrap_err();
         assert!(!format!("{err:#}").contains("SECRET"));
         let _ = std::fs::remove_dir_all(&dir);
+
+        // A request that fails on the wire (nothing listens on this local port): reqwest
+        // puts the full URL in its error text unless it is stripped.
+        let url = "http://127.0.0.1:9/api/webhooks/123456/SECRET-TOKEN";
+        let raw = reqwest::Client::new().post(url).send().await.unwrap_err();
+        assert!(
+            format!("{raw:#}").contains("SECRET-TOKEN"),
+            "precondition: the raw error names the URL"
+        );
+        let raw = reqwest::Client::new().post(url).send().await.unwrap_err();
+        let shown = format!("{:#}", webhook_request_error(raw));
+        assert!(!shown.contains("SECRET-TOKEN") && !shown.contains("123456"), "{shown}");
     }
 }

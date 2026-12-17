@@ -189,31 +189,100 @@ fn redact_list(items: &mut Vec<String>) {
     }
 }
 
-/// Removes window titles and saved-clip paths from log text. Titles can be anything the user
-/// had open (including windows the Privacy Guard exists to hide).
+/// Removes window titles and file locations from log text. Titles can be anything the user
+/// had open (including windows the Privacy Guard exists to hide), and saved-clip file names
+/// are derived from them. Run this after the profile-path scrub.
 pub fn redact_log_details(log: &str) -> String {
     log.lines()
-        .map(|line| {
-            let mut line = line.to_string();
-            for marker in ["Active game detected: '", "Active app '"] {
-                if let Some(start) = line.find(marker) {
-                    let title_start = start + marker.len();
-                    // The title ends at the quote that precedes " (<exe>".
-                    if let Some(len) = line[title_start..].rfind("' (") {
-                        line.replace_range(title_start..title_start + len, "[title]");
-                    }
-                }
-            }
-            if line.contains("Saved replay") {
-                if let Some(arrow) = line.find(" -> ") {
-                    line.truncate(arrow);
-                    line.push_str(" -> [path]");
-                }
-            }
-            line
-        })
+        .map(redact_log_line)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The words that come right before a quoted window title in the recorder's log lines
+/// ("Active game detected: '…'", "Active app '…'", "Capture onto '…'", "capture for '…'",
+/// "Game window '…'").
+const TITLE_MARKERS: [&str; 5] = ["detected: '", "app '", "onto '", "for '", "window '"];
+
+fn redact_log_line(line: &str) -> String {
+    let mut line = line.to_string();
+    // 1. Window titles: from the opening quote to the last quote on the line, because a
+    //    title may itself contain apostrophes.
+    let open = TITLE_MARKERS
+        .iter()
+        .filter_map(|m| line.find(m).map(|p| p + m.len()))
+        .min();
+    if let Some(open) = open {
+        if let Some(len) = line[open..].rfind('\'') {
+            line.replace_range(open..open + len, "[title]");
+        }
+    }
+    // 2. "… -> <file>": the file name of a saved clip is the window title.
+    if let Some(arrow) = line.rfind(" -> ") {
+        let tail = line[arrow + 4..].trim_start();
+        let b = tail.as_bytes();
+        let is_path = tail.starts_with("%USERPROFILE%")
+            || tail.starts_with(r"\\")
+            || (b.len() > 2
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'));
+        if is_path {
+            line.truncate(arrow + 4);
+            line.push_str("[path]");
+        }
+    }
+    // 3. Any other location outside the profile and the system folders.
+    redact_absolute_paths(&line)
+}
+
+/// Replaces drive and network paths with `X:\[path]` / `\\[path]`. Paths under the user
+/// profile are already `%USERPROFILE%\…` at this point and are left readable, as are the
+/// system folders (they say which FFmpeg or driver file was involved, not who the user is).
+fn redact_absolute_paths(line: &str) -> String {
+    const KEEP: [&str; 3] = ["program files", "windows", "programdata"];
+    const PATH_END: [char; 12] = ['"', '\'', ':', ',', ';', '(', ')', '<', '>', '|', '\r', '\n'];
+    let b = line.as_bytes();
+    let is_sep = |c: u8| c == b'\\' || c == b'/';
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        let boundary =
+            i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'\\' || b[i - 1] == b'%');
+        let has3 = i + 2 < b.len();
+        let drive =
+            boundary && has3 && b[i].is_ascii_alphabetic() && b[i + 1] == b':' && is_sep(b[i + 2]);
+        let unc = boundary
+            && has3
+            && b[i] == b'\\'
+            && b[i + 1] == b'\\'
+            && b[i + 2].is_ascii_alphanumeric();
+        if !(drive || unc) {
+            let Some(ch) = line[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let body_start = if drive { i + 3 } else { i + 2 };
+        let end = line[body_start..]
+            .find(PATH_END)
+            .map_or(line.len(), |p| body_start + p);
+        let body = &line[body_start..end];
+        let first = body.trim_start_matches(['\\', '/']).to_ascii_lowercase();
+        if drive && KEEP.iter().any(|k| first.starts_with(k)) {
+            out.push_str(&line[i..end]);
+        } else {
+            out.push_str(if drive { &line[i..i + 3] } else { r"\\" });
+            out.push_str("[path]");
+            if body.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        i = end;
+    }
+    out
 }
 
 /// Returns a redacted copy of `AppConfig` serialized as pretty JSON (zero OAuth client IDs,
@@ -366,7 +435,7 @@ pub fn create_sanitized_diagnostics_zip(
         let content = std::fs::read_to_string(paths.data_dir.join(name)).ok()?;
         let lines: Vec<&str> = content.lines().collect();
         let start = lines.len().saturating_sub(max_lines);
-        Some(scrub(&redact_log_details(&lines[start..].join("\n"))))
+        Some(redact_log_details(&scrub(&lines[start..].join("\n"))))
     };
     let recent_log = log_tail("lumaclip.log", 500)
         .unwrap_or_else(|| "No lumaclip.log file recorded yet.".to_string());
@@ -449,11 +518,43 @@ mod tests {
         assert!(out.contains("[2 entries redacted]"));
         assert!(out.contains("<redacted>"));
 
-        let log = redact_log_details(
-            "INFO Active game detected: 'Online Banking - It's Mine' (chrome.exe, PID 4)\nINFO Saved replay 1b2c -> D:\\Clips\\Secret Game.mp4\nINFO ok",
-        );
-        assert!(!log.contains("Banking") && !log.contains("Secret Game"), "{log}");
-        assert!(log.contains("(chrome.exe, PID 4)") && log.contains("INFO ok"));
+        // Every recorder log line that carries a title or a saved-clip location.
+        let raw = [
+            "INFO Active game detected: 'Online Banking - It's Mine' (chrome.exe, PID 4)",
+            "INFO Active app 'My Diary' (notepad.exe) ignored or blocked — returning to standby",
+            "INFO Locked WGC Game-Window Capture onto 'Tax Return 2026' (PID 77) — survives alt-tab!",
+            "INFO Locked WGC Game-Window Capture onto 'Tax Return 2026' (game.exe, PID 77) — survives alt-tab!",
+            "WARN WGC attach failed (access denied), falling back to DXGI monitor capture for 'Tax Return 2026'",
+            "INFO Game window 'Tax Return 2026' closed — returning to standby",
+            r"INFO Saved replay 1b2c -> D:\Clips\Secret Game.mp4",
+            r"INFO Saved manual recording 9f -> %USERPROFILE%\Videos\LumaClip\Clips\Secret Game 2.mp4",
+            r"INFO Recovered manual recording 9f (12 GOPs) -> \\nas-smith\share\Secret Game 3.mp4",
+            r"INFO Started disk-spilled manual recording at E:\Smith Family\buffer\manual_1.spill",
+            r"WARN could not open D:\Smith Family\x.bin: Access is denied. (os error 5)",
+            r"INFO using C:\Program Files\LumaClip\ffmpeg.exe",
+            "INFO Hot-reconfiguring pipeline: 1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
+            "INFO ok",
+        ]
+        .join("\n");
+        let log = redact_log_details(&raw);
+        for leaked in [
+            "Banking", "Diary", "Tax Return", "Secret Game", "Smith", "nas-smith", "manual_1",
+        ] {
+            assert!(!log.contains(leaked), "{leaked} leaked:\n{log}");
+        }
+        // What support needs is still there.
+        for kept in [
+            "(chrome.exe, PID 4)",
+            "(notepad.exe) ignored or blocked",
+            "WGC attach failed (access denied)",
+            "Access is denied. (os error 5)",
+            r"C:\Program Files\LumaClip\ffmpeg.exe",
+            "1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
+            "INFO ok",
+        ] {
+            assert!(log.contains(kept), "{kept} was lost:\n{log}");
+        }
+        assert_eq!(log.lines().count(), raw.lines().count());
     }
 
     #[test]

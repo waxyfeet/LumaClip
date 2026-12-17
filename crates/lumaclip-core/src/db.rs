@@ -561,6 +561,20 @@ impl ClipCatalog {
             .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
 
+        // A protected clip that is larger than the cap on its own can never be brought under
+        // it: without this, every other unstarred clip would be deleted for nothing. Such a
+        // clip is counted on top of the cap instead.
+        let kept_bytes = candidates
+            .iter()
+            .find(|c| keep_id == Some(c.0.as_str()))
+            .map(|c| c.1)
+            .unwrap_or(0);
+        let cap_bytes = if kept_bytes > cap_bytes {
+            cap_bytes.saturating_add(kept_bytes)
+        } else {
+            cap_bytes
+        };
+
         let mut deleted = 0usize;
         let mut files_to_remove: Vec<PathBuf> = Vec::new();
         for (id, size, file_path, thumb_path) in candidates {
@@ -941,9 +955,24 @@ mod tests {
         huge.created_at = now;
         huge.file_size_bytes = 5 * 1024 * 1024 * 1024;
         db.insert_clip(&huge).unwrap();
+        // The oversized clip counts on top of the cap, so the 600 MB of other clips still fit.
         let pruned = db.prune_unstarred_to_cap_keeping(1, Some("huge")).unwrap();
-        assert_eq!(pruned, 1, "only the older unstarred clip goes");
+        assert_eq!(pruned, 0, "nothing else has to go for a clip that can never fit");
+        assert!(db.get_clip("new").unwrap().is_some());
+        assert!(db.get_clip("huge").unwrap().is_some());
+        assert!(huge_path.exists());
+
+        // The other clips are still held to the cap among themselves: oldest goes first.
+        let extra_path = dir.join("extra.mp4");
+        std::fs::write(&extra_path, b"x").unwrap();
+        let mut extra = make_test_clip("extra", "Extra", "Game", extra_path.clone());
+        extra.created_at = now + chrono::Duration::seconds(5);
+        extra.file_size_bytes = 700 * 1024 * 1024;
+        db.insert_clip(&extra).unwrap();
+        let pruned = db.prune_unstarred_to_cap_keeping(1, Some("huge")).unwrap();
+        assert_eq!(pruned, 1, "only the oldest other clip goes");
         assert!(db.get_clip("new").unwrap().is_none());
+        assert!(db.get_clip("extra").unwrap().is_some());
         assert!(db.get_clip("huge").unwrap().is_some());
         assert!(huge_path.exists());
         assert!(db.get_clip("star").unwrap().is_some());

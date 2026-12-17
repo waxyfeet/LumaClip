@@ -195,6 +195,10 @@ export interface DiscordFitPlan {
   video_bitrate_kbps: number;
   audio_bitrate_kbps: number;
   estimated_size_bytes: number;
+  /** False when the selection cannot fit the limit at any acceptable quality. */
+  fits_limit?: boolean;
+  /** Longest selection (seconds, after speed changes) that would fit the limit. */
+  max_fit_duration_secs?: number;
 }
 
 export interface MonitorCapabilityInfo {

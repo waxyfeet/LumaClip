@@ -431,6 +431,25 @@ async fn update_config(state: State<'_, StudioState>, config: AppConfig) -> Resu
     .map_err(|e| e.to_string())?
 }
 
+/// Remembers that the first-run wizard was seen, without touching any other setting (a
+/// whole-config write from the wizard's close button would also rewrite autostart).
+#[tauri::command]
+async fn mark_onboarding_completed(state: State<'_, StudioState>) -> Result<(), String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || {
+        rec.mark_onboarding_completed()
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Releases / restores the global hotkeys while Settings is capturing a new combination.
+#[tauri::command]
+fn set_hotkeys_suspended(state: State<'_, StudioState>, suspended: bool) {
+    state.recorder.set_hotkeys_suspended(suspended);
+}
+
 #[tauri::command]
 async fn list_clips(
     app: AppHandle,
@@ -1868,6 +1887,14 @@ async fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+/// Whether this GPU can encode AV1 (the editor hides the AV1 option otherwise).
+#[tauri::command]
+async fn supports_av1_export() -> Result<bool, String> {
+    tokio::task::spawn_blocking(cached_supports_av1_hw)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn cached_supports_av1_hw() -> bool {
     static AV1_HW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AV1_HW.get_or_init(|| {
@@ -2275,6 +2302,9 @@ fn main() {
             pick_ffmpeg_binary,
             check_ffmpeg_status,
             get_autostart_enabled,
+            mark_onboarding_completed,
+            supports_av1_export,
+            set_hotkeys_suspended,
             set_autostart_enabled,
             open_clips_folder,
             open_exports_folder,

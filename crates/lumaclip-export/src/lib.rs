@@ -1694,6 +1694,10 @@ mod tests {
 
     #[test]
     fn discord_export_refuses_a_selection_that_cannot_fit_before_encoding() {
+        if resolve_ffmpeg_binary(None).is_err() {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        }
         let mut req = sample_req(ExportMode::DiscordAutoFit {
             limit_mb: 10,
             use_av1: false,

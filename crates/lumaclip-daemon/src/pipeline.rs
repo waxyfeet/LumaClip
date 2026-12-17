@@ -45,6 +45,11 @@ pub struct SavedReplayInfo {
 #[derive(Debug, Clone)]
 pub enum DaemonUiEvent {
     ReloadHotkeys,
+    /// Release (`true`) or re-register (`false`) the global hotkeys; see
+    /// [`RecorderHandle::set_hotkeys_suspended`].
+    HotkeysSuspended {
+        suspended: bool,
+    },
     ReplaySaved {
         clip_id: String,
         file_path: String,
@@ -177,6 +182,7 @@ pub struct RecorderHandle {
     ui_notifier: UiNotifier,
     runtime: Mutex<Option<PipelineRuntime>>,
     lifecycle_lock: Mutex<()>,
+    hotkey_suspend_gen: Arc<AtomicU64>,
 }
 
 impl RecorderHandle {
@@ -213,6 +219,7 @@ impl RecorderHandle {
             ui_notifier: UiNotifier::new(ui_tx),
             runtime: Mutex::new(None),
             lifecycle_lock: Mutex::new(()),
+            hotkey_suspend_gen: Arc::new(AtomicU64::new(0)),
         };
 
         if initial_enabled {
@@ -308,12 +315,20 @@ impl RecorderHandle {
     /// When `false`, stops & joins capture, NVENC, WASAPI, and ring-I/O threads (0% GPU/CPU/disk).
     /// When `true`, starts the pipeline immediately (even mid-game).
     pub fn set_replay_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_replay_enabled_inner(enabled, true)
+    }
+
+    /// `persist = false` switches the recorder for this run only (the test clip), leaving
+    /// the user's saved choice untouched on disk.
+    fn set_replay_enabled_inner(&self, enabled: bool, persist: bool) -> Result<()> {
         let _guard = self.lifecycle_lock.lock();
         {
             let mut cfg = self.config.write();
             cfg.replay_enabled = enabled;
-            if let Err(e) = cfg.save(&self.paths.config_file) {
-                tracing::warn!("Failed to persist replay_enabled={enabled}: {e:#}");
+            if persist {
+                if let Err(e) = cfg.save(&self.paths.config_file) {
+                    tracing::warn!("Failed to persist replay_enabled={enabled}: {e:#}");
+                }
             }
         }
 
@@ -360,10 +375,11 @@ impl RecorderHandle {
 
     pub fn capture_test_clip_blocking(&self, secs: u32) -> Result<(String, String)> {
         // A test clip needs the pipeline running, but it must not permanently turn Instant
-        // Replay on for a user who left it off: restore their setting afterwards.
+        // Replay on for a user who left it off: switch it on for this run only (nothing is
+        // written to the config file) and switch it back afterwards.
         let was_enabled = self.config.read().replay_enabled;
         if !self.telemetry_snapshot().replay_enabled || self.live_cmd_tx().is_none() {
-            self.set_replay_enabled(true)?;
+            self.set_replay_enabled_inner(true, was_enabled)?;
         }
         let result = (|| {
             let cmd_tx = self
@@ -381,7 +397,7 @@ impl RecorderHandle {
             Ok((clip_id, path.to_string_lossy().into_owned()))
         })();
         if !was_enabled {
-            if let Err(e) = self.set_replay_enabled(false) {
+            if let Err(e) = self.set_replay_enabled_inner(false, false) {
                 tracing::warn!("Could not restore Instant Replay OFF after test clip: {e:#}");
             }
         }
@@ -435,8 +451,25 @@ impl RecorderHandle {
         new_cfg.save(&self.paths.config_file)?;
         let prev_enabled = self.config.read().replay_enabled;
         let next_enabled = new_cfg.replay_enabled;
+        let old_disk_ring = {
+            let old = self.config.read();
+            (old.buffer.storage_mode == RingStorageMode::DiskCircular)
+                .then(|| resolve_ring_path(&old, &self.paths))
+        };
+        let new_disk_ring = (new_cfg.buffer.storage_mode == RingStorageMode::DiskCircular)
+            .then(|| resolve_ring_path(&new_cfg, &self.paths));
 
         *self.config.write() = new_cfg.clone();
+
+        // With no pipeline running nobody else will clean up a ring file that the new
+        // settings no longer use (a live pipeline does it itself on UpdateConfig).
+        if self.live_cmd_tx().is_none() {
+            if let Some(old_ring) = old_disk_ring.as_deref() {
+                if new_disk_ring.as_deref() != Some(old_ring) {
+                    remove_stale_ring_file(old_ring, new_disk_ring.as_deref());
+                }
+            }
+        }
 
         if prev_enabled != next_enabled {
             self.set_replay_enabled(next_enabled)?;
@@ -479,6 +512,42 @@ impl RecorderHandle {
         }
         if changed {
             self.update_config(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Releases the global hotkeys while the "press a key" capture in Settings is listening:
+    /// Windows swallows a registered combination, so pressing a current hotkey there fired
+    /// its action (saved a clip, toggled recording) instead of being captured. A suspension
+    /// ends by itself after [`HOTKEY_SUSPEND_MAX`], so a window closed mid-capture can never
+    /// leave the hotkeys dead.
+    pub fn set_hotkeys_suspended(&self, suspended: bool) {
+        let gen = self.hotkey_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.ui_notifier
+            .notify(DaemonUiEvent::HotkeysSuspended { suspended });
+        if suspended {
+            let latest = Arc::clone(&self.hotkey_suspend_gen);
+            let notifier = self.ui_notifier.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumaclip-hotkey-resume".into())
+                .spawn(move || {
+                    std::thread::sleep(HOTKEY_SUSPEND_MAX);
+                    if latest.load(Ordering::SeqCst) == gen {
+                        notifier.notify(DaemonUiEvent::HotkeysSuspended { suspended: false });
+                    }
+                });
+        }
+    }
+
+    /// Records that the first-run wizard was seen. Only this flag is written, on top of what
+    /// is on disk: a whole-config write from here would also rewrite unrelated settings.
+    pub fn mark_onboarding_completed(&self) -> Result<()> {
+        self.config.write().onboarding_completed = true;
+        let clips_dir = self.config.read().buffer.clips_dir.clone();
+        let mut on_disk = AppConfig::load_or_create(&self.paths.config_file, clips_dir)?;
+        if !on_disk.onboarding_completed {
+            on_disk.onboarding_completed = true;
+            on_disk.save(&self.paths.config_file)?;
         }
         Ok(())
     }
@@ -548,6 +617,35 @@ fn manual_spill_dir(cfg: &AppConfig, paths: &LumaClipPaths) -> PathBuf {
         .clone()
         .filter(|d| d.is_dir())
         .unwrap_or_else(|| paths.cache_dir.clone())
+}
+
+/// Longest time the global hotkeys stay released for a hotkey capture.
+const HOTKEY_SUSPEND_MAX: Duration = Duration::from_secs(30);
+
+/// Removes a ring file that is no longer in use, unless it is the same file as the active
+/// ring under another spelling (`D:\\Buf` vs `d:\\buf\\`): comparing the typed paths alone
+/// would delete the live ring out from under the recorder. Returns true when nothing is left
+/// to clean up.
+fn remove_stale_ring_file(stale: &Path, active: Option<&Path>) -> bool {
+    let Ok(stale_real) = std::fs::canonicalize(stale) else {
+        return true; // already gone
+    };
+    if let Some(active) = active {
+        match std::fs::canonicalize(active) {
+            Ok(active_real) if active_real == stale_real => return true,
+            Ok(_) => {}
+            // The active ring cannot be resolved right now: do not risk it.
+            Err(_) if active.exists() => return false,
+            Err(_) => {}
+        }
+    }
+    match std::fs::remove_file(&stale_real) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!("Could not remove unused ring file {}: {e}", stale.display());
+            false
+        }
+    }
 }
 
 fn resolve_ring_path(cfg: &AppConfig, paths: &LumaClipPaths) -> PathBuf {
@@ -859,8 +957,19 @@ fn run_pipeline_thread(
         save_workers.push(h);
     }
 
+    let mut active_disk_ring: Option<PathBuf> =
+        (cfg.buffer.storage_mode == RingStorageMode::DiskCircular).then(|| ring_path.clone());
+    let mut stale_ring_file: Option<PathBuf> = None;
+
     while !stop_flag.load(Ordering::Relaxed) {
         reap_finished_workers(&mut save_workers);
+        if save_workers.is_empty() {
+            if let Some(stale) = stale_ring_file.take() {
+                if !remove_stale_ring_file(&stale, active_disk_ring.as_deref()) {
+                    stale_ring_file = Some(stale);
+                }
+            }
+        }
 
         // 1. Drain control commands
         while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
@@ -1305,11 +1414,13 @@ fn run_pipeline_thread(
                                     && (new_ring_path != old_ring_path
                                         || new_cfg.buffer.storage_mode
                                             == RingStorageMode::RamOnly);
+                                active_disk_ring = (new_cfg.buffer.storage_mode
+                                    == RingStorageMode::DiskCircular)
+                                    .then(|| new_ring_path.clone());
                                 if old_ring_unused {
-                                    save_workers.retain(|h| !h.is_finished());
-                                    if save_workers.is_empty() {
-                                        let _ = std::fs::remove_file(&old_ring_path);
-                                    }
+                                    // A running save may still be reading the old file:
+                                    // the main loop removes it once the workers are done.
+                                    stale_ring_file = Some(old_ring_path.clone());
                                 }
                             }
                             Err(e) => {
@@ -3550,6 +3661,31 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_ring_removal_never_deletes_the_active_ring_under_another_spelling() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_ringrm_{}", Uuid::new_v4()));
+        let other = dir.join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        let ring = dir.join("ring.luma");
+        std::fs::write(&ring, b"live").unwrap();
+
+        // Same file, different spelling: must survive.
+        let respelled = dir.join("Other").join("..").join("RING.LUMA");
+        assert!(remove_stale_ring_file(&respelled, Some(&ring)));
+        assert!(ring.exists(), "the active ring was deleted");
+
+        // A genuinely different file is removed; a missing one is a no-op.
+        let old = other.join("ring.luma");
+        std::fs::write(&old, b"old").unwrap();
+        assert!(remove_stale_ring_file(&old, Some(&ring)));
+        assert!(!old.exists() && ring.exists());
+        assert!(remove_stale_ring_file(&old, Some(&ring)));
+        // RAM mode (no active disk ring): the old file goes.
+        assert!(remove_stale_ring_file(&ring, None));
+        assert!(!ring.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

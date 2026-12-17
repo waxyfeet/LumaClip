@@ -226,6 +226,16 @@ pub fn spawn_tray_thread(
                                     let warnings = hotkeys::re_register_hotkeys(&hk);
                                     recorder.set_hotkey_warnings(warnings);
                                 }
+                                // Hotkeys belong to this thread, so releasing them for the
+                                // Settings hotkey capture has to happen here too.
+                                DaemonUiEvent::HotkeysSuspended { suspended: true } => {
+                                    hotkeys::unregister_hotkeys();
+                                }
+                                DaemonUiEvent::HotkeysSuspended { suspended: false } => {
+                                    let hk = recorder.config.read().hotkeys.clone();
+                                    let warnings = hotkeys::re_register_hotkeys(&hk);
+                                    recorder.set_hotkey_warnings(warnings);
+                                }
                                 DaemonUiEvent::ReplaySaved {
                                     clip_id,
                                     file_path,

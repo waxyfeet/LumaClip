@@ -49,6 +49,8 @@ export function SetupWizardModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [draft, setDraft] = useState<AppConfig>(() => structuredClone(config));
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
   const [hwError, setHwError] = useState<string | null>(null);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
@@ -92,6 +94,8 @@ export function SetupWizardModal({
 
   useEffect(() => {
     if (!capturingKey) return;
+    // See SettingsModal: registered hotkeys must be released to be capturable.
+    void invoke("set_hotkeys_suspended", { suspended: true }).catch(() => {});
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -106,23 +110,27 @@ export function SetupWizardModal({
       }
       if (!parsed.combo) return;
       const combo = parsed.combo;
-      let swapMsg: string | null = null;
-      setDraft((d) => {
-        const { nextHotkeys, swappedWithLabel } = assignExclusiveHotkey(
-          d.hotkeys,
-          capturingKey,
-          combo
-        );
-        if (swappedWithLabel) {
-          swapMsg = `Swapped "${combo}" with ${swappedWithLabel} so every hotkey stays unique.`;
-        }
-        return { ...d, hotkeys: nextHotkeys };
-      });
-      setHotkeyNotice(swapMsg);
+      const { nextHotkeys, swappedWithLabel } = assignExclusiveHotkey(
+        draftRef.current.hotkeys,
+        capturingKey,
+        combo
+      );
+      setDraft((d) => ({ ...d, hotkeys: nextHotkeys }));
+      setHotkeyNotice(
+        swappedWithLabel
+          ? `Swapped "${combo}" with ${swappedWithLabel} so every hotkey stays unique.`
+          : null
+      );
       setCapturingKey(null);
     };
+    const onPointerDown = () => setCapturingKey(null);
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      void invoke("set_hotkeys_suspended", { suspended: false }).catch(() => {});
+    };
   }, [capturingKey]);
 
   const handlePickFolder = async () => {

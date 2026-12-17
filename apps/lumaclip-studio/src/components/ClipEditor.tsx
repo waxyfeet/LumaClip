@@ -154,6 +154,11 @@ function frameStepTargetMs(currentMs: number, fps: number, dir: 1 | -1): number 
   return ((Math.max(0, frame) + 0.5) * 1000) / f;
 }
 
+function formatFitDuration(secs: number): string {
+  if (secs < 90) return `${Math.max(1, Math.round(secs))} s`;
+  return `${Math.floor(secs / 60)} min ${Math.round(secs % 60)} s`;
+}
+
 function keyframeLeadInNote(extraMs: number): string {
   if (!Number.isFinite(extraMs) || extraMs < 150) return "";
   return ` — starts ${(extraMs / 1000).toFixed(1)}s before your in-point, on the nearest keyframe (lossless trims can't cut between keyframes)`;
@@ -316,6 +321,20 @@ export function ClipEditor({
   );
   const [discordAv1, setDiscordAv1] = useState(config.upload.default_discord_use_av1);
   const [discordPlan, setDiscordPlan] = useState<DiscordFitPlan | null>(null);
+  const [av1Supported, setAv1Supported] = useState(true);
+  useEffect(() => {
+    let active = true;
+    invoke<boolean>("supports_av1_export")
+      .then((ok) => {
+        if (!active || ok) return;
+        setAv1Supported(false);
+        setDiscordAv1(false);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const [lastExportForClipboard, setLastExportForClipboard] = useState<string | null>(null);
   const [clipboardFailed, setClipboardFailed] = useState(false);
   const [selectedWebhookId, setSelectedWebhookId] = useState(
@@ -1455,6 +1474,7 @@ export function ClipEditor({
   );
   const discordOverWarning =
     discordPlan && discordPlan.estimated_size_bytes > discordLimitMb * 1_000_000 * 0.96;
+  const discordTooLong = discordPlan?.fits_limit === false;
 
   return (
     <div className="editor-layout">
@@ -2654,6 +2674,15 @@ export function ClipEditor({
                 {formatBytes(discordPlan.estimated_size_bytes)}
               </div>
             )}
+            {discordTooLong && (
+              <div style={{ fontSize: 11, color: "#fbbf24" }}>
+                This selection is too long to fit in {discordLimitMb} MB at a watchable quality
+                {discordPlan?.max_fit_duration_secs
+                  ? ` (about ${formatFitDuration(discordPlan.max_fit_duration_secs)} would fit)`
+                  : ""}
+                . Shorten the selection or pick a larger size.
+              </div>
+            )}
 
             <label className="field-row">
               <span className="field-label-with-tip">
@@ -2665,7 +2694,9 @@ export function ClipEditor({
               </span>
               <input
                 type="checkbox"
-                checked={discordAv1}
+                checked={discordAv1 && av1Supported}
+                disabled={!av1Supported}
+                title={av1Supported ? undefined : "This GPU cannot encode AV1; H.264 is used."}
                 onChange={(e) => setDiscordAv1(e.target.checked)}
               />
             </label>
@@ -2687,7 +2718,7 @@ export function ClipEditor({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!!busyLabel}
+              disabled={!!busyLabel || discordTooLong}
               onClick={() => handleDiscordExport(false)}
             >
               <ClipboardCopy size={14} /> Fit {discordLimitMb} MB & Copy (Ctrl+V)
@@ -2733,7 +2764,7 @@ export function ClipEditor({
                 <button
                   type="button"
                   className="btn"
-                  disabled={!!busyLabel || !selectedWebhookId}
+                  disabled={!!busyLabel || !selectedWebhookId || discordTooLong}
                   onClick={() => handleDiscordExport(true)}
                 >
                   <Send size={13} /> Post Directly to Discord
