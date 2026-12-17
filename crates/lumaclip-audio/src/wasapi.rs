@@ -407,20 +407,42 @@ struct GameFallbackRetry {
 
 impl GameFallbackRetry {
     /// How long the fallback stream that is about to start may run before per-process
-    /// capture is tried again: 10 s, 30 s, 90 s, then `None` (stay on the fallback; a failed
-    /// attempt can cost seconds of audio, so it is not repeated forever).
-    fn next_wait(&mut self, game_pid: u32) -> Option<Duration> {
+    /// capture is tried again: 10 s, then 30 s, then 90 s, then `None` (stay on the
+    /// fallback; a failed attempt can cost seconds of audio, so it is not repeated forever).
+    ///
+    /// `retry_failed`: the stream before this one was a fallback that ended because its
+    /// wait was over, and per-process capture failed again. Only that moves on to the next,
+    /// longer wait. A fallback stream that ended for another reason (the output device
+    /// changed, a voice app started) was not such an attempt: it used to count as one, so
+    /// plugging in a headset three times left the Game track on the fallback for the rest
+    /// of the game.
+    fn next_wait(&mut self, game_pid: u32, retry_failed: bool) -> Option<Duration> {
         if self.pid != game_pid {
             self.pid = game_pid;
             self.attempts = 0;
+        } else if retry_failed {
+            self.attempts += 1;
         }
-        if self.attempts >= 3 {
-            return None;
-        }
-        let wait = Duration::from_secs(10 * 3u64.pow(self.attempts));
-        self.attempts += 1;
-        Some(wait)
+        (self.attempts < 3).then(|| Duration::from_secs(10 * 3u64.pow(self.attempts)))
     }
+
+    /// Per-process capture of the game ran for a while: the retries made to get there
+    /// are not held against a later failure.
+    fn capture_worked(&mut self) {
+        self.attempts = 0;
+    }
+}
+
+/// How long per-process capture has to run before it counts as working.
+const PER_PROCESS_WORKED_AFTER: Duration = Duration::from_secs(30);
+
+/// Why a capture stream ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpEnd {
+    /// The Game track's wait on the fallback was over: per-process capture is tried again.
+    RetryBetterSource,
+    /// Recording stopped, the game or voice app changed, the device changed.
+    Other,
 }
 
 /// Captured audio is always slightly in the past, so the feed clock normally trails the wall
@@ -450,6 +472,29 @@ pub struct AudioCaptureManager {
     track_names: Vec<String>,
 }
 
+/// The number each kind of track has in every packet it sends, whether or not the other
+/// tracks are recorded. The numbers used to be handed out in order to the tracks that were
+/// switched on, so switching one off in Settings renumbered the ones after it: a replay
+/// that spanned the change continued "Voice" with the microphone's audio. (The MP4 writer
+/// groups packets by this number and numbers the tracks of the file itself.)
+const GAME_TRACK_ID: u8 = 0;
+const VOICE_TRACK_ID: u8 = 1;
+const MICROPHONE_TRACK_ID: u8 = 2;
+const OTHER_TRACK_ID: u8 = 3;
+
+/// The tracks `cfg` asks for: number and name, in the order they are shown.
+fn planned_audio_tracks(cfg: &AudioConfig) -> Vec<(u8, &'static str)> {
+    [
+        (cfg.capture_game_track, GAME_TRACK_ID, "Game"),
+        (cfg.capture_voice_track, VOICE_TRACK_ID, "Voice"),
+        (cfg.capture_mic_track, MICROPHONE_TRACK_ID, "Microphone"),
+        (cfg.capture_other_desktop_track, OTHER_TRACK_ID, "Other"),
+    ]
+    .into_iter()
+    .filter_map(|(on, id, name)| on.then_some((id, name)))
+    .collect()
+}
+
 impl AudioCaptureManager {
     pub fn start(cfg: &AudioConfig, tx: Sender<EncodedAudioPacket>) -> Result<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -459,8 +504,7 @@ impl AudioCaptureManager {
         let mut track_names = Vec::new();
         let voice_exes = cfg.voice_app_executables.clone();
 
-        let mut spawn_track = |name: &str, target: AudioTrackTarget| {
-            let idx = track_names.len() as u8;
+        let mut spawn_track = |idx: u8, name: &str, target: AudioTrackTarget| {
             track_names.push(name.to_string());
             let stop = stop_flag.clone();
             let tx_c = tx.clone();
@@ -488,26 +532,14 @@ impl AudioCaptureManager {
             handles.push(handle);
         };
 
-        if cfg.capture_game_track {
-            spawn_track("Game", AudioTrackTarget::GameProcess(active_game_pid.clone()));
-        }
-        if cfg.capture_voice_track {
-            spawn_track(
-                "Voice",
-                AudioTrackTarget::VoiceApps(cfg.voice_app_executables.clone()),
-            );
-        }
-        if cfg.capture_mic_track {
-            spawn_track(
-                "Microphone",
-                AudioTrackTarget::Microphone(cfg.mic_device_id.clone()),
-            );
-        }
-        if cfg.capture_other_desktop_track {
-            spawn_track(
-                "Other",
-                AudioTrackTarget::OtherDesktop(active_game_pid.clone()),
-            );
+        for (id, name) in planned_audio_tracks(cfg) {
+            let target = match id {
+                GAME_TRACK_ID => AudioTrackTarget::GameProcess(active_game_pid.clone()),
+                VOICE_TRACK_ID => AudioTrackTarget::VoiceApps(cfg.voice_app_executables.clone()),
+                MICROPHONE_TRACK_ID => AudioTrackTarget::Microphone(cfg.mic_device_id.clone()),
+                _ => AudioTrackTarget::OtherDesktop(active_game_pid.clone()),
+            };
+            spawn_track(id, name, target);
         }
 
         Ok(Self {
@@ -580,6 +612,13 @@ impl AudioTimelineClock {
             .max(self.fed_samples_48k / AAC_SAMPLES_PER_FRAME);
     }
 
+    /// Start and length of the next frame the encoder hands out. Frame `k` is stamped
+    /// `k * 1024` samples after the start with no correction for encoder delay, because
+    /// there is none to correct: decoded, the frames the Media Foundation AAC encoder
+    /// emits line up with what was fed in to the sample (`lumaclip-buffer/tests/aac_encoder_delay.rs`
+    /// measures it; FFmpeg's own AAC encoder, for comparison, is 1024 samples late). The
+    /// encoder does keep the two newest frames to itself at any time, which delays when
+    /// a frame is sent, not where its sound is.
     fn next_emitted_frame_timing(&mut self) -> (i64, i64) {
         let cur_samples = self.emitted_frames as i128 * AAC_SAMPLES_PER_FRAME as i128;
         let next_samples = (self.emitted_frames + 1) as i128 * AAC_SAMPLES_PER_FRAME as i128;
@@ -696,6 +735,8 @@ fn run_track_loop(
     let mut last_logged_voice_pid: Option<u32> = None;
     let mut last_warn_at: Option<Instant> = None;
     let mut game_fallback = GameFallbackRetry::default();
+    // The last fallback stream of the Game track ended because its wait was over.
+    let mut fallback_wait_expired = false;
 
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() < next_retry_at {
@@ -879,13 +920,15 @@ fn run_track_loop(
         // activation failed above); it must not stay there for the whole session.
         let on_game_fallback =
             matches!(target, AudioTrackTarget::GameProcess(_)) && game_track_is_on_fallback(watched);
+        let retry_failed = std::mem::take(&mut fallback_wait_expired);
         let main_retry_at = if on_game_fallback {
             game_fallback
-                .next_wait(watched.game_pid)
+                .next_wait(watched.game_pid, retry_failed)
                 .map(|w| Instant::now() + w)
         } else {
             None
         };
+        let pump_started = Instant::now();
         let pump_res = pump_wasapi_client(
             &client,
             is_mic,
@@ -905,6 +948,17 @@ fn run_track_loop(
             main_retry_at,
         );
 
+        if matches!(pump_res, Ok(PumpEnd::RetryBetterSource)) {
+            fallback_wait_expired = true;
+        }
+        // The game's own audio was captured for a while, whatever ended the stream.
+        let per_process_worked = matches!(target, AudioTrackTarget::GameProcess(_))
+            && watched.game_pid > 0
+            && !on_game_fallback
+            && pump_started.elapsed() >= PER_PROCESS_WORKED_AFTER;
+        if per_process_worked {
+            game_fallback.capture_worked();
+        }
         if let Err(e) = pump_res {
             warn_throttled(&mut last_warn_at, || {
                 format!(
@@ -938,8 +992,16 @@ fn run_track_loop(
                     )
                 };
 
+                // The stream that just failed was either per-process capture (opened, but
+                // it did not start or broke off) or already a fallback. A retry after a
+                // wait has failed only in the first case, and only if the stream did not
+                // run for a while first; in the second case it was counted above, when
+                // that fallback stream was started.
                 let fb_retry_at = game_fallback
-                    .next_wait(watched.game_pid)
+                    .next_wait(
+                        watched.game_pid,
+                        retry_failed && !on_game_fallback && !per_process_worked,
+                    )
                     .map(|w| Instant::now() + w);
                 if let Ok(fb_client) = fb_res {
                     let fb_pump = pump_wasapi_client(
@@ -960,6 +1022,9 @@ fn run_track_loop(
                         &tx,
                         fb_retry_at,
                     );
+                    if matches!(fb_pump, Ok(PumpEnd::RetryBetterSource)) {
+                        fallback_wait_expired = true;
+                    }
                     if let Err(fb_err) = fb_pump {
                         warn_throttled(&mut last_warn_at, || {
                             format!(
@@ -974,7 +1039,7 @@ fn run_track_loop(
                                     voice_pid: None,
                                     is_process_loopback: false,
                                 };
-                                if let Err(def_err) = pump_wasapi_client(
+                                let def_pump = pump_wasapi_client(
                                     &def_client,
                                     false,
                                     def_watched,
@@ -991,7 +1056,11 @@ fn run_track_loop(
                                     &stop,
                                     &tx,
                                     fb_retry_at,
-                                ) {
+                                );
+                                if matches!(def_pump, Ok(PumpEnd::RetryBetterSource)) {
+                                    fallback_wait_expired = true;
+                                }
+                                if let Err(def_err) = def_pump {
                                     warn_throttled(&mut last_warn_at, || {
                                         format!(
                                             "Track {track_name}: default render endpoint fallback failed: {def_err:#}"
@@ -1166,7 +1235,7 @@ fn pump_wasapi_client(
     // Set while the Game track runs on the system-wide fallback: the pump ends then so the
     // caller can try per-process capture again.
     retry_better_source_at: Option<Instant>,
-) -> Result<()> {
+) -> Result<PumpEnd> {
     unsafe {
         let ch_fmt = if watched.is_process_loopback {
             initialize_process_loopback_client(client)?
@@ -1206,10 +1275,12 @@ fn pump_wasapi_client(
         let mut last_pid_poll = Instant::now();
         let endpoint_watch = EndpointWatch::for_stream(is_mic, watched, target);
         let mut last_encode_warn: Option<Instant> = None;
+        let mut end = PumpEnd::Other;
 
         while !stop.load(Ordering::Relaxed) {
             if retry_better_source_at.is_some_and(|t| Instant::now() >= t) {
                 tracing::debug!("Track {track_name}: leaving fallback to retry per-process capture");
+                end = PumpEnd::RetryBetterSource;
                 break;
             }
 
@@ -1294,10 +1365,7 @@ fn pump_wasapi_client(
                 let rms_db = if (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0
                     || data_ptr.is_null()
                 {
-                    let est = ((num_frames as u64 * AUDIO_SAMPLE_RATE_HZ)
-                        / ch_fmt.sample_rate.max(1) as u64) as usize;
-                    pcm_scratch.clear();
-                    pcm_scratch.resize(est * 2, 0);
+                    resampler.process_silence_into(num_frames as usize, pcm_scratch);
                     -96.0
                 } else {
                     let byte_len = num_frames as usize
@@ -1331,7 +1399,7 @@ fn pump_wasapi_client(
                                     },
                                 ) {
                                     let _ = client.Stop();
-                                    return Ok(());
+                                    return Ok(PumpEnd::Other);
                                 }
                             }
                         }
@@ -1357,7 +1425,7 @@ fn pump_wasapi_client(
         }
 
         let _ = client.Stop();
-        Ok(())
+        Ok(end)
     }
 }
 
@@ -1490,13 +1558,60 @@ mod tests {
         // No game running: the default endpoint is the intended source.
         assert!(!game_track_is_on_fallback(state(0, None, false)));
 
+        let secs = |s| Some(Duration::from_secs(s));
         let mut retry = GameFallbackRetry::default();
-        assert_eq!(retry.next_wait(100), Some(Duration::from_secs(10)));
-        assert_eq!(retry.next_wait(100), Some(Duration::from_secs(30)));
-        assert_eq!(retry.next_wait(100), Some(Duration::from_secs(90)));
-        assert_eq!(retry.next_wait(100), None, "no endless retry loop for one game");
-        // A new game starts fresh.
-        assert_eq!(retry.next_wait(200), Some(Duration::from_secs(10)));
+        assert_eq!(retry.next_wait(100, false), secs(10));
+        assert_eq!(retry.next_wait(100, true), secs(30));
+        assert_eq!(retry.next_wait(100, true), secs(90));
+        assert_eq!(retry.next_wait(100, true), None, "no endless retry loop for one game");
+        assert_eq!(retry.next_wait(100, false), None);
+        // A new game starts fresh, whatever happened to the stream before.
+        assert_eq!(retry.next_wait(200, true), secs(10));
+    }
+
+    #[test]
+    fn a_device_change_on_the_fallback_does_not_use_up_a_retry() {
+        let secs = |s| Some(Duration::from_secs(s));
+        let mut retry = GameFallbackRetry::default();
+        assert_eq!(retry.next_wait(100, false), secs(10));
+        // A headset is plugged in and out: the fallback stream is reopened each time.
+        for _ in 0..5 {
+            assert_eq!(retry.next_wait(100, false), secs(10), "a reopen is not a failed retry");
+        }
+        // The wait ran out and per-process capture failed again: the next wait is longer.
+        assert_eq!(retry.next_wait(100, true), secs(30));
+        assert_eq!(retry.next_wait(100, false), secs(30));
+        assert_eq!(retry.next_wait(100, true), secs(90));
+        assert_eq!(retry.next_wait(100, false), secs(90));
+        assert_eq!(retry.next_wait(100, true), None);
+        // Per-process capture then worked for a while (the game was restarted into another
+        // mode, say): trouble after that starts with the short wait again.
+        retry.capture_worked();
+        assert_eq!(retry.next_wait(100, false), secs(10));
+        assert_eq!(retry.next_wait(100, true), secs(30));
+    }
+
+    #[test]
+    fn a_track_keeps_its_number_when_another_track_is_switched_off() {
+        let mut cfg = AudioConfig {
+            capture_game_track: true,
+            capture_voice_track: true,
+            capture_mic_track: true,
+            capture_other_desktop_track: true,
+            ..AudioConfig::default()
+        };
+        assert_eq!(
+            planned_audio_tracks(&cfg),
+            [(0, "Game"), (1, "Voice"), (2, "Microphone"), (3, "Other")]
+        );
+        // Voice off: the microphone used to become track 1, the number Voice had.
+        cfg.capture_voice_track = false;
+        assert_eq!(planned_audio_tracks(&cfg), [(0, "Game"), (2, "Microphone"), (3, "Other")]);
+        cfg.capture_game_track = false;
+        cfg.capture_other_desktop_track = false;
+        assert_eq!(planned_audio_tracks(&cfg), [(2, "Microphone")]);
+        cfg.capture_mic_track = false;
+        assert!(planned_audio_tracks(&cfg).is_empty());
     }
 
     #[test]

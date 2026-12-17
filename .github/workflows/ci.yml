@@ -56,6 +56,7 @@ jobs:
           --skip list_input_devices_enumerates_without_error
           --skip encodes_stereo_pcm_without_com_leaks
           --skip mf_aac_sine_wave_roundtrips_through_mp4_muxer_with_expected_volume
+          --skip mf_aac_output_lines_up_with_its_input
 
       - name: Rust tests (hardware-dependent, informational)
         continue-on-error: true
@@ -66,6 +67,7 @@ jobs:
           list_input_devices_enumerates
           encodes_stereo_pcm
           mf_aac_sine_wave
+          mf_aac_output_lines_up
 
       - name: Frontend type-check & build
         working-directory: apps/lumaclip-studio
