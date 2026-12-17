@@ -2008,6 +2008,71 @@ mod tests {
         out
     }
 
+    /// Audio packets carry a fixed number per kind of track (Game 0, Voice 1, Microphone 2,
+    /// Other 3). When a track is switched off in Settings mid-session its number is simply
+    /// absent from the later GOPs: the other tracks must stay what they were, and the file
+    /// numbers its own tracks without gaps.
+    #[test]
+    fn a_track_that_stops_part_way_does_not_shift_the_tracks_after_it() {
+        let tmp = std::env::temp_dir().join(format!("lumaclip_mux_tracks_{}.mp4", std::process::id()));
+        let audio = |track_index: u8, name: &str, first_frame: i64| -> Vec<StoredAudioPacket> {
+            (first_frame..first_frame + 47)
+                .map(|k| StoredAudioPacket {
+                    track_index,
+                    track_name: name.into(),
+                    data: vec![0x21, 0x10, 0x04],
+                    pts_us: k * 1024 * 1_000_000 / 48_000,
+                    duration_us: 21_333,
+                })
+                .collect()
+        };
+        let gop = |gop_id: u64, start_pts_us: i64, audio_packets: Vec<StoredAudioPacket>| GopChunk {
+            gop_id,
+            start_pts_us,
+            end_pts_us: start_pts_us + 1_000_000,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: VideoCodec::Av110Bit,
+            color_epoch: ColorSpaceEpoch::SdrRec709,
+            hdr_stats: HdrLightStats::default(),
+            sequence_header: vec![0x0A, 0x0E, 0x00, 0x00, 0x00],
+            video_packets: vec![StoredVideoPacket {
+                data: vec![0x12, 0x00, 0x0A, 0x00],
+                pts_us: start_pts_us,
+                duration_us: 16_667,
+                is_keyframe: true,
+            }],
+            audio_packets,
+            markers: vec![],
+        };
+        // Game, Voice and Microphone; then Voice is switched off.
+        let before = [audio(0, "Game", 0), audio(1, "Voice", 0), audio(2, "Microphone", 0)].concat();
+        let after = [audio(0, "Game", 47), audio(2, "Microphone", 47)].concat();
+        let res = mux_gops_to_mp4(&[gop(1, 0, before), gop(2, 1_000_000, after)], &tmp).unwrap();
+
+        let tracks: Vec<(u8, &str)> = res.tracks.iter().map(|t| (t.index, t.name.as_str())).collect();
+        assert_eq!(tracks, [(0, "Game"), (1, "Voice"), (2, "Microphone")]);
+
+        // Samples per track, from the `stsz` box of each: video, then the audio tracks.
+        let bytes = std::fs::read(&tmp).unwrap();
+        let sample_counts: Vec<u32> = bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"stsz")
+            .map(|(at, _)| u32::from_be_bytes(bytes[at + 12..at + 16].try_into().unwrap()))
+            .collect();
+        assert_eq!(sample_counts, [2, 94, 47, 94], "the microphone continues as the microphone");
+
+        // Only the microphone and "Other" are recorded: numbers 2 and 3. The file's own
+        // tracks are 0 and 1, with the right names.
+        let only = [audio(2, "Microphone", 0), audio(3, "Other", 0)].concat();
+        let res = mux_gops_to_mp4(&[gop(1, 0, only)], &tmp).unwrap();
+        let tracks: Vec<(u8, &str)> = res.tracks.iter().map(|t| (t.index, t.name.as_str())).collect();
+        assert_eq!(tracks, [(0, "Microphone"), (1, "Other")]);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
     #[test]
     fn muxer_writes_valid_hdr_av1_mp4_boxes() {
         let tmp = std::env::temp_dir().join("lumaclip_test_mux.mp4");
