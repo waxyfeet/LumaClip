@@ -51,9 +51,15 @@ impl SpliceClock {
     }
 }
 
-/// What a single MP4 video track can describe: one size, one codec, one colour space.
+/// What a single MP4 video track can describe: one size, one codec, HDR or not. The rest of
+/// the colour epoch (SDR white level, mastering metadata) is refreshed twice a second while
+/// recording and changes when the user moves the Windows brightness slider; that is still
+/// one valid stream and must not end the file.
 fn same_format(a: &GopChunk, b: &GopChunk) -> bool {
-    a.width == b.width && a.height == b.height && a.codec == b.codec && a.color_epoch == b.color_epoch
+    a.width == b.width
+        && a.height == b.height
+        && a.codec == b.codec
+        && a.color_epoch.is_hdr() == b.color_epoch.is_hdr()
 }
 
 #[derive(Debug, Clone)]
@@ -2382,6 +2388,33 @@ mod tests {
         let rest = mux_gops_to_mp4(&gops[first.gops_muxed..], &tmp).unwrap();
         assert_eq!(rest.gops_muxed, 2);
         assert_eq!(rest.width, 2560);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn a_brightness_slider_change_does_not_end_the_file() {
+        use lumaclip_core::MasteringDisplayMetadata;
+        let tmp = std::env::temp_dir().join("lumaclip_test_white_level.mp4");
+        let _ = std::fs::remove_file(&tmp);
+        let hdr = |nits: f32| ColorSpaceEpoch::HdrRec2020Pq {
+            mastering_display: MasteringDisplayMetadata::default(),
+            sdr_white_level_nits: nits,
+        };
+        // Same size, codec and HDR state; only the Windows "SDR content brightness" moved.
+        let mut gops = vec![
+            test_gop(0, 0, 1920, None),
+            test_gop(1, 1_000_000, 1920, None),
+            test_gop(2, 2_000_000, 1920, None),
+        ];
+        gops[0].color_epoch = hdr(200.0);
+        gops[1].color_epoch = hdr(200.0);
+        gops[2].color_epoch = hdr(320.0);
+        let res = mux_gops_to_mp4(&gops, &tmp).unwrap();
+        assert_eq!(res.gops_muxed, 3, "one stream, one file");
+
+        // HDR switched off is a different stream: the file ends there.
+        gops[2].color_epoch = ColorSpaceEpoch::SdrRec709;
+        assert_eq!(mux_gops_to_mp4(&gops, &tmp).unwrap().gops_muxed, 2);
         let _ = std::fs::remove_file(&tmp);
     }
 

@@ -249,8 +249,7 @@ pub fn get_output6_for_window(adapter: &IDXGIAdapter1, hwnd: HWND) -> Result<IDX
                 return Ok(out6);
             }
         }
-        let factory: IDXGIFactory1 =
-            CreateDXGIFactory1().context("Failed to create DXGI 1.1 factory")?;
+        let factory = all_adapters_factory()?;
         let mut idx = 0u32;
         while let Ok(other) = factory.EnumAdapters1(idx) {
             if let Some(out6) = find_output_for_monitor(&other, hmon) {
@@ -260,6 +259,29 @@ pub fn get_output6_for_window(adapter: &IDXGIAdapter1, hwnd: HWND) -> Result<IDX
         }
         Err(anyhow!("No display output found for the window's monitor"))
     }
+}
+
+thread_local! {
+    /// Factory used to look at adapters other than the NVIDIA one. The capture thread asks
+    /// for the monitor's colour state twice a second; creating a factory each time would be
+    /// wasteful, so it is kept until DXGI reports it stale (display or adapter change).
+    static ALL_ADAPTERS_FACTORY: std::cell::RefCell<Option<IDXGIFactory1>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+unsafe fn all_adapters_factory() -> Result<IDXGIFactory1> {
+    ALL_ADAPTERS_FACTORY.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(factory) = slot.as_ref() {
+            if factory.IsCurrent().as_bool() {
+                return Ok(factory.clone());
+            }
+        }
+        let fresh: IDXGIFactory1 =
+            CreateDXGIFactory1().context("Failed to create DXGI 1.1 factory")?;
+        *slot = Some(fresh.clone());
+        Ok(fresh)
+    })
 }
 
 unsafe fn find_output_for_monitor(adapter: &IDXGIAdapter1, hmon: HMONITOR) -> Option<IDXGIOutput6> {

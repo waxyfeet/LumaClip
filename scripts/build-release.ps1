@@ -117,7 +117,7 @@ try {
         }
     }
 
-    $ffBinDir = Find-FfmpegBinDir -ExplicitDir $FfmpegDir -AllowStatic:$AllowStaticFfmpeg
+    $ffBinDir = if ($NoFfmpeg) { $null } else { Find-FfmpegBinDir -ExplicitDir $FfmpegDir -AllowStatic:$AllowStaticFfmpeg }
     if ($ffBinDir) {
         Write-Host "[build-release] Bundling FFmpeg + ffprobe (+ shared DLLs) from: $ffBinDir"
     } elseif ($NoFfmpeg) {
@@ -203,12 +203,15 @@ try {
             }
         }
         if (-not $licenseBundled) {
-            Write-Warning "[build-release] No FFmpeg LICENSE file found next to '$ffBinDir'. Do not publish this installer without the FFmpeg licence text."
+            throw "[build-release] No FFmpeg LICENSE file found in '$ffRoot' or '$ffBinDir'. FFmpeg's licence text must ship with its binaries: put the LICENSE file of that FFmpeg build there and run again."
         }
 
         # Prove the staged copies start (all DLLs present) before they go into a release.
         foreach ($tool in @($distFfmpeg, $distFfprobe)) {
-            $versionLine = & $tool -hide_banner -version 2>&1 | Select-Object -First 1
+            # Collect all output first: piping straight into Select-Object -First 1 stops the
+            # pipeline early and leaves $LASTEXITCODE from the previous command.
+            $versionOutput = & $tool -hide_banner -version 2>&1
+            $versionLine = $versionOutput | Select-Object -First 1
             if ($LASTEXITCODE -ne 0) {
                 throw "[build-release] Staged $(Split-Path -Leaf $tool) does not run (exit code $LASTEXITCODE). Check that '$ffBinDir' is a complete FFmpeg build."
             }

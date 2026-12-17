@@ -547,6 +547,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 // Stops capture and waits for the recording to be written and for running
                 // saves to finish. Safe to call again from the normal exit path.
                 ctx.recorder.shutdown();
+                // Normally Windows ends the process next. When it does not (an installer's
+                // Restart Manager asks apps to close this way), leave through the normal
+                // exit path instead of staying in the tray with the recorder stopped.
+                PostQuitMessage(0);
             }
             // Also reached with wparam 0 when the user cancelled the shutdown.
             let _ = ShutdownBlockReasonDestroy(hwnd);

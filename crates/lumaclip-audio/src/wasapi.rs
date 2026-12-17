@@ -622,6 +622,13 @@ fn update_smoothed_peak_db(peak_atom: &AtomicU32, sample_db: f32) {
     peak_atom.store(next.to_bits(), Ordering::Relaxed);
 }
 
+/// Whether the Game track is recording something other than the game's own audio. Its two
+/// fallbacks are the default render endpoint and, when a voice app runs, "everything except
+/// the voice app": the latter is a process loopback too, so that flag alone cannot tell.
+fn game_track_is_on_fallback(watched: WatchedProcessState) -> bool {
+    watched.game_pid > 0 && !(watched.is_process_loopback && watched.voice_pid.is_none())
+}
+
 fn open_game_render_fallback(
     voice_exes: &[String],
     watched_game_pid: u32,
@@ -870,9 +877,8 @@ fn run_track_loop(
         let is_mic = matches!(target, AudioTrackTarget::Microphone(_));
         // The Game track can already start on the system-wide fallback (per-process
         // activation failed above); it must not stay there for the whole session.
-        let on_game_fallback = matches!(target, AudioTrackTarget::GameProcess(_))
-            && watched.game_pid > 0
-            && !watched.is_process_loopback;
+        let on_game_fallback =
+            matches!(target, AudioTrackTarget::GameProcess(_)) && game_track_is_on_fallback(watched);
         let main_retry_at = if on_game_fallback {
             game_fallback
                 .next_wait(watched.game_pid)
@@ -1471,6 +1477,19 @@ mod tests {
 
     #[test]
     fn game_fallback_retries_three_times_per_game_then_stays() {
+        let state = |game_pid, voice_pid, is_process_loopback| WatchedProcessState {
+            game_pid,
+            voice_pid,
+            is_process_loopback,
+        };
+        // The game's own audio: nothing to retry.
+        assert!(!game_track_is_on_fallback(state(100, None, true)));
+        // Both fallbacks, including "everything except Discord" (also a process loopback).
+        assert!(game_track_is_on_fallback(state(100, None, false)));
+        assert!(game_track_is_on_fallback(state(100, Some(7), true)));
+        // No game running: the default endpoint is the intended source.
+        assert!(!game_track_is_on_fallback(state(0, None, false)));
+
         let mut retry = GameFallbackRetry::default();
         assert_eq!(retry.next_wait(100), Some(Duration::from_secs(10)));
         assert_eq!(retry.next_wait(100), Some(Duration::from_secs(30)));

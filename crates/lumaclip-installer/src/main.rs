@@ -275,8 +275,14 @@ pub fn normalize_install_dir(raw: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case(APP_NAME));
-    let is_previous_install =
-        dir.join(APP_EXE_NAME).is_file() || dir.join(UNINSTALLER_EXE_NAME).is_file();
+    let is_previous_install = [
+        APP_EXE_NAME,
+        UNINSTALLER_EXE_NAME,
+        LEGACY_STUDIO_EXE_NAME,
+        LEGACY_DAEMON_EXE_NAME,
+    ]
+    .iter()
+    .any(|exe| dir.join(exe).is_file());
     let has_other_content = fs::read_dir(&dir)
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false);
@@ -290,8 +296,21 @@ pub fn normalize_install_dir(raw: &Path) -> PathBuf {
 /// The uninstaller is this same program without the payload. Started without `--uninstall`
 /// (double-clicked in the install folder) it used to open as "Install LumaClip" aimed at
 /// the live installation.
-fn forced_uninstall_mode(exe_name: &str, has_payload: bool, install_registered: bool) -> bool {
-    exe_name.eq_ignore_ascii_case(UNINSTALLER_EXE_NAME) || (!has_payload && install_registered)
+///
+/// "No payload" alone must never be enough: a truncated or re-signed `LumaClipSetup.exe` has
+/// no readable payload either, and it has to fail as a damaged installer, not remove the
+/// user's installation. So the program must also be the uninstaller by name or sit in the
+/// registered install folder, and a silent run is never redirected (scripts pass
+/// `--uninstall` themselves).
+fn forced_uninstall_mode(
+    exe_name: &str,
+    has_payload: bool,
+    runs_from_install_dir: bool,
+    silent: bool,
+) -> bool {
+    !silent
+        && !has_payload
+        && (exe_name.eq_ignore_ascii_case(UNINSTALLER_EXE_NAME) || runs_from_install_dir)
 }
 
 /// Whether "start with Windows" should be on for this run. An upgrade keeps what the user
@@ -315,15 +334,18 @@ fn autostart_choice(
 /// True when the HKCU Run value that starts LumaClip with Windows exists.
 fn autostart_is_registered() -> bool {
     let w_key = to_wide(RUN_KEY_PATH);
-    let w_val = to_wide(RUN_VALUE_NAME);
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w_key.as_ptr()), 0, KEY_READ, &mut hkey).is_err()
         {
             return false;
         }
-        let found =
-            RegQueryValueExW(hkey, PCWSTR(w_val.as_ptr()), None, None, None, None).is_ok();
+        // The value older versions wrote counts too: the install replaces it with the
+        // current one, and treating it as "off" would end autostart on that upgrade.
+        let found = [RUN_VALUE_NAME, LEGACY_RUN_VALUE_NAME].iter().any(|name| {
+            let w_val = to_wide(name);
+            RegQueryValueExW(hkey, PCWSTR(w_val.as_ptr()), None, None, None, None).is_ok()
+        });
         let _ = RegCloseKey(hkey);
         found
     }
@@ -1293,16 +1315,20 @@ where
 
     on_progress(90, "Creating shortcuts & Windows integration...");
     let mut shortcut_failed = false;
+    let mut autostart_failed = false;
     if !cfg.portable_test {
         // Registry first: once the files are in place the app must have its Add/Remove
         // Programs entry, whatever happens to the (optional) shortcuts below.
-        set_autostart_registry(cfg.autostart_app, &paths.app_exe)?;
         let entry = build_uninstall_entry(&paths, installed_payload_bytes);
         write_uninstall_registry(&entry)?;
+        // Security software often blocks writes to the Run key. That must not abort an
+        // install whose files are already in place.
+        autostart_failed = set_autostart_registry(cfg.autostart_app, &paths.app_exe).is_err();
 
         remove_legacy_shortcuts(&paths);
         // Shortcuts that an earlier version put in the environment-variable locations.
         let old = InstallPaths::from_env_roots(paths.install_dir.clone());
+        remove_legacy_shortcuts(&old);
         for (old_lnk, new_lnk) in [
             (&old.desktop_shortcut, &paths.desktop_shortcut),
             (&old.start_menu_app_shortcut, &paths.start_menu_app_shortcut),
@@ -1366,20 +1392,25 @@ where
 
     on_progress(
         100,
-        if shortcut_failed {
-            "LumaClip is installed (a shortcut could not be created)."
-        } else {
-            "LumaClip installation complete."
+        match (shortcut_failed, autostart_failed) {
+            (false, false) => "LumaClip installation complete.",
+            (true, false) => "LumaClip is installed (a shortcut could not be created).",
+            (false, true) => {
+                "LumaClip is installed (start with Windows could not be changed; use Settings in the app)."
+            }
+            (true, true) => {
+                "LumaClip is installed (a shortcut and start with Windows could not be set up)."
+            }
         },
     );
     Ok(paths)
 }
 
-/// `cmd` arguments that repeat `action` once a second (up to 60 times) until `gone` no
-/// longer exists.
+/// `cmd` arguments that repeat `action` once a second (for up to ten minutes: the GUI stays
+/// open until the user clicks Finish) until `gone` no longer exists.
 fn self_delete_command(action: &str, gone: &Path) -> String {
     format!(
-        "/C for /L %i in (1,1,60) do @(ping 127.0.0.1 -n 2 >nul & {action} 2>nul & if not exist \"{}\" exit)",
+        "/C for /L %i in (1,1,600) do @(ping 127.0.0.1 -n 2 >nul & {action} 2>nul & if not exist \"{}\" exit)",
         gone.display()
     )
 }
@@ -1400,6 +1431,7 @@ where
     remove_legacy_shortcuts(&paths);
     // Also where earlier versions put them (environment-variable Desktop / Start Menu).
     let old = InstallPaths::from_env_roots(paths.install_dir.clone());
+    remove_legacy_shortcuts(&old);
     for lnk in [
         &old.desktop_shortcut,
         &old.start_menu_app_shortcut,
@@ -1468,7 +1500,7 @@ where
                 .unwrap_or(false);
 
             // This program cannot delete itself while it runs, and in the GUI it keeps
-            // running until the user clicks Finish. Retry once a second for a minute
+            // running until the user clicks Finish. Retry once a second for ten minutes
             // instead of once after one second, and run from %TEMP% so the helper's own
             // working directory does not keep the install folder alive.
             let raw_cmd = if only_self_remains {
@@ -2633,11 +2665,12 @@ fn main() {
             .unwrap_or_default()
             .to_string();
         let has_payload = exe.as_deref().is_some_and(|p| parse_appended_bundle(p).is_ok());
-        if forced_uninstall_mode(
-            &exe_name,
-            has_payload,
-            read_uninstall_install_location().is_some(),
-        ) {
+        let runs_from_install_dir = exe
+            .as_deref()
+            .and_then(Path::parent)
+            .zip(read_uninstall_install_location())
+            .is_some_and(|(exe_dir, installed)| paths_refer_same_file(exe_dir, &installed));
+        if forced_uninstall_mode(&exe_name, has_payload, runs_from_install_dir, opts.silent) {
             opts.uninstall = true;
         }
     }
@@ -2719,6 +2752,11 @@ mod tests {
         fs::create_dir_all(&previous).unwrap();
         fs::write(previous.join(APP_EXE_NAME), b"x").unwrap();
         assert_eq!(normalize_install_dir(&previous), previous);
+        // An install from before the rename is upgraded in place, not nested.
+        let legacy = root.join("OldApps");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(LEGACY_STUDIO_EXE_NAME), b"x").unwrap();
+        assert_eq!(normalize_install_dir(&legacy), legacy);
 
         // Relative input becomes absolute.
         assert!(normalize_install_dir(Path::new("some_relative_dir")).is_absolute());
@@ -2737,13 +2775,25 @@ mod tests {
 
     #[test]
     fn the_uninstaller_never_opens_as_an_installer() {
-        assert!(forced_uninstall_mode("LumaClipUninstaller.exe", false, true));
-        assert!(forced_uninstall_mode("lumaclipuninstaller.EXE", true, false));
-        // A payload-less copy under another name, with LumaClip installed.
-        assert!(forced_uninstall_mode("Setup (1).exe", false, true));
-        // The real installer, and a payload-less dev build on a clean machine.
-        assert!(!forced_uninstall_mode("LumaClipSetup.exe", true, true));
-        assert!(!forced_uninstall_mode("lumaclip-installer.exe", false, false));
+        // Double-clicked in the install folder, or copied elsewhere under its own name.
+        assert!(forced_uninstall_mode("LumaClipUninstaller.exe", false, true, false));
+        assert!(forced_uninstall_mode("lumaclipuninstaller.EXE", false, false, false));
+        // A payload-less copy under another name, inside the install folder.
+        assert!(forced_uninstall_mode("copy.exe", false, true, false));
+    }
+
+    #[test]
+    fn a_damaged_installer_never_turns_into_an_uninstaller() {
+        // Truncated download run from Downloads while LumaClip is installed: it must reach
+        // the installer's "damaged" error, not remove the installation.
+        assert!(!forced_uninstall_mode("LumaClipSetup.exe", false, false, false));
+        assert!(!forced_uninstall_mode("Setup (1).exe", false, false, false));
+        // Never in silent mode, whatever the name or place.
+        assert!(!forced_uninstall_mode("LumaClipUninstaller.exe", false, true, true));
+        assert!(!forced_uninstall_mode("LumaClipSetup.exe", false, true, true));
+        // An intact installer is an installer, even if someone renamed it.
+        assert!(!forced_uninstall_mode("LumaClipSetup.exe", true, true, false));
+        assert!(!forced_uninstall_mode("LumaClipUninstaller.exe", true, true, false));
     }
 
     #[test]
@@ -2761,7 +2811,7 @@ mod tests {
     #[test]
     fn self_delete_retries_until_the_target_is_gone() {
         let cmd = self_delete_command(r#"del /F /Q "C:\A (x86)\u.exe""#, Path::new(r"C:\A (x86)\u.exe"));
-        assert!(cmd.starts_with("/C for /L %i in (1,1,60) do @("));
+        assert!(cmd.starts_with("/C for /L %i in (1,1,600) do @("));
         assert!(cmd.contains(r#"if not exist "C:\A (x86)\u.exe" exit)"#));
     }
 

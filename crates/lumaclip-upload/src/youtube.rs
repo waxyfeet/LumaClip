@@ -52,9 +52,12 @@ pub fn has_youtube_auth() -> Result<bool> {
         .unwrap_or(false))
 }
 
-/// Removes the stored YouTube OAuth refresh token from Windows Credential Manager.
+/// Removes the stored YouTube sign-in from Windows Credential Manager: the refresh token and
+/// the client secret (otherwise a mistyped secret could never be cleared, only replaced).
 pub fn disconnect_youtube() -> Result<()> {
-    delete_secret(YOUTUBE_REFRESH_KEY)
+    let token = delete_secret(YOUTUBE_REFRESH_KEY);
+    let secret = delete_secret(YOUTUBE_CLIENT_SECRET_KEY);
+    token.and(secret)
 }
 
 /// Stores the OAuth client secret of the user's Google Cloud "Desktop app" client in Windows
@@ -183,10 +186,15 @@ where
     let deadline = Instant::now() + OAUTH_CALLBACK_TIMEOUT;
     let code = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let (mut socket, _) = tokio::time::timeout(remaining, listener.accept())
+        let accepted = tokio::time::timeout(remaining, listener.accept())
             .await
-            .map_err(|_| anyhow!("Timed out after 180s waiting for Google OAuth browser callback"))?
-            .context("Failed accepting Google OAuth browser callback")?;
+            .map_err(|_| anyhow!("Timed out after 180s waiting for Google OAuth browser callback"))?;
+        // A connection that was reset before it was accepted is one more stray connection,
+        // not the end of the sign-in.
+        let Ok((mut socket, _)) = accepted else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
         let req_text = read_http_request_head(&mut socket).await;
         match classify_callback(&req_text, &state) {
             CallbackRequest::Code(code) => {
@@ -424,6 +432,9 @@ where
     let mut chunk = vec![0u8; CHUNK_SIZE];
     // Consecutive attempts that stored nothing new.
     let mut failures = 0u32;
+    // The offset the access token was last renewed at: one renewal per position, so a
+    // server that keeps answering 401 cannot keep the loop alive forever.
+    let mut renewed_at_offset: Option<u64> = None;
 
     while offset < total_size {
         let to_read = (total_size - offset).min(CHUNK_SIZE as u64) as usize;
@@ -462,10 +473,14 @@ where
                     }
                     offset = next;
                     anyhow!("YouTube stored no new data for the last chunk")
-                } else if code == 401 && token_fetched_at.elapsed() > Duration::from_secs(60) {
+                } else if code == 401
+                    && renewed_at_offset != Some(offset)
+                    && token_fetched_at.elapsed() > Duration::from_secs(60)
+                {
                     // Access tokens last about an hour; a long upload outlives one.
                     access_token = refresh_access_token(&client, client_id, &refresh_token).await?;
                     token_fetched_at = Instant::now();
+                    renewed_at_offset = Some(offset);
                     continue;
                 } else if is_retryable_status(code) {
                     anyhow!("YouTube returned {code} for a chunk")
