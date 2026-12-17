@@ -49,13 +49,26 @@ impl Drop for HGlobalGuard {
     }
 }
 
+/// `\\?\C:\x` -> `C:\x` and `\\?\UNC\server\share\x` -> `\\server\share\x`. Stripping only
+/// `\\?\` from a network path leaves `UNC\server\...`, which names nothing, so the paste
+/// silently did nothing for clips stored on a NAS or mapped drive.
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 /// Copies a local file path directly to the Windows clipboard as `CF_HDROP`
 /// so the user can literally press `Ctrl+V` into Discord to upload the clip immediately!
 pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // Strip `\\?\` verbatim prefix which some apps (including Electron/Discord) dislike in CF_HDROP
     let path_str = canonical.to_string_lossy();
-    let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+    let clean = strip_verbatim_prefix(&path_str);
 
     // Double-null-terminated UTF-16 path list required by DROPFILES
     let mut wide: Vec<u16> = clean.encode_utf16().collect();
@@ -182,5 +195,20 @@ pub fn copy_png_and_dib_to_clipboard(png_bytes: &[u8], bmp_bytes: &[u8]) -> Resu
         }
         write_clipboard_bytes(CF_DIB.0 as u32, dib_bytes, "CF_DIB")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefix_is_removed_for_local_and_network_paths() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Clips\a.mp4"), r"C:\Clips\a.mp4");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\nas\share\a.mp4"),
+            r"\\nas\share\a.mp4"
+        );
+        assert_eq!(strip_verbatim_prefix(r"D:\a.mp4"), r"D:\a.mp4");
     }
 }

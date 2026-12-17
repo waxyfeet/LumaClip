@@ -28,7 +28,7 @@ use lumaclip_export::{
 use lumaclip_upload::{
     authorize_youtube_pkce, delete_secret, disconnect_youtube as clear_youtube_auth,
     has_youtube_auth, load_secret, save_secret, upload_to_discord_webhook,
-    upload_youtube_resumable, YouTubeUploadMetadata,
+    upload_youtube_resumable, validate_discord_webhook_url, YouTubeUploadMetadata,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -258,9 +258,8 @@ fn validate_allowed_file_path(
 
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
     for base in [&cfg.buffer.clips_dir, &paths.default_clips_dir] {
-        if let Ok(p) = std::fs::canonicalize(base) {
-            allowed_roots.push(p);
-        }
+        // Only the LumaClip folders inside the configured location: the location itself can
+        // be a whole drive ("F:\\") and must not make every file on it shareable.
         let layout = resolve_storage_layout(base);
         for sub in [&layout.root, &layout.clips_dir, &layout.exports_dir] {
             if let Ok(p) = std::fs::canonicalize(sub) {
@@ -281,6 +280,55 @@ fn validate_allowed_file_path(
     } else {
         Err("Access denied: file path is outside allowed LumaClip clips folders".into())
     }
+}
+
+/// Releases the export-cancel slot only if it still belongs to this job. A job that was
+/// cancelled and finishes late must not wipe the flag of the job that replaced it.
+fn release_export_slot(state: &StudioState, own_flag: &Arc<AtomicBool>) {
+    if let Ok(mut active) = state.active_export_cancel.lock() {
+        if active.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, own_flag)) {
+            *active = None;
+        }
+    }
+}
+
+/// `dir\name.mp4`, or `dir\name (2).mp4`, `(3)`... when that file already exists, so a second
+/// export of the same clip never silently replaces the first.
+fn unique_export_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let as_path = Path::new(file_name);
+    let stem = as_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.to_string());
+    let ext = as_path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    (2..10_000u32)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or(candidate)
+}
+
+/// Removes per-clip editor cache folders (audio previews, filmstrip, proxy video) whose clip
+/// is no longer in the catalog - auto-cleanup and files deleted in Explorer left them behind.
+fn sweep_orphan_previews(previews_dir: &Path, catalog: &ClipCatalog) -> usize {
+    let Ok(known_ids) = catalog.all_clip_ids() else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(previews_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter(|e| !known_ids.contains(e.file_name().to_string_lossy().as_ref()))
+        .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
+        .count()
 }
 
 fn load_config_for(paths: &LumaClipPaths) -> Result<AppConfig, String> {
@@ -383,6 +431,25 @@ async fn update_config(state: State<'_, StudioState>, config: AppConfig) -> Resu
     .map_err(|e| e.to_string())?
 }
 
+/// Remembers that the first-run wizard was seen, without touching any other setting (a
+/// whole-config write from the wizard's close button would also rewrite autostart).
+#[tauri::command]
+async fn mark_onboarding_completed(state: State<'_, StudioState>) -> Result<(), String> {
+    let rec = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || {
+        rec.mark_onboarding_completed()
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Releases / restores the global hotkeys while Settings is capturing a new combination.
+#[tauri::command]
+fn set_hotkeys_suspended(state: State<'_, StudioState>, suspended: bool) {
+    state.recorder.set_hotkeys_suspended(suspended);
+}
+
 #[tauri::command]
 async fn list_clips(
     app: AppHandle,
@@ -451,9 +518,15 @@ async fn reconcile_library(
     }
 
     let db_file = state.paths.db_file.clone();
+    let previews_dir = state.paths.previews_dir.clone();
     tokio::task::spawn_blocking(move || -> Result<usize, String> {
         let cat = ClipCatalog::open(&db_file).map_err(|e| format!("{e:#}"))?;
-        cat.reconcile_missing_files().map_err(|e| format!("{e:#}"))
+        let removed = cat.reconcile_missing_files().map_err(|e| format!("{e:#}"))?;
+        let swept = sweep_orphan_previews(&previews_dir, &cat);
+        if swept > 0 {
+            tracing::info!("Removed {swept} orphaned editor cache folder(s)");
+        }
+        Ok(removed)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -840,6 +913,14 @@ async fn export_clip(
             .ok_or_else(|| "Clip not found".to_string())?
     };
 
+    if payload.delete_original && clip.starred {
+        // Starring is the app's protection against deletion everywhere else.
+        return Err(
+            "This clip is starred, so it will not be deleted after export. Unstar it first, or untick \"Delete Raw Replay After Export\"."
+                .into(),
+        );
+    }
+
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
         let mut active = state
@@ -864,15 +945,17 @@ async fn export_clip(
                 std::borrow::Cow::Owned(format!("discord_{limit_mb}mb"))
             }
         };
-        let fname = safe_override_name.unwrap_or_else(|| {
-            let stem = clip_for_blocking
-                .file_path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| clip_for_blocking.id.clone());
-            format!("{stem}_{suffix}.mp4")
-        });
-        let output_path = out_dir.join(fname);
+        let output_path = match safe_override_name {
+            Some(name) => out_dir.join(name),
+            None => {
+                let stem = clip_for_blocking
+                    .file_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| clip_for_blocking.id.clone());
+                unique_export_path(&out_dir, &format!("{stem}_{suffix}.mp4"))
+            }
+        };
 
         let req = ExportRequest {
             input_path: clip_for_blocking.file_path.clone(),
@@ -915,9 +998,7 @@ async fn export_clip(
     .await
     .map_err(|e| e.to_string())?;
 
-    if let Ok(mut active) = state.active_export_cancel.lock() {
-        *active = None;
-    }
+    release_export_slot(&state, &cancel_flag);
 
     let export_res = result?;
     if payload.delete_original {
@@ -1035,9 +1116,7 @@ async fn save_trimmed_clip(
     .await
     .map_err(|e| e.to_string())?;
 
-    if let Ok(mut active) = state.active_export_cancel.lock() {
-        *active = None;
-    }
+    release_export_slot(&state, &cancel_flag);
 
     let (exp, thumb_ok) = res?;
     let new_markers = remap_markers(&clip.markers, &exp);
@@ -1201,9 +1280,7 @@ async fn overwrite_original_clip(
     .await
     .map_err(|e| e.to_string())?;
 
-    if let Ok(mut active) = state.active_export_cancel.lock() {
-        *active = None;
-    }
+    release_export_slot(&state, &cancel_flag);
 
     let (exp, thumb_ok) = res?;
     let new_markers = remap_markers(&clip.markers, &exp);
@@ -1328,7 +1405,7 @@ async fn preview_discord_fit_plan(
             eff_w,
             eff_h,
             clip.fps,
-            use_av1,
+            use_av1 && cached_supports_av1_hw(),
         ))
     })
     .await
@@ -1356,6 +1433,8 @@ async fn save_discord_webhook(
     name: String,
     webhook_url: String,
 ) -> Result<DiscordWebhookTarget, String> {
+    let webhook_url = webhook_url.trim().to_string();
+    validate_discord_webhook_url(&webhook_url).map_err(|e| format!("{e:#}"))?;
     let mut cfg = load_config_for(&state.paths)?;
     let id = Uuid::new_v4().to_string();
     save_secret(&format!("discord_webhook_{id}"), &webhook_url).map_err(|e| format!("{e:#}"))?;
@@ -1405,9 +1484,21 @@ async fn share_to_discord_webhook(
     let url = load_secret(&format!("discord_webhook_{webhook_id}"))
         .map_err(|e| format!("{e:#}"))?
         .ok_or_else(|| "Webhook secret not found in Windows Credential Manager".to_string())?;
-    let res = upload_to_discord_webhook(&url, &validated_path, &caption)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    // Run the upload as its own task so "Cancel" really stops it: posting a clip is exactly
+    // the kind of action a user must be able to abort.
+    let task = tokio::spawn(async move {
+        upload_to_discord_webhook(&url, &validated_path, &caption).await
+    });
+    *state.active_upload_abort.lock().await = Some(task.abort_handle());
+    let joined = task.await;
+    *state.active_upload_abort.lock().await = None;
+    let res = match joined {
+        Ok(upload) => upload.map_err(|e| format!("{e:#}"))?,
+        Err(join_err) if join_err.is_cancelled() => {
+            return Err("Discord upload cancelled".into());
+        }
+        Err(join_err) => return Err(join_err.to_string()),
+    };
     let link = res.attachment_url.unwrap_or(res.message_id);
     if let Ok(db) = state.db.lock() {
         let _ = db.add_upload_record(&clip_id, "discord", &link);
@@ -1544,16 +1635,15 @@ async fn upload_to_youtube(
             preserve_audio_tracks: false,
         };
         let app_c = app.clone();
+        let cancel_for_mix = Arc::clone(&cancel_flag);
         let mix_res = tokio::task::spawn_blocking(move || {
-            run_export_cancellable(&req, &cancel_flag, |p| {
+            run_export_cancellable(&req, &cancel_for_mix, |p| {
                 let _ = app_c.emit("export-progress", p);
             })
         })
         .await
         .map_err(|e| e.to_string())?;
-        if let Ok(mut active) = state.active_export_cancel.lock() {
-            *active = None;
-        }
+        release_export_slot(&state, &cancel_flag);
         mix_res.map_err(|e| format!("{e:#}"))?;
         temp_mixed_path = Some(tmp_out.clone());
         tmp_out
@@ -1797,6 +1887,14 @@ async fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+/// Whether this GPU can encode AV1 (the editor hides the AV1 option otherwise).
+#[tauri::command]
+async fn supports_av1_export() -> Result<bool, String> {
+    tokio::task::spawn_blocking(cached_supports_av1_hw)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn cached_supports_av1_hw() -> bool {
     static AV1_HW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AV1_HW.get_or_init(|| {
@@ -1871,21 +1969,23 @@ async fn export_diagnostics_zip(state: State<'_, StudioState>) -> Result<String,
 fn init_gui_file_logging(paths: &LumaClipPaths) {
     let log_path = paths.data_dir.join("lumaclip.log");
     let _ = std::fs::create_dir_all(&paths.data_dir);
-    let truncate = std::fs::metadata(&log_path)
+    // Rotate instead of truncating: the previous session's log (including a panic record
+    // written just before a crash) is exactly what a diagnostics export needs.
+    let too_big = std::fs::metadata(&log_path)
         .map(|m| m.len() > 2 * 1024 * 1024)
         .unwrap_or(false);
-    let file_res = if truncate {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)
-    } else {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-    };
+    if too_big {
+        let prev_path = paths.data_dir.join("lumaclip.prev.log");
+        let _ = std::fs::remove_file(&prev_path);
+        if std::fs::rename(&log_path, &prev_path).is_err() {
+            let _ = std::fs::copy(&log_path, &prev_path);
+            let _ = std::fs::write(&log_path, b"");
+        }
+    }
+    let file_res = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path);
     if let Ok(file) = file_res {
         let _ = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -2202,6 +2302,9 @@ fn main() {
             pick_ffmpeg_binary,
             check_ffmpeg_status,
             get_autostart_enabled,
+            mark_onboarding_completed,
+            supports_av1_export,
+            set_hotkeys_suspended,
             set_autostart_enabled,
             open_clips_folder,
             open_exports_folder,
@@ -2232,4 +2335,72 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lumaclip_host_{tag}_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_second_export_gets_a_new_name_instead_of_replacing_the_first() {
+        let dir = temp_dir("export_name");
+        let first = unique_export_path(&dir, "Halo_sdr.mp4");
+        assert_eq!(first, dir.join("Halo_sdr.mp4"));
+        std::fs::write(&first, b"1").unwrap();
+
+        let second = unique_export_path(&dir, "Halo_sdr.mp4");
+        assert_eq!(second, dir.join("Halo_sdr (2).mp4"));
+        std::fs::write(&second, b"2").unwrap();
+        assert_eq!(unique_export_path(&dir, "Halo_sdr.mp4"), dir.join("Halo_sdr (3).mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cache_sweep_only_removes_folders_of_clips_that_no_longer_exist() {
+        let dir = temp_dir("previews");
+        let catalog = ClipCatalog::open(&dir.join("catalog.db")).unwrap();
+        let previews = dir.join("previews");
+        for name in ["kept-clip", "deleted-clip"] {
+            std::fs::create_dir_all(previews.join(name)).unwrap();
+            std::fs::write(previews.join(name).join("track_0.m4a"), b"x").unwrap();
+        }
+        std::fs::write(previews.join("loose-file.txt"), b"x").unwrap();
+        catalog
+            .insert_clip(&ClipRecord {
+                id: "kept-clip".into(),
+                title: "Kept".into(),
+                game_name: "Game".into(),
+                game_exe: "game.exe".into(),
+                file_path: dir.join("kept.mp4"),
+                thumbnail_path: None,
+                created_at: lumaclip_core::chrono::Utc::now(),
+                duration_ms: 1_000,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                codec: VideoCodec::Hevc10Bit,
+                is_hdr: false,
+                hdr_stats: Default::default(),
+                mastering_display: None,
+                file_size_bytes: 1,
+                starred: false,
+                tracks: Vec::new(),
+                markers: Vec::new(),
+                nit_timeline: Vec::new(),
+                uploads: Vec::new(),
+            })
+            .unwrap();
+
+        assert_eq!(sweep_orphan_previews(&previews, &catalog), 1);
+        assert!(previews.join("kept-clip").is_dir());
+        assert!(!previews.join("deleted-clip").exists());
+        assert!(previews.join("loose-file.txt").is_file(), "only folders are swept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

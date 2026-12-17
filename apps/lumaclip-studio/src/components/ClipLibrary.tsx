@@ -211,16 +211,26 @@ export function ClipLibrary({
           <div className="field-row">
             <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>Unstarred Cap</span>
             <span className="mono" style={{ fontSize: 11 }}>
-              {formatBytes(unstarredBytes)} / {capGb} GB
+              {capGb > 0
+                ? `${formatBytes(unstarredBytes)} / ${capGb} GB`
+                : `${formatBytes(unstarredBytes)} · auto-cleanup off`}
             </span>
           </div>
-          <div className="storage-bar">
-            <div className="storage-fill" style={{ width: `${pct}%` }} />
-          </div>
+          {capGb > 0 && (
+            <div className="storage-bar">
+              <div className="storage-fill" style={{ width: `${pct}%` }} />
+            </div>
+          )}
           <button
             type="button"
             className="btn"
             style={{ fontSize: 11, padding: "4px 8px" }}
+            disabled={capGb <= 0}
+            title={
+              capGb > 0
+                ? "Delete the oldest unstarred clips until storage is under the cap"
+                : "Auto-cleanup is off (cap is 0). Set a cap in Settings to use this."
+            }
             onClick={onPruneStorage}
           >
             Clean Old Unstarred

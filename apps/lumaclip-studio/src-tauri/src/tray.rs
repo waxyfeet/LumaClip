@@ -226,6 +226,16 @@ pub fn spawn_tray_thread(
                                     let warnings = hotkeys::re_register_hotkeys(&hk);
                                     recorder.set_hotkey_warnings(warnings);
                                 }
+                                // Hotkeys belong to this thread, so releasing them for the
+                                // Settings hotkey capture has to happen here too.
+                                DaemonUiEvent::HotkeysSuspended { suspended: true } => {
+                                    hotkeys::unregister_hotkeys();
+                                }
+                                DaemonUiEvent::HotkeysSuspended { suspended: false } => {
+                                    let hk = recorder.config.read().hotkeys.clone();
+                                    let warnings = hotkeys::re_register_hotkeys(&hk);
+                                    recorder.set_hotkey_warnings(warnings);
+                                }
                                 DaemonUiEvent::ReplaySaved {
                                     clip_id,
                                     file_path,
@@ -336,13 +346,15 @@ pub fn spawn_tray_thread(
                                     );
                                 }
                                 DaemonUiEvent::PipelineError { message } => {
-                                    if show_toast {
-                                        show_tray_toast(
-                                            tray_hwnd,
-                                            "LumaClip — Capture Notice",
-                                            &message,
-                                        );
-                                    }
+                                    // Always shown: the "notification on replay save"
+                                    // setting is for success toasts. With the window closed
+                                    // to tray this balloon is the only place a failure
+                                    // ("nothing was saved") can reach the user.
+                                    show_tray_toast(
+                                        tray_hwnd,
+                                        "LumaClip — Capture Notice",
+                                        &message,
+                                    );
                                     let _ = app_handle.emit(
                                         "recorder-event",
                                         RecorderEventPayload::PipelineError { message },

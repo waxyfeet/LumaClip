@@ -205,6 +205,7 @@ where
         .json(&snippet_body)
         .send()
         .await
+        .map_err(|e| e.without_url())
         .context("Failed to initiate YouTube resumable upload")?;
 
     if !init_resp.status().is_success() {
@@ -239,6 +240,8 @@ where
             .body(chunk[..to_read].to_vec())
             .send()
             .await
+            // The resumable session URI carries the upload id: keep it out of error text.
+            .map_err(|e| e.without_url())
             .context("YouTube chunk upload failed")?;
 
         let code = resp.status().as_u16();

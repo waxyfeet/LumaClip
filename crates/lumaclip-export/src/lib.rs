@@ -334,26 +334,33 @@ where
     let effective_dur_secs = (total_kept_secs / speed as f64).max(0.1);
     let video_stream_copied = matches!(req.mode, ExportMode::LosslessHdr) && !needs_video_reencode;
 
-    let (copied_to_clipboard_requested, discord_fit_limit_mb, discord_initial_kbps) =
-        match &req.mode {
-            ExportMode::DiscordAutoFit {
-                limit_mb,
-                use_av1,
-                copy_to_clipboard,
-                ..
-            } => {
-                let plan = compute_discord_fit_plan(
-                    *limit_mb,
-                    effective_dur_secs,
-                    eff_w,
-                    eff_h,
-                    req.src_fps,
-                    *use_av1,
-                );
-                (*copy_to_clipboard, Some(*limit_mb), Some(plan.video_bitrate_kbps))
+    let (copied_to_clipboard_requested, discord_fit_limit_mb, discord_plan) = match &req.mode {
+        ExportMode::DiscordAutoFit {
+            limit_mb,
+            use_av1,
+            copy_to_clipboard,
+            ..
+        } => {
+            let plan = compute_discord_fit_plan(
+                *limit_mb,
+                effective_dur_secs,
+                eff_w,
+                eff_h,
+                req.src_fps,
+                *use_av1 && req.supports_av1_hw,
+            );
+            if !plan.fits_limit {
+                // Refuse before encoding: the result could only be an over-limit file.
+                return Err(anyhow!(
+                    "This selection is too long to fit in {limit_mb} MB: about {} is the most that fits. Shorten the selection or pick a larger size.",
+                    format_secs_for_humans(plan.max_fit_duration_secs)
+                ));
             }
-            _ => (false, None, None),
-        };
+            (*copy_to_clipboard, Some(*limit_mb), Some(plan))
+        }
+        _ => (false, None, None),
+    };
+    let discord_initial_kbps = discord_plan.map(|p| p.video_bitrate_kbps);
 
     let mut used_libplacebo = req.src_is_hdr && !matches!(req.mode, ExportMode::LosslessHdr);
     let initial_args = build_export_args_for_segments(
@@ -407,16 +414,35 @@ where
         .with_context(|| format!("Export output missing: {}", tmp_output.display()))?
         .len();
 
-    // If DiscordAutoFit exceeded the decimal MB cap, perform a fast 0.85x bitrate retry.
-    if let (Some(limit_mb), Some(initial_kbps)) = (discord_fit_limit_mb, discord_initial_kbps) {
+    // If DiscordAutoFit exceeded the decimal MB cap, re-encode at a bitrate derived from the
+    // measured overshoot (at most twice). A file that is still over the cap is never handed
+    // over as a success: it could not be posted anyway.
+    if let (Some(limit_mb), Some(plan)) = (discord_fit_limit_mb, discord_plan) {
         let max_bytes = (limit_mb.max(1) as u64) * 1_000_000;
-        if file_size_bytes > max_bytes && !cancel.load(Ordering::Relaxed) {
-            let retry_kbps = ((initial_kbps as f64) * 0.85).round().max(150.0) as u32;
+        let mut current_kbps = plan.video_bitrate_kbps;
+        let mut retries = 0u32;
+        while file_size_bytes > max_bytes && !cancel.load(Ordering::Relaxed) {
+            if retries == 2 {
+                let _ = std::fs::remove_file(&tmp_output);
+                return Err(anyhow!(
+                    "Could not get this clip under {limit_mb} MB (closest attempt: {:.1} MB). Shorten the selection or pick a larger size.",
+                    file_size_bytes as f64 / 1_000_000.0
+                ));
+            }
+            retries += 1;
+            let retry_kbps = discord_fit::discord_retry_video_kbps(
+                current_kbps,
+                file_size_bytes,
+                max_bytes,
+                plan.audio_bitrate_kbps,
+                effective_dur_secs,
+            );
             tracing::warn!(
-                "DiscordAutoFit output ({} bytes) exceeded {} MB ({} bytes); retrying at {} kbps",
+                "DiscordAutoFit output ({} bytes) exceeded {} MB ({} bytes); retry {} at {} kbps",
                 file_size_bytes,
                 limit_mb,
                 max_bytes,
+                retries,
                 retry_kbps
             );
             let _ = std::fs::remove_file(&tmp_output);
@@ -442,6 +468,7 @@ where
             file_size_bytes = std::fs::metadata(&tmp_output)
                 .with_context(|| format!("Export retry output missing: {}", tmp_output.display()))?
                 .len();
+            current_kbps = retry_kbps;
         }
     }
 
@@ -508,6 +535,35 @@ fn temp_mp4_path(dest: &Path) -> PathBuf {
     match dest.parent() {
         Some(parent) => parent.join(tmp_name),
         None => PathBuf::from(tmp_name),
+    }
+}
+
+fn format_secs_for_humans(secs: u32) -> String {
+    if secs >= 60 {
+        format!("{} min {} s", secs / 60, secs % 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// SDR export encoder. H.264 is the most compatible, but NVENC H.264 cannot open above
+/// 4096 px in either dimension (5120x1440 super-ultrawide), so those fall back to AV1 or HEVC.
+fn sdr_video_encoder(
+    want_av1: bool,
+    supports_av1_hw: bool,
+    width: u32,
+    height: u32,
+) -> &'static str {
+    let too_big_for_h264 = width > discord_fit::H264_NVENC_MAX_DIMENSION
+        || height > discord_fit::H264_NVENC_MAX_DIMENSION;
+    if want_av1 && supports_av1_hw {
+        "av1_nvenc"
+    } else if !too_big_for_h264 {
+        "h264_nvenc"
+    } else if supports_av1_hw {
+        "av1_nvenc"
+    } else {
+        "hevc_nvenc"
     }
 }
 
@@ -740,7 +796,9 @@ pub(crate) fn build_export_args_for_segments(
             );
             let mut a_suffix = String::new();
             if req.edits.cut_fade {
-                let fade_half = 0.125_f64.min(seg_dur * 0.35);
+                // Fades are applied before the speed change, so scale them in source time to
+                // keep the dip at 0.25 s of *output* time at any speed.
+                let fade_half = (0.125_f64 * speed as f64).min(seg_dur * 0.35);
                 if i > 0 {
                     v_chain.push_str(&format!(",fade=t=in:st=0:d={fade_half:.3}"));
                     a_suffix.push_str(&format!(",afade=t=in:st=0:d={fade_half:.3}"));
@@ -903,32 +961,18 @@ pub(crate) fn build_export_args_for_segments(
                 for amap in &audio_map_labels {
                     args.extend(["-map".into(), amap.clone()]);
                 }
-                if *use_av1 {
-                    args.extend([
-                        "-c:v".into(),
-                        "av1_nvenc".into(),
-                        "-preset".into(),
-                        "p5".into(),
-                        "-cq".into(),
-                        "24".into(),
-                        "-rc".into(),
-                        "vbr".into(),
-                    ]);
-                } else {
-                    args.extend([
-                        "-c:v".into(),
-                        "h264_nvenc".into(),
-                        "-preset".into(),
-                        "p5".into(),
-                        "-cq".into(),
-                        "21".into(),
-                        "-rc".into(),
-                        "vbr".into(),
-                        "-profile:v".into(),
-                        "high".into(),
-                    ]);
+                let encoder = sdr_video_encoder(*use_av1, req.supports_av1_hw, eff_w, eff_h);
+                let use_av1 = encoder == "av1_nvenc";
+                args.extend(["-c:v".into(), encoder.into(), "-preset".into(), "p5".into()]);
+                match encoder {
+                    "av1_nvenc" => args.extend(["-cq".into(), "24".into()]),
+                    "hevc_nvenc" => {
+                        args.extend(["-cq".into(), "23".into(), "-tag:v".into(), "hvc1".into()])
+                    }
+                    _ => args.extend(["-cq".into(), "21".into(), "-profile:v".into(), "high".into()]),
                 }
-                let maxrate_kbps = sdr_maxrate_cap_kbps(eff_h, req.src_fps, *use_av1);
+                args.extend(["-rc".into(), "vbr".into()]);
+                let maxrate_kbps = sdr_maxrate_cap_kbps(eff_h, req.src_fps, use_av1);
                 let maxrate_str = format!("{maxrate_kbps}k");
                 args.extend([
                     "-b:v".into(),
@@ -959,13 +1003,15 @@ pub(crate) fn build_export_args_for_segments(
                 tonemap,
                 ..
             } => {
+                // Never ask for AV1 on a GPU that cannot encode it (RTX 20/30).
+                let use_av1 = *use_av1 && req.supports_av1_hw;
                 let plan = compute_discord_fit_plan(
                     *limit_mb,
                     effective_dur_secs,
                     eff_w,
                     eff_h,
                     req.src_fps,
-                    *use_av1,
+                    use_av1,
                 );
                 audio_bitrate_kbps = plan.audio_bitrate_kbps;
                 let video_kbps = discord_video_kbps_override.unwrap_or(plan.video_bitrate_kbps);
@@ -1000,7 +1046,7 @@ pub(crate) fn build_export_args_for_segments(
 
                 let v_kbps = format!("{video_kbps}k");
 
-                if *use_av1 {
+                if use_av1 {
                     args.extend(["-c:v".into(), "av1_nvenc".into()]);
                 } else {
                     args.extend([
@@ -1619,6 +1665,51 @@ mod tests {
             "trim must start at the 3.033 s keyframe (~3.0 s long), not at 0 (~6 s): got {} ms",
             second.duration_ms
         );
+    }
+
+    #[test]
+    fn sdr_encoder_falls_back_when_av1_or_h264_cannot_be_used() {
+        // AV1 only when asked for AND supported (RTX 20/30 cannot encode AV1).
+        assert_eq!(sdr_video_encoder(true, true, 1920, 1080), "av1_nvenc");
+        assert_eq!(sdr_video_encoder(true, false, 1920, 1080), "h264_nvenc");
+        assert_eq!(sdr_video_encoder(false, true, 3840, 2160), "h264_nvenc");
+        // H.264 NVENC stops at 4096 px: super-ultrawide goes to AV1, or HEVC without AV1.
+        assert_eq!(sdr_video_encoder(false, true, 5120, 1440), "av1_nvenc");
+        assert_eq!(sdr_video_encoder(false, false, 5120, 1440), "hevc_nvenc");
+
+        let mut req = sample_req(ExportMode::GpuToneMapSdr {
+            tonemap: ToneMapParams::default(),
+            use_av1: true,
+        });
+        req.supports_av1_hw = false;
+        let args = build_export_args(&req, Path::new("out.mp4"), 0.0, 10.0, true, None);
+        assert!(args.iter().any(|a| a == "h264_nvenc"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "av1_nvenc"));
+
+        req.src_width = 5120;
+        req.src_height = 1440;
+        let args = build_export_args(&req, Path::new("out.mp4"), 0.0, 10.0, true, None);
+        assert!(args.iter().any(|a| a == "hevc_nvenc"), "{args:?}");
+    }
+
+    #[test]
+    fn discord_export_refuses_a_selection_that_cannot_fit_before_encoding() {
+        if resolve_ffmpeg_binary(None).is_err() {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        }
+        let mut req = sample_req(ExportMode::DiscordAutoFit {
+            limit_mb: 10,
+            use_av1: false,
+            tonemap: ToneMapParams::default(),
+            copy_to_clipboard: true,
+        });
+        req.start_ms = 0;
+        req.end_ms = 900_000; // 15 minutes into 10 MB
+        let err = run_export(&req, |_| {}).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("too long to fit in 10 MB"), "{msg}");
+        assert!(msg.contains("3 min"), "{msg}");
     }
 
     #[test]

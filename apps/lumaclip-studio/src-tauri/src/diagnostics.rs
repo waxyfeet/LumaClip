@@ -125,34 +125,162 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
 fn redact_generic_users_prefix(input: &str) -> String {
     let mut out = input.to_string();
     for prefix in [r":\\Users\\", r":\Users\", ":/Users/"] {
+        let needle = prefix.to_ascii_lowercase();
+        let mut search_from = 0usize;
         loop {
             let lower = out.to_ascii_lowercase();
-            let needle = prefix.to_ascii_lowercase();
-            let Some(pos) = lower.find(&needle) else {
+            let Some(rel) = lower[search_from..].find(&needle) else {
                 break;
             };
+            let pos = search_from + rel;
+            let user_start = pos + prefix.len();
             if pos < 1 {
-                break;
+                search_from = user_start;
+                continue;
             }
             let drive_start = pos - 1;
-            let user_start = pos + prefix.len();
             let rest = &out[user_start..];
+            // A profile name may contain spaces: it ends at the next separator or quote.
             let user_len = rest
-                .find(['\\', '/', '"', '\'', ' ', '\r', '\n', ','])
+                .find(['\\', '/', '"', '\'', '\r', '\n'])
                 .unwrap_or(rest.len());
-            if user_len == 0 {
-                break;
-            }
             let user_seg = &out[user_start..user_start + user_len];
-            if user_seg.eq_ignore_ascii_case("Public") || user_seg.eq_ignore_ascii_case("Default") {
-                break;
+            if user_len == 0
+                || user_seg.eq_ignore_ascii_case("Public")
+                || user_seg.eq_ignore_ascii_case("Default")
+            {
+                // Not a personal profile: keep scanning instead of giving up on the rest.
+                search_from = user_start;
+                continue;
             }
             let mut next = String::with_capacity(out.len());
             next.push_str(&out[..drive_start]);
             next.push_str("%USERPROFILE%");
             next.push_str(&out[user_start + user_len..]);
+            search_from = drive_start + "%USERPROFILE%".len();
             out = next;
         }
+    }
+    out
+}
+
+/// Keeps only the drive of a path the user chose outside their profile (`D:\<redacted>`):
+/// folder and server names can identify people and are not needed for support.
+fn redact_custom_path(path: &Path, userprofile: Option<&str>) -> PathBuf {
+    let text = path.to_string_lossy();
+    let in_profile = userprofile
+        .map(|up| up.trim().trim_end_matches(['\\', '/']))
+        .filter(|up| !up.is_empty())
+        .is_some_and(|up| text.to_ascii_lowercase().starts_with(&up.to_ascii_lowercase()));
+    if in_profile {
+        return path.to_path_buf(); // becomes %USERPROFILE%\... in the path scrub below
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        PathBuf::from(format!("{}:\\<redacted>", bytes[0] as char))
+    } else {
+        PathBuf::from("<redacted network or relative path>")
+    }
+}
+
+fn redact_list(items: &mut Vec<String>) {
+    if !items.is_empty() {
+        *items = vec![format!("[{} entries redacted]", items.len())];
+    }
+}
+
+/// Removes window titles and file locations from log text. Titles can be anything the user
+/// had open (including windows the Privacy Guard exists to hide), and saved-clip file names
+/// are derived from them. Run this after the profile-path scrub.
+pub fn redact_log_details(log: &str) -> String {
+    log.lines()
+        .map(redact_log_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The words that come right before a quoted window title in the recorder's log lines
+/// ("Active game detected: '…'", "Active app '…'", "Capture onto '…'", "capture for '…'",
+/// "Game window '…'").
+const TITLE_MARKERS: [&str; 5] = ["detected: '", "app '", "onto '", "for '", "window '"];
+
+fn redact_log_line(line: &str) -> String {
+    let mut line = line.to_string();
+    // 1. Window titles: from the opening quote to the last quote on the line, because a
+    //    title may itself contain apostrophes.
+    let open = TITLE_MARKERS
+        .iter()
+        .filter_map(|m| line.find(m).map(|p| p + m.len()))
+        .min();
+    if let Some(open) = open {
+        if let Some(len) = line[open..].rfind('\'') {
+            line.replace_range(open..open + len, "[title]");
+        }
+    }
+    // 2. "… -> <file>": the file name of a saved clip is the window title.
+    if let Some(arrow) = line.rfind(" -> ") {
+        let tail = line[arrow + 4..].trim_start();
+        let b = tail.as_bytes();
+        let is_path = tail.starts_with("%USERPROFILE%")
+            || tail.starts_with(r"\\")
+            || (b.len() > 2
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'));
+        if is_path {
+            line.truncate(arrow + 4);
+            line.push_str("[path]");
+        }
+    }
+    // 3. Any other location outside the profile and the system folders.
+    redact_absolute_paths(&line)
+}
+
+/// Replaces drive and network paths with `X:\[path]` / `\\[path]`. Paths under the user
+/// profile are already `%USERPROFILE%\…` at this point and are left readable, as are the
+/// system folders (they say which FFmpeg or driver file was involved, not who the user is).
+fn redact_absolute_paths(line: &str) -> String {
+    const KEEP: [&str; 3] = ["program files", "windows", "programdata"];
+    const PATH_END: [char; 12] = ['"', '\'', ':', ',', ';', '(', ')', '<', '>', '|', '\r', '\n'];
+    let b = line.as_bytes();
+    let is_sep = |c: u8| c == b'\\' || c == b'/';
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        let boundary =
+            i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'\\' || b[i - 1] == b'%');
+        let has3 = i + 2 < b.len();
+        let drive =
+            boundary && has3 && b[i].is_ascii_alphabetic() && b[i + 1] == b':' && is_sep(b[i + 2]);
+        let unc = boundary
+            && has3
+            && b[i] == b'\\'
+            && b[i + 1] == b'\\'
+            && b[i + 2].is_ascii_alphanumeric();
+        if !(drive || unc) {
+            let Some(ch) = line[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let body_start = if drive { i + 3 } else { i + 2 };
+        let end = line[body_start..]
+            .find(PATH_END)
+            .map_or(line.len(), |p| body_start + p);
+        let body = &line[body_start..end];
+        let first = body.trim_start_matches(['\\', '/']).to_ascii_lowercase();
+        if drive && KEEP.iter().any(|k| first.starts_with(k)) {
+            out.push_str(&line[i..end]);
+        } else {
+            out.push_str(if drive { &line[i..i + 3] } else { r"\\" });
+            out.push_str("[path]");
+            if body.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        i = end;
     }
     out
 }
@@ -172,6 +300,24 @@ pub fn redact_config_json(
         wh.id = format!("redacted-{}", idx + 1);
         wh.name = format!("Webhook #{}", idx + 1);
     }
+    // What the user chose to hide or ignore is itself private: report only how many entries.
+    redact_list(&mut sanitized.privacy.blocked_title_substrings);
+    redact_list(&mut sanitized.privacy.blocked_executables);
+    redact_list(&mut sanitized.video.ignored_game_executables);
+    redact_list(&mut sanitized.video.forced_game_executables);
+    if sanitized.audio.mic_device_id.is_some() {
+        sanitized.audio.mic_device_id = Some("[REDACTED]".into());
+    }
+    sanitized.buffer.clips_dir = redact_custom_path(&sanitized.buffer.clips_dir, userprofile);
+    sanitized.buffer.ring_dir = sanitized
+        .buffer
+        .ring_dir
+        .as_deref()
+        .map(|p| redact_custom_path(p, userprofile));
+    sanitized.ffmpeg_path = sanitized
+        .ffmpeg_path
+        .as_deref()
+        .map(|p| redact_custom_path(p, userprofile));
     let raw = serde_json::to_string_pretty(&sanitized)
         .unwrap_or_else(|e| format!("{{\"serialize_error\": \"{e}\"}}"));
     redact_user_paths(&raw, userprofile, username)
@@ -275,18 +421,26 @@ pub fn create_sanitized_diagnostics_zip(
     };
 
     let sys_json = scrub(&serde_json::to_string_pretty(&sys_diag)?);
-    let tel_json = scrub(&serde_json::to_string_pretty(telemetry)?);
+    // The active "game" name is a window title; keep the executable for troubleshooting.
+    let mut tel_value = serde_json::to_value(telemetry)?;
+    if let Some(title) = tel_value.get_mut("active_game") {
+        if title.as_str().is_some_and(|t| !t.is_empty() && t != "Desktop") {
+            *title = serde_json::Value::String("[title redacted]".into());
+        }
+    }
+    let tel_json = scrub(&serde_json::to_string_pretty(&tel_value)?);
     let cfg_json = redact_config_json(cfg, userprofile.as_deref(), username.as_deref());
 
-    let log_file = paths.data_dir.join("lumaclip.log");
-    let recent_log = match std::fs::read_to_string(&log_file) {
-        Ok(content) => {
-            let lines: Vec<&str> = content.lines().collect();
-            let start = lines.len().saturating_sub(500);
-            scrub(&lines[start..].join("\n"))
-        }
-        Err(_) => "No lumaclip.log file recorded yet.".to_string(),
+    let log_tail = |name: &str, max_lines: usize| -> Option<String> {
+        let content = std::fs::read_to_string(paths.data_dir.join(name)).ok()?;
+        let lines: Vec<&str> = content.lines().collect();
+        let start = lines.len().saturating_sub(max_lines);
+        Some(redact_log_details(&scrub(&lines[start..].join("\n"))))
     };
+    let recent_log = log_tail("lumaclip.log", 500)
+        .unwrap_or_else(|| "No lumaclip.log file recorded yet.".to_string());
+    // The rotated log holds the end of the previous session(s), e.g. a crash record.
+    let previous_log = log_tail("lumaclip.prev.log", 300).unwrap_or_default();
 
     let zip_name = format!(
         "lumaclip-diagnostics-{}.zip",
@@ -300,6 +454,7 @@ pub fn create_sanitized_diagnostics_zip(
             ("config_redacted.json", cfg_json.as_bytes()),
             ("telemetry.json", tel_json.as_bytes()),
             ("lumaclip_recent.log", recent_log.as_bytes()),
+            ("lumaclip_previous.log", previous_log.as_bytes()),
         ],
     )?;
 
@@ -337,6 +492,69 @@ mod tests {
         );
         assert!(!log_out.contains("Bob"));
         assert!(log_out.contains("%USERPROFILE%"));
+
+        // A Public/Default path earlier in the text must not stop the scan, and a profile
+        // name with a space is removed whole.
+        let multi = redact_user_paths(
+            r"font C:\Users\Public\x.ttf then C:\Users\Mary Jane\clip.mp4 and D:\Users\Carl\a",
+            None,
+            None,
+        );
+        assert!(multi.contains(r"C:\Users\Public"));
+        assert!(!multi.contains("Mary") && !multi.contains("Jane") && !multi.contains("Carl"));
+    }
+
+    #[test]
+    fn diagnostics_do_not_ship_titles_lists_or_custom_folder_names() {
+        let mut cfg = AppConfig::default_with_clips_dir(PathBuf::from(r"D:\Family Videos\Smith"));
+        cfg.privacy.blocked_title_substrings = vec!["my bank".into(), "private".into()];
+        cfg.privacy.blocked_executables = vec!["secretapp.exe".into()];
+        cfg.video.ignored_game_executables = vec!["workthing.exe".into()];
+        cfg.buffer.ring_dir = Some(PathBuf::from(r"\\nas-smith\share\buffer"));
+        let out = redact_config_json(&cfg, Some(r"C:\Users\Alice"), Some("Alice"));
+        for leaked in ["my bank", "secretapp", "workthing", "Smith", "nas-smith", "Family"] {
+            assert!(!out.contains(leaked), "{leaked} leaked: {out}");
+        }
+        assert!(out.contains("[2 entries redacted]"));
+        assert!(out.contains("<redacted>"));
+
+        // Every recorder log line that carries a title or a saved-clip location.
+        let raw = [
+            "INFO Active game detected: 'Online Banking - It's Mine' (chrome.exe, PID 4)",
+            "INFO Active app 'My Diary' (notepad.exe) ignored or blocked — returning to standby",
+            "INFO Locked WGC Game-Window Capture onto 'Tax Return 2026' (PID 77) — survives alt-tab!",
+            "INFO Locked WGC Game-Window Capture onto 'Tax Return 2026' (game.exe, PID 77) — survives alt-tab!",
+            "WARN WGC attach failed (access denied), falling back to DXGI monitor capture for 'Tax Return 2026'",
+            "INFO Game window 'Tax Return 2026' closed — returning to standby",
+            r"INFO Saved replay 1b2c -> D:\Clips\Secret Game.mp4",
+            r"INFO Saved manual recording 9f -> %USERPROFILE%\Videos\LumaClip\Clips\Secret Game 2.mp4",
+            r"INFO Recovered manual recording 9f (12 GOPs) -> \\nas-smith\share\Secret Game 3.mp4",
+            r"INFO Started disk-spilled manual recording at E:\Smith Family\buffer\manual_1.spill",
+            r"WARN could not open D:\Smith Family\x.bin: Access is denied. (os error 5)",
+            r"INFO using C:\Program Files\LumaClip\ffmpeg.exe",
+            "INFO Hot-reconfiguring pipeline: 1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
+            "INFO ok",
+        ]
+        .join("\n");
+        let log = redact_log_details(&raw);
+        for leaked in [
+            "Banking", "Diary", "Tax Return", "Secret Game", "Smith", "nas-smith", "manual_1",
+        ] {
+            assert!(!log.contains(leaked), "{leaked} leaked:\n{log}");
+        }
+        // What support needs is still there.
+        for kept in [
+            "(chrome.exe, PID 4)",
+            "(notepad.exe) ignored or blocked",
+            "WGC attach failed (access denied)",
+            "Access is denied. (os error 5)",
+            r"C:\Program Files\LumaClip\ffmpeg.exe",
+            "1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
+            "INFO ok",
+        ] {
+            assert!(log.contains(kept), "{kept} was lost:\n{log}");
+        }
+        assert_eq!(log.lines().count(), raw.lines().count());
     }
 
     #[test]

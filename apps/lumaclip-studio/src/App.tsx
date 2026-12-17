@@ -435,7 +435,17 @@ export function App() {
         <SetupWizardModal
           config={config}
           replayEnabled={telemetry?.replay_enabled ?? config.replay_enabled}
-          onClose={() => setShowWizard(false)}
+          onClose={() => {
+            setShowWizard(false);
+            // Closing the first-run wizard counts as "seen": without this it re-opened
+            // every time the window was opened from the tray. Only that one flag is
+            // written: a whole-config save from here would also rewrite autostart.
+            if (!config.onboarding_completed) {
+              invoke("mark_onboarding_completed")
+                .then(() => setConfig((c) => (c ? { ...c, onboarding_completed: true } : c)))
+                .catch(() => {});
+            }
+          }}
           onComplete={async (finalCfg, captureTestAfter) => {
             await invoke("update_config", { config: finalCfg });
             setConfig(finalCfg);

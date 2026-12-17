@@ -395,6 +395,33 @@ pub struct RingSnapshotter {
     index: Arc<Mutex<RingIndex>>,
 }
 
+/// Free bytes available to the current user on the volume holding `dir`, if it can be queried.
+pub fn free_space_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        (ok != 0).then_some(free_avail)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// Opens a split non-blocking circular ring (`RingWriter` for the I/O thread,
 /// `RingSnapshotter` for telemetry & off-thread save muxing).
 pub fn open_split(
@@ -720,6 +747,12 @@ impl RingSnapshotter {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// The backend this ring really uses. It can differ from the configured storage mode when
+    /// the disk ring could not be opened and the recorder fell back to RAM.
+    pub fn mode(&self) -> RingStorageMode {
+        self.mode
     }
 
     /// Snapshots metadata slots for the last `duration_secs` of the latest consistent epoch

@@ -564,20 +564,36 @@ impl AppConfig {
         }
         let text = toml::to_string_pretty(self).context("Failed to serialize config")?;
         let tmp_path = path.with_extension(format!("toml.{}.tmp", uuid::Uuid::new_v4().simple()));
-        if std::fs::write(&tmp_path, &text).is_ok() {
-            match std::fs::rename(&tmp_path, path) {
-                Ok(()) => return Ok(()),
-                Err(rename_err) => {
-                    tracing::warn!(
-                        "Atomic config rename failed ({rename_err}); falling back to direct write at {}",
-                        path.display()
-                    );
-                    let _ = std::fs::remove_file(&tmp_path);
-                }
-            }
+        // Write and fsync a temp file first. If that fails (typically a full drive) the live
+        // config is left untouched: truncating it in place would destroy the settings.
+        let write_tmp = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(anyhow::Error::new(e)
+                .context(format!("Failed to save config to {}", path.display())));
         }
-        std::fs::write(path, &text)
-            .with_context(|| format!("Failed to save config to {}", path.display()))?;
+        let mut rename_res = std::fs::rename(&tmp_path, path);
+        for attempt in 1..=3u64 {
+            if rename_res.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
+            rename_res = std::fs::rename(&tmp_path, path);
+        }
+        if let Err(rename_err) = rename_res {
+            tracing::warn!(
+                "Atomic config rename failed ({rename_err}); falling back to direct write at {}",
+                path.display()
+            );
+            let _ = std::fs::remove_file(&tmp_path);
+            std::fs::write(path, &text)
+                .with_context(|| format!("Failed to save config to {}", path.display()))?;
+        }
         Ok(())
     }
 }
