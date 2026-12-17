@@ -379,7 +379,6 @@ pub struct GameProfileOverride {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadConfig {
     pub discord_webhooks: Vec<DiscordWebhookTarget>,
-    pub youtube_client_id: Option<String>,
     pub default_discord_limit_mb: u32,
     pub default_discord_use_av1: bool,
 }
@@ -388,7 +387,6 @@ impl Default for UploadConfig {
     fn default() -> Self {
         Self {
             discord_webhooks: Vec::new(),
-            youtube_client_id: None,
             default_discord_limit_mb: 10,
             default_discord_use_av1: false,
         }
@@ -866,5 +864,18 @@ mod tests {
             BufferConfig::estimate_ring_bytes(1, 65_000),
             BufferConfig::estimate_ring_bytes(MIN_REPLAY_DURATION_SECS, 65_000)
         );
+    }
+
+    #[test]
+    fn legacy_config_with_removed_youtube_client_id_still_loads() {
+        let def = AppConfig::default();
+        let toml_text = toml::to_string_pretty(&def).unwrap();
+        let with_legacy = toml_text.replace(
+            "default_discord_limit_mb = 10",
+            "youtube_client_id = \"legacy-oauth-client\"\ndefault_discord_limit_mb = 10",
+        );
+        assert!(with_legacy.contains("youtube_client_id"));
+        let parsed: AppConfig = toml::from_str(&with_legacy).unwrap();
+        assert_eq!(parsed.upload.default_discord_limit_mb, def.upload.default_discord_limit_mb);
     }
 }

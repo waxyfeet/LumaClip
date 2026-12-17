@@ -46,10 +46,10 @@ import {
   type ExportResult,
   type PreparedAudioLane,
   type PreparedEditorBundle,
+  type SettingsTab,
   type ToneMapAlgorithm,
   type ToneMapParams,
   type TrackMixSetting,
-  type YouTubeStatus,
 } from "../types";
 import { HelpTip } from "./HelpTip";
 
@@ -139,7 +139,7 @@ interface ClipEditorProps {
   onBack: () => void;
   onClipChanged: () => void;
   onClipUpdated: (clip: ClipRecord) => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -343,13 +343,7 @@ export function ClipEditor({
   const [selectedWebhookId, setSelectedWebhookId] = useState(
     config.upload.discord_webhooks[0]?.id ?? ""
   );
-
-  const [ytStatus, setYtStatus] = useState<YouTubeStatus | null>(null);
-  const [ytTitle, setYtTitle] = useState(
-    `${clip.game_name} — ${clip.title}${clip.is_hdr ? " (HDR)" : ""}`
-  );
-  const [ytDesc, setYtDesc] = useState("Captured with LumaClip RTX 10-bit HDR");
-  const [ytPrivacy, setYtPrivacy] = useState<"unlisted" | "private" | "public">("unlisted");
+  const [lastYouTubeExportPath, setLastYouTubeExportPath] = useState<string | null>(null);
 
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
@@ -461,13 +455,6 @@ export function ClipEditor({
       active = false;
     };
   }, [clip.id, audioReady, filmstripUrls.length, reloadRev]);
-
-  // Refresh YouTube auth status on mount and when config changes
-  useEffect(() => {
-    invoke<YouTubeStatus>("get_youtube_status")
-      .then(setYtStatus)
-      .catch(() => {});
-  }, [config]);
 
   useEffect(() => {
     if (
@@ -1296,30 +1283,16 @@ export function ClipEditor({
     }
   };
 
-  const handleYouTubeUpload = async () => {
-    if (!ytStatus?.has_client_id || !ytStatus?.connected) {
-      setErrorMsg("Connect your YouTube account in Settings first.");
-      return;
-    }
+  const handleExportForYouTube = async () => {
     if (nothingKept()) return;
-    setBusyLabel("Checking YouTube sign-in...");
+    setBusyLabel(
+      clip.is_hdr ? "Exporting Native 10-bit HDR for YouTube..." : "Exporting MP4 for YouTube..."
+    );
     setProgress(0);
     setErrorMsg(null);
     setStatusMsg(null);
     setExportNotice(null);
-    try {
-      // Before the export, not after it: an expired sign-in (Google ends them after 7 days
-      // for a Cloud project in Testing) used to surface only once the whole clip was encoded.
-      await invoke("verify_youtube_auth");
-    } catch (e) {
-      setBusyLabel(null);
-      setErrorMsg(String(e));
-      invoke<YouTubeStatus>("get_youtube_status")
-        .then(setYtStatus)
-        .catch(() => {});
-      return;
-    }
-    setBusyLabel("Preparing clip for YouTube...");
+    setClipboardFailed(false);
     try {
       const exp = await invoke<ExportResult>("export_clip", {
         payload: {
@@ -1333,20 +1306,32 @@ export function ClipEditor({
           edits: editOptions,
         },
       });
-      setBusyLabel(
-        clip.is_hdr ? "Uploading Native HDR to YouTube..." : "Uploading to YouTube..."
+      setLastYouTubeExportPath(exp.output_path);
+      setLastExportForClipboard(exp.output_path);
+
+      let copied = false;
+      try {
+        await invoke("copy_exported_file_to_clipboard", {
+          filePath: exp.output_path,
+        });
+        copied = true;
+      } catch {
+        setClipboardFailed(true);
+      }
+
+      await invoke("open_youtube_studio");
+
+      const requestedStartMs = keptSegments.length > 0 ? keptSegments[0][0] : Math.round(startMs);
+      const actualStartMs = exp.kept_segments_ms?.[0]?.[0] ?? requestedStartMs;
+      const leadIn = exp.video_stream_copied
+        ? keyframeLeadInNote(requestedStartMs - actualStartMs)
+        : "";
+      setStatusMsg(
+        copied
+          ? `Exported (${formatBytes(exp.file_size_bytes)}) & copied to clipboard — press Ctrl+V or drop the file into YouTube Studio.${leadIn}`
+          : `Exported (${formatBytes(exp.file_size_bytes)}) -> ${exp.output_path} — drop it into YouTube Studio (or click Reveal Exported File).${leadIn}`
       );
-      setProgress(0);
-      const url = await invoke<string>("upload_to_youtube", {
-        clipId: clip.id,
-        filePath: exp.output_path,
-        title: ytTitle,
-        description: ytDesc,
-        privacyStatus: ytPrivacy,
-      });
-      await navigator.clipboard.writeText(url).catch(() => {});
-      setStatusMsg(`Uploaded to YouTube (link copied): ${url}`);
-      onClipChanged();
+      onNotify("Export ready — YouTube Studio opened in browser.");
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -2816,7 +2801,7 @@ export function ClipEditor({
                 type="button"
                 className="btn"
                 style={{ fontSize: 11.5 }}
-                onClick={onOpenSettings}
+                onClick={() => onOpenSettings("sharing")}
               >
                 <Settings size={12} /> Configure Discord Webhook in Settings
               </button>
@@ -2875,64 +2860,75 @@ export function ClipEditor({
           <div className="panel-card">
             <div className="field-row">
               <span className="panel-label">
-                {clip.is_hdr ? "YouTube (Native HDR)" : "YouTube Upload"}
+                {clip.is_hdr ? "YouTube (Native HDR)" : "YouTube Export"}
               </span>
-              <span className={`pill ${ytStatus?.connected ? "pill-live" : "pill-idle"}`}>
-                {ytStatus?.connected ? "READY" : "SIGN IN"}
-              </span>
+              <span className="pill pill-live">NO SIGN-IN</span>
             </div>
 
-            {(!ytStatus?.has_client_id || !ytStatus?.connected) && (
-              <div
-                style={{
-                  fontSize: 11.5,
-                  color: "#fbbf24",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                }}
-              >
-                <span>Connect your YouTube account in Settings to upload directly.</span>
-                <button type="button" className="btn" onClick={onOpenSettings}>
-                  <Settings size={12} /> Open YouTube Settings
-                </button>
-              </div>
-            )}
-
-            <input
-              type="text"
-              value={ytTitle}
-              onChange={(e) => setYtTitle(e.target.value)}
-              placeholder="Video title"
-            />
-            <textarea
-              rows={3}
-              value={ytDesc}
-              onChange={(e) => setYtDesc(e.target.value)}
-              placeholder="Description"
-            />
-            <div className="field-row">
-              <span>Visibility</span>
-              <select
-                value={ytPrivacy}
-                onChange={(e) =>
-                  setYtPrivacy(e.target.value as "unlisted" | "private" | "public")
-                }
-              >
-                <option value="unlisted">Unlisted (Link Only)</option>
-                <option value="private">Private</option>
-                <option value="public">Public</option>
-              </select>
+            <div style={{ fontSize: 11.5, color: "#94a3b8", lineHeight: 1.45 }}>
+              {clip.is_hdr
+                ? "Exports a native 10-bit HDR MP4 to LumaClip\\Exports, copies the file to your clipboard, and opens YouTube Studio — zero Google Cloud setup or upload caps."
+                : "Exports a full-quality MP4 to LumaClip\\Exports, copies the file to your clipboard, and opens YouTube Studio — zero Google Cloud setup or upload caps."}
             </div>
+
+            <label className="field-row">
+              <span>Normalize Audio Loudness</span>
+              <input
+                type="checkbox"
+                checked={normalizeLoudness}
+                onChange={(e) => setNormalizeLoudness(e.target.checked)}
+              />
+            </label>
+
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!!busyLabel || !ytStatus?.connected || !ytStatus?.has_client_id}
-              onClick={handleYouTubeUpload}
+              disabled={!!busyLabel}
+              onClick={handleExportForYouTube}
             >
               <Upload size={14} />{" "}
-              {clip.is_hdr ? "Upload Native HDR to YouTube" : "Upload to YouTube"}
+              {clip.is_hdr
+                ? "Export Native HDR & Open YouTube Studio"
+                : "Export MP4 & Open YouTube Studio"}
             </button>
+
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn"
+                style={{ flex: 1, fontSize: 11.5 }}
+                onClick={() =>
+                  invoke("open_youtube_studio").catch((e) => setErrorMsg(String(e)))
+                }
+              >
+                <ExternalLink size={12} /> Open YouTube Studio
+              </button>
+              {lastYouTubeExportPath ? (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ flex: 1, fontSize: 11.5 }}
+                  onClick={() =>
+                    invoke("reveal_exported_file", { path: lastYouTubeExportPath }).catch((e) =>
+                      setErrorMsg(String(e))
+                    )
+                  }
+                >
+                  <FolderOpen size={12} /> Reveal Exported File
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ flex: 1, fontSize: 11.5 }}
+                  onClick={() =>
+                    invoke("open_exports_folder").catch((e) => setErrorMsg(String(e)))
+                  }
+                >
+                  <FolderOpen size={12} /> Open Exports
+                </button>
+              )}
+            </div>
           </div>
         )}
 
