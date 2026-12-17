@@ -53,6 +53,11 @@ import {
 } from "../types";
 import { HelpTip } from "./HelpTip";
 
+// Shown beside "Normalize Audio Loudness" on every export tab.
+const LOUDNESS_TIP =
+  "Brings the overall volume of the exported video to a standard level (-16 LUFS). It does not change the balance between your audio lanes: use each lane's volume slider for that. Applies to exports only, not to Save as New Clip or Overwrite Original.";
+const LOUDNESS_TIP_RECOMMENDATION = "ON for clips you post, so they are as loud as other videos.";
+
 const LANE_COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#94a3b8"];
 
 const DEFAULT_TONEMAP: ToneMapParams = {
@@ -1032,7 +1037,6 @@ export function ClipEditor({
           edits: editOptions,
           tonemap,
           keep_hdr: keepHdr,
-          normalize_loudness: normalizeLoudness,
         },
       });
       onClipChanged();
@@ -2029,7 +2033,7 @@ export function ClipEditor({
               type="button"
               className="btn btn-primary"
               disabled={!!busyLabel}
-              title="Save trimmed & edited clip as a new item in your Clip Library. A plain trim is instant and lossless, and starts on the nearest keyframe (up to 3 s before your in-point); adding a snip, crop or speed change re-encodes frame-accurately."
+              title="Save trimmed & edited clip as a new item in your Clip Library. A plain trim is instant and lossless, and starts on the nearest keyframe (up to 3 s before your in-point); adding a snip, crop or speed change re-encodes frame-accurately. Audio lanes are kept as they are: Normalize Audio Loudness applies to exports only."
               onClick={handleSaveAsNewClip}
             >
               <Save size={13} /> Save as New Clip
@@ -2408,6 +2412,11 @@ export function ClipEditor({
 
           {/* 4 Color-Coded Multi-Track Audio Waveform Lanes (Non-blocking hydration) */}
           <div className="audio-lanes">
+            {audioReady && audioTracks.length === 0 && (
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "6px 2px" }}>
+                This clip has no audio.
+              </div>
+            )}
             {audioTracks.map((track, i) => {
               const lane = lanes[i];
               const color = LANE_COLORS[i % LANE_COLORS.length];
@@ -2729,10 +2738,7 @@ export function ClipEditor({
             <label className="field-row">
               <span className="field-label-with-tip">
                 Normalize Audio Loudness
-                <HelpTip
-                  text="Evens out quiet game audio and loud mic peaks to standard broadcast volume (-16 LUFS)."
-                  recommendation="ON if your mic is much quieter or louder than the game."
-                />
+                <HelpTip text={LOUDNESS_TIP} recommendation={LOUDNESS_TIP_RECOMMENDATION} />
               </span>
               <input
                 type="checkbox"
@@ -2829,7 +2835,10 @@ export function ClipEditor({
               </label>
             )}
             <label className="field-row">
-              <span>Normalize Audio Loudness</span>
+              <span className="field-label-with-tip">
+                Normalize Audio Loudness
+                <HelpTip text={LOUDNESS_TIP} recommendation={LOUDNESS_TIP_RECOMMENDATION} />
+              </span>
               <input
                 type="checkbox"
                 checked={normalizeLoudness}
@@ -2872,7 +2881,10 @@ export function ClipEditor({
             </div>
 
             <label className="field-row">
-              <span>Normalize Audio Loudness</span>
+              <span className="field-label-with-tip">
+                Normalize Audio Loudness
+                <HelpTip text={LOUDNESS_TIP} recommendation={LOUDNESS_TIP_RECOMMENDATION} />
+              </span>
               <input
                 type="checkbox"
                 checked={normalizeLoudness}

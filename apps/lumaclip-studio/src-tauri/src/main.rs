@@ -19,7 +19,8 @@ use lumaclip_daemon::{
 };
 use lumaclip_export::{
     compute_crop_rect, compute_discord_fit_plan, compute_kept_segments_ms,
-    copy_file_to_clipboard, delete_original_after_trim, extract_audio_tracks_and_peaks,
+    copy_file_to_clipboard, count_audio_streams, delete_original_after_trim,
+    extract_audio_tracks_and_peaks, probe_video_codec_name, resolve_ffmpeg_binary,
     generate_filmstrip_frames, generate_preview_proxy, generate_tonemapped_thumbnail,
     grab_still_frame_to_clipboard, probe_ffmpeg_status, replace_file_with_rollback,
     run_export_cancellable,
@@ -142,7 +143,6 @@ struct SaveTrimmedPayload {
     edits: EditOptions,
     tonemap: ToneMapParams,
     keep_hdr: bool,
-    normalize_loudness: bool,
 }
 
 fn show_warning(msg: &str) {
@@ -604,6 +604,51 @@ async fn prune_unstarred(state: State<'_, StudioState>) -> Result<usize, String>
     .map_err(|e| e.to_string())?
 }
 
+/// How many audio lanes the editor shows for `clip`. The Library knows that for the clips
+/// it has track details of. Without them (a row from an early version, or a clip saved
+/// with every lane muted, which has no audio at all) the file is asked. The editor used to
+/// assume exactly one lane: it then tried, on every opening, to extract audio that a clip
+/// without sound does not have, and showed only the first lane of an old clip with
+/// several. `ffmpeg_override` is only asked for when the file has to be looked at.
+/// Unknown (ffprobe missing or failing) stays one.
+fn editor_track_count(
+    clip: &ClipRecord,
+    ffmpeg_override: impl FnOnce() -> Option<PathBuf>,
+) -> usize {
+    if !clip.tracks.is_empty() {
+        return clip.tracks.len();
+    }
+    resolve_ffmpeg_binary(ffmpeg_override().as_deref())
+        .ok()
+        .and_then(|ffmpeg| count_audio_streams(&ffmpeg, &clip.file_path))
+        .unwrap_or(1)
+}
+
+/// Corrects the codec label of Library entries from earlier versions, in the background,
+/// a little after start ([`ClipCatalog::backfill_exact_codecs`]). The label is shown in
+/// the editor's header, which reads it when a clip is opened. One short ffprobe run per
+/// clip, at below-normal priority, once: about a minute and a half for a thousand clips.
+fn spawn_codec_backfill(db_file: PathBuf, ffmpeg_override: Option<PathBuf>) {
+    let _ = std::thread::Builder::new()
+        .name("lumaclip-codec-labels".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let Ok(ffmpeg) = resolve_ffmpeg_binary(ffmpeg_override.as_deref()) else {
+                return;
+            };
+            let Ok(catalog) = ClipCatalog::open(&db_file) else {
+                return;
+            };
+            match catalog.backfill_exact_codecs(|file| probe_video_codec_name(&ffmpeg, file)) {
+                Ok(0) => {}
+                Ok(changed) => {
+                    tracing::info!("Corrected the codec label of {changed} Library clip(s)")
+                }
+                Err(e) => tracing::warn!("Could not check Library codec labels: {e:#}"),
+            }
+        });
+}
+
 fn build_audio_lanes_from_previews(
     clip: &ClipRecord,
     media_base: &str,
@@ -668,18 +713,28 @@ async fn prepare_clip_editor(
             clip.id, clip.file_size_bytes
         );
 
-        let track_count = clip.tracks.len().max(1);
+        let track_count = editor_track_count(&clip, || {
+            load_config_for(&paths).ok().and_then(|cfg| cfg.ffmpeg_path)
+        });
         let (audio_tracks, audio_ready) =
-            if let Some(cached) = try_load_cached_audio_tracks_and_peaks(&cache_dir, track_count) {
+            if track_count == 0 {
+                // No audio in the file: no lane to show and nothing to prepare.
+                (Vec::new(), true)
+            } else if let Some(cached) =
+                try_load_cached_audio_tracks_and_peaks(&cache_dir, track_count)
+            {
                 (build_audio_lanes_from_previews(&clip, &media_base, cached), true)
             } else {
                 let stubs = if clip.tracks.is_empty() {
-                    vec![PreparedAudioLane {
-                        track_index: 0,
-                        name: "Audio".into(),
-                        audio_url: String::new(),
-                        peaks: Vec::new(),
-                    }]
+                    (0..track_count)
+                        .map(|idx| PreparedAudioLane {
+                            track_index: idx as u8,
+                            // The name `build_audio_lanes_from_previews` gives it too.
+                            name: format!("Track {}", idx + 1),
+                            audio_url: String::new(),
+                            peaks: Vec::new(),
+                        })
+                        .collect()
                 } else {
                     clip.tracks
                         .iter()
@@ -738,10 +793,14 @@ async fn prepare_editor_audio(
 
     tokio::task::spawn_blocking(move || -> Result<Vec<PreparedAudioLane>, String> {
         let cache_dir = paths.previews_dir.join(&clip.id);
+        let track_count = editor_track_count(&clip, || cfg.ffmpeg_path.clone());
+        if track_count == 0 {
+            return Ok(Vec::new());
+        }
         let extracted = extract_audio_tracks_and_peaks(
             &clip.file_path,
             &cache_dir,
-            clip.tracks.len().max(1),
+            track_count,
             cfg.ffmpeg_path.as_deref(),
         )
         .map_err(|e| format!("Audio demux failed: {e:#}"))?;
@@ -877,15 +936,29 @@ fn remap_nit_timeline(samples: &[PerSecondNitSample], exp: &ExportResult) -> Vec
 }
 
 /// Codec the catalog should record for a Library clip produced by `run_export`: the one
-/// of the encoder that wrote the file. A stream copy keeps the source's codec, and so does
-/// an encoder this build does not know.
-fn exported_library_codec(src: ClipCodec, exp: &ExportResult) -> ClipCodec {
+/// of the encoder that wrote the file. For a stream copy, or an encoder this build does
+/// not know, the written file is asked (`probed`: FFmpeg's name for its video codec),
+/// because the source's label can be wrong for a clip from an earlier version, and a
+/// label written here is never corrected later. Only if that fails: what the source says.
+fn exported_library_codec(
+    src: ClipCodec,
+    exp: &ExportResult,
+    probed: impl FnOnce() -> Option<String>,
+) -> ClipCodec {
     match exp.video_encoder.as_deref() {
         Some("av1_nvenc") => ClipCodec::Av110Bit,
         Some("hevc_nvenc") => ClipCodec::Hevc10Bit,
         Some("h264_nvenc") => ClipCodec::H264,
-        _ => src,
+        _ => probed()
+            .and_then(|name| ClipCodec::from_ffmpeg_name(&name))
+            .unwrap_or(src),
     }
+}
+
+/// FFmpeg's name for the video codec of `file`, for [`exported_library_codec`].
+fn probed_codec_name(file: &Path, ffmpeg_override: Option<&Path>) -> Option<String> {
+    let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override).ok()?;
+    probe_video_codec_name(&ffmpeg, file)
 }
 
 #[tauri::command]
@@ -1087,7 +1160,8 @@ async fn save_trimmed_clip(
         src_max_cll: clip.hdr_stats.max_cll,
         tracks: payload.tracks,
         mode,
-        normalize_loudness: payload.normalize_loudness,
+        // The lanes are kept as they are: loudness normalisation belongs to exports.
+        normalize_loudness: false,
         ffmpeg_override: cfg.ffmpeg_path.clone(),
         edits: payload.edits,
         supports_av1_hw: cached_supports_av1_hw(),
@@ -1129,7 +1203,9 @@ async fn save_trimmed_clip(
     } else {
         Vec::new()
     };
-    let new_codec = exported_library_codec(clip.codec, &exp);
+    let new_codec = exported_library_codec(clip.codec, &exp, || {
+        probed_codec_name(&exp.output_path, cfg.ffmpeg_path.as_deref())
+    });
 
     let new_clip = ClipRecord {
         id: new_id.clone(),
@@ -1289,7 +1365,9 @@ async fn overwrite_original_clip(
     let (exp, thumb_ok) = res?;
     let new_markers = remap_markers(&clip.markers, &exp);
     let new_nit_timeline = remap_nit_timeline(&clip.nit_timeline, &exp);
-    let new_codec = exported_library_codec(clip.codec, &exp);
+    let new_codec = exported_library_codec(clip.codec, &exp, || {
+        probed_codec_name(&clip.file_path, cfg.ffmpeg_path.as_deref())
+    });
     let final_thumb = thumb_ok.then(|| paths.thumbnails_dir.join(format!("{}.webp", clip.id)));
 
     let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
@@ -2233,6 +2311,8 @@ fn main() {
         rt.block_on(std::future::pending::<()>());
     });
 
+    spawn_codec_backfill(paths.db_file.clone(), config.ffmpeg_path.clone());
+
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<DaemonUiEvent>();
     let recorder = match RecorderHandle::start(paths.clone(), config, Some(ui_tx)) {
         Ok(r) => Arc::new(r),
@@ -2422,15 +2502,30 @@ mod tests {
         };
         let hevc = ClipCodec::Hevc10Bit;
         // An SDR export of an HEVC recording is an H.264 file, not HEVC.
-        assert_eq!(exported_library_codec(hevc, &export(Some("h264_nvenc"))), ClipCodec::H264);
-        assert_eq!(exported_library_codec(hevc, &export(Some("av1_nvenc"))), ClipCodec::Av110Bit);
+        let not_asked = || -> Option<String> { panic!("the encoder is known: no probe") };
         assert_eq!(
-            exported_library_codec(ClipCodec::Av110Bit, &export(Some("hevc_nvenc"))),
+            exported_library_codec(hevc, &export(Some("h264_nvenc")), not_asked),
+            ClipCodec::H264
+        );
+        assert_eq!(
+            exported_library_codec(hevc, &export(Some("av1_nvenc")), not_asked),
+            ClipCodec::Av110Bit
+        );
+        assert_eq!(
+            exported_library_codec(ClipCodec::Av110Bit, &export(Some("hevc_nvenc")), not_asked),
             ClipCodec::Hevc10Bit
         );
-        // A stream copy, or nothing known about the encoder: what the source was.
-        assert_eq!(exported_library_codec(hevc, &export(Some("copy"))), hevc);
-        assert_eq!(exported_library_codec(ClipCodec::H264, &export(None)), ClipCodec::H264);
+        // A stream copy, or nothing known about the encoder: what the written file is.
+        // The source of an old H.264 export can be labelled HEVC.
+        let file_is = |name: &'static str| move || Some(name.to_string());
+        assert_eq!(
+            exported_library_codec(hevc, &export(Some("copy")), file_is("h264")),
+            ClipCodec::H264
+        );
+        assert_eq!(exported_library_codec(hevc, &export(None), file_is("av1")), ClipCodec::Av110Bit);
+        // Only when the file cannot be asked, or holds something else: the source's label.
+        assert_eq!(exported_library_codec(hevc, &export(Some("copy")), || None), hevc);
+        assert_eq!(exported_library_codec(ClipCodec::H264, &export(None), file_is("vp9")), ClipCodec::H264);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

@@ -6,7 +6,7 @@ pub mod tonemap;
 pub use clipboard::{copy_file_to_clipboard, copy_png_and_dib_to_clipboard};
 pub use discord_fit::{compute_discord_fit_plan, DiscordFitPlan};
 pub use ffmpeg::{
-    extract_audio_tracks_and_peaks, generate_filmstrip_frames, generate_preview_proxy,
+    count_audio_streams, extract_audio_tracks_and_peaks, probe_video_codec_name, generate_filmstrip_frames, generate_preview_proxy,
     generate_tonemapped_thumbnail, grab_still_frame_to_clipboard, probe_ffmpeg_status,
     resolve_ffmpeg_binary, run_ffmpeg_with_progress, run_ffmpeg_with_progress_cancellable,
     try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
@@ -800,8 +800,12 @@ pub(crate) fn build_export_args_for_segments(
 
     // Per-lane output is only meaningful with 2+ audible lanes. Loudness normalisation is a
     // mixdown feature: applied to each lane separately it would wreck the balance between them.
+    // So it belongs to exports only. A save that keeps the lanes (Save Trimmed, Overwrite
+    // Original) never normalises, whatever the number of audible lanes: it used to when
+    // exactly one lane was left, so the same click changed the volume of some clips and
+    // not of others.
     let preserve_tracks = req.preserve_audio_tracks && active_tracks.len() > 1;
-    let apply_loudnorm = req.normalize_loudness && !preserve_tracks;
+    let apply_loudnorm = req.normalize_loudness && !req.preserve_audio_tracks;
 
     let append_audio_post = |src_label: &str, out_label: &str, parts: &mut Vec<String>| -> String {
         let mut ops: Vec<String> = Vec::new();
@@ -1665,6 +1669,66 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("[a0][a1]amix=inputs=2:duration=longest:normalize=0[amixraw]"));
         assert_eq!(args.iter().filter(|a| *a == "-map").count(), 2);
+    }
+
+    #[test]
+    fn loudness_is_normalised_for_exports_and_never_for_saves_that_keep_the_lanes() {
+        // `two_lane_req`: lanes 0 and 2 are audible, lane 1 is muted.
+        let args_of = |keep_lanes: bool, audible_lanes: usize| {
+            let mut req = two_lane_req(ExportMode::LosslessHdr);
+            if audible_lanes == 1 {
+                req.tracks.truncate(1);
+            }
+            req.preserve_audio_tracks = keep_lanes;
+            req.normalize_loudness = true;
+            build_export_args(&req, &req.output_path, 0.0, 5.0, false, None).join(" ")
+        };
+        // An export mixes the lanes down and normalises the mix.
+        let export = args_of(false, 2);
+        assert!(export.contains("amix") && export.contains("loudnorm"), "{export}");
+        assert!(args_of(false, 1).contains("loudnorm"), "{}", args_of(false, 1));
+        // A save that keeps the lanes does not: not with two audible lanes, and not with
+        // one (which it used to).
+        assert!(!args_of(true, 2).contains("loudnorm"), "{}", args_of(true, 2));
+        assert!(!args_of(true, 1).contains("loudnorm"), "{}", args_of(true, 1));
+    }
+
+    /// Against a real FFmpeg (skipped when FFmpeg is not installed).
+    #[test]
+    fn audio_streams_are_counted_and_the_video_codec_is_named() {
+        let Ok(ffmpeg_bin) = resolve_ffmpeg_binary(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("lumaclip_probe_it_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, audio_streams: usize| -> Option<PathBuf> {
+            let out = dir.join(name);
+            let mut cmd = std::process::Command::new(&ffmpeg_bin);
+            cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=160x90:rate=10:duration=1");
+            for _ in 0..audio_streams {
+                cmd.args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"]);
+            }
+            cmd.args(["-map", "0:v"]);
+            for input in 1..=audio_streams {
+                cmd.args(["-map", &format!("{input}:a")]);
+            }
+            cmd.args(["-c:v", "mpeg4", "-c:a", "aac"]).arg(&out);
+            matches!(cmd.status(), Ok(s) if s.success()).then_some(out)
+        };
+        let (Some(silent), Some(three)) = (make("silent.mp4", 0), make("three.mp4", 3)) else {
+            eprintln!("skipping: could not synthesize a test clip with this ffmpeg build");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_eq!(count_audio_streams(&ffmpeg_bin, &silent), Some(0));
+        assert_eq!(count_audio_streams(&ffmpeg_bin, &three), Some(3));
+        assert_eq!(probe_video_codec_name(&ffmpeg_bin, &three).as_deref(), Some("mpeg4"));
+        // A file that is not there (or not a video) is "unknown", not "no audio".
+        assert_eq!(count_audio_streams(&ffmpeg_bin, &dir.join("missing.mp4")), None);
+        assert_eq!(probe_video_codec_name(&ffmpeg_bin, &dir.join("missing.mp4")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

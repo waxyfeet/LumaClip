@@ -51,6 +51,17 @@ pub enum ClipCodec {
 }
 
 impl ClipCodec {
+    /// From the codec name FFmpeg reports for a video stream. `None`: not a codec
+    /// LumaClip writes.
+    pub fn from_ffmpeg_name(codec_name: &str) -> Option<Self> {
+        match codec_name.trim().to_ascii_lowercase().as_str() {
+            "h264" => Some(ClipCodec::H264),
+            "hevc" => Some(ClipCodec::Hevc10Bit),
+            "av1" => Some(ClipCodec::Av110Bit),
+            _ => None,
+        }
+    }
+
     /// What goes in the `codec` column, which LumaClip versions before `exact_codec` read
     /// and only understand the capture codecs in (0.1.x fails to list the whole Library on
     /// any other value). They never knew an export's real codec either, so a capture codec
@@ -379,6 +390,67 @@ impl ClipCatalog {
             params![id, title],
         )?;
         Ok(())
+    }
+
+    /// The clips whose row was written before the exact codec was recorded: id, file, and
+    /// the codec the row names (a capture codec, also for an H.264 export). A row whose
+    /// codec this build cannot read is left out.
+    pub fn clips_missing_exact_codec(&self) -> Result<Vec<(String, PathBuf, ClipCodec)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, file_path, codec FROM clips WHERE exact_codec IS NULL")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, file_path, codec_json) = row?;
+            if let Ok(codec) = Self::parse_codec(&id, &codec_json) {
+                out.push((id, PathBuf::from(file_path), codec));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records what the video of a clip without an exact codec really is, and returns
+    /// whether it did: a clip that has one (it was saved again meanwhile) or is gone is
+    /// left alone. The `codec` column, which earlier versions read, is left as it is.
+    pub fn set_exact_codec(&self, id: &str, codec: ClipCodec) -> Result<bool> {
+        let rows = self.conn.execute(
+            "UPDATE clips SET exact_codec = ?2 WHERE id = ?1 AND exact_codec IS NULL",
+            params![id, serde_json::to_string(&codec)?],
+        )?;
+        Ok(rows == 1)
+    }
+
+    /// Library entries from before the exact codec was recorded name the codec of the
+    /// recording they were made from, also when the file is an H.264 export. This looks
+    /// at each such file once and records what it is. `probe`: FFmpeg's name for the
+    /// file's video codec, `None` when it cannot be told now. Returns how many labels
+    /// changed.
+    ///
+    /// A file that is missing or cannot be probed is left for the next call (the next
+    /// start of the app). One with a codec LumaClip does not write keeps its label and is
+    /// not looked at again.
+    pub fn backfill_exact_codecs(&self, probe: impl Fn(&Path) -> Option<String>) -> Result<usize> {
+        let mut changed = 0;
+        for (id, file_path, recorded) in self.clips_missing_exact_codec()? {
+            if !file_path.is_file() {
+                continue;
+            }
+            let Some(codec_name) = probe(&file_path) else {
+                continue;
+            };
+            let codec = ClipCodec::from_ffmpeg_name(&codec_name).unwrap_or(recorded);
+            match self.set_exact_codec(&id, codec) {
+                Ok(true) if codec != recorded => changed += 1,
+                Ok(_) => {}
+                // One clip that could not be written (the Library was busy) does not end
+                // the pass for the others.
+                Err(e) => tracing::warn!(clip_id = %id, "Could not record the clip's codec: {e:#}"),
+            }
+        }
+        Ok(changed)
     }
 
     pub fn update_thumbnail_path(&self, id: &str, thumb_path: Option<&Path>) -> Result<()> {
@@ -1104,6 +1176,82 @@ mod tests {
             .unwrap();
         assert_eq!(db.get_clip("av1").unwrap().unwrap().codec, ClipCodec::Av110Bit);
         assert_eq!(db.get_clip("sdr").unwrap().unwrap().codec, ClipCodec::Hevc10Bit);
+    }
+
+    #[test]
+    fn old_library_entries_get_the_codec_their_file_really_has() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_backfill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open_in_memory().unwrap();
+        for id in ["export", "recording", "odd", "busy", "gone", "new"] {
+            let mut clip = make_test_clip(id, "Clip", "Game", dir.join(format!("{id}.mp4")));
+            clip.codec = ClipCodec::Hevc10Bit;
+            db.insert_clip(&clip).unwrap();
+            if id != "gone" {
+                std::fs::write(dir.join(format!("{id}.mp4")), b"x").unwrap();
+            }
+        }
+        assert!(db.clips_missing_exact_codec().unwrap().is_empty(), "this version records it");
+        // "new" was written by this version; the others as an earlier one wrote them.
+        db.conn
+            .execute("UPDATE clips SET exact_codec = NULL WHERE id <> 'new'", [])
+            .unwrap();
+
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = |file: &Path| {
+            let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
+            probed.borrow_mut().push(stem.clone());
+            match stem.as_str() {
+                "export" => Some("h264".to_string()),
+                "recording" => Some("hevc".to_string()),
+                "odd" => Some("vp9".to_string()),
+                _ => None, // could not be probed
+            }
+        };
+        assert_eq!(db.backfill_exact_codecs(probe).unwrap(), 1, "one label was wrong");
+        let mut seen = probed.borrow().clone();
+        seen.sort();
+        assert_eq!(seen, ["busy", "export", "odd", "recording"], "not the missing file, not the new one");
+
+        let codec = |id: &str| db.get_clip(id).unwrap().unwrap().codec;
+        assert_eq!(codec("export"), ClipCodec::H264);
+        assert_eq!(codec("recording"), ClipCodec::Hevc10Bit);
+        assert_eq!(codec("odd"), ClipCodec::Hevc10Bit, "an unknown codec keeps its label");
+        // The column earlier versions read still holds what it held.
+        let legacy: String = db
+            .conn
+            .query_row("SELECT codec FROM clips WHERE id = 'export'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy, "\"hevc10_bit\"");
+        // Looked at again at the next start: only what was missing or could not be probed.
+        let mut left: Vec<String> = db
+            .clips_missing_exact_codec()
+            .unwrap()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["busy", "gone"]);
+        assert_eq!(db.backfill_exact_codecs(|_| None).unwrap(), 0);
+        // A clip that has an exact codec is never changed here: it may have been saved
+        // again while the pass was running.
+        assert!(!db.set_exact_codec("new", ClipCodec::H264).unwrap());
+        assert!(!db.set_exact_codec("export", ClipCodec::Av110Bit).unwrap());
+        assert!(!db.set_exact_codec("no-such-clip", ClipCodec::H264).unwrap());
+        assert_eq!(codec("new"), ClipCodec::Hevc10Bit);
+        assert_eq!(codec("export"), ClipCodec::H264);
+        assert!(db.set_exact_codec("busy", ClipCodec::H264).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_codec_name_ffmpeg_reports_is_mapped_to_a_library_codec() {
+        assert_eq!(ClipCodec::from_ffmpeg_name("h264"), Some(ClipCodec::H264));
+        assert_eq!(ClipCodec::from_ffmpeg_name(" HEVC\r"), Some(ClipCodec::Hevc10Bit));
+        assert_eq!(ClipCodec::from_ffmpeg_name("av1"), Some(ClipCodec::Av110Bit));
+        assert_eq!(ClipCodec::from_ffmpeg_name("vp9"), None);
+        assert_eq!(ClipCodec::from_ffmpeg_name(""), None);
     }
 
     #[test]
