@@ -44,6 +44,26 @@ const SINGLE_KEY_ALLOWED = new Set([
   "Numpad9",
 ]);
 
+const RESERVED_COMBOS = new Set([
+  "Ctrl+C",
+  "Ctrl+V",
+  "Ctrl+X",
+  "Ctrl+Z",
+  "Ctrl+Y",
+  "Ctrl+A",
+  "Ctrl+S",
+  "Ctrl+F",
+  "Ctrl+W",
+  "Ctrl+T",
+  "Ctrl+N",
+  "Ctrl+P",
+  "Alt+F4",
+  "Alt+Tab",
+  "Alt+Space",
+  "Ctrl+Alt+Delete",
+  "Ctrl+Shift+Escape",
+]);
+
 function normalizeMainKey(e: KeyboardEvent): string | null {
   const modKeys = new Set(["Control", "Alt", "Shift", "Meta"]);
   if (modKeys.has(e.key)) return null;
@@ -104,7 +124,24 @@ export function formatHotkeyFromEvent(e: KeyboardEvent): {
   }
 
   parts.push(main);
-  return { combo: parts.join("+") };
+  const combo = parts.join("+");
+
+  // A global hotkey swallows the keystroke in every application. Shift alone with a
+  // typing key is ordinary typing ("A", "!"), and the combos below are shortcuts people
+  // rely on everywhere: registering them would silently break copy/paste and friends.
+  const isTypingKey = /^[A-Z0-9]$/.test(main) || main === "Space" || main === "Tab";
+  if (parts.length === 2 && e.shiftKey && isTypingKey) {
+    return {
+      hint: `"${combo}" is used for normal typing. Combine "${main}" with Ctrl or Alt instead.`,
+    };
+  }
+  if (RESERVED_COMBOS.has(combo)) {
+    return {
+      hint: `"${combo}" is a standard Windows shortcut and would stop working in every other app. Pick another combination.`,
+    };
+  }
+
+  return { combo };
 }
 
 export function assignExclusiveHotkey(

@@ -144,6 +144,16 @@ interface ClipEditorProps {
 }
 
 /** Status-line suffix explaining why a lossless (stream-copied) trim is longer than the selection. */
+/**
+ * Position (ms) of the middle of the previous/next frame. Stepping by a rounded
+ * "milliseconds per frame" repeats a frame at 120/240 fps and skips one at 60 fps.
+ */
+function frameStepTargetMs(currentMs: number, fps: number, dir: 1 | -1): number {
+  const f = Math.max(1, fps);
+  const frame = Math.floor((currentMs * f) / 1000 + 1e-6) + dir;
+  return ((Math.max(0, frame) + 0.5) * 1000) / f;
+}
+
 function keyframeLeadInNote(extraMs: number): string {
   if (!Number.isFinite(extraMs) || extraMs < 150) return "";
   return ` — starts ${(extraMs / 1000).toFixed(1)}s before your in-point, on the nearest keyframe (lossless trims can't cut between keyframes)`;
@@ -159,6 +169,15 @@ export function ClipEditor({
   onNotify,
 }: ClipEditorProps) {
   const [clip, setClip] = useState<ClipRecord>(bundle.clip);
+  // The parent refreshes `bundle.clip` after a share/upload; pick up the new Shared Links
+  // without replacing media fields the editor may have changed itself (Overwrite Original).
+  useEffect(() => {
+    setClip((prev) =>
+      prev.id === bundle.clip.id && prev.uploads.length !== bundle.clip.uploads.length
+        ? { ...prev, uploads: bundle.clip.uploads }
+        : prev
+    );
+  }, [bundle.clip]);
   const [videoSrc, setVideoSrc] = useState<string>(bundle.video_url);
   const [audioTracks, setAudioTracks] = useState<PreparedAudioLane[]>(bundle.audio_tracks);
   const [audioReady, setAudioReady] = useState<boolean>(bundle.audio_ready);
@@ -317,7 +336,12 @@ export function ClipEditor({
 
   const editOptions: EditOptions = useMemo(
     () => ({
-      cut_ranges: cutRanges,
+      // The backend fields are unsigned integers: a fractional millisecond makes the whole
+      // request fail to deserialize, so round here regardless of where a boundary came from.
+      cut_ranges: cutRanges.map((c) => ({
+        start_ms: Math.round(c.start_ms),
+        end_ms: Math.round(c.end_ms),
+      })),
       speed,
       crop,
       audio_fade: audioFade,
@@ -674,7 +698,7 @@ export function ClipEditor({
         drawSplitPreviewFrame();
 
         if (ms >= endMs) {
-          if (loopSelection) {
+          if (loopSelection && keptSegments.length > 0) {
             const loopStart = keptSegments[0]?.[0] ?? startMs;
             v.currentTime = loopStart / 1000;
             for (const a of audioElsRef.current) {
@@ -731,6 +755,7 @@ export function ClipEditor({
     if (bladeMarksMs.some((m) => Math.abs(m - ms) < 150)) return;
     pushUndoSnapshot();
     setBladeMarksMs((prev) => [...prev, ms].sort((a, b) => a - b));
+    setSelectedSegIdx(null);
   }, [currentMs, startMs, endMs, cutRanges, bladeMarksMs, pushUndoSnapshot, onNotify]);
 
   const handleSnipSegment = useCallback(
@@ -742,7 +767,10 @@ export function ClipEditor({
         return;
       }
       pushUndoSnapshot();
-      setCutRanges((prev) => [...prev, { start_ms: seg.start, end_ms: seg.end }]);
+      setCutRanges((prev) => [
+        ...prev,
+        { start_ms: Math.round(seg.start), end_ms: Math.round(seg.end) },
+      ]);
       setSelectedSegIdx(null);
     },
     [interactiveSegments, pushUndoSnapshot, onNotify]
@@ -782,7 +810,15 @@ export function ClipEditor({
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      // Settings / Setup Wizard render on top of the editor: no editor shortcut may act on
+      // the hidden timeline while one of them is open.
+      if (document.querySelector(".modal-box")) return;
+      const inputType = tag === "INPUT" ? (target as HTMLInputElement).type : "";
+      const isNativeToggle = ["range", "checkbox", "radio"].includes(inputType);
+      if (tag === "TEXTAREA" || tag === "SELECT" || (tag === "INPUT" && !isNativeToggle)) return;
+      // Sliders and checkboxes keep their own Space / arrow behaviour, but after touching
+      // one the rest of the shortcuts (B, I, O, J/K/L, undo) keep working.
+      if (isNativeToggle && (e.code === "Space" || e.key.startsWith("Arrow"))) return;
       const s = shortcutStateRef.current;
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
@@ -799,6 +835,10 @@ export function ClipEditor({
         s.handleRedo();
         return;
       }
+
+      // Everything below is a bare-key shortcut: Ctrl+B, Ctrl+I, Alt+1... belong to
+      // the system or the webview, not to the editor.
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.code === "Space") {
         if (e.repeat) return;
@@ -818,15 +858,17 @@ export function ClipEditor({
       } else if (e.key === "i" || e.key === "I") {
         if (e.repeat) return;
         s.pushUndoSnapshot();
-        setStartMs(Math.min(s.currentMs, s.endMs - 250));
+        setStartMs(Math.round(Math.max(0, Math.min(s.currentMs, s.endMs - 250))));
+        setSelectedSegIdx(null);
       } else if (e.key === "o" || e.key === "O") {
         if (e.repeat) return;
         s.pushUndoSnapshot();
-        setEndMs(Math.max(s.currentMs, s.startMs + 250));
+        setEndMs(Math.round(Math.max(s.currentMs, s.startMs + 250)));
+        setSelectedSegIdx(null);
       } else if (e.key === ",") {
-        s.seekTo(s.currentMs - Math.round(1000 / Math.max(1, clip.fps)));
+        s.seekTo(frameStepTargetMs(s.currentMs, clip.fps, -1));
       } else if (e.key === ".") {
-        s.seekTo(s.currentMs + Math.round(1000 / Math.max(1, clip.fps)));
+        s.seekTo(frameStepTargetMs(s.currentMs, clip.fps, 1));
       } else if (e.key === "j" || e.key === "J") {
         s.seekTo(s.currentMs - 2000);
       } else if (e.key === "l" || e.key === "L") {
@@ -948,7 +990,18 @@ export function ClipEditor({
     }
   };
 
+  /** True (and explains why) when the trim range lies entirely inside a removed section. */
+  const nothingKept = () => {
+    if (keptSegments.length > 0) return false;
+    setStatusMsg(null);
+    setErrorMsg(
+      "Nothing is selected: the trim range is entirely inside a removed section. Move a trim handle or undo the last cut."
+    );
+    return true;
+  };
+
   const handleSaveAsNewClip = async () => {
+    if (nothingKept()) return;
     setBusyLabel("Saving Trimmed Clip to Library...");
     setProgress(0);
     setErrorMsg(null);
@@ -982,6 +1035,7 @@ export function ClipEditor({
 
   const handleOverwriteOriginal = async () => {
     setConfirmOverwrite(false);
+    if (nothingKept()) return;
     setBusyLabel("Overwriting Original Clip...");
     setProgress(0);
     setErrorMsg(null);
@@ -1089,6 +1143,15 @@ export function ClipEditor({
   };
 
   const handleLocalExport = async () => {
+    if (nothingKept()) return;
+    if (
+      deleteOriginal &&
+      !window.confirm(
+        "Delete the original replay after this export?\n\nThe original is removed from the Library and from disk (it does not go to the Recycle Bin). Only the exported file will remain, in the Exports folder."
+      )
+    ) {
+      return;
+    }
     setBusyLabel(keepHdr ? "Smart-Cutting Native 10-bit HDR..." : "GPU Tone-Mapping SDR...");
     setProgress(0);
     setErrorMsg(null);
@@ -1130,6 +1193,7 @@ export function ClipEditor({
   };
 
   const handleDiscordExport = async (sendWebhook: boolean) => {
+    if (nothingKept()) return;
     setBusyLabel(`Fitting into ${discordLimitMb} MB for Discord...`);
     setProgress(0);
     setErrorMsg(null);
@@ -1194,6 +1258,7 @@ export function ClipEditor({
       setErrorMsg("Connect your YouTube account in Settings first.");
       return;
     }
+    if (nothingKept()) return;
     setBusyLabel("Preparing clip for YouTube...");
     setProgress(0);
     setErrorMsg(null);
@@ -1308,6 +1373,7 @@ export function ClipEditor({
     if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
     e.stopPropagation();
     const targetMs = Math.round(timelineFracFromClientX(e.clientX) * clip.duration_ms);
+    setSelectedSegIdx(null);
     if (which === "in") {
       const clamped = Math.max(0, Math.min(targetMs, endMs - 250));
       if (clamped !== startMs && handleDragSnapRef.current && !handleDragSnapRef.current.pushed) {
@@ -1382,7 +1448,6 @@ export function ClipEditor({
     slipDragRef.current = null;
   };
 
-  const frameMs = Math.max(1, Math.round(1000 / Math.max(1, clip.fps)));
   const aspectRatio = `${Math.max(1, clip.width)} / ${Math.max(1, clip.height)}`;
   const cropBoxPct = useMemo(
     () => computeCropOverlayPct(clip.width, clip.height, crop),
@@ -1729,7 +1794,7 @@ export function ClipEditor({
               aria-label="Step back 1 frame"
               onClick={(e) => {
                 e.currentTarget.blur();
-                seekTo(currentMs - frameMs);
+                seekTo(frameStepTargetMs(currentMs, clip.fps, -1));
               }}
             >
               <ChevronLeft size={14} />
@@ -1741,7 +1806,7 @@ export function ClipEditor({
               aria-label="Step forward 1 frame"
               onClick={(e) => {
                 e.currentTarget.blur();
-                seekTo(currentMs + frameMs);
+                seekTo(frameStepTargetMs(currentMs, clip.fps, 1));
               }}
             >
               <ChevronRight size={14} />

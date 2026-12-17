@@ -37,6 +37,7 @@ import {
   type HotkeyField,
 } from "../utils/hotkeys";
 import { HelpTip } from "./HelpTip";
+import { NumberField } from "./NumberField";
 
 interface SettingsModalProps {
   config: AppConfig;
@@ -75,6 +76,8 @@ export function SettingsModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [tab, setTab] = useState<SettingsTab>("video");
   const [draft, setDraft] = useState<AppConfig>(() => structuredClone(config));
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const [voiceAppsText, setVoiceAppsText] = useState(() =>
     config.audio.voice_app_executables.join(", ")
   );
@@ -148,23 +151,30 @@ export function SettingsModal({
       }
       if (!parsed.combo) return;
       const combo = parsed.combo;
-      let swapMsg: string | null = null;
-      setDraft((d) => {
-        const { nextHotkeys, swappedWithLabel } = assignExclusiveHotkey(
-          d.hotkeys,
-          capturingKey,
-          combo
-        );
-        if (swappedWithLabel) {
-          swapMsg = `Swapped "${combo}" with ${swappedWithLabel} so every hotkey stays unique.`;
-        }
-        return { ...d, hotkeys: nextHotkeys };
-      });
-      setHotkeyNotice(swapMsg);
+      // Computed outside the state updater: an updater may run later, during render, after
+      // the notice below was already set - which dropped the "swapped" message.
+      const { nextHotkeys, swappedWithLabel } = assignExclusiveHotkey(
+        draftRef.current.hotkeys,
+        capturingKey,
+        combo
+      );
+      setDraft((d) => ({ ...d, hotkeys: nextHotkeys }));
+      setHotkeyNotice(
+        swappedWithLabel
+          ? `Swapped "${combo}" with ${swappedWithLabel} so every hotkey stays unique.`
+          : null
+      );
       setCapturingKey(null);
     };
+    // Clicking anywhere (another field, a tab, Reset) leaves capture mode instead of
+    // leaving the whole dialog deaf to the keyboard until Escape.
+    const onPointerDown = () => setCapturingKey(null);
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    };
   }, [capturingKey]);
 
   const addWebhook = async () => {
@@ -299,8 +309,14 @@ export function SettingsModal({
     setSaving(true);
     setErrMsg(null);
     try {
+      // The draft is a snapshot from when the dialog opened. Instant Replay can be toggled
+      // (tray, hotkey) and webhooks are added/removed immediately while it is open, so take
+      // those from the live config instead of writing stale values back.
+      const live = await invoke<AppConfig>("get_config").catch(() => null);
       const finalDraft: AppConfig = {
         ...draft,
+        replay_enabled: live?.replay_enabled ?? draft.replay_enabled,
+        onboarding_completed: true,
         audio: {
           ...draft.audio,
           voice_app_executables: splitCsv(voiceAppsText),
@@ -312,6 +328,7 @@ export function SettingsModal({
         },
         upload: {
           ...draft.upload,
+          discord_webhooks: live?.upload.discord_webhooks ?? draft.upload.discord_webhooks,
           youtube_client_id: draft.upload.youtube_client_id?.trim() || null,
         },
         ffmpeg_path: draft.ffmpeg_path?.trim() || null,
@@ -452,17 +469,14 @@ export function SettingsModal({
                       ))}
                     </select>
                   ) : (
-                    <input
-                      type="number"
+                    <NumberField
                       min={0}
                       max={8}
+                      fallback={0}
                       style={{ width: 80 }}
                       value={draft.video.monitor_index}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          video: { ...draft.video, monitor_index: Number(e.target.value) || 0 },
-                        })
+                      onCommit={(n) =>
+                        setDraft((d) => ({ ...d, video: { ...d.video, monitor_index: n } }))
                       }
                     />
                   )}
@@ -548,20 +562,14 @@ export function SettingsModal({
                           recommendation="24–28 for everyday gaming."
                         />
                       </span>
-                      <input
-                        type="number"
+                      <NumberField
                         min={12}
                         max={40}
+                        fallback={26}
                         style={{ width: 84 }}
                         value={draft.video.custom_cq}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            video: {
-                              ...draft.video,
-                              custom_cq: Math.min(40, Math.max(12, Number(e.target.value) || 26)),
-                            },
-                          })
+                        onCommit={(n) =>
+                          setDraft((d) => ({ ...d, video: { ...d.video, custom_cq: n } }))
                         }
                       />
                     </label>
@@ -574,23 +582,17 @@ export function SettingsModal({
                           recommendation="12–35 Mbps depending on resolution."
                         />
                       </span>
-                      <input
-                        type="number"
+                      <NumberField
                         min={5}
                         max={200}
+                        fallback={32}
                         style={{ width: 84 }}
                         value={draft.video.custom_max_bitrate_mbps}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            video: {
-                              ...draft.video,
-                              custom_max_bitrate_mbps: Math.min(
-                                200,
-                                Math.max(5, Number(e.target.value) || 32)
-                              ),
-                            },
-                          })
+                        onCommit={(n) =>
+                          setDraft((d) => ({
+                            ...d,
+                            video: { ...d.video, custom_max_bitrate_mbps: n },
+                          }))
                         }
                       />
                     </label>
@@ -1224,20 +1226,17 @@ export function SettingsModal({
                         recommendation="50 GB (Starred ★ clips are never deleted)."
                       />
                     </span>
-                    <input
-                      type="number"
+                    <NumberField
                       min={0}
                       max={2000}
+                      fallback={0}
                       style={{ width: 90 }}
                       value={draft.buffer.max_unstarred_storage_gb}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          buffer: {
-                            ...draft.buffer,
-                            max_unstarred_storage_gb: Number(e.target.value) || 0,
-                          },
-                        })
+                      onCommit={(n) =>
+                        setDraft((d) => ({
+                          ...d,
+                          buffer: { ...d.buffer, max_unstarred_storage_gb: n },
+                        }))
                       }
                     />
                   </label>
@@ -1276,24 +1275,18 @@ export function SettingsModal({
                         </button>
                       ))}
                     </div>
-                    <input
-                      type="number"
-                      aria-label="Replay Length in seconds"
+                    <NumberField
+                      ariaLabel="Replay Length in seconds"
                       min={MIN_REPLAY_DURATION_SECS}
                       max={MAX_REPLAY_DURATION_SECS}
+                      fallback={120}
                       style={{ width: 78 }}
                       value={draft.buffer.replay_duration_secs}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          buffer: {
-                            ...draft.buffer,
-                            replay_duration_secs: Math.min(
-                              MAX_REPLAY_DURATION_SECS,
-                              Math.max(MIN_REPLAY_DURATION_SECS, Number(e.target.value) || 120)
-                            ),
-                          },
-                        })
+                      onCommit={(n) =>
+                        setDraft((d) => ({
+                          ...d,
+                          buffer: { ...d.buffer, replay_duration_secs: n },
+                        }))
                       }
                     />
                     <span className="ring-estimate-badge">

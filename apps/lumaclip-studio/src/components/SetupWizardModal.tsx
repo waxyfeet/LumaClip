@@ -31,6 +31,7 @@ import {
   type HotkeyField,
 } from "../utils/hotkeys";
 import { HelpTip } from "./HelpTip";
+import { NumberField } from "./NumberField";
 
 interface SetupWizardModalProps {
   config: AppConfig;
@@ -47,10 +48,7 @@ export function SetupWizardModal({
 }: SetupWizardModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [step, setStep] = useState<0 | 1 | 2>(0);
-  const [draft, setDraft] = useState<AppConfig>(() => ({
-    ...structuredClone(config),
-    start_with_windows: config.onboarding_completed ? config.start_with_windows : false,
-  }));
+  const [draft, setDraft] = useState<AppConfig>(() => structuredClone(config));
   const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
   const [hwError, setHwError] = useState<string | null>(null);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
@@ -83,14 +81,14 @@ export function SetupWizardModal({
       .then(setMics)
       .catch(() => {});
 
-    if (config.onboarding_completed) {
-      invoke<boolean>("get_autostart_enabled")
-        .then((enabled) => {
-          setDraft((d) => ({ ...d, start_with_windows: enabled }));
-        })
-        .catch(() => {});
-    }
-  }, [config.onboarding_completed]);
+    // Always start from the real Windows setting. On first run that is whatever the installer
+    // wrote; assuming "off" here made finishing the wizard delete the installer's entry.
+    invoke<boolean>("get_autostart_enabled")
+      .then((enabled) => {
+        setDraft((d) => ({ ...d, start_with_windows: enabled }));
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!capturingKey) return;
@@ -153,7 +151,9 @@ export function SetupWizardModal({
     try {
       const finalCfg: AppConfig = {
         ...draft,
-        replay_enabled: captureTestAfter ? true : draft.replay_enabled,
+        // The test clip turns the recorder on for a few seconds by itself; it must not
+        // override the "Enable Instant Replay" choice made right above the button.
+        replay_enabled: draft.replay_enabled,
         onboarding_completed: true,
       };
       await invoke("set_autostart_enabled", { enabled: finalCfg.start_with_windows });
@@ -462,23 +462,17 @@ export function SetupWizardModal({
                         </button>
                       ))}
                     </div>
-                    <input
-                      type="number"
-                      aria-label="Replay Length in seconds"
+                    <NumberField
+                      ariaLabel="Replay Length in seconds"
                       min={MIN_REPLAY_DURATION_SECS}
                       max={MAX_REPLAY_DURATION_SECS}
+                      fallback={120}
                       style={{ width: 78 }}
                       value={draft.buffer.replay_duration_secs}
-                      onChange={(e) =>
+                      onCommit={(n) =>
                         setDraft((d) => ({
                           ...d,
-                          buffer: {
-                            ...d.buffer,
-                            replay_duration_secs: Math.min(
-                              MAX_REPLAY_DURATION_SECS,
-                              Math.max(MIN_REPLAY_DURATION_SECS, Number(e.target.value) || 120)
-                            ),
-                          },
+                          buffer: { ...d.buffer, replay_duration_secs: n },
                         }))
                       }
                     />

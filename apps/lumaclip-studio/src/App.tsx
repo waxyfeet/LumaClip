@@ -435,7 +435,20 @@ export function App() {
         <SetupWizardModal
           config={config}
           replayEnabled={telemetry?.replay_enabled ?? config.replay_enabled}
-          onClose={() => setShowWizard(false)}
+          onClose={() => {
+            setShowWizard(false);
+            // Closing the first-run wizard counts as "seen": without this it re-opened
+            // every time the window was opened from the tray.
+            if (!config.onboarding_completed) {
+              invoke<AppConfig>("get_config")
+                .then(async (live) => {
+                  const next = { ...live, onboarding_completed: true };
+                  await invoke("update_config", { config: next });
+                  setConfig(next);
+                })
+                .catch(() => {});
+            }
+          }}
           onComplete={async (finalCfg, captureTestAfter) => {
             await invoke("update_config", { config: finalCfg });
             setConfig(finalCfg);
