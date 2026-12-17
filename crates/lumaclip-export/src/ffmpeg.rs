@@ -53,7 +53,9 @@ pub fn probe_ffmpeg_status(override_path: Option<&Path>) -> (bool, Option<PathBu
     (true, Some(bin), version)
 }
 
-/// Locates `ffmpeg.exe` prioritizing bundled sibling next to `LumaClip.exe`, then user override, then PATH.
+/// Locates `ffmpeg.exe`: an explicit user override that exists wins (the setting would
+/// otherwise do nothing on every installed build), then the bundled sibling next to
+/// `LumaClip.exe`, then PATH.
 pub fn resolve_ffmpeg_binary(override_path: Option<&Path>) -> Result<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -65,15 +67,15 @@ fn resolve_ffmpeg_binary_with_exe_dir(
     exe_dir: Option<&Path>,
     override_path: Option<&Path>,
 ) -> Result<PathBuf> {
+    if let Some(p) = override_path {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+    }
     if let Some(dir) = exe_dir {
         let bundled = dir.join("ffmpeg.exe");
         if bundled.is_file() {
             return Ok(bundled);
-        }
-    }
-    if let Some(p) = override_path {
-        if p.is_file() {
-            return Ok(p.to_path_buf());
         }
     }
     if let Ok(path_env) = std::env::var("PATH") {
@@ -1070,7 +1072,14 @@ mod tests {
         std::fs::write(&bundled_fp, b"MZ").unwrap();
         std::fs::write(&override_ff, b"MZ").unwrap();
 
+        // An explicit override that exists wins over the bundled sibling...
         let chosen = resolve_ffmpeg_binary_with_exe_dir(Some(&exe_dir), Some(&override_ff)).unwrap();
+        assert_eq!(chosen, override_ff);
+        // ...while no override, or one that points nowhere, uses the bundled binary.
+        let chosen = resolve_ffmpeg_binary_with_exe_dir(Some(&exe_dir), None).unwrap();
+        assert_eq!(chosen, bundled_ff);
+        let missing = root.join("nope").join("ffmpeg.exe");
+        let chosen = resolve_ffmpeg_binary_with_exe_dir(Some(&exe_dir), Some(&missing)).unwrap();
         assert_eq!(chosen, bundled_ff);
 
         let chosen_fp = resolve_ffprobe_binary_with_exe_dir(Some(&exe_dir), &override_ff);
