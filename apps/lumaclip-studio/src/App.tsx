@@ -367,6 +367,9 @@ export function App() {
             refreshLibrary();
           }}
           onClipChanged={refreshLibrary}
+          onExportChoicesRemembered={(choices) =>
+            setConfig((c) => (c ? { ...c, export_choices: choices } : c))
+          }
           onClipUpdated={(updated) => {
             setActiveBundle((prev) => (prev ? { ...prev, clip: updated } : null));
             setThumbVersions((prev) => ({

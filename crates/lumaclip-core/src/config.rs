@@ -405,6 +405,82 @@ fn default_true() -> bool {
     true
 }
 
+/// How hard an SDR export is compressed. The exporter turns this into an encoder quality
+/// target and a share of the bitrate ceiling it takes from the recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportQuality {
+    Smaller,
+    #[default]
+    Balanced,
+    Best,
+}
+
+/// The video format of an SDR export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportCodec {
+    /// H.264, the one that plays everywhere (AV1 or HEVC when the picture is too large for it).
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+    Av1,
+}
+
+/// The Export tab's choices for an SDR export.
+///
+/// An export request without them (clips saved to the Library) is encoded as before these
+/// existed: one fixed quality at every size, the picture and the frame rate of the source,
+/// and a bitrate ceiling that does not look at the source.
+///
+/// The last choices made by hand are kept in the settings ([`AppConfig::export_choices`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OutputOptions {
+    #[serde(default)]
+    pub quality: ExportQuality,
+    #[serde(default)]
+    pub codec: ExportCodec,
+    /// Scale the picture down to this height if it is taller (the exporter never goes below
+    /// 720). `None`: keep the size.
+    #[serde(default)]
+    pub max_height: Option<u32>,
+    /// Reduce the frame rate to this if it is higher. `None`: keep it.
+    #[serde(default)]
+    pub max_fps: Option<u32>,
+}
+
+impl OutputOptions {
+    /// The same choices with a height or frame-rate limit that no export could mean
+    /// removed, so that nothing absurd is written to the settings file.
+    pub fn sanitized(self) -> Self {
+        Self {
+            max_height: self.max_height.filter(|h| (720..=4320).contains(h)),
+            max_fps: self.max_fps.filter(|f| (24..=240).contains(f)),
+            ..self
+        }
+    }
+}
+
+/// Reads the remembered export choices, falling back to the defaults when they cannot be
+/// understood (a value written by a newer version, a hand edit). They are a convenience:
+/// failing here would make the whole settings file count as damaged.
+fn export_choices_or_default<'de, D>(deserializer: D) -> Result<OutputOptions, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Understood(OutputOptions),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Lenient::deserialize(deserializer)? {
+        Lenient::Understood(choices) => choices,
+        Lenient::Other(_) => OutputOptions::default(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub video: VideoConfig,
@@ -413,6 +489,9 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     pub privacy: PrivacyGuardConfig,
     pub upload: UploadConfig,
+    /// What the Export tab starts with: the choices last made there by hand.
+    #[serde(default, deserialize_with = "export_choices_or_default")]
+    pub export_choices: OutputOptions,
     pub ffmpeg_path: Option<PathBuf>,
     pub start_with_windows: bool,
     pub show_save_toast: bool,
@@ -451,6 +530,7 @@ impl AppConfig {
             hotkeys: HotkeyConfig::default(),
             privacy: PrivacyGuardConfig::default(),
             upload: UploadConfig::default(),
+            export_choices: OutputOptions::default(),
             ffmpeg_path: None,
             start_with_windows: false,
             show_save_toast: true,
@@ -593,6 +673,36 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Writes `choices` as the Export tab's starting point, on top of what is on disk, and
+    /// returns what was written. Only this setting changes: a whole-config write from the
+    /// editor would also rewrite settings changed elsewhere since the editor opened.
+    pub fn remember_export_choices(
+        path: &Path,
+        default_clips_dir: PathBuf,
+        choices: OutputOptions,
+    ) -> Result<OutputOptions> {
+        let choices = choices.sanitized();
+        // Read as directly as possible: the time between this read and the write below is
+        // when a whole-config save from elsewhere would be undone, and the usual loader
+        // also looks at the clips folder, which can be slow when it is on a network drive.
+        let mut on_disk = match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str::<Self>(&text)
+                .with_context(|| format!("Failed to parse config at {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self::load_or_create(path, default_clips_dir)?
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to read config at {}", path.display()))
+            }
+        };
+        if on_disk.export_choices != choices {
+            on_disk.export_choices = choices;
+            on_disk.save(path)?;
+        }
+        Ok(choices)
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -636,6 +746,99 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_choices_are_remembered_without_touching_other_settings() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_cfg_choices_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let clips = dir.join("clips");
+
+        // A settings file from before the choices existed starts with the defaults.
+        let mut cfg = AppConfig::default_with_clips_dir(clips.clone());
+        cfg.show_save_toast = false;
+        cfg.upload.default_discord_limit_mb = 50;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("[export_choices]"), "{text}");
+        let start = text.find("[export_choices]").unwrap();
+        let end = text[start + 1..].find("\n[").map_or(text.len(), |i| start + 1 + i);
+        let old_text = format!("{}{}", &text[..start], &text[end..]);
+        assert!(!old_text.contains("export_choices"));
+        std::fs::write(&path, &old_text).unwrap();
+        let loaded = AppConfig::load_or_create(&path, clips.clone()).unwrap();
+        assert_eq!(loaded.export_choices, OutputOptions::default());
+
+        // Remembering writes the choices and nothing else. A limit no export could mean is
+        // not written.
+        let chosen = OutputOptions {
+            quality: ExportQuality::Best,
+            codec: ExportCodec::Hevc,
+            max_height: Some(1080),
+            max_fps: Some(7),
+        };
+        let written = AppConfig::remember_export_choices(&path, clips.clone(), chosen).unwrap();
+        assert_eq!(written, OutputOptions { max_fps: None, ..chosen });
+        let reloaded = AppConfig::load_or_create(&path, clips.clone()).unwrap();
+        assert_eq!(reloaded.export_choices, written);
+        assert!(!reloaded.show_save_toast);
+        assert_eq!(reloaded.upload.default_discord_limit_mb, 50);
+
+        // A setting changed on disk in the meantime is kept.
+        let mut other = reloaded.clone();
+        other.start_with_windows = !other.start_with_windows;
+        other.save(&path).unwrap();
+        let back = OutputOptions { quality: ExportQuality::Smaller, ..written };
+        AppConfig::remember_export_choices(&path, clips.clone(), back).unwrap();
+        let last = AppConfig::load_or_create(&path, clips.clone()).unwrap();
+        assert_eq!(last.export_choices, back);
+        assert_eq!(last.start_with_windows, other.start_with_windows);
+
+        // Choices that cannot be understood (a newer version's value, a hand edit) are
+        // dropped on their own: the rest of the file is still read.
+        let good = std::fs::read_to_string(&path).unwrap();
+        assert!(good.contains("quality = \"smaller\""), "{good}");
+        for (from, to) in [
+            ("quality = \"smaller\"", "quality = \"ultra\""),
+            ("codec = \"hevc\"", "codec = 7"),
+            ("max_height = 1080", "max_height = -1"),
+            ("[export_choices]", "export_choices = \"none\"\n[export_choices_old]"),
+        ] {
+            assert!(good.contains(from), "{from} in {good}");
+            std::fs::write(&path, good.replace(from, to)).unwrap();
+            let lenient = AppConfig::load_or_create(&path, clips.clone())
+                .unwrap_or_else(|e| panic!("{to}: {e:#}"));
+            assert_eq!(lenient.export_choices, OutputOptions::default(), "{to}");
+            assert!(!lenient.show_save_toast, "{to}");
+            assert_eq!(lenient.upload.default_discord_limit_mb, 50, "{to}");
+        }
+        // The settings sent by the Settings window (JSON) are read the same way.
+        let mut as_json = serde_json::to_value(&last).unwrap();
+        assert_eq!(serde_json::from_value::<AppConfig>(as_json.clone()).unwrap().export_choices, back);
+        as_json["export_choices"]["quality"] = "ultra".into();
+        assert_eq!(
+            serde_json::from_value::<AppConfig>(as_json).unwrap().export_choices,
+            OutputOptions::default()
+        );
+        // A file that is damaged elsewhere is still an error, and is left as it is.
+        std::fs::write(&path, "video = 3").unwrap();
+        assert!(AppConfig::remember_export_choices(&path, clips.clone(), chosen).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "video = 3");
+        // No file yet: it is created with the defaults and the choices.
+        std::fs::remove_file(&path).unwrap();
+        AppConfig::remember_export_choices(&path, clips.clone(), chosen).unwrap();
+        assert_eq!(AppConfig::load_or_create(&path, clips).unwrap().export_choices, written);
+
+        assert_eq!(
+            OutputOptions { max_height: Some(100), max_fps: Some(999), ..chosen }.sanitized(),
+            OutputOptions { max_height: None, max_fps: None, ..chosen }
+        );
+        assert_eq!(
+            OutputOptions { max_height: Some(1920), max_fps: Some(60), ..chosen }.sanitized(),
+            OutputOptions { max_height: Some(1920), max_fps: Some(60), ..chosen }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_changed_path_setting_has_to_be_a_full_path() {

@@ -571,6 +571,19 @@ impl RecorderHandle {
         Ok(())
     }
 
+    /// Keeps the Export tab's choices for next time. Only this setting is written, on top
+    /// of what is on disk. Returns what was written.
+    pub fn remember_export_choices(
+        &self,
+        choices: lumaclip_core::OutputOptions,
+    ) -> Result<lumaclip_core::OutputOptions> {
+        let clips_dir = self.config.read().buffer.clips_dir.clone();
+        let written =
+            AppConfig::remember_export_choices(&self.paths.config_file, clips_dir, choices)?;
+        self.config.write().export_choices = written;
+        Ok(written)
+    }
+
     /// One more attempt at saving the recordings that were set aside. Blocks until done.
     pub fn retry_unsaved_recordings(&self) -> UnsavedRetryOutcome {
         let cfg = self.config.read().clone();
