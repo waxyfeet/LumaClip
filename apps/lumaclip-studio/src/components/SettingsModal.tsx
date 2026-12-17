@@ -1371,9 +1371,9 @@ export function SettingsModal({
                     {unsaved.count === 1 ? "1 recording" : `${unsaved.count} recordings`} (
                     {formatBytes(unsaved.total_bytes)}) could not be turned into{" "}
                     {unsaved.count === 1 ? "a clip" : "clips"} after several attempts. LumaClip
-                    has stopped trying and kept the data. Try Again makes one more attempt, for
-                    example after freeing disk space or after an update; delete the files to
-                    free the space.
+                    has stopped trying and kept the data. It tries once more by itself after an
+                    update; Try Again makes another attempt now, for example after freeing disk
+                    space. Delete the files to free the space.
                   </span>
                 )}
                 {unsavedNote && (

@@ -229,15 +229,52 @@ pub struct ExportResult {
     /// `true` when the video stream was copied bit-exact (no re-encode).
     #[serde(default)]
     pub video_stream_copied: bool,
-    /// `true` when an HDR clip was tone-mapped by the CPU (`zscale`) fallback because the GPU
-    /// tone-mapper (`libplacebo`) failed on this machine. The two do not use the same curves,
-    /// so the picture differs from a GPU export of the same clip; the user is told.
+    /// `true` when an HDR clip was tone-mapped by the CPU (`zscale`) fallback because the
+    /// first attempt, with the GPU tone-mapper (`libplacebo`), failed. The two do not use the
+    /// same curves, so the picture differs from a GPU export of the same clip; the user is
+    /// told (see [`Self::tonemap_fallback_notice`]).
     #[serde(default)]
     pub tonemap_cpu_fallback: bool,
+    /// Why the first attempt failed, as far as FFmpeg's output tells. `None` without a
+    /// fallback.
+    #[serde(default)]
+    pub tonemap_fallback_cause: Option<TonemapFallbackCause>,
 }
 
-/// Shown to the user when [`ExportResult::tonemap_cpu_fallback`] is set.
-pub const TONEMAP_CPU_FALLBACK_NOTICE: &str = "The GPU tone-mapper (libplacebo) did not work on this PC, so this clip was tone-mapped on the CPU instead. It uses a different tone curve, so brightness and colour can differ from a GPU export of the same clip.";
+/// Why an HDR -> SDR export ended up on the CPU tone-mapper. Only what FFmpeg's output
+/// says for certain is told apart: whether a failure will repeat cannot be read from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TonemapFallbackCause {
+    /// FFmpeg reported that it has no `libplacebo` filter: this FFmpeg build cannot
+    /// tone-map on the GPU at all.
+    FilterMissing,
+    /// The attempt with the GPU tone-mapper failed in some other way: the graphics driver,
+    /// video memory in use by a game, the encoder, or anything else.
+    AttemptFailed,
+}
+
+/// Shown when the attempt with the GPU tone-mapper failed and the CPU one was used. Also
+/// the text for results saved before the cause was recorded.
+pub const TONEMAP_CPU_FALLBACK_NOTICE: &str = "The export with the GPU tone-mapper failed, so this clip was tone-mapped on the CPU instead. It uses a different tone curve, so brightness and colour can differ from a GPU export of the same clip. If this was a one-off (for example a game was using all the video memory), exporting again gives the normal result; if it happens every time, GPU tone-mapping does not work with this PC's graphics driver.";
+
+/// Shown when the FFmpeg in use has no GPU tone-mapper.
+pub const TONEMAP_FILTER_MISSING_NOTICE: &str = "The FFmpeg that LumaClip is using has no GPU tone-mapper (the libplacebo filter), so this clip was tone-mapped on the CPU instead. It uses a different tone curve, so brightness and colour can differ from an export made with an FFmpeg that has it.";
+
+/// Reads the cause of a failed GPU tone-map attempt out of FFmpeg's error output.
+fn classify_tonemap_failure(error_text: &str) -> TonemapFallbackCause {
+    // FFmpeg: "[AVFilterGraph @ 0x...] No such filter: 'libplacebo'". Both on one line,
+    // so that a file path which happens to contain the word decides nothing.
+    let filter_missing = error_text.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.contains("no such filter") && line.contains("libplacebo")
+    });
+    if filter_missing {
+        TonemapFallbackCause::FilterMissing
+    } else {
+        TonemapFallbackCause::AttemptFailed
+    }
+}
 
 /// Whether the finished export was tone-mapped by the CPU fallback: the source is HDR, the
 /// output is SDR, and the GPU tone-mapper is not what produced it.
@@ -246,6 +283,17 @@ fn tonemap_fell_back_to_cpu(src_is_hdr: bool, mode: &ExportMode, used_libplacebo
 }
 
 impl ExportResult {
+    /// What to tell the user about a CPU tone-map fallback, if there was one.
+    pub fn tonemap_fallback_notice(&self) -> Option<&'static str> {
+        if !self.tonemap_cpu_fallback {
+            return None;
+        }
+        Some(match self.tonemap_fallback_cause {
+            Some(TonemapFallbackCause::FilterMissing) => TONEMAP_FILTER_MISSING_NOTICE,
+            Some(TonemapFallbackCause::AttemptFailed) | None => TONEMAP_CPU_FALLBACK_NOTICE,
+        })
+    }
+
     /// Maps a timestamp of the source clip to its position in the exported file, or `None`
     /// when that moment was trimmed or snipped out.
     pub fn map_source_ms(&self, source_ms: u64) -> Option<u64> {
@@ -378,6 +426,7 @@ where
     let discord_initial_kbps = discord_plan.map(|p| p.video_bitrate_kbps);
 
     let mut used_libplacebo = req.src_is_hdr && !matches!(req.mode, ExportMode::LosslessHdr);
+    let mut fallback_cause = None;
     let initial_args = build_export_args_for_segments(
         req,
         &tmp_output,
@@ -404,6 +453,7 @@ where
         // Automatic retry using calibrated CPU `zscale` fallback when Vulkan `libplacebo` fails
         tracing::warn!("GPU libplacebo export failed ({err:#}), retrying with CPU zscale fallback");
         used_libplacebo = false;
+        fallback_cause = Some(classify_tonemap_failure(&format!("{err:#}")));
         let fallback_args = build_export_args_for_segments(
             req,
             &tmp_output,
@@ -539,6 +589,7 @@ where
         speed,
         video_stream_copied,
         tonemap_cpu_fallback: tonemap_fell_back_to_cpu(req.src_is_hdr, &req.mode, used_libplacebo),
+        tonemap_fallback_cause: fallback_cause,
     })
 }
 
@@ -1251,6 +1302,50 @@ mod tests {
         )
         .unwrap();
         assert!(!old.tonemap_cpu_fallback);
+        assert_eq!(old.tonemap_fallback_notice(), None);
+    }
+
+    #[test]
+    fn the_fallback_notice_says_the_filter_is_missing_only_when_ffmpeg_says_so() {
+        use TonemapFallbackCause::{AttemptFailed, FilterMissing};
+        assert_eq!(
+            classify_tonemap_failure(
+                "FFmpeg exited with exit code: 1: [AVFilterGraph @ 000001f4] No such filter: 'libplacebo'\nError initializing complex filters."
+            ),
+            FilterMissing
+        );
+        for text in [
+            // The filter exists and failed, a driver problem, the encoder, no output at all.
+            "[Parsed_libplacebo_2 @ 000001] Failed creating VkInstance",
+            "Error initializing filter 'libplacebo' with args 'tonemapping=bt.2390'",
+            "[h264_nvenc @ 0000] OpenEncodeSessionEx failed: out of memory (10): (no details)",
+            "FFmpeg exited with exit code: 0xc0000005: ",
+            // Another filter is missing; a path that contains the word decides nothing.
+            "No such filter: 'zscale'",
+            "D:\\Clips\\libplacebo test\\a.mp4: Permission denied\nNo such filter: 'zscale'",
+        ] {
+            assert_eq!(classify_tonemap_failure(text), AttemptFailed, "{text}");
+        }
+
+        let mut res: ExportResult = serde_json::from_str(
+            r#"{"output_path":"a.mp4","file_size_bytes":1,"copied_to_clipboard":false,"tonemap_cpu_fallback":true}"#,
+        )
+        .unwrap();
+        // A result saved before the cause was recorded gets the text that fits every cause.
+        assert_eq!(res.tonemap_fallback_notice(), Some(TONEMAP_CPU_FALLBACK_NOTICE));
+        res.tonemap_fallback_cause = Some(AttemptFailed);
+        assert_eq!(res.tonemap_fallback_notice(), Some(TONEMAP_CPU_FALLBACK_NOTICE));
+        res.tonemap_fallback_cause = Some(FilterMissing);
+        assert_eq!(res.tonemap_fallback_notice(), Some(TONEMAP_FILTER_MISSING_NOTICE));
+        assert_eq!(serde_json::to_value(FilterMissing).unwrap(), "filter_missing");
+        assert_eq!(serde_json::to_value(AttemptFailed).unwrap(), "attempt_failed");
+        // Neither text claims to know that the tone-mapper is broken on this PC.
+        for notice in [TONEMAP_CPU_FALLBACK_NOTICE, TONEMAP_FILTER_MISSING_NOTICE] {
+            assert!(!notice.contains("did not work on this PC"), "{notice}");
+            assert!(notice.contains("tone-mapped on the CPU"), "{notice}");
+        }
+        res.tonemap_cpu_fallback = false;
+        assert_eq!(res.tonemap_fallback_notice(), None);
     }
 
     #[test]
