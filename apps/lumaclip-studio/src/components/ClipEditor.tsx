@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Gauge,
   Keyboard,
+  Minimize2,
   Pause,
   Pencil,
   Play,
@@ -51,6 +52,7 @@ import {
   formatBytes,
   formatTimecode,
   parseCustomSizeMb,
+  shrinkSaving,
   smallerChoices,
   type AppConfig,
   type AspectPreset,
@@ -67,11 +69,16 @@ import {
   type PreparedAudioLane,
   type PreparedEditorBundle,
   type SettingsTab,
+  type ShrinkClipOutcome,
+  type ShrinkStrength,
   type ToneMapAlgorithm,
   type ToneMapParams,
   type TrackMixSetting,
 } from "../types";
 import { HelpTip } from "./HelpTip";
+
+const SHRINK_HELP =
+  "Encodes the whole recording again at a lower bitrate and replaces the file, to free up disk space. Length, picture size, frame rate, HDR and every audio lane stay as they are; the picture loses some detail. Trims, snips and other edits open here are not applied. A clip that would not come out at least 10% smaller, or only far smaller than asked, is left as it is. Cannot be undone.";
 
 // Shown beside "Normalize Audio Loudness" on every export tab.
 const LOUDNESS_TIP =
@@ -246,17 +253,19 @@ export function ClipEditor({
   const [curtainPct, setCurtainPct] = useState(50);
   const [confirmBackWhileBusy, setConfirmBackWhileBusy] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [confirmShrink, setConfirmShrink] = useState(false);
 
   useEffect(() => {
-    if (!confirmOverwrite) return;
+    if (!confirmOverwrite && !confirmShrink) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setConfirmOverwrite(false);
+        setConfirmShrink(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmOverwrite]);
+  }, [confirmOverwrite, confirmShrink]);
   const [hoverNit, setHoverNit] = useState<{
     sec: number;
     peak: number;
@@ -1168,6 +1177,49 @@ export function ClipEditor({
       setStatusMsg(
         `Original replaced in-place (${formatBytes(updated.file_size_bytes)}).${leadInNote}`
       );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  };
+
+  const handleShrinkRecording = async (strength: ShrinkStrength) => {
+    setConfirmShrink(false);
+    setBusyLabel("Shrinking Recording...");
+    setProgress(0);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setExportNotice(null);
+    if (playing) {
+      videoRef.current?.pause();
+      for (const a of audioElsRef.current) a.pause();
+      setPlaying(false);
+    }
+    try {
+      const outcome = await invoke<ShrinkClipOutcome>("shrink_clip", {
+        clipId: clip.id,
+        strength,
+      });
+      if (!outcome.shrunk) {
+        setStatusMsg(outcome.note ?? "The recording was left as it is.");
+        return;
+      }
+      setClip(outcome.clip);
+      // Same footage at the same times: trims, snips, crop, speed and the lane mixer all
+      // stay as they are. Only what was made from the old file is loaded again.
+      setAudioTracks([]);
+      setAudioReady(false);
+      setFilmstripUrls([]);
+      autoProxyAttemptedRef.current = false;
+      setVideoSrc(
+        `${bundle.video_url.split("?")[0]}?v=${outcome.clip.file_size_bytes}_${Date.now()}`
+      );
+      setReloadRev((r) => r + 1);
+      onClipUpdated(outcome.clip);
+      const saving = shrinkSaving(outcome.before_bytes, outcome.after_bytes);
+      onNotify(`Recording shrunk (${saving}).`);
+      setStatusMsg(`Recording shrunk: ${saving}.${outcome.note ? ` ${outcome.note}` : ""}`);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -2238,9 +2290,70 @@ export function ClipEditor({
                 className="btn btn-amber"
                 disabled={!!busyLabel}
                 title="Replace the raw replay file on disk with your trimmed edit to save space. Keeps HDR and separate audio lanes; muted lanes are removed. Cannot be undone."
-                onClick={() => setConfirmOverwrite(true)}
+                onClick={() => {
+                  setConfirmShrink(false);
+                  setConfirmOverwrite(true);
+                }}
               >
                 <Scissors size={13} /> Overwrite Original
+              </button>
+            )}
+            {confirmShrink ? (
+              <div
+                role="alertdialog"
+                aria-label="Confirm shrink recording"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "3px 4px 3px 10px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(251, 113, 133, 0.72)",
+                  background: "rgba(127, 29, 29, 0.45)",
+                  boxShadow: "0 0 0 1px rgba(251, 113, 133, 0.2)",
+                }}
+              >
+                <span
+                  style={{ fontSize: 11.5, fontWeight: 600, color: "#fecdd3" }}
+                  title={SHRINK_HELP}
+                >
+                  Shrink the whole recording ({formatBytes(clip.file_size_bytes)})? Edits here are
+                  not applied. Can't be undone.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={!!busyLabel}
+                  title="Aims for about 70% of the size it is now. The picture loses some detail."
+                  onClick={() => handleShrinkRecording("light")}
+                >
+                  About 30% smaller
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={!!busyLabel}
+                  title="Aims for about half the size it is now. The picture loses more detail, most visibly in busy scenes."
+                  onClick={() => handleShrinkRecording("strong")}
+                >
+                  About half the size
+                </button>
+                <button type="button" className="btn" onClick={() => setConfirmShrink(false)}>
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn"
+                disabled={!!busyLabel}
+                title={SHRINK_HELP}
+                onClick={() => {
+                  setConfirmOverwrite(false);
+                  setConfirmShrink(true);
+                }}
+              >
+                <Minimize2 size={13} /> Shrink Recording
               </button>
             )}
           </div>

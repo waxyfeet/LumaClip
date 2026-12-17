@@ -247,6 +247,61 @@ pub(crate) fn probe_video_codec_name_now(ffmpeg_bin: &Path, path: &Path) -> Opti
         .next()
 }
 
+/// Width, height and FFmpeg's name for the pixel format (e.g. `yuv420p10le`) of the first
+/// video stream of `path`, as a player shows it.
+pub(crate) fn probe_video_shape(ffmpeg_bin: &Path, path: &Path) -> Option<(u32, u32, String)> {
+    let value = |entry: &str| {
+        probe_stream_values(ffmpeg_bin, path, "v:0", entry, CREATE_NO_WINDOW)?
+            .into_iter()
+            .next()
+    };
+    Some((
+        value("stream=width")?.parse().ok()?,
+        value("stream=height")?.parse().ok()?,
+        value("stream=pix_fmt")?,
+    ))
+}
+
+/// How many video streams (cover pictures count) and subtitle streams `path` has.
+pub(crate) fn count_video_and_subtitle_streams(ffmpeg_bin: &Path, path: &Path) -> Option<(usize, usize)> {
+    let count = |streams: &str| {
+        probe_stream_values(ffmpeg_bin, path, streams, "stream=index", CREATE_NO_WINDOW)
+            .map(|found| found.len())
+    };
+    Some((count("v")?, count("s")?))
+}
+
+/// The time (seconds) and size (bytes) of every packet of the first video stream of `path`,
+/// in the order they are shown. One packet is one frame for every codec LumaClip reads.
+/// `None` when any of them cannot be read: a list with holes would pass for a shorter clip.
+pub(crate) fn probe_video_packets(ffmpeg_bin: &Path, path: &Path) -> Option<Vec<(f64, u64)>> {
+    let lines =
+        probe_stream_values(ffmpeg_bin, path, "v:0", "packet=pts_time,size", CREATE_NO_WINDOW)?;
+    let mut packets = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let mut fields = line.split(',');
+        let pts = fields.next()?.trim().parse::<f64>().ok()?;
+        let size = fields.next()?.trim().parse::<u64>().ok()?;
+        packets.push((pts, size));
+    }
+    packets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(packets)
+}
+
+/// When the first video stream and the first audio stream of `path` start (seconds); the
+/// second is `None` for a clip without sound.
+pub(crate) fn probe_stream_starts(ffmpeg_bin: &Path, path: &Path) -> Option<(f64, Option<f64>)> {
+    let start = |streams: &str| -> Option<Option<f64>> {
+        let values =
+            probe_stream_values(ffmpeg_bin, path, streams, "stream=start_time", CREATE_NO_WINDOW)?;
+        match values.first() {
+            Some(value) => value.parse::<f64>().ok().map(Some),
+            None => Some(None),
+        }
+    };
+    Some((start("v:0")??, start("a:0")?))
+}
+
 /// The video bitrate (kbit/s) of the busiest second within the `kept` ranges (seconds) of
 /// `path`, from the sizes of its packets. `None` when ffprobe could not read them.
 ///

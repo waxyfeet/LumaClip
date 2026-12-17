@@ -24,6 +24,7 @@ use lumaclip_export::{
     generate_filmstrip_frames, generate_preview_proxy, generate_tonemapped_thumbnail,
     grab_still_frame_to_clipboard, probe_ffmpeg_status, replace_file_with_rollback,
     run_export_cancellable,
+    shrink::{run_shrink_cancellable, ShrinkRequest, ShrinkStrength},
     try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
     CropSettings, DiscordFitPlan, EditOptions, ExportMode, ExportRequest, ExportResult,
     OutputOptions,
@@ -1422,6 +1423,146 @@ async fn overwrite_original_clip(
     Ok(updated)
 }
 
+/// What [`shrink_clip`] did.
+#[derive(Debug, Clone, Serialize)]
+struct ShrinkClipOutcome {
+    clip: ClipRecord,
+    /// `false`: the recording was left exactly as it was; `note` says why.
+    shrunk: bool,
+    note: Option<String>,
+    before_bytes: u64,
+    after_bytes: u64,
+}
+
+/// The catalogue's codec for a file written by `encoder`.
+fn library_codec_of_encoder(encoder: &str, fallback: ClipCodec) -> ClipCodec {
+    match encoder {
+        "av1_nvenc" => ClipCodec::Av110Bit,
+        "hevc_nvenc" => ClipCodec::Hevc10Bit,
+        "h264_nvenc" => ClipCodec::H264,
+        _ => fallback,
+    }
+}
+
+/// Replaces a recording with a more compressed copy of itself: the whole clip, same length,
+/// picture size, frame times, HDR and sound streams. Edits open in the editor play no part.
+/// The recording is only replaced once the copy has been checked against it, and is left
+/// alone when the copy would not be meaningfully smaller.
+#[tauri::command]
+async fn shrink_clip(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    clip_id: String,
+    strength: ShrinkStrength,
+) -> Result<ShrinkClipOutcome, String> {
+    validate_safe_id(&clip_id, "clip_id")?;
+    let paths = state.paths.clone();
+    let cfg = load_config_for(&paths)?;
+    let clip = {
+        let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+    let parent_dir = clip.file_path.parent().unwrap_or(&cfg.buffer.clips_dir);
+    let tmp_dest = parent_dir.join(format!(".shrink_{}.mp4", Uuid::new_v4().simple()));
+    let req = ShrinkRequest {
+        input_path: clip.file_path.clone(),
+        output_path: tmp_dest.clone(),
+        strength,
+        src_is_hdr: clip.is_hdr,
+        src_fps: clip.fps,
+        supports_av1_hw: cached_supports_av1_hw(),
+        ffmpeg_override: cfg.ffmpeg_path.clone(),
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = state
+            .active_export_cancel
+            .lock()
+            .map_err(|_| "Export cancel lock poisoned".to_string())?;
+        if let Some(prev) = active.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let cancel_for_blocking = Arc::clone(&cancel_flag);
+    let orig_path = clip.file_path.clone();
+    let preview_dir = paths.previews_dir.join(&clip.id);
+    let res = tokio::task::spawn_blocking(move || {
+        let shrunk = run_shrink_cancellable(&req, &cancel_for_blocking, |p| {
+            let _ = app.emit("export-progress", p);
+        })
+        .map_err(|e| format!("{e:#}"))?;
+        if !shrunk.written {
+            return Ok(shrunk);
+        }
+        // Last chance to back out: from here on the recording is replaced.
+        if cancel_for_blocking.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&tmp_dest);
+            return Err("Export cancelled".to_string());
+        }
+        // Never delete the recording before its replacement is in place: swap with rollback,
+        // so a locked file or a failed move leaves it exactly as it was.
+        replace_file_with_rollback(&tmp_dest, &orig_path).map_err(|e| {
+            if orig_path.exists() {
+                let _ = std::fs::remove_file(&tmp_dest);
+                format!(
+                    "Could not replace the recording, so it was left unchanged (close any external player that has it open): {e:#}"
+                )
+            } else {
+                // Extremely unlikely double failure: the recording is parked next to its old
+                // location (see the error text). Keep the new file too; delete nothing.
+                format!(
+                    "Could not finish replacing the recording: {e:#}. The shrunk copy is at {}.",
+                    tmp_dest.display()
+                )
+            }
+        })?;
+        // Previews were made from the file as it was; they are made again when needed.
+        let _ = std::fs::remove_dir_all(&preview_dir);
+        Ok::<_, String>(shrunk)
+    })
+    .await
+    .map_err(|e| e.to_string());
+
+    release_export_slot(&state, &cancel_flag);
+    let shrunk = res??;
+
+    if !shrunk.written {
+        return Ok(ShrinkClipOutcome {
+            before_bytes: shrunk.source_bytes,
+            after_bytes: shrunk.source_bytes,
+            shrunk: false,
+            note: shrunk.note,
+            clip,
+        });
+    }
+    let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+    // Only the size and the codec changed: the rest of the row (length, markers, brightness
+    // timeline, thumbnail) is not written, so nothing saved to it meanwhile is undone.
+    db.update_clip_after_shrink(
+        &clip.id,
+        shrunk.file_size_bytes,
+        library_codec_of_encoder(&shrunk.video_encoder, clip.codec),
+    )
+    .map_err(|e| {
+        format!("The recording was shrunk, but the Library could not be updated and still shows its old size: {e:#}")
+    })?;
+    let updated = db
+        .get_clip(&clip.id)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| "Clip disappeared after shrinking".to_string())?;
+    Ok(ShrinkClipOutcome {
+        clip: updated,
+        shrunk: true,
+        note: shrunk.note,
+        before_bytes: shrunk.source_bytes,
+        after_bytes: shrunk.file_size_bytes,
+    })
+}
+
 #[tauri::command]
 async fn grab_still_frame(
     state: State<'_, StudioState>,
@@ -2413,6 +2554,7 @@ fn main() {
             export_clip,
             save_trimmed_clip,
             overwrite_original_clip,
+            shrink_clip,
             grab_still_frame,
             cancel_active_job,
             preview_discord_fit_plan,
