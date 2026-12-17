@@ -9,7 +9,6 @@ import {
   Sparkles,
   Trash2,
   X,
-  Youtube,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -27,10 +26,10 @@ import {
   type QualityTier,
   type ResolutionPreset,
   type RingStorageMode,
+  type SettingsTab,
   type VideoCodec,
   type ResolvedProgramPath,
   type UnsavedRecordingsInfo,
-  type YouTubeStatus,
   exeEntriesOverlap,
   isUnidentifiedExeEntry,
   mergeAppLists,
@@ -50,12 +49,11 @@ import { NumberField } from "./NumberField";
 
 interface SettingsModalProps {
   config: AppConfig;
+  initialTab?: SettingsTab;
   onClose: () => void;
   onSave: (cfg: AppConfig) => Promise<void>;
   onOpenWizard: () => void;
 }
-
-type SettingsTab = "video" | "audio" | "buffer" | "sharing";
 
 function splitCsv(val: string): string[] {
   return val
@@ -111,12 +109,13 @@ function ExeEntryPill({
 
 export function SettingsModal({
   config,
+  initialTab,
   onClose,
   onSave,
   onOpenWizard,
 }: SettingsModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [tab, setTab] = useState<SettingsTab>("video");
+  const [tab, setTab] = useState<SettingsTab>(initialTab ?? "video");
   const [draft, setDraft] = useState<AppConfig>(() => structuredClone(config));
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -132,9 +131,6 @@ export function SettingsModal({
 
   const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
-  const [ytStatus, setYtStatus] = useState<YouTubeStatus | null>(null);
-  // Typed here, sent once on Connect, kept only in Windows Credential Manager.
-  const [ytClientSecret, setYtClientSecret] = useState("");
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
 
   const [forcedExeDraft, setForcedExeDraft] = useState("");
@@ -176,9 +172,6 @@ export function SettingsModal({
       .catch(() => {});
     invoke<UnsavedRecordingsInfo>("get_unsaved_recordings")
       .then(setUnsaved)
-      .catch(() => {});
-    invoke<YouTubeStatus>("get_youtube_status")
-      .then(setYtStatus)
       .catch(() => {});
     invoke<boolean>("get_autostart_enabled")
       .then((enabled) => {
@@ -277,45 +270,6 @@ export function SettingsModal({
           discord_webhooks: d.upload.discord_webhooks.filter((w) => w.id !== id),
         },
       }));
-    } catch (e) {
-      setErrMsg(String(e));
-    }
-  };
-
-  const handleConnectYt = async () => {
-    const clientId = (draft.upload.youtube_client_id ?? "").trim();
-    if (!clientId) {
-      setErrMsg("Enter your Google Cloud Desktop OAuth Client ID first.");
-      return;
-    }
-    setErrMsg(null);
-    setMsg("Opening browser for Google sign-in...");
-    try {
-      await invoke("connect_youtube", {
-        clientId,
-        clientSecret: ytClientSecret.trim() || null,
-      });
-      setYtClientSecret("");
-      setDraft((d) => ({
-        ...d,
-        upload: { ...d.upload, youtube_client_id: clientId },
-      }));
-      const st = await invoke<YouTubeStatus>("get_youtube_status");
-      setYtStatus(st);
-      setMsg("YouTube connected! Refresh token stored in Windows Credential Manager.");
-    } catch (e) {
-      setMsg(null);
-      setErrMsg(String(e));
-    }
-  };
-
-  const handleDisconnectYt = async () => {
-    setErrMsg(null);
-    try {
-      await invoke("disconnect_youtube");
-      const st = await invoke<YouTubeStatus>("get_youtube_status");
-      setYtStatus(st);
-      setMsg("YouTube account disconnected.");
     } catch (e) {
       setErrMsg(String(e));
     }
@@ -422,7 +376,6 @@ export function SettingsModal({
         upload: {
           ...draft.upload,
           discord_webhooks: live.upload.discord_webhooks,
-          youtube_client_id: draft.upload.youtube_client_id?.trim() || null,
         },
         ffmpeg_path: draft.ffmpeg_path?.trim() || null,
       };
@@ -1690,53 +1643,6 @@ export function SettingsModal({
                   </button>
                 </div>
               ))}
-            </div>
-
-            <div className="panel-card">
-              <div className="field-row">
-                <span className="field-label-with-tip">
-                  <span className="panel-label">YouTube</span>
-                  <HelpTip
-                    text="Create a free Desktop App OAuth client in Google Cloud Console (YouTube Data API v3), paste its Client ID and Client secret here, and click Connect YouTube to sign in via browser. The secret is stored in Windows Credential Manager, not in the settings file."
-                    recommendation="Use Unlisted visibility when sharing clips with friends."
-                  />
-                </span>
-                <span className={`pill ${ytStatus?.connected ? "pill-live" : "pill-idle"}`}>
-                  {ytStatus?.connected ? "CONNECTED" : "NOT CONNECTED"}
-                </span>
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  type="text"
-                  placeholder="Google Cloud Desktop OAuth Client ID"
-                  value={draft.upload.youtube_client_id ?? ""}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      upload: { ...draft.upload, youtube_client_id: e.target.value },
-                    })
-                  }
-                  style={{ flex: 1 }}
-                />
-                <input
-                  type="password"
-                  autoComplete="off"
-                  placeholder={
-                    ytStatus?.has_client_secret ? "Client secret (saved)" : "Client secret"
-                  }
-                  value={ytClientSecret}
-                  onChange={(e) => setYtClientSecret(e.target.value)}
-                  style={{ flex: 1 }}
-                />
-                <button type="button" className="btn btn-amber" onClick={handleConnectYt}>
-                  <Youtube size={14} /> {ytStatus?.connected ? "Reconnect" : "Connect YouTube"}
-                </button>
-                {ytStatus?.connected && (
-                  <button type="button" className="btn btn-danger" onClick={handleDisconnectYt}>
-                    Disconnect
-                  </button>
-                )}
-              </div>
             </div>
 
             <div className="panel-card">
