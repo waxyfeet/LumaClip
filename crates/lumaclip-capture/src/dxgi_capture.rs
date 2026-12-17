@@ -67,6 +67,22 @@ fn duplication_retry_delay(failures: u32) -> std::time::Duration {
     std::time::Duration::from_millis(250u64 << exp)
 }
 
+/// Surface formats to ask desktop duplication for. An SDR display is asked for 8-bit BGRA
+/// only: with Auto Color Management (Windows 11 24H2+) the desktop is composed in FP16 even
+/// though the display is SDR, and an FP16 frame would go through the HDR shader into a
+/// stream tagged BT.709, giving dark, grey clips. DXGI converts to the requested format.
+fn duplication_formats(is_hdr: bool) -> &'static [DXGI_FORMAT] {
+    if is_hdr {
+        &[
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ]
+    } else {
+        &[DXGI_FORMAT_B8G8R8A8_UNORM]
+    }
+}
+
 impl DxgiOutputCapturer {
     pub fn new(gpu: GpuDeviceContext, monitor_index: u32) -> Result<Self> {
         let output6 = get_output6_by_index(&gpu.adapter, monitor_index)?;
@@ -116,12 +132,8 @@ impl DxgiOutputCapturer {
             let output5: IDXGIOutput5 = output6
                 .cast()
                 .context("Output does not support IDXGIOutput5")?;
-            let formats = [
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-                DXGI_FORMAT_R10G10B10A2_UNORM,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            ];
-            match output5.DuplicateOutput1(&self.gpu.device, 0, &formats) {
+            let formats = duplication_formats(info.color_epoch.is_hdr());
+            match output5.DuplicateOutput1(&self.gpu.device, 0, formats) {
                 Ok(d) => (d, info.color_epoch, false),
                 Err(e) => {
                     if self.dupl_failures == 0 {
@@ -357,6 +369,13 @@ impl DxgiOutputCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_sdr_display_is_never_duplicated_as_fp16() {
+        assert_eq!(duplication_formats(false), &[DXGI_FORMAT_B8G8R8A8_UNORM]);
+        assert_eq!(duplication_formats(true)[0], DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert!(duplication_formats(true).contains(&DXGI_FORMAT_B8G8R8A8_UNORM));
+    }
 
     #[test]
     fn duplication_retry_backs_off_to_two_seconds() {

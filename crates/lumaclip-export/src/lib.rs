@@ -162,7 +162,8 @@ pub struct TrackMixSetting {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ExportMode {
-    /// Frame-accurate Smart-Cut preserving native 10-bit HDR metadata (<1s when no re-encode needed).
+    /// Smart-Cut preserving native 10-bit HDR metadata. A plain trim is a stream copy that starts
+    /// on the keyframe at or before the requested start (not frame-accurate); edits re-encode.
     LosslessHdr,
     /// GPU Vulkan `libplacebo` HDR -> SDR tone-mapped export (`h264_nvenc` or `av1_nvenc`).
     GpuToneMapSdr {

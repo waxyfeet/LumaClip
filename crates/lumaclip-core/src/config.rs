@@ -358,6 +358,8 @@ impl Default for PrivacyGuardConfig {
             blocked_title_substrings: vec![
                 "InPrivate".into(),
                 "Incognito".into(),
+                // Firefox: "... - Mozilla Firefox Private Browsing"
+                "Private Browsing".into(),
                 "1Password".into(),
                 "Bitwarden".into(),
             ],

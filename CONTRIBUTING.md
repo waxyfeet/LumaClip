@@ -54,6 +54,8 @@ cargo test --manifest-path apps\lumaclip-studio\src-tauri\Cargo.toml
 npm --prefix apps\lumaclip-studio run build
 ```
 
+The same three commands run on every pull request (`.github/workflows/ci.yml`). They cover the pure logic only: the CI runner has no NVIDIA GPU, no HDR display and no audio devices, so capture, NVENC, WASAPI and the Studio UI still need a manual pass on real hardware before a release.
+
 ### Build Release `LumaClip.exe` + `LumaClipSetup.exe`
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1

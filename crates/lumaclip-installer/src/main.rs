@@ -590,12 +590,21 @@ fn parse_appended_bundle(exe_path: &Path) -> Result<AppendedBundle> {
     })
 }
 
+/// Licence and build notices of the bundled FFmpeg. Its GPL/LGPL terms require the licence
+/// text to accompany the binaries, so these travel in the payload and are installed next to
+/// `ffmpeg.exe`. They are the only payload entries that are not PE files.
+const BUNDLE_NOTICE_FILES: &[&str] = &["FFMPEG-LICENSE.txt", "FFMPEG-README.txt"];
+
+fn is_bundle_notice_file(name: &str) -> bool {
+    BUNDLE_NOTICE_FILES.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
 fn is_safe_bundle_entry_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".exe") || lower.ends_with(".dll")
+    lower.ends_with(".exe") || lower.ends_with(".dll") || is_bundle_notice_file(name)
 }
 
 fn extract_bundle_entry(
@@ -670,7 +679,7 @@ fn extract_bundle_entry(
                 actual_crc
             );
         }
-        if &first_two != b"MZ" {
+        if &first_two != b"MZ" && !is_bundle_notice_file(&entry.name) {
             bail!("Extracted binary {} is not a valid PE executable", entry.name);
         }
 
@@ -1422,6 +1431,9 @@ where
     remove_file_with_retry(&paths.ffmpeg_exe)?;
     remove_file_with_retry(&paths.ffprobe_exe)?;
     remove_installed_dlls(&paths.install_dir)?;
+    for notice in BUNDLE_NOTICE_FILES {
+        remove_file_with_retry(&paths.install_dir.join(notice))?;
+    }
     remove_file_with_retry(&paths.install_dir.join(LEGACY_STUDIO_EXE_NAME))?;
     remove_file_with_retry(&paths.install_dir.join(LEGACY_DAEMON_EXE_NAME))?;
 
@@ -2711,6 +2723,16 @@ mod tests {
         // Relative input becomes absolute.
         assert!(normalize_install_dir(Path::new("some_relative_dir")).is_absolute());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_ffmpeg_notices_may_be_non_executables_in_the_payload() {
+        assert!(is_safe_bundle_entry_name("FFMPEG-LICENSE.txt"));
+        assert!(is_safe_bundle_entry_name("ffmpeg-readme.TXT"));
+        assert!(is_safe_bundle_entry_name("avcodec-62.dll"));
+        assert!(!is_safe_bundle_entry_name("notes.txt"));
+        assert!(!is_safe_bundle_entry_name("run.bat"));
+        assert!(!is_safe_bundle_entry_name("..\\FFMPEG-LICENSE.txt"));
     }
 
     #[test]

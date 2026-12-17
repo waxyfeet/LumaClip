@@ -120,13 +120,16 @@ pub fn probe_system_hardware() -> Result<HardwareCapabilities> {
 fn detect_rtx_capabilities(info: &NvidiaAdapterInfo) -> (bool, bool, bool, bool) {
     let lower = info.name.to_ascii_lowercase();
     let is_ada_or_newer_id = (0x2600..=0x2FFF).contains(&info.device_id);
-    let is_rtx_40_plus = lower.contains("rtx 40")
-        || lower.contains("rtx 50")
-        || lower.contains("rtx 60")
-        || lower.contains("rtx pro")
-        || lower.contains("ada")
-        || lower.contains("l40")
-        || is_ada_or_newer_id;
+    // "Quadro RTX 4000/5000/6000" are 2018 Turing cards with no AV1 encoder; their names
+    // contain "rtx 40" / "rtx 50" / "rtx 60". Ada workstation cards dropped "Quadro".
+    let name_says_40_plus = !lower.contains("quadro")
+        && (lower.contains("rtx 40")
+            || lower.contains("rtx 50")
+            || lower.contains("rtx 60")
+            || lower.contains("rtx pro")
+            || lower.contains("ada")
+            || lower.contains("l40"));
+    let is_rtx_40_plus = name_says_40_plus || is_ada_or_newer_id;
 
     let supports_av1_10bit = is_rtx_40_plus;
     let supports_hevc_10bit = info.vendor_id == NVIDIA_VENDOR_ID;
@@ -137,8 +140,7 @@ fn detect_rtx_capabilities(info: &NvidiaAdapterInfo) -> (bool, bool, bool, bool)
         || lower.contains("5080")
         || lower.contains("5090")
         || lower.contains("rtx 4500")
-        || lower.contains("rtx 5000")
-        || lower.contains("rtx 6000")
+        || (is_rtx_40_plus && (lower.contains("rtx 5000") || lower.contains("rtx 6000")))
         || lower.contains("l40")
         || (is_rtx_40_plus
             && info.dedicated_vram_mb >= 15_000
@@ -233,22 +235,44 @@ pub fn get_output6_by_index(adapter: &IDXGIAdapter1, monitor_index: u32) -> Resu
 }
 
 /// Resolves the `IDXGIOutput6` currently displaying a given window handle (for WGC HDR detection).
+///
+/// The monitor is looked for on the NVIDIA adapter first and then on every other adapter:
+/// on laptops without a display mux, and on desktops with the monitor plugged into the
+/// motherboard, the panel belongs to the integrated GPU and the NVIDIA adapter has no outputs
+/// at all. Those displays used to be reported as SDR whatever their real state. There is no
+/// fallback to "output 0": that could be a different monitor with a different HDR state.
 pub fn get_output6_for_window(adapter: &IDXGIAdapter1, hwnd: HWND) -> Result<IDXGIOutput6> {
-    let active_adapter = refresh_adapter_if_stale(adapter)?;
     unsafe {
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        if let Ok(active_adapter) = refresh_adapter_if_stale(adapter) {
+            if let Some(out6) = find_output_for_monitor(&active_adapter, hmon) {
+                return Ok(out6);
+            }
+        }
+        let factory: IDXGIFactory1 =
+            CreateDXGIFactory1().context("Failed to create DXGI 1.1 factory")?;
         let mut idx = 0u32;
-        while let Ok(output) = active_adapter.EnumOutputs(idx) {
-            if let Ok(out6) = output.cast::<IDXGIOutput6>() {
-                let desc = out6.GetDesc1()?;
-                if desc.Monitor == hmon {
-                    return Ok(out6);
-                }
+        while let Ok(other) = factory.EnumAdapters1(idx) {
+            if let Some(out6) = find_output_for_monitor(&other, hmon) {
+                return Ok(out6);
             }
             idx += 1;
         }
-        get_output6_by_index(&active_adapter, 0)
+        Err(anyhow!("No display output found for the window's monitor"))
     }
+}
+
+unsafe fn find_output_for_monitor(adapter: &IDXGIAdapter1, hmon: HMONITOR) -> Option<IDXGIOutput6> {
+    let mut idx = 0u32;
+    while let Ok(output) = adapter.EnumOutputs(idx) {
+        if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+            if out6.GetDesc1().is_ok_and(|desc| desc.Monitor == hmon) {
+                return Some(out6);
+            }
+        }
+        idx += 1;
+    }
+    None
 }
 
 /// Queries live `ColorSpaceEpoch` (SDR Rec.709 vs HDR Rec.2020 PQ + real monitor primaries & nits
@@ -461,6 +485,34 @@ fn utf16_to_string(slice: &[u16]) -> String {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+
+    fn caps(name: &str, device_id: u32, vram_mb: u64) -> (bool, bool, bool, bool) {
+        detect_rtx_capabilities(&NvidiaAdapterInfo {
+            name: name.to_string(),
+            vendor_id: NVIDIA_VENDOR_ID,
+            device_id,
+            dedicated_vram_mb: vram_mb,
+        })
+    }
+
+    #[test]
+    fn turing_quadro_rtx_cards_are_not_reported_as_av1_capable() {
+        // 2018 Turing workstation cards: no AV1 encoder, one NVENC.
+        for (name, id) in [
+            ("NVIDIA Quadro RTX 4000", 0x1EB1),
+            ("NVIDIA Quadro RTX 5000", 0x1EB0),
+            ("NVIDIA Quadro RTX 6000", 0x1E30),
+        ] {
+            let (rtx40, av1, _hevc, split) = caps(name, id, 16_000);
+            assert!(!rtx40 && !av1 && !split, "{name}");
+        }
+        // The cards the name test is meant for still qualify.
+        assert!(caps("NVIDIA GeForce RTX 4070", 0x2786, 12_000).1);
+        assert!(caps("NVIDIA GeForce RTX 5090", 0x2B85, 32_000).1);
+        assert!(caps("NVIDIA RTX 5000 Ada Generation", 0x26B2, 32_000).3);
+        // An Ada-or-newer device id qualifies whatever the name says.
+        assert!(caps("NVIDIA Quadro Something", 0x26B1, 48_000).1);
+    }
 
     #[test]
     fn desc_to_color_epoch_validates_all_primaries_and_g10_scrgb() {

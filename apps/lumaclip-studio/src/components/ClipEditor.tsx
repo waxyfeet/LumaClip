@@ -2571,12 +2571,15 @@ export function ClipEditor({
             <div className="mono" style={{ fontSize: 10.5, color: "var(--accent-amber)" }}>
               MaxCLL {clip.hdr_stats.max_cll} nits · MaxFALL {clip.hdr_stats.max_fall} nits
             </div>
+            <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+              Preview is approximate — the export is tone-mapped by FFmpeg.
+            </div>
 
             <div className="field-row">
               <span className="field-label-with-tip">
                 Algorithm
                 <HelpTip
-                  text="BT.2390 preserves true game colors; ACES Filmic adds contrast punch; Mobius protects bright sky/muzzle highlights."
+                  text="BT.2390 preserves true game colors; Filmic adds contrast punch; Mobius protects bright sky/muzzle highlights. The split-screen preview is a quick approximation: the exported file is tone-mapped by FFmpeg and can look somewhat different, so check a short export before a long one."
                   recommendation="BT.2390."
                 />
               </span>
@@ -2587,7 +2590,7 @@ export function ClipEditor({
                 }
               >
                 <option value="bt2390">BT.2390 (Broadcast)</option>
-                <option value="aces">ACES Filmic (Punchy)</option>
+                <option value="aces">Filmic (Punchy)</option>
                 <option value="mobius">Mobius (Highlights)</option>
               </select>
             </div>

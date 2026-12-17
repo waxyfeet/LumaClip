@@ -187,6 +187,25 @@ try {
             $bundleItems.Add(@{ Path = $dstDll; Entry = $dll.Name })
         }
 
+        # FFmpeg is GPL/LGPL: its licence text and build notice must travel with the binaries.
+        # Release packages keep them one level above bin\.
+        $ffRoot = Split-Path -Parent $ffBinDir
+        $noticeMap = [ordered]@{ "LICENSE" = "FFMPEG-LICENSE.txt"; "README.txt" = "FFMPEG-README.txt" }
+        $licenseBundled = $false
+        foreach ($srcName in $noticeMap.Keys) {
+            $noticeSrc = @((Join-Path $ffRoot $srcName), (Join-Path $ffBinDir $srcName)) |
+                Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+            if ($noticeSrc) {
+                $noticeDst = Join-Path $distDir $noticeMap[$srcName]
+                Copy-Item -Force -Path $noticeSrc -Destination $noticeDst
+                $bundleItems.Add(@{ Path = $noticeDst; Entry = $noticeMap[$srcName] })
+                if ($srcName -eq "LICENSE") { $licenseBundled = $true }
+            }
+        }
+        if (-not $licenseBundled) {
+            Write-Warning "[build-release] No FFmpeg LICENSE file found next to '$ffBinDir'. Do not publish this installer without the FFmpeg licence text."
+        }
+
         # Prove the staged copies start (all DLLs present) before they go into a release.
         foreach ($tool in @($distFfmpeg, $distFfprobe)) {
             $versionLine = & $tool -hide_banner -version 2>&1 | Select-Object -First 1
