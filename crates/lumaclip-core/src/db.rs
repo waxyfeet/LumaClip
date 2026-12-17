@@ -2,7 +2,7 @@ use crate::config::VideoCodec;
 use crate::hdr::{HdrLightStats, MasteringDisplayMetadata, PerSecondNitSample};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -286,7 +286,18 @@ impl ClipCatalog {
         let rows = stmt.query_map(param_refs.as_slice(), Self::row_to_clip)?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            match r {
+                Ok(clip) => out.push(clip),
+                // One row this build cannot decode (written by a newer version, or damaged)
+                // must not blank the whole Library.
+                Err(
+                    e @ (rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::InvalidColumnType(..)),
+                ) => {
+                    tracing::warn!("Skipping unreadable clip row in catalog: {e}");
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(out)
     }
@@ -397,9 +408,22 @@ impl ClipCatalog {
             }
         }
         if !has_prefix {
-            return true;
+            // A relative path depends on the process working directory: never treat a miss
+            // as proof that the clip was deleted.
+            return false;
         }
         matches!(prefix_root.try_exists(), Ok(true))
+    }
+
+    /// `true` only when the clip's folder is reachable. A missing *file* inside an existing
+    /// folder means the user deleted that clip; a missing *folder* usually means the clips
+    /// location is offline (junction/mount target gone, folder renamed) and must not wipe
+    /// stars, titles, markers and upload links that cannot be recovered.
+    fn is_clip_folder_available(path: &Path) -> bool {
+        Self::is_volume_root_available(path)
+            && path
+                .parent()
+                .is_some_and(|dir| matches!(dir.try_exists(), Ok(true)))
     }
 
     /// Removes stale DB rows whose backing `file_path` no longer exists on disk (plus orphaned thumbnails).
@@ -416,7 +440,7 @@ impl ClipCatalog {
             .into_iter()
             .filter_map(|(id, path_str, thumb_str)| {
                 let path = Path::new(&path_str);
-                if !Self::is_volume_root_available(path) {
+                if !Self::is_clip_folder_available(path) {
                     return None;
                 }
                 match path.try_exists() {
@@ -458,17 +482,34 @@ impl ClipCatalog {
 
     pub fn delete_clip(&self, id: &str, delete_files: bool) -> Result<()> {
         if delete_files {
-            if let Some(clip) = self.get_clip(id)? {
-                if clip.file_path.exists() {
-                    remove_file_if_exists(&clip.file_path)?;
-                }
-                if let Some(thumb) = clip.thumbnail_path {
-                    remove_file_if_exists(&thumb)?;
+            // Read only the two path columns: a row whose JSON columns cannot be decoded
+            // must still be deletable.
+            let paths: Option<(String, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT file_path, thumbnail_path FROM clips WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((file_path, thumb)) = paths {
+                remove_file_if_exists(Path::new(&file_path))?;
+                if let Some(thumb) = thumb.filter(|t| !t.trim().is_empty()) {
+                    remove_file_if_exists(Path::new(&thumb))?;
                 }
             }
         }
         self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Ids of every clip in the catalog (used to find orphaned per-clip cache folders).
+    pub fn all_clip_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM clips")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(ids)
     }
 
     /// Returns total storage used by unstarred clips in bytes.
@@ -908,6 +949,61 @@ mod tests {
         assert!(db.get_clip("star").unwrap().is_some());
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_row_is_skipped_in_listing_and_can_still_be_deleted() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_badrow_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_file = dir.join("bad.mp4");
+        std::fs::write(&bad_file, b"x").unwrap();
+
+        let db = ClipCatalog::open_in_memory().unwrap();
+        db.insert_clip(&make_test_clip("good", "Good", "Game", dir.join("good.mp4")))
+            .unwrap();
+        db.insert_clip(&make_test_clip("bad", "Bad", "Game", bad_file.clone()))
+            .unwrap();
+        // A value this build cannot decode (e.g. written by a newer version).
+        db.conn
+            .execute("UPDATE clips SET codec = 'vvc-from-the-future' WHERE id = 'bad'", [])
+            .unwrap();
+
+        let listed = db.list_clips(&ClipQuery::default()).unwrap();
+        assert_eq!(listed.len(), 1, "the readable clip is still listed");
+        assert_eq!(listed[0].id, "good");
+
+        db.delete_clip("bad", true).unwrap();
+        assert!(!bad_file.exists());
+        assert!(!db.all_clip_ids().unwrap().contains("bad"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_keeps_clips_whose_whole_folder_is_unavailable() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_recon_{}", uuid::Uuid::new_v4()));
+        let clips = dir.join("Clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let db = ClipCatalog::open_in_memory().unwrap();
+        // File deleted by the user inside a folder that still exists -> row removed.
+        db.insert_clip(&make_test_clip("gone", "Gone", "Game", clips.join("gone.mp4")))
+            .unwrap();
+        // Folder itself missing (renamed, junction target offline) -> row kept.
+        db.insert_clip(&make_test_clip(
+            "offline",
+            "Offline",
+            "Game",
+            dir.join("Moved").join("clip.mp4"),
+        ))
+        .unwrap();
+        // Relative path: depends on the working directory, never proof of deletion.
+        db.insert_clip(&make_test_clip("rel", "Rel", "Game", PathBuf::from("clip.mp4")))
+            .unwrap();
+
+        assert_eq!(db.reconcile_missing_files().unwrap(), 1);
+        let ids = db.all_clip_ids().unwrap();
+        assert!(!ids.contains("gone"));
+        assert!(ids.contains("offline") && ids.contains("rel"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

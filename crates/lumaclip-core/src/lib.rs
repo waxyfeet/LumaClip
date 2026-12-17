@@ -38,6 +38,23 @@ pub struct StorageLayout {
 pub fn resolve_storage_layout(configured_dir: &Path) -> StorageLayout {
     use std::path::Component;
 
+    // Picking the existing `...\LumaClip\Clips` (or `Exports`) folder - the one Explorer shows
+    // the clips in - must resolve to the same root, not nest a second `LumaClip\Clips` in it.
+    let names: Vec<String> = configured_dir
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if let [.., parent, last] = names.as_slice() {
+        if parent == "lumaclip" && (last == "clips" || last == "exports") {
+            if let Some(root) = configured_dir.parent() {
+                return resolve_storage_layout(root);
+            }
+        }
+    }
+
     let mut meaningful = configured_dir
         .components()
         .filter(|c| !matches!(c, Component::CurDir));
@@ -226,6 +243,24 @@ impl LumaClipPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picking_the_existing_clips_or_exports_folder_does_not_double_nest() {
+        let root = Path::new("D:\\Videos\\LumaClip");
+        let expected = resolve_storage_layout(root);
+        assert_eq!(expected.clips_dir, root.join("Clips"));
+        for picked in ["D:\\Videos\\LumaClip\\Clips", "D:\\Videos\\lumaclip\\exports\\"] {
+            let layout = resolve_storage_layout(Path::new(picked));
+            assert!(
+                layout.clips_dir.to_string_lossy().eq_ignore_ascii_case("D:\\Videos\\LumaClip\\Clips"),
+                "{picked} -> {}",
+                layout.clips_dir.display()
+            );
+        }
+        // An unrelated folder that happens to be called Clips is still namespaced.
+        let other = resolve_storage_layout(Path::new("D:\\Clips"));
+        assert_eq!(other.clips_dir, Path::new("D:\\Clips\\LumaClip\\Clips"));
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lumaclip_core_{label}_{}", Uuid::new_v4()));

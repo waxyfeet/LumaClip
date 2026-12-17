@@ -336,13 +336,15 @@ pub fn spawn_tray_thread(
                                     );
                                 }
                                 DaemonUiEvent::PipelineError { message } => {
-                                    if show_toast {
-                                        show_tray_toast(
-                                            tray_hwnd,
-                                            "LumaClip — Capture Notice",
-                                            &message,
-                                        );
-                                    }
+                                    // Always shown: the "notification on replay save"
+                                    // setting is for success toasts. With the window closed
+                                    // to tray this balloon is the only place a failure
+                                    // ("nothing was saved") can reach the user.
+                                    show_tray_toast(
+                                        tray_hwnd,
+                                        "LumaClip — Capture Notice",
+                                        &message,
+                                    );
                                     let _ = app_handle.emit(
                                         "recorder-event",
                                         RecorderEventPayload::PipelineError { message },

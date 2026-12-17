@@ -359,22 +359,33 @@ impl RecorderHandle {
     }
 
     pub fn capture_test_clip_blocking(&self, secs: u32) -> Result<(String, String)> {
+        // A test clip needs the pipeline running, but it must not permanently turn Instant
+        // Replay on for a user who left it off: restore their setting afterwards.
+        let was_enabled = self.config.read().replay_enabled;
         if !self.telemetry_snapshot().replay_enabled || self.live_cmd_tx().is_none() {
             self.set_replay_enabled(true)?;
         }
-        let cmd_tx = self
-            .live_cmd_tx()
-            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
+        let result = (|| {
+            let cmd_tx = self
+                .live_cmd_tx()
+                .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
 
-        let (tx, rx) = bounded(1);
-        cmd_tx
-            .send(PipelineCommand::CaptureTestClip {
-                secs: secs.clamp(1, 10),
-                reply: tx,
-            })
-            .context("Pipeline thread is not running")?;
-        let (clip_id, path) = rx.recv().context("Pipeline dropped test clip reply")??;
-        Ok((clip_id, path.to_string_lossy().into_owned()))
+            let (tx, rx) = bounded(1);
+            cmd_tx
+                .send(PipelineCommand::CaptureTestClip {
+                    secs: secs.clamp(1, 10),
+                    reply: tx,
+                })
+                .context("Pipeline thread is not running")?;
+            let (clip_id, path) = rx.recv().context("Pipeline dropped test clip reply")??;
+            Ok((clip_id, path.to_string_lossy().into_owned()))
+        })();
+        if !was_enabled {
+            if let Err(e) = self.set_replay_enabled(false) {
+                tracing::warn!("Could not restore Instant Replay OFF after test clip: {e:#}");
+            }
+        }
+        result
     }
 
     pub fn send_save_replay(&self, duration_secs: Option<u32>) {
