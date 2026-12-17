@@ -34,8 +34,15 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  CUSTOM_SIZE_MAX_MB,
+  CUSTOM_SIZE_MIN_MB,
+  H264_MAX_DIMENSION,
+  SIZE_CHOICES_MB,
+  exportPictureSize,
   formatBytes,
   formatTimecode,
+  parseCustomSizeMb,
+  smallerChoices,
   type AppConfig,
   type AspectPreset,
   type ClipRecord,
@@ -43,7 +50,10 @@ import {
   type CutRangeMs,
   type DiscordFitPlan,
   type EditOptions,
+  type ExportCodec,
+  type ExportQuality,
   type ExportResult,
+  type OutputOptions,
   type PreparedAudioLane,
   type PreparedEditorBundle,
   type SettingsTab,
@@ -324,9 +334,22 @@ export function ClipEditor({
   const [normalizeLoudness, setNormalizeLoudness] = useState(false);
   const [deleteOriginal, setDeleteOriginal] = useState(false);
 
-  const [discordLimitMb, setDiscordLimitMb] = useState(
-    config.upload.default_discord_limit_mb || 10
+  // A default from the settings file that is outside what can be typed is brought inside.
+  const [discordLimitMb, setDiscordLimitMb] = useState(() =>
+    Math.min(
+      CUSTOM_SIZE_MAX_MB,
+      Math.max(CUSTOM_SIZE_MIN_MB, Math.round(config.upload.default_discord_limit_mb || 10))
+    )
   );
+  // What is in the "other size" box. Empty while one of the size buttons is the choice.
+  const [customSizeText, setCustomSizeText] = useState(() =>
+    SIZE_CHOICES_MB.includes(discordLimitMb) ? "" : String(discordLimitMb)
+  );
+  // The Export tab's choices for an SDR export.
+  const [exportQuality, setExportQuality] = useState<ExportQuality>("balanced");
+  const [exportCodec, setExportCodec] = useState<ExportCodec>("auto");
+  const [exportMaxHeight, setExportMaxHeight] = useState<number | null>(null);
+  const [exportMaxFps, setExportMaxFps] = useState<number | null>(null);
   const [discordAv1, setDiscordAv1] = useState(config.upload.default_discord_use_av1);
   const [discordPlan, setDiscordPlan] = useState<DiscordFitPlan | null>(null);
   const [av1Supported, setAv1Supported] = useState(true);
@@ -337,6 +360,7 @@ export function ClipEditor({
         if (!active || ok) return;
         setAv1Supported(false);
         setDiscordAv1(false);
+        setExportCodec((c) => (c === "av1" ? "auto" : c));
       })
       .catch(() => {});
     return () => {
@@ -1184,6 +1208,16 @@ export function ClipEditor({
         keepHdr && clip.is_hdr
           ? { mode: "lossless_hdr" }
           : { mode: "gpu_tone_map_sdr", tonemap, use_av1: false };
+      // The HDR export keeps the recording's own picture; the choices are for SDR exports.
+      const output: OutputOptions | null =
+        keepHdr && clip.is_hdr
+          ? null
+          : {
+              quality: exportQuality,
+              codec: exportCodec === "av1" && !av1Supported ? "auto" : exportCodec,
+              max_height: exportHeightLimit,
+              max_fps: exportMaxFps,
+            };
       const res = await invoke<ExportResult>("export_clip", {
         payload: {
           clip_id: clip.id,
@@ -1194,6 +1228,7 @@ export function ClipEditor({
           normalize_loudness: normalizeLoudness,
           delete_original: deleteOriginal,
           edits: editOptions,
+          output,
         },
       });
       const requestedStartMs = keptSegments.length > 0 ? keptSegments[0][0] : Math.round(startMs);
@@ -1223,7 +1258,7 @@ export function ClipEditor({
       // A webhook has no Nitro: its limit is the server's (at most 100 MB, at boost level
       // 3). Say so now instead of after a full encode and upload.
       setErrorMsg(
-        `A Discord webhook never accepts more than ${WEBHOOK_MAX_MB} MB (less on servers without boosts). Pick ${WEBHOOK_MAX_MB >= 50 ? "50 MB or smaller" : "a smaller size"} to post directly, or use Copy and paste the clip into Discord yourself.`
+        `A Discord webhook never accepts more than ${WEBHOOK_MAX_MB} MB (less on servers without boosts). Pick ${WEBHOOK_MAX_MB} MB or smaller to post directly, or use Copy and paste the clip into Discord yourself.`
       );
       return;
     }
@@ -1499,6 +1534,22 @@ export function ClipEditor({
     () => computeCropOverlayPct(clip.width, clip.height, crop),
     [clip.width, clip.height, crop]
   );
+  // The picture an SDR export starts from (after the crop) and ends up with.
+  const exportSrcWidth = cropBoxPct
+    ? Math.round((clip.width * cropBoxPct.widthPct) / 100)
+    : clip.width;
+  const exportSrcHeight = cropBoxPct
+    ? Math.round((clip.height * cropBoxPct.heightPct) / 100)
+    : clip.height;
+  const exportHeightChoices = smallerChoices([1440, 1080, 720], exportSrcHeight);
+  // A limit picked before a crop made the picture smaller than it no longer does anything.
+  const exportHeightLimit =
+    exportMaxHeight !== null && exportHeightChoices.includes(exportMaxHeight)
+      ? exportMaxHeight
+      : null;
+  const exportSize = exportPictureSize(exportSrcWidth, exportSrcHeight, exportHeightLimit);
+  const exportTooBigForH264 =
+    Math.max(exportSize.width, exportSize.height) > H264_MAX_DIMENSION;
   const discordOverWarning =
     discordPlan && discordPlan.estimated_size_bytes > discordLimitMb * 1_000_000 * 0.96;
   const discordTooLong = discordPlan?.fits_limit === false;
@@ -2674,23 +2725,58 @@ export function ClipEditor({
               <span className="field-label-with-tip">
                 <span className="panel-label">Discord Smart Size-Fitter</span>
                 <HelpTip
-                  text="Automatically chooses resolution and bitrate so your clip fits under Discord's file limit without blocky mush."
-                  recommendation="10 MB for free Discord; 50 MB for Nitro Basic."
+                  text="Chooses the resolution (never below 720p), the frame rate and the bitrate so your clip fits under the size limit. The file is measured afterwards and encoded again if it came out too large."
+                  recommendation="10 MB for free Discord; 50 MB for Nitro Basic; 100 MB for a fully boosted server."
                 />
               </span>
             </div>
             <div className="size-pills">
-              {[10, 20, 25, 50, 500].map((mb) => (
+              {SIZE_CHOICES_MB.map((mb) => (
                 <button
                   type="button"
                   key={mb}
                   className={`size-pill ${discordLimitMb === mb ? "active" : ""}`}
-                  onClick={() => setDiscordLimitMb(mb)}
+                  onClick={() => {
+                    setDiscordLimitMb(mb);
+                    setCustomSizeText("");
+                  }}
                 >
                   {mb} MB
                 </button>
               ))}
             </div>
+            <label className="field-row">
+              <span className="field-label-with-tip">
+                Other size (MB)
+                <HelpTip
+                  text={`Any whole number from ${CUSTOM_SIZE_MIN_MB} to ${CUSTOM_SIZE_MAX_MB}, for a limit the buttons do not cover.`}
+                />
+              </span>
+              <input
+                type="number"
+                className="mono"
+                style={{ width: 76 }}
+                min={CUSTOM_SIZE_MIN_MB}
+                max={CUSTOM_SIZE_MAX_MB}
+                step={1}
+                placeholder="—"
+                aria-label="Other size in MB"
+                value={customSizeText}
+                onChange={(e) => {
+                  setCustomSizeText(e.target.value);
+                  const mb = parseCustomSizeMb(e.target.value);
+                  if (mb !== null) setDiscordLimitMb(mb);
+                }}
+                onBlur={() => {
+                  // Something that is not a usable size: show the size that is in effect.
+                  if (parseCustomSizeMb(customSizeText) === null) {
+                    setCustomSizeText(
+                      SIZE_CHOICES_MB.includes(discordLimitMb) ? "" : String(discordLimitMb)
+                    );
+                  }
+                }}
+              />
+            </label>
 
             {discordPlan && (
               <div
@@ -2707,6 +2793,13 @@ export function ClipEditor({
                 Plan: {discordPlan.out_width}x{discordPlan.out_height}@{discordPlan.out_fps} ·{" "}
                 {discordPlan.video_bitrate_kbps} kbps · Est.{" "}
                 {formatBytes(discordPlan.estimated_size_bytes)}
+              </div>
+            )}
+            {discordPlan?.below_sharpness_floor && !discordTooLong && (
+              <div style={{ fontSize: 11, color: "#fbbf24" }}>
+                At this length, {discordLimitMb} MB is not enough for a sharp 720p picture: it
+                will look soft or blocky in motion. A shorter selection or a larger size looks
+                better.
               </div>
             )}
             {discordTooLong && (
@@ -2833,6 +2926,112 @@ export function ClipEditor({
                   onChange={(e) => setKeepHdr(e.target.checked)}
                 />
               </label>
+            )}
+            {keepHdr && clip.is_hdr ? (
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                The HDR export keeps the recording's own picture. Quality, format, resolution
+                and frame-rate choices are for SDR exports: turn the switch above off to use
+                them.
+              </div>
+            ) : (
+              <>
+                <div className="field-row">
+                  <span className="field-label-with-tip">
+                    Quality
+                    <HelpTip
+                      text="How strongly the export is compressed. In the busy moments of a clip, Best may use as much data per second as the recording's busiest second holds, converted for the chosen format; Balanced three quarters of that; Smaller file half. Calm moments are compressed a little less or more to match. H.264 needs more data than HEVC or AV1 for the same picture, so an H.264 export of an AV1 recording can be larger than the recording."
+                      recommendation="Balanced."
+                    />
+                  </span>
+                  <select
+                    aria-label="Export quality"
+                    value={exportQuality}
+                    onChange={(e) => setExportQuality(e.target.value as ExportQuality)}
+                  >
+                    <option value="smaller">Smaller file</option>
+                    <option value="balanced">Balanced</option>
+                    <option value="best">Best</option>
+                  </select>
+                </div>
+                <div className="field-row">
+                  <span className="field-label-with-tip">
+                    Format
+                    <HelpTip
+                      text="H.264 plays everywhere. HEVC and AV1 give a smaller file at the same quality, but some phones, older TVs, browsers and editors cannot play them."
+                      recommendation="H.264 for sharing."
+                    />
+                  </span>
+                  <select
+                    aria-label="Export format"
+                    value={exportCodec === "av1" && !av1Supported ? "auto" : exportCodec}
+                    onChange={(e) => setExportCodec(e.target.value as ExportCodec)}
+                  >
+                    <option value="auto">H.264</option>
+                    <option value="hevc">HEVC</option>
+                    <option value="av1" disabled={!av1Supported}>
+                      {av1Supported ? "AV1" : "AV1 (not on this GPU)"}
+                    </option>
+                  </select>
+                </div>
+                {exportTooBigForH264 && (exportCodec === "auto" || exportCodec === "h264") && (
+                  <div style={{ fontSize: 11, color: "#fbbf24" }}>
+                    This picture is {exportSize.width}x{exportSize.height}. H.264 stops at{" "}
+                    {H264_MAX_DIMENSION} pixels a side, so the export will be{" "}
+                    {av1Supported ? "AV1" : "HEVC"} instead. Pick a lower resolution to get
+                    H.264.
+                  </div>
+                )}
+                {exportHeightChoices.length > 0 && (
+                  <div className="field-row">
+                    <span className="field-label-with-tip">
+                      Resolution
+                      <HelpTip
+                        text="Scales the picture down. A smaller picture gives a much smaller file."
+                        recommendation="Original, unless the file has to be small."
+                      />
+                    </span>
+                    <select
+                      aria-label="Export resolution"
+                      value={exportHeightLimit ?? ""}
+                      onChange={(e) =>
+                        setExportMaxHeight(e.target.value === "" ? null : Number(e.target.value))
+                      }
+                    >
+                      <option value="">Original ({exportSrcHeight}p)</option>
+                      {exportHeightChoices.map((h) => (
+                        <option key={h} value={h}>
+                          {h}p
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {smallerChoices([60, 30], clip.fps).length > 0 && (
+                  <div className="field-row">
+                    <span className="field-label-with-tip">
+                      Frame rate
+                      <HelpTip
+                        text="Lowers the frame rate. Where it can, the export shows every second or third frame so motion stays even: a 144 fps clip becomes 48 fps under the 60 limit."
+                        recommendation="Original, unless the file has to be small."
+                      />
+                    </span>
+                    <select
+                      aria-label="Export frame rate"
+                      value={exportMaxFps ?? ""}
+                      onChange={(e) =>
+                        setExportMaxFps(e.target.value === "" ? null : Number(e.target.value))
+                      }
+                    >
+                      <option value="">Original ({clip.fps} fps)</option>
+                      {smallerChoices([60, 30], clip.fps).map((f) => (
+                        <option key={f} value={f}>
+                          Up to {f} fps
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </>
             )}
             <label className="field-row">
               <span className="field-label-with-tip">

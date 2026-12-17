@@ -71,3 +71,35 @@ test("times and sizes are formatted for display", () => {
   eq(m.formatBytes(1024 * 1024), "1.0 MB", "one megabyte");
   eq(m.formatBytes(3 * 1024 ** 3), "3.00 GB", "gigabytes");
 });
+
+test("a typed size is a whole number of MB in range, and the buttons stop at 100", () => {
+  same(m.SIZE_CHOICES_MB, [10, 20, 25, 50, 100], "sizes offered as buttons");
+  eq(m.parseCustomSizeMb("35"), 35, "plain number");
+  eq(m.parseCustomSizeMb(" 500 "), 500, "upper end, spaces");
+  eq(m.parseCustomSizeMb("5"), 5, "lower end");
+  eq(m.parseCustomSizeMb("4"), null, "too small");
+  eq(m.parseCustomSizeMb("501"), null, "too large");
+  eq(m.parseCustomSizeMb(""), null, "empty");
+  eq(m.parseCustomSizeMb("12.5"), null, "not whole");
+  eq(m.parseCustomSizeMb("1e2"), null, "not digits");
+  eq(m.parseCustomSizeMb("-20"), null, "negative");
+});
+
+test("an export is only offered sizes and frame rates below the clip's own", () => {
+  same(m.smallerChoices([1440, 1080, 720], 2160), [1440, 1080, 720], "4K clip");
+  same(m.smallerChoices([1440, 1080, 720], 1440), [1080, 720], "1440p clip");
+  same(m.smallerChoices([1440, 1080, 720], 720), [], "720p clip: nothing to reduce to");
+  same(m.smallerChoices([60, 30], 144), [60, 30], "144 fps clip");
+  same(m.smallerChoices([60, 30], 60), [30], "60 fps clip");
+  same(m.smallerChoices([60, 30], 30), [], "30 fps clip");
+});
+
+test("the export size shown is the one the exporter will produce", () => {
+  same(m.exportPictureSize(3840, 2160, null), { width: 3840, height: 2160 }, "no limit");
+  same(m.exportPictureSize(3840, 2160, 1080), { width: 1920, height: 1080 }, "4K to 1080p");
+  same(m.exportPictureSize(5120, 1440, 1080), { width: 3840, height: 1080 }, "ultrawide to 1080p");
+  same(m.exportPictureSize(1920, 1080, 1440), { width: 1920, height: 1080 }, "never enlarged");
+  same(m.exportPictureSize(3840, 2160, 360), { width: 1280, height: 720 }, "never below 720p");
+  same(m.exportPictureSize(3440, 1440, 1080), { width: 2580, height: 1080 }, "even width");
+  eq(m.H264_MAX_DIMENSION, 4096, "H.264 limit");
+});

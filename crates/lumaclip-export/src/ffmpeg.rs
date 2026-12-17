@@ -239,6 +239,99 @@ pub fn probe_video_codec_name(ffmpeg_bin: &Path, path: &Path) -> Option<String> 
         .next()
 }
 
+/// FFmpeg's name for the codec of the first video stream of `path`, for an export that
+/// waits for the answer (normal priority).
+pub(crate) fn probe_video_codec_name_now(ffmpeg_bin: &Path, path: &Path) -> Option<String> {
+    probe_stream_values(ffmpeg_bin, path, "v:0", "stream=codec_name", CREATE_NO_WINDOW)?
+        .into_iter()
+        .next()
+}
+
+/// The video bitrate (kbit/s) of the busiest second within the `kept` ranges (seconds) of
+/// `path`, from the sizes of its packets. `None` when ffprobe could not read them.
+///
+/// Only the kept ranges count: what is cut out of a selection is usually the quiet part, and
+/// measuring across it would make the footage that is kept look calmer than it is.
+pub(crate) fn probe_busiest_second_kbps(
+    ffmpeg_bin: &Path,
+    path: &Path,
+    kept: &[(f64, f64)],
+) -> Option<u32> {
+    if kept.is_empty() {
+        return None;
+    }
+    let ffprobe = resolve_ffprobe_binary(ffmpeg_bin);
+    let intervals = kept
+        .iter()
+        .map(|&(start, end)| format!("{:.3}%{:.3}", start.max(0.0), end.max(start + 0.1)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = Command::new(&ffprobe)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-read_intervals",
+            &intervals,
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,size",
+            "-of",
+            "csv=p=0",
+            &path.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    busiest_second_kbps(&String::from_utf8_lossy(&output.stdout), kept)
+}
+
+/// `pts_time,size` lines (ffprobe's CSV) to the bitrate of the busiest window of about one
+/// second inside the `kept` ranges.
+///
+/// ffprobe starts each interval at the keyframe before it, so packets outside the ranges,
+/// and the same packet twice when two ranges are close, are expected and dropped here. Each
+/// range is divided into a whole number of equal windows of 0.75 to 1.5 s (shorter only when
+/// the range itself is), so no window is a sliver that one keyframe would dominate.
+pub(crate) fn busiest_second_kbps(csv: &str, kept: &[(f64, f64)]) -> Option<u32> {
+    let mut packets: Vec<(f64, u64)> = csv
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.trim().split(',');
+            let pts = fields.next()?.trim().parse::<f64>().ok()?;
+            let size = fields.next()?.trim().parse::<u64>().ok()?;
+            Some((pts, size))
+        })
+        .collect();
+    packets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    packets.dedup_by(|a, b| a.0 == b.0);
+
+    let mut counted = 0usize;
+    let mut busiest = 0.0f64;
+    for &(start, end) in kept {
+        let length = end - start;
+        if length <= 0.0 {
+            continue;
+        }
+        let windows = (length.round() as usize).max(1);
+        let window_secs = length / windows as f64;
+        let mut bytes = vec![0u64; windows];
+        for &(pts, size) in packets.iter().filter(|&&(pts, _)| pts >= start && pts < end) {
+            let window = (((pts - start) / window_secs) as usize).min(windows - 1);
+            bytes[window] += size;
+            counted += 1;
+        }
+        for window_bytes in bytes {
+            busiest = busiest.max(window_bytes as f64 * 8.0 / window_secs / 1000.0);
+        }
+    }
+    (counted >= 2 && busiest > 0.0).then_some(busiest.round() as u32)
+}
+
 /// Returns the container duration of `path` in milliseconds, or `None` if ffprobe is missing
 /// or the file cannot be parsed.
 pub fn probe_media_duration_ms(ffmpeg_bin: &Path, path: &Path) -> Option<u64> {
