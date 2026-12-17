@@ -44,8 +44,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellLinkW, ShellLink, FOS_FORCEFILESYSTEM,
-    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FOLDERID_Desktop, FOLDERID_Programs, FileOpenDialog, IFileOpenDialog, IShellLinkW,
+    SHGetKnownFolderPath, ShellLink, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
@@ -72,7 +73,7 @@ const BUNDLE_TRAILER_LEN: u64 = 24;
 const BUNDLE_REQUIRED_FILES: [&str; 1] = ["LumaClip.exe"];
 
 const APP_NAME: &str = "LumaClip";
-const APP_VERSION: &str = "0.1.0";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_PUBLISHER: &str = "LumaClip";
 const APP_EXE_NAME: &str = "LumaClip.exe";
 const FFMPEG_EXE_NAME: &str = "ffmpeg.exe";
@@ -181,6 +182,25 @@ pub struct UninstallEntry {
 
 impl InstallPaths {
     pub fn resolve(install_dir: PathBuf) -> Self {
+        let mut paths = Self::from_env_roots(install_dir);
+        // Ask Windows where the Desktop and Start Menu really are. With OneDrive folder
+        // backup the Desktop is not %USERPROFILE%\Desktop, and a shortcut written there
+        // lands in a stray folder the user never sees.
+        if let Some(desktop) = known_folder_path(&FOLDERID_Desktop) {
+            paths.desktop_shortcut = Some(desktop.join("LumaClip.lnk"));
+        }
+        if let Some(programs) = known_folder_path(&FOLDERID_Programs) {
+            let dir = programs.join(APP_NAME);
+            paths.start_menu_app_shortcut = Some(dir.join("LumaClip.lnk"));
+            paths.start_menu_uninstall_shortcut = Some(dir.join("Uninstall LumaClip.lnk"));
+            paths.start_menu_dir = Some(dir);
+        }
+        paths
+    }
+
+    /// The locations earlier versions used, built from environment variables. Still needed
+    /// to clean up shortcuts those versions created.
+    pub fn from_env_roots(install_dir: PathBuf) -> Self {
         let userprofile = std::env::var("USERPROFILE").ok();
         let appdata = std::env::var("APPDATA").ok();
         Self::from_roots(install_dir, userprofile.as_deref(), appdata.as_deref())
@@ -227,6 +247,85 @@ impl InstallPaths {
             start_menu_app_shortcut,
             start_menu_uninstall_shortcut,
         }
+    }
+}
+
+fn known_folder_path(id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+        let path = pwstr.to_string().ok().filter(|s| !s.trim().is_empty());
+        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        path.map(PathBuf::from)
+    }
+}
+
+/// Where to install when the user typed or passed `raw`. The installer and uninstaller
+/// remove every DLL in the install folder, so the folder must be LumaClip's own: a relative
+/// path is made absolute, and an existing folder that holds other things (`D:\Games`)
+/// gets a `LumaClip` subfolder instead of being used directly.
+pub fn normalize_install_dir(raw: &Path) -> PathBuf {
+    let dir = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(raw))
+            .unwrap_or_else(|_| raw.to_path_buf())
+    };
+    let named_lumaclip = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(APP_NAME));
+    let is_previous_install =
+        dir.join(APP_EXE_NAME).is_file() || dir.join(UNINSTALLER_EXE_NAME).is_file();
+    let has_other_content = fs::read_dir(&dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false);
+    if has_other_content && !named_lumaclip && !is_previous_install {
+        dir.join(APP_NAME)
+    } else {
+        dir
+    }
+}
+
+/// The uninstaller is this same program without the payload. Started without `--uninstall`
+/// (double-clicked in the install folder) it used to open as "Install LumaClip" aimed at
+/// the live installation.
+fn forced_uninstall_mode(exe_name: &str, has_payload: bool, install_registered: bool) -> bool {
+    exe_name.eq_ignore_ascii_case(UNINSTALLER_EXE_NAME) || (!has_payload && install_registered)
+}
+
+/// Whether "start with Windows" should be on for this run. An upgrade keeps what the user
+/// has now (the app's own Settings switch writes the same registry value); only a first
+/// install uses the installer's default.
+fn autostart_choice(
+    explicitly_disabled: bool,
+    existing_install: bool,
+    currently_enabled: bool,
+    first_install_default: bool,
+) -> bool {
+    if explicitly_disabled {
+        false
+    } else if existing_install {
+        currently_enabled
+    } else {
+        first_install_default
+    }
+}
+
+/// True when the HKCU Run value that starts LumaClip with Windows exists.
+fn autostart_is_registered() -> bool {
+    let w_key = to_wide(RUN_KEY_PATH);
+    let w_val = to_wide(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w_key.as_ptr()), 0, KEY_READ, &mut hkey).is_err()
+        {
+            return false;
+        }
+        let found =
+            RegQueryValueExW(hkey, PCWSTR(w_val.as_ptr()), None, None, None, None).is_ok();
+        let _ = RegCloseKey(hkey);
+        found
     }
 }
 
@@ -680,18 +779,20 @@ impl Drop for ComApartmentGuard {
 struct OwnedMutex(HANDLE);
 
 impl OwnedMutex {
-    fn try_acquire(name: PCWSTR) -> Option<Self> {
+    /// `Err(())` when another Setup or uninstaller is already running. `Ok(None)` when the
+    /// mutex could not be created at all: that must not block setup.
+    fn acquire_single_instance(name: PCWSTR) -> std::result::Result<Option<Self>, ()> {
         unsafe {
             match CreateMutexW(None, false, name) {
                 Ok(handle) => {
                     if GetLastError() == ERROR_ALREADY_EXISTS {
                         let _ = CloseHandle(handle);
-                        None
+                        Err(())
                     } else {
-                        Some(Self(handle))
+                        Ok(Some(Self(handle)))
                     }
                 }
-                Err(_) => None,
+                Err(_) => Ok(None),
             }
         }
     }
@@ -1147,7 +1248,12 @@ where
         bail!("Install directory cannot be empty");
     }
 
-    let paths = InstallPaths::resolve(cfg.install_dir.clone());
+    let paths = InstallPaths::resolve(normalize_install_dir(&cfg.install_dir));
+
+    // Read the embedded release before touching anything: a damaged download used to stop
+    // the running app and delete the existing FFmpeg and DLLs first, and only then fail.
+    let current_exe = std::env::current_exe().context("Failed to locate current installer exe")?;
+    let bundle = parse_appended_bundle(&current_exe)?;
 
     on_progress(10, "Stopping running LumaClip processes...");
     stop_running_lumaclip_processes()?;
@@ -1163,9 +1269,6 @@ where
     remove_file_with_retry(&paths.ffprobe_exe)?;
     remove_installed_dlls(&paths.install_dir)?;
 
-    let current_exe = std::env::current_exe().context("Failed to locate current installer exe")?;
-    let bundle = parse_appended_bundle(&current_exe)?;
-
     let mut installed_payload_bytes = bundle.zip_offset;
     let total_entries = bundle.entries.len().max(1);
     for (idx, entry) in bundle.entries.iter().enumerate() {
@@ -1180,49 +1283,68 @@ where
     write_uninstaller_stub(&current_exe, bundle.zip_offset, &paths.uninstaller_exe)?;
 
     on_progress(90, "Creating shortcuts & Windows integration...");
+    let mut shortcut_failed = false;
     if !cfg.portable_test {
-        remove_legacy_shortcuts(&paths);
+        // Registry first: once the files are in place the app must have its Add/Remove
+        // Programs entry, whatever happens to the (optional) shortcuts below.
+        set_autostart_registry(cfg.autostart_app, &paths.app_exe)?;
+        let entry = build_uninstall_entry(&paths, installed_payload_bytes);
+        write_uninstall_registry(&entry)?;
 
+        remove_legacy_shortcuts(&paths);
+        // Shortcuts that an earlier version put in the environment-variable locations.
+        let old = InstallPaths::from_env_roots(paths.install_dir.clone());
+        for (old_lnk, new_lnk) in [
+            (&old.desktop_shortcut, &paths.desktop_shortcut),
+            (&old.start_menu_app_shortcut, &paths.start_menu_app_shortcut),
+            (&old.start_menu_uninstall_shortcut, &paths.start_menu_uninstall_shortcut),
+        ] {
+            if old_lnk != new_lnk {
+                if let Some(lnk) = old_lnk {
+                    let _ = remove_file_if_exists(lnk);
+                }
+            }
+        }
+
+        let description = "LumaClip — RTX 40+ AV1 10-bit HDR Recorder & Studio";
         if cfg.create_desktop_shortcut {
             if let Some(desktop_lnk) = &paths.desktop_shortcut {
-                create_shortcut(
+                shortcut_failed |= create_shortcut(
                     desktop_lnk,
                     &paths.app_exe,
                     "",
                     &paths.install_dir,
-                    "LumaClip — RTX 40+ AV1 10-bit HDR Recorder & Studio",
+                    description,
                     &paths.app_exe,
-                )?;
+                )
+                .is_err();
             }
         }
 
         if cfg.create_start_menu_shortcuts {
             if let Some(app_lnk) = &paths.start_menu_app_shortcut {
-                create_shortcut(
+                shortcut_failed |= create_shortcut(
                     app_lnk,
                     &paths.app_exe,
                     "",
                     &paths.install_dir,
-                    "LumaClip — RTX 40+ AV1 10-bit HDR Recorder & Studio",
+                    description,
                     &paths.app_exe,
-                )?;
+                )
+                .is_err();
             }
             if let Some(uninst_lnk) = &paths.start_menu_uninstall_shortcut {
-                create_shortcut(
+                shortcut_failed |= create_shortcut(
                     uninst_lnk,
                     &paths.uninstaller_exe,
                     "--uninstall",
                     &paths.install_dir,
                     "Uninstall LumaClip",
                     &paths.uninstaller_exe,
-                )?;
+                )
+                .is_err();
             }
         }
-
-        set_autostart_registry(cfg.autostart_app, &paths.app_exe)?;
-
-        let entry = build_uninstall_entry(&paths, installed_payload_bytes);
-        write_uninstall_registry(&entry)?;
     }
 
     if cfg.launch_app {
@@ -1233,8 +1355,24 @@ where
             .with_context(|| format!("Failed to launch {}", paths.app_exe.display()))?;
     }
 
-    on_progress(100, "LumaClip installation complete.");
+    on_progress(
+        100,
+        if shortcut_failed {
+            "LumaClip is installed (a shortcut could not be created)."
+        } else {
+            "LumaClip installation complete."
+        },
+    );
     Ok(paths)
+}
+
+/// `cmd` arguments that repeat `action` once a second (up to 60 times) until `gone` no
+/// longer exists.
+fn self_delete_command(action: &str, gone: &Path) -> String {
+    format!(
+        "/C for /L %i in (1,1,60) do @(ping 127.0.0.1 -n 2 >nul & {action} 2>nul & if not exist \"{}\" exit)",
+        gone.display()
+    )
 }
 
 fn perform_uninstall<F>(install_dir: &Path, mut on_progress: F) -> Result<()>
@@ -1246,12 +1384,26 @@ where
     on_progress(15, "Stopping running LumaClip processes...");
     stop_running_lumaclip_processes()?;
 
-    on_progress(35, "Removing startup & Add/Remove Programs entries...");
+    on_progress(35, "Removing startup entry...");
     set_autostart_registry(false, &paths.app_exe)?;
-    delete_uninstall_registry()?;
 
     on_progress(55, "Removing Desktop & Start Menu shortcuts...");
     remove_legacy_shortcuts(&paths);
+    // Also where earlier versions put them (environment-variable Desktop / Start Menu).
+    let old = InstallPaths::from_env_roots(paths.install_dir.clone());
+    for lnk in [
+        &old.desktop_shortcut,
+        &old.start_menu_app_shortcut,
+        &old.start_menu_uninstall_shortcut,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = remove_file_if_exists(lnk);
+    }
+    if let Some(sm_dir) = &old.start_menu_dir {
+        let _ = fs::remove_dir(sm_dir);
+    }
     if let Some(desktop_lnk) = &paths.desktop_shortcut {
         let _ = remove_file_if_exists(desktop_lnk);
     }
@@ -1272,6 +1424,10 @@ where
     remove_installed_dlls(&paths.install_dir)?;
     remove_file_with_retry(&paths.install_dir.join(LEGACY_STUDIO_EXE_NAME))?;
     remove_file_with_retry(&paths.install_dir.join(LEGACY_DAEMON_EXE_NAME))?;
+
+    // Only now: had this been removed first, a locked file above would leave an installed
+    // app with no entry in Settings > Apps to uninstall it from.
+    delete_uninstall_registry()?;
 
     let current_exe = std::env::current_exe().ok();
     let running_from_install_dir = current_exe
@@ -1299,19 +1455,24 @@ where
                 })
                 .unwrap_or(false);
 
+            // This program cannot delete itself while it runs, and in the GUI it keeps
+            // running until the user clicks Finish. Retry once a second for a minute
+            // instead of once after one second, and run from %TEMP% so the helper's own
+            // working directory does not keep the install folder alive.
             let raw_cmd = if only_self_remains {
-                format!(
-                    "/C ping 127.0.0.1 -n 2 >nul & rmdir /S /Q \"{}\"",
+                self_delete_command(&format!(
+                    "rmdir /S /Q \"{}\"",
                     paths.install_dir.display()
-                )
+                ), &paths.install_dir)
             } else {
-                format!(
-                    "/C ping 127.0.0.1 -n 2 >nul & del /F /Q \"{}\"",
-                    self_exe.display()
+                self_delete_command(
+                    &format!("del /F /Q \"{}\"", self_exe.display()),
+                    &self_exe,
                 )
             };
             let _ = Command::new("cmd")
                 .raw_arg(&raw_cmd)
+                .current_dir(std::env::temp_dir())
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .spawn();
         }
@@ -1726,7 +1887,19 @@ unsafe extern "system" fn wnd_proc(
                     chk_h,
                     *id,
                 );
-                if *id != IDC_CHK_AUTOSTART {
+                // Autostart: an upgrade shows what the user has now, so installing an update
+                // does not silently turn it off; a first install leaves it unticked.
+                let checked = if *id == IDC_CHK_AUTOSTART {
+                    autostart_choice(
+                        false,
+                        read_uninstall_install_location().is_some(),
+                        autostart_is_registered(),
+                        false,
+                    )
+                } else {
+                    true
+                };
+                if checked {
                     SendMessageW(chk, BM_SETCHECK, WPARAM(BST_CHECKED_VAL as usize), LPARAM(0));
                 }
                 state.set_control_font(hwnd, *id, state.font_body);
@@ -1942,7 +2115,9 @@ unsafe extern "system" fn wnd_proc(
                 right: pad + inner_w,
                 bottom: state.scale(70),
             };
-            let mut sub_w = to_wide("RTX 40+ AV1 10-bit HDR Replay Recorder & Studio  •  v0.1.0");
+            let mut sub_w = to_wide(&format!(
+                "RTX 40+ AV1 10-bit HDR Replay Recorder & Studio  •  v{APP_VERSION}"
+            ));
             sub_w.pop();
             DrawTextW(hdc, &mut sub_w, &mut sub_rc, DT_LEFT | DT_SINGLELINE);
 
@@ -2421,7 +2596,40 @@ fn main() {
         return;
     }
 
-    let _installer_mutex = OwnedMutex::try_acquire(w!("Local\\LumaClipInstallerMutex"));
+    // Two instances would delete each other's freshly written files.
+    let Ok(_installer_mutex) =
+        OwnedMutex::acquire_single_instance(w!("Local\\LumaClipInstallerMutex"))
+    else {
+        if !opts.silent {
+            show_message_box(
+                None,
+                "LumaClip Setup",
+                "LumaClip Setup is already running.",
+                MB_OK.0 | MB_ICONINFORMATION.0,
+            );
+        }
+        std::process::exit(3);
+    };
+
+    let mut opts = opts;
+    if !opts.uninstall {
+        let exe = std::env::current_exe().ok();
+        let exe_name = exe
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let has_payload = exe.as_deref().is_some_and(|p| parse_appended_bundle(p).is_ok());
+        if forced_uninstall_mode(
+            &exe_name,
+            has_payload,
+            read_uninstall_install_location().is_some(),
+        ) {
+            opts.uninstall = true;
+        }
+    }
+    let existing_install = read_uninstall_install_location().is_some();
 
     if opts.silent {
         let res = if opts.uninstall {
@@ -2432,7 +2640,12 @@ fn main() {
                 install_dir: opts.install_dir.clone().unwrap_or_else(default_install_dir),
                 create_desktop_shortcut: !opts.no_shortcuts,
                 create_start_menu_shortcuts: !opts.no_shortcuts,
-                autostart_app: !opts.no_autostart,
+                autostart_app: autostart_choice(
+                    opts.no_autostart,
+                    existing_install,
+                    autostart_is_registered(),
+                    true,
+                ),
                 launch_app: !opts.no_launch,
                 portable_test: opts.portable_test,
             };
@@ -2469,6 +2682,66 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_dir_is_made_safe_for_the_dll_cleanup() {
+        let root = std::env::temp_dir().join(format!("lumaclip_inst_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // A folder that holds other things gets its own LumaClip subfolder.
+        let games = root.join("Games");
+        fs::create_dir_all(&games).unwrap();
+        fs::write(games.join("other.dll"), b"x").unwrap();
+        assert_eq!(normalize_install_dir(&games), games.join("LumaClip"));
+
+        // An empty folder, a new folder, a folder named LumaClip and a previous install are
+        // used as they are.
+        let empty = root.join("Empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(normalize_install_dir(&empty), empty);
+        assert_eq!(normalize_install_dir(&root.join("New")), root.join("New"));
+        let named = root.join("LumaClip");
+        fs::create_dir_all(named.join("LumaClip")).unwrap(); // app data lives in here
+        assert_eq!(normalize_install_dir(&named), named);
+        let previous = root.join("Apps");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join(APP_EXE_NAME), b"x").unwrap();
+        assert_eq!(normalize_install_dir(&previous), previous);
+
+        // Relative input becomes absolute.
+        assert!(normalize_install_dir(Path::new("some_relative_dir")).is_absolute());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_uninstaller_never_opens_as_an_installer() {
+        assert!(forced_uninstall_mode("LumaClipUninstaller.exe", false, true));
+        assert!(forced_uninstall_mode("lumaclipuninstaller.EXE", true, false));
+        // A payload-less copy under another name, with LumaClip installed.
+        assert!(forced_uninstall_mode("Setup (1).exe", false, true));
+        // The real installer, and a payload-less dev build on a clean machine.
+        assert!(!forced_uninstall_mode("LumaClipSetup.exe", true, true));
+        assert!(!forced_uninstall_mode("lumaclip-installer.exe", false, false));
+    }
+
+    #[test]
+    fn an_upgrade_keeps_the_current_autostart_choice() {
+        // First install: the installer's own default.
+        assert!(autostart_choice(false, false, false, true));
+        assert!(!autostart_choice(false, false, false, false));
+        // Upgrade: whatever is set now, regardless of the default.
+        assert!(autostart_choice(false, true, true, false));
+        assert!(!autostart_choice(false, true, false, true));
+        // --no-autostart always wins.
+        assert!(!autostart_choice(true, true, true, true));
+    }
+
+    #[test]
+    fn self_delete_retries_until_the_target_is_gone() {
+        let cmd = self_delete_command(r#"del /F /Q "C:\A (x86)\u.exe""#, Path::new(r"C:\A (x86)\u.exe"));
+        assert!(cmd.starts_with("/C for /L %i in (1,1,60) do @("));
+        assert!(cmd.contains(r#"if not exist "C:\A (x86)\u.exe" exit)"#));
+    }
 
     #[test]
     fn cli_parses_silent_and_custom_dir() {
@@ -2583,7 +2856,8 @@ mod tests {
 
         let entry = build_uninstall_entry(&paths, 2_097_152);
         assert_eq!(entry.display_name, "LumaClip");
-        assert_eq!(entry.display_version, "0.1.0");
+        // Taken from the crate version, so Settings > Apps shows the real release.
+        assert_eq!(entry.display_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(entry.publisher, "LumaClip");
         assert_eq!(entry.install_location, r"C:\Apps\LumaClip");
         assert_eq!(entry.display_icon, r"C:\Apps\LumaClip\LumaClip.exe,0");

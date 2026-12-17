@@ -3,7 +3,10 @@ param(
     [string]$FfmpegDir = "",
     [switch]$AllowStaticFfmpeg,
     [switch]$SkipFrontend,
-    [switch]$Offline
+    [switch]$Offline,
+    # Build an installer without FFmpeg (development only: exports will not work
+    # unless the user has FFmpeg on PATH).
+    [switch]$NoFfmpeg
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,7 +57,10 @@ try {
             $dir = Split-Path -Parent $ffCmd.Source
             $ff = Join-Path $dir "ffmpeg.exe"
             $fp = Join-Path $dir "ffprobe.exe"
-            if ((Test-Path $fp) -and ((Test-SharedFfmpegDir $dir) -or $AllowStatic -or ((Get-Item $ff).Length -le 80MB))) {
+            # A small ffmpeg.exe with no avcodec DLL next to it is a shared build without its
+            # libraries or a package-manager shim (winget Links, Chocolatey, Scoop): bundling
+            # it would ship an FFmpeg that cannot start.
+            if ((Test-Path $fp) -and ((Test-SharedFfmpegDir $dir) -or $AllowStatic)) {
                 return $dir
             }
         }
@@ -114,8 +120,12 @@ try {
     $ffBinDir = Find-FfmpegBinDir -ExplicitDir $FfmpegDir -AllowStatic:$AllowStaticFfmpeg
     if ($ffBinDir) {
         Write-Host "[build-release] Bundling FFmpeg + ffprobe (+ shared DLLs) from: $ffBinDir"
+    } elseif ($NoFfmpeg) {
+        Write-Warning "[build-release] -NoFfmpeg: building LumaClipSetup.exe with LumaClip.exe only. Exports need FFmpeg on PATH on the target machine."
     } else {
-        Write-Warning "[build-release] Shared FFmpeg build (ffmpeg.exe + ffprobe.exe + avcodec-*.dll) not found. Install 'winget install Gyan.FFmpeg.Shared' or pass -FfmpegDir <shared-bin> to bundle shared FFmpeg (~30-40 MB compressed). Building LumaClipSetup.exe with LumaClip.exe only."
+        # The installer tells users FFmpeg is bundled and removes any FFmpeg already in the
+        # install folder, so a release without it must not be produced by accident.
+        throw "[build-release] Shared FFmpeg build (ffmpeg.exe + ffprobe.exe + avcodec-*.dll) not found. Install 'winget install Gyan.FFmpeg.Shared', pass -FfmpegDir <shared-bin>, or pass -NoFfmpeg for a development build without FFmpeg."
     }
 
     Ensure-MsvcEnv
@@ -175,6 +185,15 @@ try {
             $dstDll = Join-Path $distDir $dll.Name
             Copy-Item -Force -Path $dll.FullName -Destination $dstDll
             $bundleItems.Add(@{ Path = $dstDll; Entry = $dll.Name })
+        }
+
+        # Prove the staged copies start (all DLLs present) before they go into a release.
+        foreach ($tool in @($distFfmpeg, $distFfprobe)) {
+            $versionLine = & $tool -hide_banner -version 2>&1 | Select-Object -First 1
+            if ($LASTEXITCODE -ne 0) {
+                throw "[build-release] Staged $(Split-Path -Leaf $tool) does not run (exit code $LASTEXITCODE). Check that '$ffBinDir' is a complete FFmpeg build."
+            }
+            Write-Host "[build-release] Bundled: $versionLine"
         }
     }
 
