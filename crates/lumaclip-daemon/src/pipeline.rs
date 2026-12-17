@@ -3096,18 +3096,34 @@ fn execute_replay_save_job(
                     "Replay buffer is still filling — try again in 2 seconds"
                 ));
             }
-            mux_gop_reader_to_mp4(
-                slots.len(),
-                || {
-                    let snap = snapshotter.clone();
-                    Ok(slots
-                        .clone()
-                        .into_iter()
-                        .map(move |slot| snap.read_gop_slot(&slot)))
-                },
-                cfg.audio.aac_bitrate_kbps,
-                &mp4_path,
-            )?
+            let mux_slots = |slots: Vec<_>| {
+                mux_gop_reader_to_mp4(
+                    slots.len(),
+                    || {
+                        let snap = snapshotter.clone();
+                        Ok(slots
+                            .clone()
+                            .into_iter()
+                            .map(move |slot| snap.read_gop_slot(&slot)))
+                    },
+                    cfg.audio.aac_bitrate_kbps,
+                    &mp4_path,
+                )
+            };
+            match mux_slots(slots) {
+                Ok(mux) => mux,
+                Err(first_err) => {
+                    // The recorder keeps writing while a save reads: on a nearly full ring
+                    // the oldest slot of the snapshot can be overwritten before it is read.
+                    // A fresh snapshot no longer contains that slot, so try once more.
+                    tracing::warn!("Replay save failed ({first_err:#}); retrying with a fresh snapshot");
+                    let slots = snapshotter.snapshot_slots(duration_secs)?;
+                    if slots.is_empty() {
+                        return Err(first_err);
+                    }
+                    mux_slots(slots)?
+                }
+            }
         }
         RingStorageMode::RamOnly => {
             let gops = snapshotter.snapshot_last(duration_secs)?;
@@ -3158,9 +3174,10 @@ fn execute_spill_save_job(
         cfg.audio.aac_bitrate_kbps,
         &mp4_path,
     )?;
+    let mut muxed_gops = mux.gops_muxed.max(1);
 
     let written_mp4 = mp4_path.clone();
-    let res = finalize_saved_clip(
+    let first = finalize_saved_clip(
         clip_id,
         now,
         mp4_path,
@@ -3171,12 +3188,44 @@ fn execute_spill_save_job(
         paths,
         ui_notifier,
     );
-    if res.is_err() {
+    if first.is_err() {
         // The spill file is kept and will be muxed again, so drop this uncatalogued MP4
         // instead of leaving one more full-size orphan behind on every retry.
         let _ = std::fs::remove_file(&written_mp4);
+        return first;
     }
-    res
+
+    // The recording changed resolution, codec or HDR state part-way (the muxer ends a file
+    // there): everything after that point becomes its own clip instead of being lost or
+    // written with the wrong headers.
+    while muxed_gops < gop_count {
+        let skip = muxed_gops;
+        let part_id = Uuid::new_v4().to_string();
+        let (part_now, part_path) = build_unique_clip_dest(&part_id, game_name, cfg)?;
+        let part = mux_gop_reader_to_mp4(
+            gop_count - skip,
+            || Ok(GopSpillIter::open(spill_path)?.skip(skip).take(gop_count - skip)),
+            cfg.audio.aac_bitrate_kbps,
+            &part_path,
+        )?;
+        muxed_gops += part.gops_muxed.max(1);
+        let written_part = part_path.clone();
+        if let Err(e) = finalize_saved_clip(
+            part_id,
+            part_now,
+            part_path,
+            part,
+            game_name,
+            game_exe,
+            cfg,
+            paths,
+            ui_notifier,
+        ) {
+            let _ = std::fs::remove_file(&written_part);
+            return Err(e);
+        }
+    }
+    first
 }
 
 #[allow(clippy::too_many_arguments)]

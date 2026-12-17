@@ -79,6 +79,7 @@ pub struct MfAacEncoder {
     out_sample: IMFSample,
     out_buf: IMFMediaBuffer,
     sample_rate: u32,
+    bitrate_kbps: u32,
     pcm_queue: Vec<i16>,
     pcm_read_pos: usize,
     next_pts_100ns: i64,
@@ -144,6 +145,7 @@ impl MfAacEncoder {
                 out_sample,
                 out_buf,
                 sample_rate,
+                bitrate_kbps,
                 pcm_queue: Vec::with_capacity(4096),
                 pcm_read_pos: 0,
                 next_pts_100ns: 0,
@@ -152,6 +154,14 @@ impl MfAacEncoder {
                 _com_guard: com_guard,
             })
         }
+    }
+
+    /// Replaces the underlying encoder with a fresh one. After a failed call the transform
+    /// can be left refusing all further input, which would silence the track for the rest
+    /// of the session.
+    pub fn reset(&mut self) -> Result<()> {
+        *self = Self::new(self.bitrate_kbps)?;
+        Ok(())
     }
 
     /// Feeds 48 kHz Stereo interleaved `i16` PCM samples and returns zero or more encoded
