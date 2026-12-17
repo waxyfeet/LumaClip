@@ -1084,6 +1084,66 @@ pub fn is_privacy_blocked_window(
     })
 }
 
+/// How long a window has to look like a game, poll after poll, before it is treated as one.
+pub const GAME_QUALIFY_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A new window of the process that was the game this recently is the game at once. Games
+/// destroy and recreate their window (display-mode change, splash screen to main window),
+/// and the recorder forgets the old window the moment it is gone.
+pub const GAME_PROCESS_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Keeps a window that looks like a game only for a moment (a launcher's splash screen, a
+/// program passing through full screen) from being taken for the game: one poll that says
+/// "game" used to be enough, and the window then stayed the game until it was closed.
+#[derive(Debug, Default)]
+pub struct GameQualifier {
+    /// The window being watched and when it first looked like a game.
+    candidate: Option<(isize, std::time::Instant)>,
+    /// The process that was last known to be the game, and when.
+    recent_game: Option<(u32, std::time::Instant)>,
+}
+
+impl GameQualifier {
+    /// Call on every poll during which process `pid` is the game.
+    pub fn note_active_game(&mut self, pid: u32, now: std::time::Instant) {
+        if pid != 0 {
+            self.recent_game = Some((pid, now));
+        }
+    }
+
+    /// Call once per poll. `window`: the window that looks like a game in this poll, if
+    /// any, as (window handle, process id). `trusted`: no waiting for it (it is the game
+    /// already, or the user listed its program as a game). Returns whether that window may
+    /// be treated as the game now.
+    pub fn admit(
+        &mut self,
+        window: Option<(isize, u32)>,
+        trusted: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        let Some((hwnd, pid)) = window else {
+            self.candidate = None; // the wait starts over when it stops looking like one
+            return false;
+        };
+        let same_game = self.recent_game.is_some_and(|(game_pid, seen)| {
+            game_pid == pid && now.saturating_duration_since(seen) <= GAME_PROCESS_GRACE
+        });
+        if trusted || same_game {
+            self.candidate = None;
+            return true;
+        }
+        match self.candidate {
+            Some((watched, since)) if watched == hwnd => {
+                now.saturating_duration_since(since) >= GAME_QUALIFY_FOR
+            }
+            _ => {
+                self.candidate = Some((hwnd, now));
+                false
+            }
+        }
+    }
+}
+
 /// Accepts borderless, fullscreen, and windowed games `>= 800x600`.
 pub fn is_windowed_game_rect(width: i32, height: i32) -> bool {
     width >= 800 && height >= 600
@@ -1214,9 +1274,79 @@ unsafe fn query_window_geometry_and_coverage(hwnd: HWND) -> (i32, i32, bool) {
 mod tests {
     use super::*;
 
-    /// Regression: the UI-framework / overlay / "no fullscreen or library path" vetoes ran
-    /// before any positive signal and could not be overridden, so some real games (Qt/CEF/
-    /// Electron based, or windowed outside a known library) could never be recorded.
+    #[test]
+    fn a_window_has_to_look_like_a_game_for_two_seconds_without_a_gap() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let w = |hwnd: isize| Some((hwnd, 100 + hwnd as u32)); // each window its own process
+        let mut gate = GameQualifier::default();
+
+        // Seen for the first time, and on the polls that follow: not yet.
+        assert!(!gate.admit(w(7), false, at(0)));
+        assert!(!gate.admit(w(7), false, at(250)));
+        assert!(!gate.admit(w(7), false, at(1750)));
+        // Two seconds after it was first seen: it is the game.
+        assert!(gate.admit(w(7), false, at(2000)));
+        // From then on the recorder passes it as trusted.
+        assert!(gate.admit(w(7), true, at(2250)));
+
+        // A window that stops looking like a game starts over.
+        let mut gate = GameQualifier::default();
+        assert!(!gate.admit(w(7), false, at(0)));
+        assert!(!gate.admit(w(7), false, at(1500)));
+        assert!(!gate.admit(None, false, at(1750)));
+        assert!(!gate.admit(w(7), false, at(2000)));
+        assert!(!gate.admit(w(7), false, at(3750)));
+        assert!(gate.admit(w(7), false, at(4000)));
+
+        // So does a different window taking its place.
+        let mut gate = GameQualifier::default();
+        assert!(!gate.admit(w(7), false, at(0)));
+        assert!(!gate.admit(w(8), false, at(1900)));
+        assert!(!gate.admit(w(8), false, at(2100)));
+        assert!(gate.admit(w(8), false, at(3900)));
+
+        // A trusted window never waits, and nothing is admitted without a window.
+        let mut gate = GameQualifier::default();
+        assert!(gate.admit(w(9), true, at(0)));
+        assert!(!gate.admit(None, true, at(250)));
+        // A splash screen that is gone after a second never becomes the game.
+        assert!(!gate.admit(w(5), false, at(500)));
+        assert!(!gate.admit(w(5), false, at(1500)));
+        assert!(!gate.admit(None, false, at(1750)));
+    }
+
+    #[test]
+    fn a_new_window_of_the_process_that_was_just_the_game_does_not_wait() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut gate = GameQualifier::default();
+
+        // Process 42 is the game, window 7, noted on every poll.
+        gate.note_active_game(42, at(0));
+        assert!(gate.admit(Some((7, 42)), true, at(0)));
+        gate.note_active_game(42, at(250));
+        // The game closes its window. The recorder has forgotten the game by the next
+        // poll (nothing is noted, the new window is not "trusted" by it) ...
+        assert!(!gate.admit(None, false, at(500)));
+        // ... and the window the same process opens three seconds later is the game at once.
+        assert!(gate.admit(Some((8, 42)), false, at(3250)));
+
+        // Another program's window in that moment waits like any other.
+        assert!(!gate.admit(Some((9, 43)), false, at(3500)));
+        // Long after the game was last seen, its process id means nothing any more.
+        let mut gate = GameQualifier::default();
+        gate.note_active_game(42, at(0));
+        assert!(!gate.admit(Some((8, 42)), false, at(10_250)));
+        assert!(gate.admit(Some((8, 42)), false, at(12_250)));
+        // Process id 0 ("no game") is never remembered.
+        let mut gate = GameQualifier::default();
+        gate.note_active_game(0, at(0));
+        assert!(!gate.admit(Some((8, 0)), false, at(250)));
+    }
+
     #[test]
     fn forced_game_list_overrides_every_automatic_veto_but_not_ignore_or_privacy() {
         let forced = vec!["  MyQtGame.exe ".to_string()];

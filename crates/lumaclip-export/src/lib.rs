@@ -239,6 +239,16 @@ pub struct ExportResult {
     /// fallback.
     #[serde(default)]
     pub tonemap_fallback_cause: Option<TonemapFallbackCause>,
+    /// The FFmpeg video encoder that wrote the file (`h264_nvenc`, `hevc_nvenc`,
+    /// `av1_nvenc`), or `copy` when the video stream was copied.
+    #[serde(default)]
+    pub video_encoder: Option<String>,
+}
+
+/// The `-c:v` value of an FFmpeg command line: its video encoder, or `copy`.
+fn video_encoder_of(args: &[String]) -> Option<String> {
+    let flag = args.iter().rposition(|arg| arg == "-c:v")?;
+    args.get(flag + 1).cloned()
 }
 
 /// Why an HDR -> SDR export ended up on the CPU tone-mapper. Only what FFmpeg's output
@@ -437,6 +447,10 @@ where
         discord_initial_kbps,
     );
 
+    // Of the command line that ends up writing the file: the CPU fallback and the Discord
+    // re-fit pick their encoder by the same rule today, but this is what gets recorded.
+    let mut video_encoder = video_encoder_of(&initial_args);
+
     let first_res = ffmpeg::run_ffmpeg_with_progress_cancellable(
         &ffmpeg_bin,
         &initial_args,
@@ -463,6 +477,7 @@ where
             false,
             discord_initial_kbps,
         );
+        video_encoder = video_encoder_of(&fallback_args);
         if let Err(fallback_err) = ffmpeg::run_ffmpeg_with_progress_cancellable(
             &ffmpeg_bin,
             &fallback_args,
@@ -520,6 +535,7 @@ where
                 used_libplacebo,
                 Some(retry_kbps),
             );
+            video_encoder = video_encoder_of(&retry_args);
             if let Err(retry_err) = ffmpeg::run_ffmpeg_with_progress_cancellable(
                 &ffmpeg_bin,
                 &retry_args,
@@ -590,6 +606,7 @@ where
         video_stream_copied,
         tonemap_cpu_fallback: tonemap_fell_back_to_cpu(req.src_is_hdr, &req.mode, used_libplacebo),
         tonemap_fallback_cause: fallback_cause,
+        video_encoder,
     })
 }
 
@@ -1303,6 +1320,39 @@ mod tests {
         .unwrap();
         assert!(!old.tonemap_cpu_fallback);
         assert_eq!(old.tonemap_fallback_notice(), None);
+    }
+
+    #[test]
+    fn the_video_encoder_is_read_from_the_command_line_that_wrote_the_file() {
+        let sdr = sample_req(ExportMode::GpuToneMapSdr {
+            tonemap: ToneMapParams::default(),
+            use_av1: false,
+        });
+        let args = build_export_args(&sdr, &sdr.output_path, 1.0, 10.0, true, None);
+        assert_eq!(video_encoder_of(&args).as_deref(), Some("h264_nvenc"));
+        // The CPU tone-map fallback of the same export uses the same encoder.
+        let args = build_export_args(&sdr, &sdr.output_path, 1.0, 10.0, false, None);
+        assert_eq!(video_encoder_of(&args).as_deref(), Some("h264_nvenc"));
+
+        let sdr_av1 = sample_req(ExportMode::GpuToneMapSdr {
+            tonemap: ToneMapParams::default(),
+            use_av1: true,
+        });
+        let args = build_export_args(&sdr_av1, &sdr_av1.output_path, 1.0, 10.0, true, None);
+        assert_eq!(video_encoder_of(&args).as_deref(), Some("av1_nvenc"));
+
+        // A plain trim of an HDR clip copies the stream.
+        let trim = sample_req(ExportMode::LosslessHdr);
+        let args = build_export_args(&trim, &trim.output_path, 1.0, 10.0, false, None);
+        assert_eq!(video_encoder_of(&args).as_deref(), Some("copy"));
+
+        assert_eq!(video_encoder_of(&["-i".to_string(), "a.mp4".to_string()]), None);
+        // Results saved before the field existed read as "not known".
+        let old: ExportResult = serde_json::from_str(
+            r#"{"output_path":"a.mp4","file_size_bytes":1,"copied_to_clipboard":false}"#,
+        )
+        .unwrap();
+        assert_eq!(old.video_encoder, None);
     }
 
     #[test]

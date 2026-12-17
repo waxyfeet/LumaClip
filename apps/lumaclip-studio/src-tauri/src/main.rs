@@ -10,9 +10,9 @@ mod tray;
 use lumaclip_audio::{list_input_devices, AudioDeviceInfo};
 use lumaclip_capture::{probe_system_hardware, HardwareCapabilities};
 use lumaclip_core::{
-    chrono, is_safe_id, resolve_storage_layout, AppConfig, AudioTrackMeta, ClipCatalog,
+    chrono, is_safe_id, resolve_storage_layout, AppConfig, AudioTrackMeta, ClipCatalog, ClipCodec,
     ClipOverwriteUpdate, ClipQuery, ClipRecord, DaemonTelemetry, DiscordWebhookTarget,
-    HighlightMarker, LumaClipPaths, PerSecondNitSample, VideoCodec,
+    HighlightMarker, LumaClipPaths, PerSecondNitSample,
 };
 use lumaclip_daemon::{
     list_unsaved_recordings, smoke_test::run_smoke_test, DaemonUiEvent, RecorderHandle,
@@ -876,14 +876,15 @@ fn remap_nit_timeline(samples: &[PerSecondNitSample], exp: &ExportResult) -> Vec
     out
 }
 
-/// Codec the catalog should record for a Library clip produced by `run_export`.
-fn exported_library_codec(src: VideoCodec, mode: &ExportMode, exp: &ExportResult) -> VideoCodec {
-    if exp.video_stream_copied || !matches!(mode, ExportMode::LosslessHdr) {
-        src
-    } else if cached_supports_av1_hw() {
-        VideoCodec::Av110Bit
-    } else {
-        VideoCodec::Hevc10Bit
+/// Codec the catalog should record for a Library clip produced by `run_export`: the one
+/// of the encoder that wrote the file. A stream copy keeps the source's codec, and so does
+/// an encoder this build does not know.
+fn exported_library_codec(src: ClipCodec, exp: &ExportResult) -> ClipCodec {
+    match exp.video_encoder.as_deref() {
+        Some("av1_nvenc") => ClipCodec::Av110Bit,
+        Some("hevc_nvenc") => ClipCodec::Hevc10Bit,
+        Some("h264_nvenc") => ClipCodec::H264,
+        _ => src,
     }
 }
 
@@ -1074,7 +1075,6 @@ async fn save_trimmed_clip(
 
     // A Library clip keeps its lanes separate so the mixer still works when it is reopened.
     let new_tracks = library_audio_tracks(&clip.tracks, &payload.tracks);
-    let mode_for_codec = mode.clone();
     let req = ExportRequest {
         input_path: clip.file_path.clone(),
         output_path: output_path.clone(),
@@ -1129,7 +1129,7 @@ async fn save_trimmed_clip(
     } else {
         Vec::new()
     };
-    let new_codec = exported_library_codec(clip.codec, &mode_for_codec, &exp);
+    let new_codec = exported_library_codec(clip.codec, &exp);
 
     let new_clip = ClipRecord {
         id: new_id.clone(),
@@ -1289,7 +1289,7 @@ async fn overwrite_original_clip(
     let (exp, thumb_ok) = res?;
     let new_markers = remap_markers(&clip.markers, &exp);
     let new_nit_timeline = remap_nit_timeline(&clip.nit_timeline, &exp);
-    let new_codec = exported_library_codec(clip.codec, &ExportMode::LosslessHdr, &exp);
+    let new_codec = exported_library_codec(clip.codec, &exp);
     let final_thumb = thumb_ok.then(|| paths.thumbnails_dir.join(format!("{}.webp", clip.id)));
 
     let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
@@ -2364,6 +2364,58 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// The version is written in four files. They have to agree: the installer and the
+    /// app show one of them, and the recorder decides by another whether this is a new
+    /// version that should try the set-aside recordings again.
+    #[test]
+    fn every_version_file_names_the_same_version() {
+        let app = env!("CARGO_PKG_VERSION"); // apps/lumaclip-studio/src-tauri/Cargo.toml
+        let json_version = |text: &str| {
+            serde_json::from_str::<serde_json::Value>(text).unwrap()["version"]
+                .as_str()
+                .map(str::to_string)
+        };
+        let tauri_conf = json_version(include_str!("../tauri.conf.json"));
+        let package_json = json_version(include_str!("../../package.json"));
+        // `version = "x"` in the `[workspace.package]` table of the root Cargo.toml, which
+        // every crate of the workspace (the recorder among them) takes its version from.
+        let workspace = include_str!("../../../../Cargo.toml")
+            .lines()
+            .skip_while(|line| line.trim() != "[workspace.package]")
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == "version").then(|| value.trim().trim_matches('"').to_string())
+            });
+        assert_eq!(tauri_conf.as_deref(), Some(app), "apps/lumaclip-studio/src-tauri/tauri.conf.json");
+        assert_eq!(package_json.as_deref(), Some(app), "apps/lumaclip-studio/package.json");
+        assert_eq!(workspace.as_deref(), Some(app), "[workspace.package] in the root Cargo.toml");
+    }
+
+    #[test]
+    fn a_library_clip_made_by_an_export_gets_the_codec_of_the_encoder_that_wrote_it() {
+        let export = |encoder: Option<&str>| {
+            let mut exp: ExportResult = serde_json::from_str(
+                r#"{"output_path":"a.mp4","file_size_bytes":1,"copied_to_clipboard":false}"#,
+            )
+            .unwrap();
+            exp.video_encoder = encoder.map(str::to_string);
+            exp
+        };
+        let hevc = ClipCodec::Hevc10Bit;
+        // An SDR export of an HEVC recording is an H.264 file, not HEVC.
+        assert_eq!(exported_library_codec(hevc, &export(Some("h264_nvenc"))), ClipCodec::H264);
+        assert_eq!(exported_library_codec(hevc, &export(Some("av1_nvenc"))), ClipCodec::Av110Bit);
+        assert_eq!(
+            exported_library_codec(ClipCodec::Av110Bit, &export(Some("hevc_nvenc"))),
+            ClipCodec::Hevc10Bit
+        );
+        // A stream copy, or nothing known about the encoder: what the source was.
+        assert_eq!(exported_library_codec(hevc, &export(Some("copy"))), hevc);
+        assert_eq!(exported_library_codec(ClipCodec::H264, &export(None)), ClipCodec::H264);
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lumaclip_host_{tag}_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2467,7 +2519,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 fps: 60,
-                codec: VideoCodec::Hevc10Bit,
+                codec: ClipCodec::Hevc10Bit,
                 is_hdr: false,
                 hdr_stats: Default::default(),
                 mastering_display: None,

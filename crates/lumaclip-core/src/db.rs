@@ -39,6 +39,40 @@ pub struct UploadRecord {
     pub uploaded_at: DateTime<Utc>,
 }
 
+/// What the video of a clip in the library is encoded with. A recording is always one of
+/// the two capture codecs ([`VideoCodec`], stored under the same names); a clip that an
+/// SDR export put in the library can be H.264 as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipCodec {
+    Av110Bit,
+    Hevc10Bit,
+    H264,
+}
+
+impl ClipCodec {
+    /// What goes in the `codec` column, which LumaClip versions before `exact_codec` read
+    /// and only understand the capture codecs in (0.1.x fails to list the whole Library on
+    /// any other value). They never knew an export's real codec either, so a capture codec
+    /// stands in for H.264 there, as it always did.
+    fn legacy_column_value(self) -> VideoCodec {
+        match self {
+            Self::Av110Bit => VideoCodec::Av110Bit,
+            Self::Hevc10Bit => VideoCodec::Hevc10Bit,
+            Self::H264 => VideoCodec::default(),
+        }
+    }
+}
+
+impl From<VideoCodec> for ClipCodec {
+    fn from(codec: VideoCodec) -> Self {
+        match codec {
+            VideoCodec::Av110Bit => Self::Av110Bit,
+            VideoCodec::Hevc10Bit => Self::Hevc10Bit,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipRecord {
     pub id: String,
@@ -52,7 +86,7 @@ pub struct ClipRecord {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    pub codec: VideoCodec,
+    pub codec: ClipCodec,
     pub is_hdr: bool,
     pub hdr_stats: HdrLightStats,
     pub mastering_display: Option<MasteringDisplayMetadata>,
@@ -70,7 +104,7 @@ pub struct ClipOverwriteUpdate<'a> {
     pub duration_ms: u64,
     pub width: u32,
     pub height: u32,
-    pub codec: VideoCodec,
+    pub codec: ClipCodec,
     pub is_hdr: bool,
     pub file_size_bytes: u64,
     pub tracks: &'a [AudioTrackMeta],
@@ -205,6 +239,19 @@ impl ClipCatalog {
             )?;
             tx.commit()?;
         }
+        if user_version < 2 {
+            // The clip's real codec. A column of its own, so that the `codec` column keeps
+            // holding only values every earlier version can read.
+            let tx = ImmediateTxGuard::begin(&self.conn)?;
+            // Another connection may have migrated while this one waited for the lock.
+            let now: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if now < 2 {
+                self.conn.execute_batch(
+                    "ALTER TABLE clips ADD COLUMN exact_codec TEXT; PRAGMA user_version = 2;",
+                )?;
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -215,8 +262,8 @@ impl ClipCatalog {
                 id, title, game_name, game_exe, file_path, thumbnail_path,
                 created_at, duration_ms, width, height, fps, codec, is_hdr,
                 max_cll, max_fall, mastering_json, file_size_bytes, starred,
-                tracks_json, markers_json, nit_timeline_json, uploads_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             "#,
             params![
                 clip.id,
@@ -230,7 +277,7 @@ impl ClipCatalog {
                 clip.width as i64,
                 clip.height as i64,
                 clip.fps as i64,
-                serde_json::to_string(&clip.codec)?,
+                serde_json::to_string(&clip.codec.legacy_column_value())?,
                 clip.is_hdr as i32,
                 clip.hdr_stats.max_cll as i64,
                 clip.hdr_stats.max_fall as i64,
@@ -241,6 +288,7 @@ impl ClipCatalog {
                 serde_json::to_string(&clip.markers)?,
                 serde_json::to_string(&clip.nit_timeline)?,
                 serde_json::to_string(&clip.uploads)?,
+                serde_json::to_string(&clip.codec)?,
             ],
         )?;
         Ok(())
@@ -251,7 +299,7 @@ impl ClipCatalog {
             "SELECT id, title, game_name, game_exe, file_path, thumbnail_path,
                     created_at, duration_ms, width, height, fps, codec, is_hdr,
                     max_cll, max_fall, mastering_json, file_size_bytes, starred,
-                    tracks_json, markers_json, nit_timeline_json, uploads_json
+                    tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec
              FROM clips WHERE 1=1",
         );
 
@@ -307,7 +355,7 @@ impl ClipCatalog {
             "SELECT id, title, game_name, game_exe, file_path, thumbnail_path,
                     created_at, duration_ms, width, height, fps, codec, is_hdr,
                     max_cll, max_fall, mastering_json, file_size_bytes, starred,
-                    tracks_json, markers_json, nit_timeline_json, uploads_json
+                    tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec
              FROM clips WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], Self::row_to_clip)?;
@@ -349,7 +397,7 @@ impl ClipCatalog {
     /// Library never describes the file that used to be there.
     pub fn update_clip_after_overwrite(&self, id: &str, upd: &ClipOverwriteUpdate<'_>) -> Result<()> {
         self.conn.execute(
-            "UPDATE clips SET duration_ms = ?2, width = ?3, height = ?4, file_size_bytes = ?5,              tracks_json = ?6, thumbnail_path = ?7, codec = ?8, is_hdr = ?9, markers_json = ?10,              nit_timeline_json = ?11 WHERE id = ?1",
+            "UPDATE clips SET duration_ms = ?2, width = ?3, height = ?4, file_size_bytes = ?5,              tracks_json = ?6, thumbnail_path = ?7, codec = ?8, is_hdr = ?9, markers_json = ?10,              nit_timeline_json = ?11, exact_codec = ?12 WHERE id = ?1",
             params![
                 id,
                 upd.duration_ms as i64,
@@ -358,10 +406,11 @@ impl ClipCatalog {
                 upd.file_size_bytes as i64,
                 serde_json::to_string(upd.tracks)?,
                 upd.thumbnail_path.map(|p| p.to_string_lossy().into_owned()),
-                serde_json::to_string(&upd.codec)?,
+                serde_json::to_string(&upd.codec.legacy_column_value())?,
                 upd.is_hdr as i32,
                 serde_json::to_string(upd.markers)?,
                 serde_json::to_string(upd.nit_timeline)?,
+                serde_json::to_string(&upd.codec)?,
             ],
         )?;
         Ok(())
@@ -619,24 +668,24 @@ impl ClipCatalog {
         })
     }
 
-    fn parse_codec(clip_id: &str, raw: &str) -> rusqlite::Result<VideoCodec> {
+    fn parse_codec(clip_id: &str, raw: &str) -> rusqlite::Result<ClipCodec> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             tracing::warn!(
                 clip_id = %clip_id,
                 "Empty legacy codec column in clips table; defaulting to Av110Bit"
             );
-            return Ok(VideoCodec::default());
+            return Ok(VideoCodec::default().into());
         }
-        match serde_json::from_str::<VideoCodec>(trimmed) {
+        match serde_json::from_str::<ClipCodec>(trimmed) {
             Ok(codec) => Ok(codec),
             Err(_) if trimmed.eq_ignore_ascii_case("av1_10_bit") => {
                 tracing::warn!(clip_id = %clip_id, "Unquoted legacy codec string 'av1_10_bit'");
-                Ok(VideoCodec::Av110Bit)
+                Ok(ClipCodec::Av110Bit)
             }
             Err(_) if trimmed.eq_ignore_ascii_case("hevc_10_bit") => {
                 tracing::warn!(clip_id = %clip_id, "Unquoted legacy codec string 'hevc_10_bit'");
-                Ok(VideoCodec::Hevc10Bit)
+                Ok(ClipCodec::Hevc10Bit)
             }
             Err(e) => Err(rusqlite::Error::FromSqlConversionFailure(
                 11,
@@ -696,6 +745,12 @@ impl ClipCatalog {
         let markers_json: String = r.get(19)?;
         let nit_json: String = r.get(20)?;
         let uploads_json: String = r.get(21)?;
+        // The real codec where this or a later version wrote the row. A value this build
+        // does not know (a later version's) falls back to the `codec` column like a row
+        // from an earlier version, instead of making the clip unreadable.
+        let exact_codec = r
+            .get::<_, Option<String>>(22)?
+            .and_then(|raw| serde_json::from_str::<ClipCodec>(raw.trim()).ok());
 
         Ok(ClipRecord {
             id: id.clone(),
@@ -709,7 +764,10 @@ impl ClipCatalog {
             width: r.get::<_, i64>(8)? as u32,
             height: r.get::<_, i64>(9)? as u32,
             fps: r.get::<_, i64>(10)? as u32,
-            codec: Self::parse_codec(&id, &codec_json)?,
+            codec: match exact_codec {
+                Some(codec) => codec,
+                None => Self::parse_codec(&id, &codec_json)?,
+            },
             is_hdr: r.get::<_, i32>(12)? != 0,
             hdr_stats: HdrLightStats {
                 max_cll: r.get::<_, i64>(13)? as u16,
@@ -750,7 +808,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 60,
-            codec: VideoCodec::Av110Bit,
+            codec: ClipCodec::Av110Bit,
             is_hdr: true,
             hdr_stats: HdrLightStats {
                 max_cll: 940,
@@ -801,7 +859,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     #[test]
@@ -982,6 +1040,102 @@ mod tests {
     }
 
     #[test]
+    fn an_h264_clip_is_stored_so_that_older_versions_can_still_read_the_library() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let mut clip = make_test_clip("sdr", "SDR export", "Game", PathBuf::from("sdr.mp4"));
+        clip.codec = ClipCodec::H264;
+        db.insert_clip(&clip).unwrap();
+        assert_eq!(db.get_clip("sdr").unwrap().unwrap().codec, ClipCodec::H264);
+        assert_eq!(db.list_clips(&ClipQuery::default()).unwrap()[0].codec, ClipCodec::H264);
+        let columns = |id: &str| -> (String, Option<String>) {
+            db.conn
+                .query_row(
+                    "SELECT codec, exact_codec FROM clips WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        let (legacy, exact) = columns("sdr");
+        assert_eq!(exact.as_deref(), Some("\"h264\""));
+        // The column earlier versions read holds something they can parse.
+        assert!(serde_json::from_str::<VideoCodec>(&legacy).is_ok(), "{legacy}");
+
+        // The capture codecs keep the names they have always been stored under.
+        for (id, capture, stored) in [
+            ("av1", VideoCodec::Av110Bit, "\"av110_bit\""),
+            ("hevc", VideoCodec::Hevc10Bit, "\"hevc10_bit\""),
+        ] {
+            let mut clip = make_test_clip(id, "Recording", "Game", PathBuf::from("r.mp4"));
+            clip.codec = capture.into();
+            db.insert_clip(&clip).unwrap();
+            assert_eq!(columns(id), (stored.to_string(), Some(stored.to_string())));
+            assert_eq!(serde_json::to_string(&capture).unwrap(), stored);
+        }
+
+        // Overwriting a clip in place with an H.264 file updates both columns.
+        let clip = db.get_clip("hevc").unwrap().unwrap();
+        db.update_clip_after_overwrite(
+            "hevc",
+            &ClipOverwriteUpdate {
+                duration_ms: clip.duration_ms,
+                width: clip.width,
+                height: clip.height,
+                file_size_bytes: clip.file_size_bytes,
+                tracks: &clip.tracks,
+                thumbnail_path: None,
+                codec: ClipCodec::H264,
+                is_hdr: false,
+                markers: &clip.markers,
+                nit_timeline: &clip.nit_timeline,
+            },
+        )
+        .unwrap();
+        assert_eq!(db.get_clip("hevc").unwrap().unwrap().codec, ClipCodec::H264);
+        assert!(serde_json::from_str::<VideoCodec>(&columns("hevc").0).is_ok());
+
+        // A row an earlier version wrote (no exact codec), and one whose exact codec is a
+        // later version's: both read by the column that has always been there.
+        db.conn
+            .execute("UPDATE clips SET exact_codec = NULL WHERE id = 'av1'", [])
+            .unwrap();
+        db.conn
+            .execute("UPDATE clips SET exact_codec = '\"vvc\"', codec = '\"hevc10_bit\"' WHERE id = 'sdr'", [])
+            .unwrap();
+        assert_eq!(db.get_clip("av1").unwrap().unwrap().codec, ClipCodec::Av110Bit);
+        assert_eq!(db.get_clip("sdr").unwrap().unwrap().codec, ClipCodec::Hevc10Bit);
+    }
+
+    #[test]
+    fn a_library_from_before_the_exact_codec_column_is_upgraded_in_place() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_dbv1_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.db");
+        {
+            let db = ClipCatalog::open(&path).unwrap();
+            db.insert_clip(&make_test_clip("old", "Old", "Game", dir.join("old.mp4"))).unwrap();
+            // Put it back the way the previous schema was.
+            db.conn
+                .execute_batch("ALTER TABLE clips DROP COLUMN exact_codec; PRAGMA user_version = 1;")
+                .unwrap();
+        }
+        let db = ClipCatalog::open(&path).unwrap();
+        let version: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(db.get_clip("old").unwrap().unwrap().codec, ClipCodec::Av110Bit);
+        let mut clip = make_test_clip("new", "New", "Game", dir.join("new.mp4"));
+        clip.codec = ClipCodec::H264;
+        db.insert_clip(&clip).unwrap();
+        assert_eq!(db.list_clips(&ClipQuery::default()).unwrap().len(), 2);
+        drop(db);
+        // Opening it again changes nothing.
+        let db = ClipCatalog::open(&path).unwrap();
+        assert_eq!(db.get_clip("new").unwrap().unwrap().codec, ClipCodec::H264);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unreadable_row_is_skipped_in_listing_and_can_still_be_deleted() {
         let dir = std::env::temp_dir().join(format!("lumaclip_badrow_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -993,9 +1147,13 @@ mod tests {
             .unwrap();
         db.insert_clip(&make_test_clip("bad", "Bad", "Game", bad_file.clone()))
             .unwrap();
-        // A value this build cannot decode (e.g. written by a newer version).
+        // A value this build cannot decode, in the column every version has always read
+        // (the newer column cannot help either).
         db.conn
-            .execute("UPDATE clips SET codec = 'vvc-from-the-future' WHERE id = 'bad'", [])
+            .execute(
+                "UPDATE clips SET codec = 'vvc-from-the-future', exact_codec = NULL WHERE id = 'bad'",
+                [],
+            )
             .unwrap();
 
         let listed = db.list_clips(&ClipQuery::default()).unwrap();
@@ -1193,8 +1351,8 @@ mod tests {
             label: None,
         }];
         let new_codec = match clip.codec {
-            VideoCodec::Av110Bit => VideoCodec::Hevc10Bit,
-            VideoCodec::Hevc10Bit => VideoCodec::Av110Bit,
+            ClipCodec::Av110Bit => ClipCodec::Hevc10Bit,
+            ClipCodec::Hevc10Bit | ClipCodec::H264 => ClipCodec::Av110Bit,
         };
         db.update_clip_after_overwrite(
             "ov1",

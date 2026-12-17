@@ -435,7 +435,7 @@ mod tests {
 
     #[tokio::test]
     async fn video_route_streams_direct_mp4_with_range_support() {
-        use lumaclip_core::{chrono::Utc, ClipRecord, HdrLightStats, VideoCodec};
+        use lumaclip_core::{chrono::Utc, ClipCodec, ClipRecord, HdrLightStats};
 
         let root = std::env::temp_dir().join(format!("lumaclip_media_video_{}", Uuid::new_v4()));
         let thumbs = root.join("thumbnails");
@@ -470,7 +470,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
-            codec: VideoCodec::Av110Bit,
+            codec: ClipCodec::Av110Bit,
             is_hdr: false,
             hdr_stats: HdrLightStats::default(),
             mastering_display: None,

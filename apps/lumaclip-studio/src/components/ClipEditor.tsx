@@ -1608,7 +1608,7 @@ export function ClipEditor({
             )}
           </div>
           <div className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)", flexShrink: 0 }}>
-            {clip.width}x{clip.height}@{clip.fps} · {clip.codec === "hevc10_bit" ? "HEVC" : "AV1"} ·{" "}
+            {clip.width}x{clip.height}@{clip.fps} · {clip.codec === "hevc10_bit" ? "HEVC" : clip.codec === "h264" ? "H.264" : "AV1"} ·{" "}
             {formatBytes(clip.file_size_bytes)}
           </div>
         </div>
