@@ -28,8 +28,12 @@ import {
   type ResolutionPreset,
   type RingStorageMode,
   type VideoCodec,
+  type ResolvedProgramPath,
+  type UnsavedRecordingsInfo,
   type YouTubeStatus,
   exeEntriesOverlap,
+  isUnidentifiedExeEntry,
+  mergeAppLists,
   exeEntryFileName,
   isExePathEntry,
   normalizeExeEntry,
@@ -72,6 +76,39 @@ function sensitivityToDb(level: "low" | "medium" | "high"): number {
   return -6.0;
 }
 
+/** One entry of the ignore / "always treat as a game" lists; click removes it. */
+function ExeEntryPill({
+  entry,
+  title,
+  onRemove,
+}: {
+  entry: string;
+  title: string;
+  onRemove: () => void;
+}) {
+  const unidentified = isUnidentifiedExeEntry(entry);
+  return (
+    <button
+      type="button"
+      className="pill pill-idle"
+      style={{
+        cursor: "pointer",
+        ...(unidentified
+          ? { borderColor: "var(--accent-amber)", color: "var(--accent-amber)" }
+          : {}),
+      }}
+      title={title}
+      onClick={onRemove}
+    >
+      <span>
+        {exeEntryFileName(entry)}
+        {isExePathEntry(entry) ? "" : " (any folder)"}
+      </span>
+      <X size={11} />
+    </button>
+  );
+}
+
 export function SettingsModal({
   config,
   onClose,
@@ -101,6 +138,19 @@ export function SettingsModal({
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
 
   const [forcedExeDraft, setForcedExeDraft] = useState("");
+  const [forcedExeError, setForcedExeError] = useState<string | null>(null);
+  // A path that was added without the host being able to look at the file.
+  const [forcedExeNote, setForcedExeNote] = useState<string | null>(null);
+  // True while the host resolves a typed path (a sleeping disk or an unreachable share can
+  // take seconds). Add and Save wait for it: a Save in between would drop the entry.
+  const [resolvingForcedExe, setResolvingForcedExe] = useState(false);
+  // The two app lists as they were when Settings opened: what the user's edits are
+  // measured against when saving (see mergeListEdits).
+  const baseAppLists = useRef({
+    ignored: [...(config.video.ignored_game_executables ?? [])],
+    forced: [...(config.video.forced_game_executables ?? [])],
+  });
+  const [unsaved, setUnsaved] = useState<UnsavedRecordingsInfo | null>(null);
   const [whName, setWhName] = useState("");
   const [whUrl, setWhUrl] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
@@ -123,6 +173,9 @@ export function SettingsModal({
       .catch(() => {});
     invoke<AudioDeviceInfo[]>("list_audio_input_devices")
       .then(setMics)
+      .catch(() => {});
+    invoke<UnsavedRecordingsInfo>("get_unsaved_recordings")
+      .then(setUnsaved)
       .catch(() => {});
     invoke<YouTubeStatus>("get_youtube_status")
       .then(setYtStatus)
@@ -328,11 +381,35 @@ export function SettingsModal({
       // The draft is a snapshot from when the dialog opened. Instant Replay can be toggled
       // (tray, hotkey) and webhooks are added/removed immediately while it is open, so take
       // those from the live config instead of writing stale values back.
+      // No fallback to the snapshot: writing it back would silently undo whatever changed
+      // since the dialog opened.
       const live = await invoke<AppConfig>("get_config").catch(() => null);
+      if (!live) {
+        setErrMsg("Could not read the current settings, so nothing was saved. Try again.");
+        return;
+      }
+      const appLists = mergeAppLists(
+        baseAppLists.current,
+        {
+          ignored: draft.video.ignored_game_executables ?? [],
+          forced: draft.video.forced_game_executables ?? [],
+        },
+        {
+          ignored: live.video.ignored_game_executables ?? [],
+          forced: live.video.forced_game_executables ?? [],
+        }
+      );
       const finalDraft: AppConfig = {
         ...draft,
-        replay_enabled: live?.replay_enabled ?? draft.replay_enabled,
+        replay_enabled: live.replay_enabled,
         onboarding_completed: true,
+        // The two app lists can change while this dialog is open or since the snapshot it
+        // works on was taken (the recorder's control pipe): apply only what was edited here.
+        video: {
+          ...draft.video,
+          ignored_game_executables: appLists.ignored,
+          forced_game_executables: appLists.forced,
+        },
         audio: {
           ...draft.audio,
           voice_app_executables: splitCsv(voiceAppsText),
@@ -344,7 +421,7 @@ export function SettingsModal({
         },
         upload: {
           ...draft.upload,
-          discord_webhooks: live?.upload.discord_webhooks ?? draft.upload.discord_webhooks,
+          discord_webhooks: live.upload.discord_webhooks,
           youtube_client_id: draft.upload.youtube_client_id?.trim() || null,
         },
         ffmpeg_path: draft.ffmpeg_path?.trim() || null,
@@ -361,20 +438,58 @@ export function SettingsModal({
 
   const ignoredExes = draft.video.ignored_game_executables ?? [];
   const forcedExes = draft.video.forced_game_executables ?? [];
-  const addForcedExe = () => {
+  const addForcedExe = async () => {
+    if (resolvingForcedExe) return;
     // A bare name means every program called that; a pasted full path only that copy.
-    const entry = parseExeEntry(forcedExeDraft);
-    if (!entry) return;
-    const same = (a: string) => normalizeExeEntry(a) === normalizeExeEntry(entry);
-    setDraft({
-      ...draft,
-      video: {
-        ...draft.video,
-        forced_game_executables: forcedExes.some(same) ? forcedExes : [...forcedExes, entry],
-        // An app cannot be both "always a game" and "ignored" (the ignore list would win).
-        ignored_game_executables: ignoredExes.filter((x) => !exeEntriesOverlap(x, entry)),
-      },
+    let entry = parseExeEntry(forcedExeDraft);
+    setForcedExeNote(null);
+    if (!entry) {
+      const typed = forcedExeDraft.trim().replace(/^"+|"+$/g, "").trim();
+      setForcedExeError(
+        !typed
+          ? null
+          : /^unknown(\.exe)?$/i.test(typed)
+            ? '"unknown.exe" is what LumaClip calls every program Windows will not identify, so it cannot be listed.'
+            : "Enter the game's .exe file name or its full path."
+      );
+      return;
+    }
+    if (isExePathEntry(entry)) {
+      // Store the path the way Windows reports the running program (mapped or SUBST
+      // drives and junctions resolved), and catch typos now: an entry that never matches
+      // would give no sign of it.
+      setResolvingForcedExe(true);
+      try {
+        const resolved = await invoke<ResolvedProgramPath>("resolve_program_path", { path: entry });
+        entry = resolved.path;
+        if (!resolved.verified) {
+          setForcedExeNote(
+            `Added as typed: ${entry} could not be checked (is the drive connected?). It only works if that is where Windows runs the game from.`
+          );
+        }
+      } catch (e) {
+        setForcedExeError(String(e));
+        return;
+      } finally {
+        setResolvingForcedExe(false);
+      }
+    }
+    const added = entry;
+    const same = (a: string) => normalizeExeEntry(a) === normalizeExeEntry(added);
+    setDraft((d) => {
+      const forced = d.video.forced_game_executables ?? [];
+      const ignored = d.video.ignored_game_executables ?? [];
+      return {
+        ...d,
+        video: {
+          ...d.video,
+          forced_game_executables: forced.some(same) ? forced : [...forced, added],
+          // An app cannot be both "always a game" and "ignored" (the ignore list would win).
+          ignored_game_executables: ignored.filter((x) => !exeEntriesOverlap(x, added)),
+        },
+      };
     });
+    setForcedExeError(null);
     setForcedExeDraft("");
   };
 
@@ -659,7 +774,15 @@ export function SettingsModal({
             <details className="advanced-accordion">
               <summary className="advanced-summary">
                 <ChevronRight size={14} className="advanced-chevron" />
-                <span>Advanced Video & Detection Options</span>
+                <span>
+                  Advanced Video & Detection Options
+                  {[...ignoredExes, ...forcedExes].some(isUnidentifiedExeEntry) && (
+                    <span style={{ color: "var(--accent-amber)", fontSize: 11.5 }}>
+                      {" "}
+                      (an app list entry needs attention)
+                    </span>
+                  )}
+                </span>
               </summary>
               <div className="advanced-body">
                 <div className="grid-2">
@@ -782,51 +905,72 @@ export function SettingsModal({
                       style={{ flex: 1, minWidth: 0 }}
                       placeholder="MyGame.exe, or its full path"
                       aria-label="Executable name or full path to always treat as a game"
+                      aria-invalid={forcedExeError ? true : undefined}
                       value={forcedExeDraft}
-                      onChange={(e) => setForcedExeDraft(e.target.value)}
+                      disabled={resolvingForcedExe}
+                      onChange={(e) => {
+                        setForcedExeDraft(e.target.value);
+                        setForcedExeError(null);
+                        setForcedExeNote(null);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
                           e.preventDefault();
-                          addForcedExe();
+                          void addForcedExe();
                         }
                       }}
                     />
                     <button
                       type="button"
                       className="btn"
-                      disabled={!forcedExeDraft.trim()}
-                      onClick={addForcedExe}
+                      disabled={!forcedExeDraft.trim() || resolvingForcedExe}
+                      onClick={() => void addForcedExe()}
                     >
-                      Add
+                      {resolvingForcedExe ? "Checking..." : "Add"}
                     </button>
                   </div>
+                  {forcedExeError && (
+                    <span role="alert" style={{ fontSize: 11.5, color: "#fb7185" }}>
+                      {forcedExeError}
+                    </span>
+                  )}
+                  {forcedExeNote && (
+                    <span role="status" style={{ fontSize: 11.5, color: "var(--accent-amber)" }}>
+                      {forcedExeNote}
+                    </span>
+                  )}
+                  {forcedExes.some(isUnidentifiedExeEntry) && (
+                    <span style={{ fontSize: 11.5, color: "var(--accent-amber)" }}>
+                      "unknown.exe" is the name LumaClip gives every program Windows will not
+                      identify. While it is on this list, every such window is recorded. Remove it.
+                    </span>
+                  )}
                   {forcedExes.length > 0 && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       {forcedExes.map((exe) => (
-                        <button
+                        <ExeEntryPill
                           key={exe}
-                          type="button"
-                          className="pill pill-idle"
-                          style={{ cursor: "pointer" }}
-                          title={`Stop forcing ${exe} to be treated as a game${
-                            isExePathEntry(exe) ? "" : " (applies to every program with this file name)"
-                          }`}
-                          onClick={() =>
-                            setDraft({
-                              ...draft,
-                              video: {
-                                ...draft.video,
-                                forced_game_executables: forcedExes.filter((x) => x !== exe),
-                              },
-                            })
+                          entry={exe}
+                          title={
+                            isUnidentifiedExeEntry(exe)
+                              ? "Remove: this forces every window whose program Windows will not identify to be recorded"
+                              : `Stop forcing ${exe} to be treated as a game${
+                                  isExePathEntry(exe) ? "" : " (applies to every program with this file name)"
+                                }`
                           }
-                        >
-                          <span>
-                            {exeEntryFileName(exe)}
-                            {isExePathEntry(exe) ? "" : " (any folder)"}
-                          </span>
-                          <X size={11} />
-                        </button>
+                          onRemove={() =>
+                            setDraft((d) => ({
+                              ...d,
+                              video: {
+                                ...d.video,
+                                // Every spelling of it, or Save would bring one back.
+                                forced_game_executables: (d.video.forced_game_executables ?? []).filter(
+                                  (x) => normalizeExeEntry(x) !== normalizeExeEntry(exe)
+                                ),
+                              },
+                            }))
+                          }
+                        />
                       ))}
                     </div>
                   )}
@@ -839,32 +983,38 @@ export function SettingsModal({
                     </span>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       {ignoredExes.map((exe) => (
-                        <button
+                        <ExeEntryPill
                           key={exe}
-                          type="button"
-                          className="pill pill-idle"
-                          style={{ cursor: "pointer" }}
-                          title={`Remove ${exe} from the ignore list${
-                            isExePathEntry(exe) ? "" : " (applies to every program with this file name)"
-                          }`}
-                          onClick={() =>
-                            setDraft({
-                              ...draft,
-                              video: {
-                                ...draft.video,
-                                ignored_game_executables: ignoredExes.filter((x) => x !== exe),
-                              },
-                            })
+                          entry={exe}
+                          title={
+                            isUnidentifiedExeEntry(exe)
+                              ? "Remove: this stops LumaClip detecting every game whose program Windows will not identify"
+                              : `Remove ${exe} from the ignore list${
+                                  isExePathEntry(exe) ? "" : " (applies to every program with this file name)"
+                                }`
                           }
-                        >
-                          <span>
-                            {exeEntryFileName(exe)}
-                            {isExePathEntry(exe) ? "" : " (any folder)"}
-                          </span>
-                          <X size={11} />
-                        </button>
+                          onRemove={() =>
+                            setDraft((d) => ({
+                              ...d,
+                              video: {
+                                ...d.video,
+                                ignored_game_executables: (
+                                  d.video.ignored_game_executables ?? []
+                                ).filter((x) => normalizeExeEntry(x) !== normalizeExeEntry(exe)),
+                              },
+                            }))
+                          }
+                        />
                       ))}
                     </div>
+                    {ignoredExes.some(isUnidentifiedExeEntry) && (
+                      <span style={{ fontSize: 11.5, color: "var(--accent-amber)" }}>
+                        "unknown.exe" is the name LumaClip gives every program Windows will not
+                        identify, which includes most games with anti-cheat. While it is ignored,
+                        none of them are detected. Remove it, and block the one window you meant
+                        by its title under Privacy Guard instead.
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
@@ -1217,6 +1367,32 @@ export function SettingsModal({
 
         {tab === "buffer" && (
           <>
+            {unsaved && unsaved.count > 0 && (
+              <div className="panel-card" style={{ borderColor: "rgba(245, 158, 11, 0.45)" }}>
+                <div className="panel-label">Recordings That Could Not Be Saved</div>
+                <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  {unsaved.count === 1
+                    ? "1 recording"
+                    : `${unsaved.count} recordings`}{" "}
+                  ({formatBytes(unsaved.total_bytes)}) could not be turned into{" "}
+                  {unsaved.count === 1 ? "a clip" : "clips"} after several attempts. LumaClip has
+                  stopped trying and kept the data. The README in the folder says how to have
+                  LumaClip try again; delete the files to free the space.
+                </span>
+                <div>
+                  <button
+                    type="button"
+                    className="btn"
+                    title={unsaved.folders.join("\n")}
+                    onClick={() =>
+                      invoke("open_unsaved_recordings_folder").catch((e) => setErrMsg(String(e)))
+                    }
+                  >
+                    <FolderOpen size={13} /> Open Folder
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="panel-card">
               <div className="panel-label">Replay Buffer & Storage</div>
               <div className="grid-2">
@@ -1699,7 +1875,7 @@ export function SettingsModal({
         <button
           type="button"
           className="btn btn-primary"
-          disabled={saving}
+          disabled={saving || resolvingForcedExe}
           onClick={handleSave}
         >
           {saving ? "Saving..." : "Save & Apply"}

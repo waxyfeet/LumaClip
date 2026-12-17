@@ -3084,6 +3084,9 @@ fn recover_orphaned_manual_spills(
                                 });
                             }
                             FailedRecovery::SetAside(kept) => {
+                                if let Some(folder) = kept.parent() {
+                                    remember_unsaved_folder(&paths.cache_dir, folder);
+                                }
                                 tracing::error!(
                                     "Giving up on manual recording {} after {MAX_SPILL_RECOVERY_ATTEMPTS} failed recoveries; kept at {}: {e:#}",
                                     spill_path.display(),
@@ -3438,6 +3441,92 @@ fn set_spill_aside(spill_path: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Recordings LumaClip gave up saving and set aside, for display in Settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsavedRecordings {
+    pub count: usize,
+    pub total_bytes: u64,
+    /// The folders that hold at least one of them.
+    pub folders: Vec<PathBuf>,
+}
+
+/// In the cache folder: every other folder a recording was set aside in. The buffer folder
+/// can be changed in Settings afterwards, and the files must stay findable.
+const UNSAVED_FOLDERS_INDEX: &str = "unsaved-recordings-folders.txt";
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+fn remembered_unsaved_folders(cache_dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(cache_dir.join(UNSAVED_FOLDERS_INDEX))
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn remember_unsaved_folder(cache_dir: &Path, folder: &Path) {
+    if same_folder(folder, &cache_dir.join(UNSAVED_RECORDINGS_DIR))
+        || remembered_unsaved_folders(cache_dir)
+            .iter()
+            .any(|known| same_folder(known, folder))
+    {
+        return;
+    }
+    use std::io::Write;
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cache_dir.join(UNSAVED_FOLDERS_INDEX))
+        .and_then(|mut f| writeln!(f, "{}", folder.display()));
+    if let Err(e) = written {
+        tracing::warn!("Could not note where a recording was set aside: {e}");
+    }
+}
+
+/// Finds the set-aside recordings: next to the cache, next to the current buffer folder,
+/// and in every folder one was set aside in earlier (a recording is set aside inside the
+/// folder its spill file was in).
+pub fn list_unsaved_recordings(cfg: &AppConfig, paths: &LumaClipPaths) -> UnsavedRecordings {
+    let mut candidates = vec![paths.cache_dir.join(UNSAVED_RECORDINGS_DIR)];
+    if let Some(ring_dir) = cfg.buffer.ring_dir.as_ref() {
+        candidates.push(ring_dir.join(UNSAVED_RECORDINGS_DIR));
+    }
+    candidates.extend(remembered_unsaved_folders(&paths.cache_dir));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        if !dirs.iter().any(|known| same_folder(known, &dir)) {
+            dirs.push(dir);
+        }
+    }
+
+    let mut found = UnsavedRecordings::default();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut any = false;
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_file() && name.starts_with("manual_") && name.ends_with(".luma") {
+                found.count += 1;
+                found.total_bytes += meta.len();
+                any = true;
+            }
+        }
+        if any {
+            found.folders.push(dir);
+        }
+    }
+    found
+}
+
 /// What became of a recording whose recovery just failed.
 #[derive(Debug, PartialEq)]
 enum FailedRecovery {
@@ -3765,6 +3854,58 @@ mod tests {
             format!("{:#}", mux(anyhow!("bad data"))),
             "writing the clip file: bad data"
         );
+    }
+
+    #[test]
+    fn set_aside_recordings_are_found_next_to_the_cache_and_a_custom_ring_folder() {
+        let (root, mut paths, mut cfg) = temp_paths("unsaved_list");
+        let ring = root.join("custom-ring");
+        std::fs::create_dir_all(&ring).unwrap();
+        paths.cache_dir = root.join("cache");
+        std::fs::create_dir_all(&paths.cache_dir).unwrap();
+        cfg.buffer.ring_dir = Some(ring.clone());
+
+        // Nothing set aside (the folders do not even exist): an empty answer, no error.
+        assert_eq!(list_unsaved_recordings(&cfg, &paths), UnsavedRecordings::default());
+
+        // One recording set aside by the real code path in each place.
+        for (dir, name, bytes) in [(&paths.cache_dir, "manual_a.luma", 5usize), (&ring, "manual_b.luma", 7)] {
+            let spill = dir.join(name);
+            std::fs::write(&spill, vec![0u8; bytes]).unwrap();
+            write_spill_progress(&spill, 1);
+            set_spill_aside(&spill).unwrap();
+        }
+        let found = list_unsaved_recordings(&cfg, &paths);
+        // The progress notes and the README are not recordings.
+        assert_eq!(found.count, 2);
+        assert_eq!(found.total_bytes, 12);
+        assert_eq!(
+            found.folders,
+            vec![
+                paths.cache_dir.join(UNSAVED_RECORDINGS_DIR),
+                ring.join(UNSAVED_RECORDINGS_DIR)
+            ]
+        );
+
+        // The ring folder being the cache folder is not counted twice.
+        cfg.buffer.ring_dir = Some(paths.cache_dir.clone());
+        assert_eq!(list_unsaved_recordings(&cfg, &paths).count, 1);
+
+        // The buffer folder was changed after a recording was set aside in the old one:
+        // it is still found, because that folder was remembered (once, however often).
+        let old_folder = ring.join(UNSAVED_RECORDINGS_DIR);
+        remember_unsaved_folder(&paths.cache_dir, &old_folder);
+        remember_unsaved_folder(&paths.cache_dir, &old_folder);
+        remember_unsaved_folder(&paths.cache_dir, &paths.cache_dir.join(UNSAVED_RECORDINGS_DIR));
+        assert_eq!(remembered_unsaved_folders(&paths.cache_dir), vec![old_folder.clone()]);
+        cfg.buffer.ring_dir = Some(root.join("new-ring"));
+        let found = list_unsaved_recordings(&cfg, &paths);
+        assert_eq!((found.count, found.total_bytes), (2, 12));
+        assert!(found.folders.contains(&old_folder));
+        // Still listed once when the old folder is configured again.
+        cfg.buffer.ring_dir = Some(ring.clone());
+        assert_eq!(list_unsaved_recordings(&cfg, &paths).count, 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

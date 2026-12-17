@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLongPathNameW, VerQueryValueW,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
@@ -1167,7 +1167,25 @@ unsafe fn query_process_image_path(pid: u32) -> Option<String> {
     if !ok || len == 0 {
         return None;
     }
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    Some(expand_short_path(String::from_utf16_lossy(&buf[..len as usize])))
+}
+
+/// A program started through its 8.3 short path (`C:\PROGRA~1\Foo\GAME~1.EXE`, which some
+/// launchers and old shortcuts do) is reported under that short path. The ignore and
+/// "always a game" lists hold long paths, so the long form is what gets compared and
+/// stored. Paths without a `~` (nearly all) are returned as they are, without a disk access.
+fn expand_short_path(path: String) -> String {
+    if !path.contains('~') {
+        return path;
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetLongPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) }
+        as usize;
+    if len == 0 || len > buf.len() {
+        return path; // gone, or no access: keep what Windows reported
+    }
+    String::from_utf16_lossy(&buf[..len])
 }
 
 unsafe fn query_window_geometry_and_coverage(hwnd: HWND) -> (i32, i32, bool) {
@@ -1283,6 +1301,39 @@ mod tests {
         assert!(detect(other_tool, &[]), "sanity: detected without an ignore list");
         assert!(!detect(minecraft, &by_path));
         assert!(detect(other_tool, &by_path));
+    }
+
+    #[test]
+    fn a_short_8_3_path_is_expanded_to_the_long_one() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        // No `~`: returned untouched, existing or not.
+        assert_eq!(expand_short_path(r"C:\Nope\game.exe".into()), r"C:\Nope\game.exe");
+        // A `~` that is not a short name, and a path that does not exist.
+        assert_eq!(expand_short_path(r"Q:\no~such\thing.exe".into()), r"Q:\no~such\thing.exe");
+
+        let dir = std::env::temp_dir().join(format!("lumaclip long folder name {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("A Game With A Long Name.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let long = exe.to_string_lossy().into_owned();
+        let wide: Vec<u16> = long.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = [0u16; 1024];
+        let len = unsafe {
+            GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf))
+        } as usize;
+        let short = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+        // Short names can be switched off per volume; then there is nothing to expand.
+        if short.contains('~') {
+            let expanded = expand_short_path(short.clone());
+            assert!(
+                expanded.to_lowercase().ends_with(r"\a game with a long name.exe"),
+                "{short} -> {expanded}"
+            );
+            // And the list entry for the long path matches the program started that way.
+            assert!(exe_entry_matches(&expanded, "A Game With A Long Name.exe", Some(&expand_short_path(short))));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

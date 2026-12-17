@@ -4,4 +4,7 @@ pub mod ipc_server;
 pub mod pipeline;
 pub mod smoke_test;
 
-pub use pipeline::{DaemonUiEvent, PipelineCommand, RecorderHandle, SavedReplayInfo};
+pub use pipeline::{
+    list_unsaved_recordings, DaemonUiEvent, PipelineCommand, RecorderHandle, SavedReplayInfo,
+    UnsavedRecordings,
+};

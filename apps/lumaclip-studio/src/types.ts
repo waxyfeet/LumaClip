@@ -191,8 +191,8 @@ export const normalizeExeEntry = (entry: string): string => cleanExePath(entry).
 /**
  * Turns what the user typed or pasted into a list entry: a pasted absolute path is kept
  * (so only that copy of the program is meant), anything else becomes "Name.exe". Returns
- * "" for nothing usable, including `unknown.exe`: that is the name LumaClip gives every
- * program Windows will not identify, so listing it would apply to all of them.
+ * "" for nothing usable, including the bare name `unknown.exe`: that is what LumaClip calls
+ * every program Windows will not identify, so listing it would apply to all of them.
  */
 export function parseExeEntry(raw: string): string {
   let entry = cleanExePath(raw);
@@ -201,7 +201,7 @@ export function parseExeEntry(raw: string): string {
   if (!isAbsolute) entry = exeEntryFileName(entry);
   if (!entry) return "";
   if (!/\.exe$/i.test(entry)) entry += ".exe";
-  if (exeEntryFileName(entry).toLowerCase() === "unknown.exe") return "";
+  if (!isAbsolute && entry.toLowerCase() === "unknown.exe") return "";
   return entry;
 }
 
@@ -211,6 +211,74 @@ export function exeEntriesOverlap(a: string, b: string): boolean {
   const nb = normalizeExeEntry(b);
   if (isExePathEntry(na) && isExePathEntry(nb)) return na === nb;
   return exeEntryFileName(na) === exeEntryFileName(nb);
+}
+
+/**
+ * `unknown.exe` as a bare name is what LumaClip calls every program Windows will not
+ * identify (most games with anti-cheat among them). An entry for it, which older versions
+ * could create, applies to all of those programs at once. A real file that happens to be
+ * called unknown.exe, listed by its path, is an ordinary entry.
+ */
+export const isUnidentifiedExeEntry = (entry: string): boolean =>
+  normalizeExeEntry(entry) === "unknown.exe";
+
+/**
+ * Applies the edits made to a list in Settings (`edited`, starting from `base`) on top of
+ * the list as it is now (`live`). Settings works on a snapshot taken when it opened; the
+ * recorder can change these lists meanwhile, and writing the snapshot back would undo that.
+ */
+export function mergeListEdits(base: string[], edited: string[], live: string[]): string[] {
+  const baseKeys = new Set(base.map(normalizeExeEntry));
+  const editedKeys = new Set(edited.map(normalizeExeEntry));
+  // Removed by the user here; anything else that is in `live` stays.
+  const merged = live.filter((e) => {
+    const k = normalizeExeEntry(e);
+    return !(baseKeys.has(k) && !editedKeys.has(k));
+  });
+  const have = new Set(merged.map(normalizeExeEntry));
+  for (const e of edited) {
+    const k = normalizeExeEntry(e);
+    if (!baseKeys.has(k) && !have.has(k)) {
+      merged.push(e);
+      have.add(k);
+    }
+  }
+  return merged;
+}
+
+export interface AppLists {
+  ignored: string[];
+  forced: string[];
+}
+
+/**
+ * [`mergeListEdits`] for both app lists, keeping the rule the Settings dialog itself keeps:
+ * an app the user has just put on "always treat as a game" is not also ignored. The ignore
+ * list wins in the recorder, so an ignore entry that only exists in `live` (added while
+ * the dialog was open) would otherwise make the new entry do nothing, without a sign of it.
+ */
+export function mergeAppLists(base: AppLists, edited: AppLists, live: AppLists): AppLists {
+  const forced = mergeListEdits(base.forced, edited.forced, live.forced);
+  const baseForced = new Set(base.forced.map(normalizeExeEntry));
+  const addedForced = edited.forced.filter((e) => !baseForced.has(normalizeExeEntry(e)));
+  const ignored = mergeListEdits(base.ignored, edited.ignored, live.ignored).filter(
+    (ig) => !addedForced.some((f) => exeEntriesOverlap(ig, f))
+  );
+  return { ignored, forced };
+}
+
+/** Recordings that could not be saved and were set aside by the recorder. */
+/** Answer of the host's `resolve_program_path`. */
+export interface ResolvedProgramPath {
+  path: string;
+  /** False when the file could not be looked at and `path` is what was typed. */
+  verified: boolean;
+}
+
+export interface UnsavedRecordingsInfo {
+  count: number;
+  total_bytes: number;
+  folders: string[];
 }
 
 export interface ExportResult {

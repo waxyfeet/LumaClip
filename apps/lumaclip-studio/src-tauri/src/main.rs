@@ -14,7 +14,9 @@ use lumaclip_core::{
     ClipOverwriteUpdate, ClipQuery, ClipRecord, DaemonTelemetry, DiscordWebhookTarget,
     HighlightMarker, LumaClipPaths, PerSecondNitSample, VideoCodec,
 };
-use lumaclip_daemon::{smoke_test::run_smoke_test, DaemonUiEvent, RecorderHandle};
+use lumaclip_daemon::{
+    list_unsaved_recordings, smoke_test::run_smoke_test, DaemonUiEvent, RecorderHandle,
+};
 use lumaclip_export::{
     compute_crop_rect, compute_discord_fit_plan, compute_kept_segments_ms,
     copy_file_to_clipboard, delete_original_after_trim, extract_audio_tracks_and_peaks,
@@ -1976,6 +1978,143 @@ async fn open_exports_folder(state: State<'_, StudioState>) -> Result<(), String
     .map_err(|e| e.to_string())?
 }
 
+/// Recordings that could not be saved and were set aside (see the recorder's
+/// `unsaved-recordings` folder), for the Storage tab in Settings.
+#[derive(Debug, Clone, Serialize)]
+struct UnsavedRecordingsInfo {
+    count: usize,
+    total_bytes: u64,
+    folders: Vec<String>,
+}
+
+#[tauri::command]
+async fn get_unsaved_recordings(state: State<'_, StudioState>) -> Result<UnsavedRecordingsInfo, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<UnsavedRecordingsInfo, String> {
+        let cfg = load_config_for(&paths)?;
+        let found = list_unsaved_recordings(&cfg, &paths);
+        Ok(UnsavedRecordingsInfo {
+            count: found.count,
+            total_bytes: found.total_bytes,
+            folders: found
+                .folders
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_unsaved_recordings_folder(state: State<'_, StudioState>) -> Result<(), String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let cfg = load_config_for(&paths)?;
+        let found = list_unsaved_recordings(&cfg, &paths);
+        if found.folders.is_empty() {
+            return Err("There are no unsaved recordings.".into());
+        }
+        // The folders come from the recorder's own layout, never from the caller.
+        for folder in &found.folders {
+            // The trailing separator makes it unmistakably a folder for the shell.
+            let target = format!("{}\\", folder.to_string_lossy().trim_end_matches(['\\', '/']));
+            open_url_shell(&target).map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `\\?\C:\x` -> `C:\x` and `\\?\UNC\server\share\x` -> `\\server\share\x`: the form
+/// Windows reports for a running program, which is what list entries are compared with.
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// What a program path typed into Settings should be stored as.
+#[derive(Debug, PartialEq, Eq)]
+enum TypedProgramPath {
+    /// The real location of the file: drive substitutions, mapped drives, junctions, links
+    /// and 8.3 short names resolved.
+    Resolved(String),
+    /// The drive or share is there but the file is not. Storing it would make an entry
+    /// that silently never matches.
+    Missing,
+    /// It exists but is a folder.
+    NotAFile,
+    /// It could not be checked: no access, or the drive or share is not connected right now
+    /// (an unplugged games drive, a NAS that is off, a mapped drive this session does not
+    /// have). The path may well be right, so what was typed is kept.
+    Unchecked,
+}
+
+fn resolve_typed_program_path(typed: &Path) -> TypedProgramPath {
+    match std::fs::canonicalize(typed) {
+        Ok(real) if real.is_dir() => TypedProgramPath::NotAFile,
+        Ok(real) => TypedProgramPath::Resolved(strip_verbatim_prefix(&real.to_string_lossy())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // "Not found" is also what an absent drive or share answers.
+            let root_is_there = typed.ancestors().last().is_some_and(Path::exists);
+            if root_is_there {
+                TypedProgramPath::Missing
+            } else {
+                TypedProgramPath::Unchecked
+            }
+        }
+        Err(_) => TypedProgramPath::Unchecked,
+    }
+}
+
+/// Turns a full program path typed into "Always Treat as a Game" into the path Windows will
+/// report when that program runs. A list entry is compared with that reported path, so
+/// `Z:\Games\x.exe` on a mapped or SUBST drive, a path through a junction or an 8.3 short
+/// name would otherwise never match, without any sign of it.
+#[derive(Debug, Clone, Serialize)]
+struct ResolvedProgramPath {
+    path: String,
+    /// `false` when the file could not be looked at and `path` is what was typed.
+    verified: bool,
+}
+
+#[tauri::command]
+async fn resolve_program_path(path: String) -> Result<ResolvedProgramPath, String> {
+    tokio::task::spawn_blocking(move || -> Result<ResolvedProgramPath, String> {
+        let typed = Path::new(path.trim());
+        if !typed.is_absolute() {
+            return Err("Enter the full path of the program, or just its file name.".into());
+        }
+        match resolve_typed_program_path(typed) {
+            TypedProgramPath::Resolved(real) => Ok(ResolvedProgramPath {
+                path: real,
+                verified: true,
+            }),
+            TypedProgramPath::Unchecked => Ok(ResolvedProgramPath {
+                path: path.trim().to_string(),
+                verified: false,
+            }),
+            TypedProgramPath::Missing => Err(format!(
+                "No program was found at {}. Check the path, or enter just the file name (for example Game.exe) to match it in any folder.",
+                typed.display()
+            )),
+            TypedProgramPath::NotAFile => Err(format!(
+                "{} is a folder. Enter the path of the game's .exe file.",
+                typed.display()
+            )),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn default_tonemap_params() -> ToneMapParams {
     ToneMapParams::default()
@@ -2352,6 +2491,9 @@ fn main() {
             set_autostart_enabled,
             open_clips_folder,
             open_exports_folder,
+            get_unsaved_recordings,
+            open_unsaved_recordings_folder,
+            resolve_program_path,
             default_tonemap_params,
             export_diagnostics_zip,
         ]);
@@ -2389,6 +2531,66 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lumaclip_host_{tag}_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_typed_program_path_is_canonicalised_and_a_typo_is_rejected() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Games\x.exe"), r"C:\Games\x.exe");
+        assert_eq!(strip_verbatim_prefix(r"\\?\UNC\nas\share\x.exe"), r"\\nas\share\x.exe");
+        assert_eq!(strip_verbatim_prefix(r"D:\x.exe"), r"D:\x.exe");
+
+        let dir = temp_dir("typed_path");
+        let real_dir = dir.join("Real Folder");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("Game.exe"), b"MZ").unwrap();
+        // The canonical long path, without the verbatim prefix (the temp folder itself may
+        // be spelled with an 8.3 short name, as on CI runners). That this is also what
+        // Windows reports for a running program was checked by hand for local, junction,
+        // SUBST, UNC and mapped-drive launches; this test does not start a program.
+        let reported = strip_verbatim_prefix(
+            &std::fs::canonicalize(real_dir.join("Game.exe")).unwrap().to_string_lossy(),
+        );
+        assert!(!reported.starts_with(r"\\?\"));
+
+        // Another spelling of the same file.
+        let roundabout = real_dir.join("..").join("Real Folder").join("GAME.EXE");
+        assert_eq!(
+            resolve_typed_program_path(&roundabout),
+            TypedProgramPath::Resolved(reported.clone())
+        );
+
+        // Through a junction (what a moved Steam library or a linked folder looks like).
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real_dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if made {
+            assert_eq!(
+                resolve_typed_program_path(&link.join("Game.exe")),
+                TypedProgramPath::Resolved(reported)
+            );
+            let _ = std::fs::remove_dir(&link); // removes the junction, not its target
+        }
+
+        // A typo is reported, not stored as an entry that never matches.
+        assert_eq!(
+            resolve_typed_program_path(&real_dir.join("Gmae.exe")),
+            TypedProgramPath::Missing
+        );
+        assert_eq!(resolve_typed_program_path(&real_dir), TypedProgramPath::NotAFile);
+
+        // A drive that is not connected is not a typo: the path is kept as typed.
+        if let Some(letter) = ('D'..='Z').rev().find(|l| !Path::new(&format!("{l}:\\")).exists()) {
+            assert_eq!(
+                resolve_typed_program_path(Path::new(&format!("{letter}:\\Games\\Foo\\foo.exe"))),
+                TypedProgramPath::Unchecked
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
