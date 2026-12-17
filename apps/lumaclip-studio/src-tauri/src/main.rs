@@ -23,6 +23,7 @@ use lumaclip_export::{
     run_export_cancellable,
     try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
     CropSettings, DiscordFitPlan, EditOptions, ExportMode, ExportRequest, ExportResult,
+    TONEMAP_CPU_FALLBACK_NOTICE,
     ToneMapParams, TrackMixSetting,
 };
 use lumaclip_upload::{
@@ -985,8 +986,13 @@ async fn export_clip(
             let _ = app.emit("export-progress", p);
         })
         .map_err(|e| format!("{e:#}"))?;
+        if result.tonemap_cpu_fallback {
+            let _ = app.emit("export-notice", TONEMAP_CPU_FALLBACK_NOTICE);
+        }
 
-        if payload.delete_original {
+        // After a CPU tone-map fallback the export does not look like what the user was
+        // shown. The original is their only way to redo it, so it is kept.
+        if payload.delete_original && !result.tonemap_cpu_fallback {
             delete_original_after_trim(&clip_for_blocking.file_path)
                 .map_err(|e| format!("Failed to delete original clip file: {e:#}"))?;
             if let Some(ref thumb) = clip_for_blocking.thumbnail_path {
@@ -1006,7 +1012,7 @@ async fn export_clip(
     release_export_slot(&state, &cancel_flag);
 
     let export_res = result?;
-    if payload.delete_original {
+    if payload.delete_original && !export_res.tonemap_cpu_fallback {
         let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
         db.delete_clip(&clip.id, false)
             .map_err(|e| format!("Failed to remove original clip from catalog: {e:#}"))?;
@@ -1107,6 +1113,9 @@ async fn save_trimmed_clip(
             let _ = app.emit("export-progress", p);
         })
         .map_err(|e| format!("{e:#}"))?;
+        if exp.tonemap_cpu_fallback {
+            let _ = app.emit("export-notice", TONEMAP_CPU_FALLBACK_NOTICE);
+        }
         let thumb_ok = generate_tonemapped_thumbnail(
             &exp.output_path,
             &thumb_path,

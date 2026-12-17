@@ -29,6 +29,11 @@ import {
   type RingStorageMode,
   type VideoCodec,
   type YouTubeStatus,
+  exeEntriesOverlap,
+  exeEntryFileName,
+  isExePathEntry,
+  normalizeExeEntry,
+  parseExeEntry,
 } from "../types";
 import {
   assignExclusiveHotkey,
@@ -357,18 +362,17 @@ export function SettingsModal({
   const ignoredExes = draft.video.ignored_game_executables ?? [];
   const forcedExes = draft.video.forced_game_executables ?? [];
   const addForcedExe = () => {
-    // Accept a bare name or a pasted full path; store just "Game.exe".
-    let name = forcedExeDraft.trim().replace(/^"+|"+$/g, "").split(/[\\/]/).pop()?.trim() ?? "";
-    if (!name) return;
-    if (!/\.exe$/i.test(name)) name += ".exe";
-    const same = (a: string) => a.trim().toLowerCase() === name.toLowerCase();
+    // A bare name means every program called that; a pasted full path only that copy.
+    const entry = parseExeEntry(forcedExeDraft);
+    if (!entry) return;
+    const same = (a: string) => normalizeExeEntry(a) === normalizeExeEntry(entry);
     setDraft({
       ...draft,
       video: {
         ...draft.video,
-        forced_game_executables: forcedExes.some(same) ? forcedExes : [...forcedExes, name],
-        // An app cannot be both "always a game" and "ignored".
-        ignored_game_executables: ignoredExes.filter((x) => !same(x)),
+        forced_game_executables: forcedExes.some(same) ? forcedExes : [...forcedExes, entry],
+        // An app cannot be both "always a game" and "ignored" (the ignore list would win).
+        ignored_game_executables: ignoredExes.filter((x) => !exeEntriesOverlap(x, entry)),
       },
     });
     setForcedExeDraft("");
@@ -768,7 +772,7 @@ export function SettingsModal({
                   <span className="field-label-with-tip" style={{ fontSize: 11.5 }}>
                     Always Treat as a Game
                     <HelpTip
-                      text="If LumaClip never starts recording a game (common for games built on Qt, CEF or Electron, or ones running windowed outside a Steam/Epic/Xbox library folder), add its .exe here. It will be recorded whenever its window is open. Privacy Guard and the ignore list still take priority."
+                      text="If LumaClip never starts recording a game (common for games built on Qt, CEF or Electron, or ones running windowed outside a Steam/Epic/Xbox library folder), add its .exe name here, or paste its full path to mean only that copy. It will be recorded whenever its window is open. Privacy Guard and the ignore list still take priority."
                       recommendation="Leave empty unless a game isn't detected."
                     />
                   </span>
@@ -776,8 +780,8 @@ export function SettingsModal({
                     <input
                       type="text"
                       style={{ flex: 1, minWidth: 0 }}
-                      placeholder="e.g. MyGame.exe"
-                      aria-label="Executable name to always treat as a game"
+                      placeholder="MyGame.exe, or its full path"
+                      aria-label="Executable name or full path to always treat as a game"
                       value={forcedExeDraft}
                       onChange={(e) => setForcedExeDraft(e.target.value)}
                       onKeyDown={(e) => {
@@ -804,7 +808,9 @@ export function SettingsModal({
                           type="button"
                           className="pill pill-idle"
                           style={{ cursor: "pointer" }}
-                          title={`Stop forcing ${exe} to be treated as a game`}
+                          title={`Stop forcing ${exe} to be treated as a game${
+                            isExePathEntry(exe) ? "" : " (applies to every program with this file name)"
+                          }`}
                           onClick={() =>
                             setDraft({
                               ...draft,
@@ -815,7 +821,10 @@ export function SettingsModal({
                             })
                           }
                         >
-                          <span>{exe}</span>
+                          <span>
+                            {exeEntryFileName(exe)}
+                            {isExePathEntry(exe) ? "" : " (any folder)"}
+                          </span>
                           <X size={11} />
                         </button>
                       ))}
@@ -835,7 +844,9 @@ export function SettingsModal({
                           type="button"
                           className="pill pill-idle"
                           style={{ cursor: "pointer" }}
-                          title={`Remove ${exe} from ignore list`}
+                          title={`Remove ${exe} from the ignore list${
+                            isExePathEntry(exe) ? "" : " (applies to every program with this file name)"
+                          }`}
                           onClick={() =>
                             setDraft({
                               ...draft,
@@ -846,7 +857,10 @@ export function SettingsModal({
                             })
                           }
                         >
-                          <span>{exe}</span>
+                          <span>
+                            {exeEntryFileName(exe)}
+                            {isExePathEntry(exe) ? "" : " (any folder)"}
+                          </span>
                           <X size={11} />
                         </button>
                       ))}

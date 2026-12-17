@@ -72,6 +72,8 @@ export interface DaemonTelemetry {
   state: RecorderState;
   active_game?: string | null;
   active_game_exe?: string | null;
+  /** Full path of that program, when Windows lets LumaClip read it. */
+  active_game_path?: string | null;
   capture_mode: CaptureMode;
   width: number;
   height: number;
@@ -164,6 +166,53 @@ export interface TrackMixSetting {
   noise_reduction: boolean;
 }
 
+/**
+ * The ignore and "always treat as a game" lists hold either a full path (that one program)
+ * or a bare file name (every program called that; what older versions stored).
+ */
+export const isExePathEntry = (entry: string): boolean => /[\\/]/.test(entry);
+
+/** File name of a list entry, for display. */
+export const exeEntryFileName = (entry: string): string =>
+  entry.trim().split(/[\\/]/).pop() || entry.trim();
+
+/** Quotes off, backslashes, no `\\?\` prefix, no doubled separators. Keeps the case. */
+function cleanExePath(raw: string): string {
+  let entry = raw.trim().replace(/^"+|"+$/g, "").trim().replace(/\//g, "\\");
+  if (/^\\\\\?\\unc\\/i.test(entry)) entry = "\\\\" + entry.slice(8);
+  else if (entry.startsWith("\\\\?\\")) entry = entry.slice(4);
+  const unc = entry.startsWith("\\\\");
+  return (unc ? "\\\\" : "") + entry.slice(unc ? 2 : 0).replace(/\\{2,}/g, "\\");
+}
+
+/** Canonical form of a list entry for comparing (the recorder compares the same way). */
+export const normalizeExeEntry = (entry: string): string => cleanExePath(entry).toLowerCase();
+
+/**
+ * Turns what the user typed or pasted into a list entry: a pasted absolute path is kept
+ * (so only that copy of the program is meant), anything else becomes "Name.exe". Returns
+ * "" for nothing usable, including `unknown.exe`: that is the name LumaClip gives every
+ * program Windows will not identify, so listing it would apply to all of them.
+ */
+export function parseExeEntry(raw: string): string {
+  let entry = cleanExePath(raw);
+  if (!entry) return "";
+  const isAbsolute = entry.startsWith("\\\\") || /^[a-z]:\\/i.test(entry);
+  if (!isAbsolute) entry = exeEntryFileName(entry);
+  if (!entry) return "";
+  if (!/\.exe$/i.test(entry)) entry += ".exe";
+  if (exeEntryFileName(entry).toLowerCase() === "unknown.exe") return "";
+  return entry;
+}
+
+/** Whether two list entries could name the same program (same path, or same file name when either is a bare name). */
+export function exeEntriesOverlap(a: string, b: string): boolean {
+  const na = normalizeExeEntry(a);
+  const nb = normalizeExeEntry(b);
+  if (isExePathEntry(na) && isExePathEntry(nb)) return na === nb;
+  return exeEntryFileName(na) === exeEntryFileName(nb);
+}
+
 export interface ExportResult {
   output_path: string;
   file_size_bytes: number;
@@ -175,6 +224,8 @@ export interface ExportResult {
   speed: number;
   /** True when the video was copied bit-exact (no re-encode). */
   video_stream_copied: boolean;
+  /** True when an HDR clip was tone-mapped by the CPU fallback instead of the GPU. */
+  tonemap_cpu_fallback?: boolean;
 }
 
 export interface DiscordWebhookTarget {

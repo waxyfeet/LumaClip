@@ -25,6 +25,10 @@ pub struct DaemonTelemetry {
     pub state: RecorderState,
     pub active_game: Option<String>,
     pub active_game_exe: Option<String>,
+    /// Full path of that program, when Windows let LumaClip read it. Used to put exactly
+    /// this program on the ignore list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_game_path: Option<String>,
     pub capture_mode: CaptureMode,
     pub width: u32,
     pub height: u32,
@@ -56,6 +60,7 @@ impl Default for DaemonTelemetry {
             state: RecorderState::Idle,
             active_game: None,
             active_game_exe: None,
+            active_game_path: None,
             capture_mode: CaptureMode::WgcGameWindow,
             width: 0,
             height: 0,

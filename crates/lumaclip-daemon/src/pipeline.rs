@@ -1,6 +1,7 @@
 use crate::game_detect::{
     current_process_ram_mb, find_active_game_window, is_privacy_blocked_window,
-    is_user_forced_exe, is_user_ignored_exe, is_window_still_alive, resolve_game_name, GameLists,
+    add_to_ignore_list, is_user_forced_exe, is_user_ignored_exe, is_window_still_alive,
+    resolve_game_name, GameLists, UNKNOWN_EXE_NAME,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -490,27 +491,42 @@ impl RecorderHandle {
     /// Adds a non-game executable to `video.ignored_game_executables` and persists/applies immediately
     /// so LumaClip drops back to 0% GPU Standby if it was latching onto that app.
     pub fn ignore_game_exe(&self, exe_name: String) -> Result<()> {
-        let trimmed = exe_name.trim().to_string();
-        if trimmed.is_empty() {
+        let requested = exe_name.trim().trim_matches('"').trim().to_string();
+        if requested.is_empty() {
             return Err(anyhow!("Executable name cannot be empty"));
         }
-        let mut cfg = self.config.read().clone();
-        // Ignoring an app also takes it off the "always treat as a game" list.
-        let forced_before = cfg.video.forced_game_executables.len();
-        cfg.video
-            .forced_game_executables
-            .retain(|e| !e.trim().eq_ignore_ascii_case(&trimmed));
-        let mut changed = cfg.video.forced_game_executables.len() != forced_before;
-        if !cfg
-            .video
-            .ignored_game_executables
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(&trimmed))
-        {
-            cfg.video.ignored_game_executables.push(trimmed);
-            changed = true;
+        // A full path may be passed directly; otherwise it is the app being recorded and the
+        // recorder knows where that program lives.
+        let (name, full_path) = if requested.contains(['\\', '/']) {
+            let name = Path::new(&requested)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| requested.clone());
+            (name, Some(requested))
+        } else {
+            let tel = self.telemetry.read();
+            let path = tel
+                .active_game_exe
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(&requested))
+                .then(|| tel.active_game_path.clone())
+                .flatten();
+            (requested, path)
+        };
+        if full_path.is_none() && name.eq_ignore_ascii_case(UNKNOWN_EXE_NAME) {
+            // Every protected or elevated program shows up under this name, games with
+            // anti-cheat included: ignoring it would switch detection off for all of them.
+            return Err(anyhow!(
+                "Windows does not let LumaClip see which program this window belongs to, so it cannot be put on the ignore list. To keep it from being recorded, add part of its window title under Privacy Guard in Settings."
+            ));
         }
-        if changed {
+        let mut cfg = self.config.read().clone();
+        if add_to_ignore_list(
+            &mut cfg.video.ignored_game_executables,
+            &mut cfg.video.forced_game_executables,
+            &name,
+            full_path.as_deref(),
+        ) {
             self.update_config(cfg)?;
         }
         Ok(())
@@ -597,6 +613,7 @@ fn mark_pipeline_dead(telemetry: &RwLock<DaemonTelemetry>) {
     tel.replay_enabled = false;
     tel.active_game = None;
     tel.active_game_exe = None;
+    tel.active_game_path = None;
     tel.width = 0;
     tel.height = 0;
     tel.is_hdr = false;
@@ -943,6 +960,7 @@ fn run_pipeline_thread(
     let mut sticky_game: Option<StickyGame> = None;
     let mut active_game_name = String::from("Desktop");
     let mut active_game_exe = String::from("explorer.exe");
+    let mut active_game_path: Option<String> = None;
     let mut last_game_name = String::from("Desktop");
     let mut last_game_exe = String::from("explorer.exe");
     let mut active_game_pid: u32 = 0;
@@ -1485,15 +1503,22 @@ fn run_pipeline_thread(
 
                     // An app that was only being recorded because it was on the "always treat as
                     // a game" list must stop being recorded when it is taken off that list.
-                    let no_longer_forced =
-                        is_user_forced_exe(&active_game_exe, &cfg.video.forced_game_executables)
-                            && !is_user_forced_exe(
-                                &active_game_exe,
-                                &new_cfg.video.forced_game_executables,
-                            );
+                    let no_longer_forced = is_user_forced_exe(
+                        &active_game_exe,
+                        active_game_path.as_deref(),
+                        &cfg.video.forced_game_executables,
+                    ) && !is_user_forced_exe(
+                        &active_game_exe,
+                        active_game_path.as_deref(),
+                        &new_cfg.video.forced_game_executables,
+                    );
                     if sticky_game.as_ref().is_some_and(|sg| {
                         no_longer_forced
-                            || is_user_ignored_exe(&active_game_exe, &new_cfg.video.ignored_game_executables)
+                            || is_user_ignored_exe(
+                                &active_game_exe,
+                                active_game_path.as_deref(),
+                                &new_cfg.video.ignored_game_executables,
+                            )
                             || is_privacy_blocked_window(
                                 &new_cfg.privacy,
                                 &active_game_exe,
@@ -1508,6 +1533,7 @@ fn run_pipeline_thread(
                         sticky_game = None;
                         active_game_name = "Desktop".into();
                         active_game_exe = "explorer.exe".into();
+                        active_game_path = None;
                         active_game_pid = 0;
                         if let Some(ref ap) = active_pipe {
                             ap.audio_mgr.set_active_game_pid(0);
@@ -1549,6 +1575,7 @@ fn run_pipeline_thread(
                     if active_game_pid != f.pid || active_game_name != gname {
                         active_game_name = gname.clone();
                         active_game_exe = f.exe_name.clone();
+                        active_game_path = f.full_path.clone();
                         last_game_name = gname.clone();
                         last_game_exe = f.exe_name.clone();
                         active_game_pid = f.pid;
@@ -1558,6 +1585,7 @@ fn run_pipeline_thread(
                                 let mut tel = telemetry_arc.write();
                                 tel.active_game = Some(active_game_name.clone());
                                 tel.active_game_exe = Some(active_game_exe.clone());
+                                tel.active_game_path = active_game_path.clone();
                             }
                             ui_notifier.notify(DaemonUiEvent::StatusChanged);
                         }
@@ -1617,6 +1645,7 @@ fn run_pipeline_thread(
                     sticky_game = None;
                     active_game_name = "Desktop".into();
                     active_game_exe = "explorer.exe".into();
+                    active_game_path = None;
                     active_game_pid = 0;
                     if let Some(ref ap) = active_pipe {
                         ap.audio_mgr.set_active_game_pid(0);
@@ -1693,6 +1722,7 @@ fn run_pipeline_thread(
                 tel.replay_enabled = true;
                 tel.active_game = None;
                 tel.active_game_exe = None;
+                tel.active_game_path = None;
                 tel.capture_mode = cfg.video.capture_mode;
                 tel.width = 0;
                 tel.height = 0;
@@ -1742,6 +1772,7 @@ fn run_pipeline_thread(
                         tel.replay_enabled = true;
                         tel.active_game = Some(active_game_name.clone());
                         tel.active_game_exe = Some(active_game_exe.clone());
+                        tel.active_game_path = active_game_path.clone();
                         tel.capture_mode = ap.capturer.mode();
                         tel.width = ap.out_w;
                         tel.height = ap.out_h;
@@ -1851,6 +1882,7 @@ fn run_pipeline_thread(
                     sticky_game = None;
                     active_game_name = "Desktop".into();
                     active_game_exe = "explorer.exe".into();
+                    active_game_path = None;
                     active_game_pid = 0;
                     ap.audio_mgr.set_active_game_pid(0);
                     if manual_recording {
@@ -1909,6 +1941,7 @@ fn run_pipeline_thread(
                     sticky_game = None;
                     active_game_name = "Desktop".into();
                     active_game_exe = "explorer.exe".into();
+                    active_game_path = None;
                     active_game_pid = 0;
                     ap.audio_mgr.set_active_game_pid(0);
                 }
@@ -1957,6 +1990,7 @@ fn run_pipeline_thread(
                 tel.replay_enabled = true;
                 tel.active_game = Some(active_game_name.clone());
                 tel.active_game_exe = Some(active_game_exe.clone());
+                tel.active_game_path = active_game_path.clone();
                 tel.buffered_secs = ring_snapshotter.buffered_secs();
                 tel.daemon_ram_mb = current_process_ram_mb();
                 tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
@@ -2008,6 +2042,7 @@ fn run_pipeline_thread(
                     sticky_game = None;
                     active_game_name = "Desktop".into();
                     active_game_exe = "explorer.exe".into();
+                    active_game_path = None;
                     active_game_pid = 0;
                     ap.audio_mgr.set_active_game_pid(0);
                     if manual_recording {
@@ -2289,6 +2324,7 @@ fn run_pipeline_thread(
             tel.replay_enabled = true;
             tel.active_game = Some(active_game_name.clone());
             tel.active_game_exe = Some(active_game_exe.clone());
+            tel.active_game_path = active_game_path.clone();
             tel.capture_mode = ap.capturer.mode();
             tel.width = ap.out_w;
             tel.height = ap.out_h;
@@ -2449,6 +2485,7 @@ fn run_pipeline_thread(
                 tel.capture_mode = ap.capturer.mode();
                 tel.active_game = Some(active_game_name.clone());
                 tel.active_game_exe = Some(active_game_exe.clone());
+                tel.active_game_path = active_game_path.clone();
                 tel.active_audio_tracks = ap.audio_mgr.track_names().to_vec();
             }
         }
@@ -3033,15 +3070,35 @@ fn recover_orphaned_manual_spills(
                         });
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "Could not recover manual recording {} yet (will retry next start): {e:#}",
-                            spill_path.display()
-                        );
-                        ui_notifier.notify(DaemonUiEvent::PipelineError {
-                            message: format!(
-                                "An earlier recording is still waiting to be saved and could not be recovered yet: {e:#}. LumaClip will try again the next time recording starts."
-                            ),
-                        });
+                        let environmental = save_failure_is_environmental(&e, &spill_path, &cfg);
+                        match note_failed_recovery(&spill_path, environmental) {
+                            FailedRecovery::WillRetry => {
+                                tracing::warn!(
+                                    "Could not recover manual recording {} yet (will retry next start): {e:#}",
+                                    spill_path.display()
+                                );
+                                ui_notifier.notify(DaemonUiEvent::PipelineError {
+                                    message: format!(
+                                        "An earlier recording is still waiting to be saved and could not be recovered yet: {e:#}. LumaClip will try again the next time recording starts."
+                                    ),
+                                });
+                            }
+                            FailedRecovery::SetAside(kept) => {
+                                tracing::error!(
+                                    "Giving up on manual recording {} after {MAX_SPILL_RECOVERY_ATTEMPTS} failed recoveries; kept at {}: {e:#}",
+                                    spill_path.display(),
+                                    kept.display()
+                                );
+                                ui_notifier.notify(DaemonUiEvent::PipelineError {
+                                    // The path comes first: the tray balloon cuts long
+                                    // messages, and this is the only place it is shown.
+                                    message: format!(
+                                        "An earlier recording could not be saved and LumaClip has stopped retrying. It was kept, not deleted: {} (see README.txt there). Reason: {e:#}",
+                                        kept.display()
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -3240,10 +3297,176 @@ fn write_spill_progress(spill_path: &Path, saved_gops: usize) {
     }
 }
 
-/// Removes a spill file whose footage is safely saved (or has none), with its progress note.
+/// Removes a spill file whose footage is safely saved (or has none), with its notes.
 fn remove_spill_and_progress(spill_path: &Path) {
     let _ = std::fs::remove_file(spill_path);
     let _ = std::fs::remove_file(spill_progress_path(spill_path));
+    let _ = std::fs::remove_file(spill_failures_path(spill_path));
+}
+
+/// A recording whose recovery failed on this many separate occasions is set aside.
+const MAX_SPILL_RECOVERY_ATTEMPTS: u32 = 3;
+/// Failures closer together than this are one occasion: the recorder can restart several
+/// times a minute while the same problem lasts.
+const SPILL_FAILURE_SPACING: Duration = Duration::from_secs(10 * 60);
+/// Folder (next to the spill files) for recordings LumaClip has given up on.
+const UNSAVED_RECORDINGS_DIR: &str = "unsaved-recordings";
+
+/// Next to a spill file: on how many occasions saving it has failed.
+fn spill_failures_path(spill_path: &Path) -> PathBuf {
+    let mut name = spill_path.as_os_str().to_owned();
+    name.push(".failures");
+    PathBuf::from(name)
+}
+
+fn next_failure_count(previous: u32, since_last: Option<Duration>) -> u32 {
+    match since_last {
+        Some(age) if previous > 0 && age < SPILL_FAILURE_SPACING => previous,
+        _ => previous.saturating_add(1),
+    }
+}
+
+/// Counts one more failed recovery of this spill and returns the total.
+fn record_spill_failure(spill_path: &Path) -> u32 {
+    let note = spill_failures_path(spill_path);
+    let previous = std::fs::read_to_string(&note)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let since_last = std::fs::metadata(&note)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok());
+    // A note dated in the future (the clock was set back since) cannot say how long ago
+    // the last failure was. Count this one as the same occasion and date the note again,
+    // instead of letting every quick restart count.
+    let clock_went_back = previous > 0 && since_last.is_none();
+    let count = if clock_went_back {
+        previous
+    } else {
+        next_failure_count(previous, since_last)
+    };
+    if count != previous || clock_went_back {
+        if let Err(e) = std::fs::write(&note, count.to_string()) {
+            tracing::warn!("Could not note a failed recovery of {}: {e}", spill_path.display());
+        }
+    }
+    count
+}
+
+/// Which half of saving a spill failed. Attached to the error as context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpillSaveStage {
+    /// Turning the recorded data into an MP4 file.
+    Mux,
+    /// Everything after the MP4 exists: thumbnail, catalogue entry.
+    Finalize,
+}
+
+impl std::fmt::Display for SpillSaveStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Mux => "writing the clip file",
+            Self::Finalize => "adding the clip to the library",
+        })
+    }
+}
+
+/// Whether a failed save says something about the recording itself. Only then is it held
+/// against the recording; everything else is the PC's state at that moment and may well
+/// work next time.
+///
+/// The recording is at fault only when the muxer rejected its data: the failure happened
+/// while writing the MP4 and no file operation failed (a full disk, a missing drive, a file
+/// held by a scanner all surface as I/O errors). An I/O error about the content of the
+/// spill (`InvalidData`, `UnexpectedEof`) is the recording's fault too. A failure after the
+/// MP4 was written (catalogue locked or on a full drive, thumbnail) never is.
+fn failure_is_the_recordings_fault(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<SpillSaveStage>() != Some(&SpillSaveStage::Mux) {
+        return false;
+    }
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .all(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+            )
+        })
+}
+
+/// The opposite of [`failure_is_the_recordings_fault`], plus the case that does not always
+/// surface as an I/O error: the clips drive is missing or has less room than the recording.
+fn save_failure_is_environmental(err: &anyhow::Error, spill_path: &Path, cfg: &AppConfig) -> bool {
+    if !failure_is_the_recordings_fault(err) {
+        return true;
+    }
+    let clips_dir = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir).clips_dir;
+    let needed = std::fs::metadata(spill_path).map(|m| m.len()).unwrap_or(0);
+    free_space_bytes(&clips_dir).map_or(true, |free| free < needed)
+}
+
+/// Left in the folder for set-aside recordings, so whoever finds multi-gigabyte files
+/// there knows what they are.
+const UNSAVED_RECORDINGS_README: &str = "LumaClip could not turn the recordings in this folder into clips and has stopped trying.\r\n\r\nTo have LumaClip try again (for example after an update): move a .luma file, with its .saved file if there is one, into the folder above this one, then start LumaClip.\r\nTo free the disk space: delete the files.\r\n";
+
+/// Moves a spill (and its progress note) into the folder for recordings that are no longer
+/// retried. Nothing is deleted: the footage stays on disk for the user to deal with.
+fn set_spill_aside(spill_path: &Path) -> Result<PathBuf> {
+    let dir = spill_path
+        .parent()
+        .ok_or_else(|| anyhow!("spill file has no folder"))?
+        .join(UNSAVED_RECORDINGS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let name = spill_path
+        .file_name()
+        .ok_or_else(|| anyhow!("spill file has no name"))?;
+    let dest = dir.join(name);
+    let saved_gops = read_spill_progress(spill_path);
+    std::fs::rename(spill_path, &dest)?;
+    // The progress note is written afresh next to the moved file rather than moved: a
+    // failed second rename would leave the recording without it and a stray note behind.
+    if saved_gops > 0 {
+        write_spill_progress(&dest, saved_gops);
+    }
+    let _ = std::fs::remove_file(spill_progress_path(spill_path));
+    let _ = std::fs::remove_file(spill_failures_path(spill_path));
+    let readme = dir.join("README.txt");
+    if !readme.exists() {
+        let _ = std::fs::write(&readme, UNSAVED_RECORDINGS_README);
+    }
+    Ok(dest)
+}
+
+/// What became of a recording whose recovery just failed.
+#[derive(Debug, PartialEq)]
+enum FailedRecovery {
+    /// Left in place; tried again the next time the recorder starts.
+    WillRetry,
+    /// Moved to [`UNSAVED_RECORDINGS_DIR`] after too many failures; not tried again.
+    SetAside(PathBuf),
+}
+
+/// Decides whether a recording that failed to save is worth another try. Without a limit a
+/// recording with damaged data was muxed again (and reported as an error) on every start,
+/// for ever.
+fn note_failed_recovery(spill_path: &Path, environmental: bool) -> FailedRecovery {
+    if environmental {
+        return FailedRecovery::WillRetry;
+    }
+    if record_spill_failure(spill_path) < MAX_SPILL_RECOVERY_ATTEMPTS {
+        return FailedRecovery::WillRetry;
+    }
+    match set_spill_aside(spill_path) {
+        Ok(kept) => FailedRecovery::SetAside(kept),
+        Err(e) => {
+            tracing::warn!(
+                "Could not set aside unsaveable recording {}: {e:#}",
+                spill_path.display()
+            );
+            FailedRecovery::WillRetry
+        }
+    }
 }
 
 /// Saves a manual-recording spill as one clip, or as several when the recording changed
@@ -3273,7 +3496,8 @@ fn execute_spill_save_job(
             || Ok(GopSpillIter::open(spill_path)?.skip(skip).take(gop_count - skip)),
             cfg.audio.aac_bitrate_kbps,
             &mp4_path,
-        )?;
+        )
+        .context(SpillSaveStage::Mux)?;
         let muxed = mux.gops_muxed.max(1);
         let written_mp4 = mp4_path.clone();
         match finalize_saved_clip(
@@ -3298,7 +3522,7 @@ fn execute_spill_save_job(
                 // The spill is kept and this part will be muxed again, so drop the
                 // uncatalogued MP4 instead of leaving a full-size orphan on every retry.
                 let _ = std::fs::remove_file(&written_mp4);
-                return Err(e);
+                return Err(e.context(SpillSaveStage::Finalize));
             }
         }
     }
@@ -3433,6 +3657,114 @@ mod tests {
         assert_eq!(capture_gap_seal_end(1_000_000, 16_667, 2_500_000), None);
         // Frames resume 30 s later: the GOP ends right after its last frame.
         assert_eq!(capture_gap_seal_end(1_000_000, 16_667, 31_000_000), Some(1_016_667));
+    }
+
+    #[test]
+    fn an_unsaveable_recording_is_set_aside_after_three_separate_failures() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_spill_cap_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spill = dir.join("manual_bad.luma");
+        std::fs::write(&spill, b"footage").unwrap();
+        write_spill_progress(&spill, 2);
+        let failures = spill_failures_path(&spill);
+        // Pretend the last counted failure was on an earlier occasion.
+        let backdate = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        };
+
+        // A full disk or an unplugged drive is not the recording's fault: never counted.
+        for _ in 0..10 {
+            assert_eq!(note_failed_recovery(&spill, true), FailedRecovery::WillRetry);
+        }
+        assert!(!failures.exists());
+
+        // First failure, then two more restarts within the same minute: one occasion.
+        for _ in 0..3 {
+            assert_eq!(note_failed_recovery(&spill, false), FailedRecovery::WillRetry);
+        }
+        assert_eq!(std::fs::read_to_string(&failures).unwrap(), "1");
+
+        backdate(&failures);
+        assert_eq!(note_failed_recovery(&spill, false), FailedRecovery::WillRetry);
+        assert_eq!(std::fs::read_to_string(&failures).unwrap(), "2");
+
+        backdate(&failures);
+        let kept = dir.join(UNSAVED_RECORDINGS_DIR).join("manual_bad.luma");
+        assert_eq!(note_failed_recovery(&spill, false), FailedRecovery::SetAside(kept.clone()));
+        // Nothing is deleted: the footage and its progress note moved together.
+        assert_eq!(std::fs::read(&kept).unwrap(), b"footage");
+        assert_eq!(read_spill_progress(&kept), 2);
+        assert!(!spill.exists() && !failures.exists() && !spill_progress_path(&spill).exists());
+        // And it is no longer picked up as a recording waiting to be saved.
+        assert!(find_orphaned_manual_spills(&dir, Duration::ZERO).is_empty());
+
+        assert!(dir.join(UNSAVED_RECORDINGS_DIR).join("README.txt").exists());
+
+        // A note dated in the future (clock set back) does not let quick restarts count.
+        let skewed = dir.join("manual_skew.luma");
+        std::fs::write(&skewed, b"x").unwrap();
+        assert_eq!(note_failed_recovery(&skewed, false), FailedRecovery::WillRetry);
+        std::fs::File::options()
+            .write(true)
+            .open(spill_failures_path(&skewed))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(86_400))
+            .unwrap();
+        for _ in 0..5 {
+            assert_eq!(note_failed_recovery(&skewed, false), FailedRecovery::WillRetry);
+        }
+        assert_eq!(std::fs::read_to_string(spill_failures_path(&skewed)).unwrap(), "1");
+
+        // A saved recording leaves no failure note behind.
+        let ok = dir.join("manual_ok.luma");
+        std::fs::write(&ok, b"x").unwrap();
+        assert_eq!(note_failed_recovery(&ok, false), FailedRecovery::WillRetry);
+        assert!(spill_failures_path(&ok).exists(), "the failure was noted");
+        remove_spill_and_progress(&ok);
+        assert!(!spill_failures_path(&ok).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failures_caused_by_the_pc_are_told_apart_from_a_damaged_recording() {
+        assert_eq!(next_failure_count(0, None), 1);
+        assert_eq!(next_failure_count(1, Some(Duration::from_secs(30))), 1);
+        assert_eq!(next_failure_count(1, Some(SPILL_FAILURE_SPACING)), 2);
+        assert_eq!(next_failure_count(2, None), 3);
+
+        let mux = |e: anyhow::Error| e.context(SpillSaveStage::Mux);
+        let os = |code: i32| anyhow::Error::from(std::io::Error::from_raw_os_error(code));
+
+        // The muxer rejected the data: the recording's fault.
+        assert!(failure_is_the_recordings_fault(&mux(anyhow!("GOP 7 has no sequence header"))));
+        let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short record");
+        assert!(failure_is_the_recordings_fault(&mux(anyhow::Error::from(eof))));
+
+        // A file operation failed while writing the MP4: disk full, drive gone, access
+        // denied, file held by a scanner, a failing device. Not the recording's fault.
+        for code in [112, 3, 5, 32, 1117] {
+            assert!(
+                !failure_is_the_recordings_fault(&mux(os(code).context("Failed to flush MP4 to disk"))),
+                "os error {code}"
+            );
+        }
+        // After the MP4 was written (catalogue, thumbnail), whatever the message says.
+        let finalize = anyhow!("database is locked").context(SpillSaveStage::Finalize);
+        assert!(!failure_is_the_recordings_fault(&finalize));
+        // Before muxing even started (the clips folder could not be created).
+        assert!(!failure_is_the_recordings_fault(&os(3)));
+        assert!(!failure_is_the_recordings_fault(&anyhow!("anything else")));
+
+        // The stage reads naturally in the message shown to the user.
+        assert_eq!(
+            format!("{:#}", mux(anyhow!("bad data"))),
+            "writing the clip file: bad data"
+        );
     }
 
     #[test]

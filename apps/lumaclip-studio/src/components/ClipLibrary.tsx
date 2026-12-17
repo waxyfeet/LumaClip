@@ -392,8 +392,13 @@ export function ClipLibrary({
               <button
                 type="button"
                 className="btn"
-                title={`Add ${activeGameExe} to ignored apps and return to 0% GPU Standby`}
-                onClick={() => onIgnoreGameExe(activeGameExe)}
+                title={`Add ${
+                  telemetry?.active_game_path?.trim() || activeGameExe
+                } to ignored apps and return to 0% GPU Standby`}
+                onClick={() =>
+                  // The path, so only this program is ignored, not every one with its name.
+                  onIgnoreGameExe(telemetry?.active_game_path?.trim() || activeGameExe)
+                }
               >
                 <Ban size={13} /> Not a Game (Ignore)
               </button>

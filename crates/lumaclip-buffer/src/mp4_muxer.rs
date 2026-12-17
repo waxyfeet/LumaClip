@@ -496,7 +496,7 @@ where
         // without this a power loss shortly after a save can leave a catalogued empty clip.
         let file = w
             .into_inner()
-            .map_err(|e| anyhow!("Failed to flush MP4 to disk: {}", e.error()))?;
+            .map_err(|e| anyhow::Error::new(e.into_error()).context("Failed to flush MP4 to disk"))?;
         file.sync_all()?;
         Ok(())
     })();
@@ -518,11 +518,13 @@ where
     }
     if let Err(e) = rename_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(anyhow!(
-            "Failed to atomically rename {} -> {}: {e}",
+        // Keep the I/O error itself: callers tell "the disk or folder is the problem"
+        // from "the recording is the problem" by it.
+        return Err(anyhow::Error::new(e).context(format!(
+            "Failed to atomically rename {} -> {}",
             tmp_path.display(),
             output_path.display()
-        ));
+        )));
     }
 
     let file_size_bytes = mdat_data_start + mdat_payload_size;

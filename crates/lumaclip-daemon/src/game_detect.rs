@@ -299,14 +299,15 @@ unsafe fn inspect_window_hwnd(
         .as_deref()
         .and_then(|p| Path::new(p).file_name())
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unknown.exe".into());
+        .unwrap_or_else(|| UNKNOWN_EXE_NAME.into());
 
     let (w, h, is_fullscreen_coverage) = query_window_geometry_and_coverage(hwnd);
     let known_game_path = full_path.as_deref().is_some_and(is_known_game_path);
     let is_overlay_style = is_overlay_window_style(ex_style, known_game_path);
-    let is_ignored = is_user_ignored_exe(&exe_name, lists.ignored);
+    let is_ignored = is_user_ignored_exe(&exe_name, full_path.as_deref(), lists.ignored);
     // "Always treat as a game" beats every automatic heuristic, but never the ignore list.
-    let is_forced = !is_ignored && is_user_forced_exe(&exe_name, lists.forced);
+    let is_forced =
+        !is_ignored && is_user_forced_exe(&exe_name, full_path.as_deref(), lists.forced);
     let non_game_candidate = !is_forced
         && (is_non_game_exe(&exe_name)
             || is_ignored
@@ -813,17 +814,129 @@ pub fn is_non_game_exe(exe_name: &str) -> bool {
         .any(|ng| ng.eq_ignore_ascii_case(exe_name))
 }
 
-pub fn is_user_ignored_exe(exe_name: &str, ignored_exes: &[String]) -> bool {
-    ignored_exes
-        .iter()
-        .any(|ig| ig.trim().eq_ignore_ascii_case(exe_name))
+/// Name given to a window whose program file could not be read (protected or elevated
+/// process). Many unrelated programs share it, so it is never put on a list.
+pub const UNKNOWN_EXE_NAME: &str = "unknown.exe";
+
+fn normalized_exe_entry(entry: &str) -> String {
+    let cleaned = entry.trim().trim_matches('"').trim().replace('/', "\\").to_lowercase();
+    // `\\?\C:\...` and `\\?\UNC\server\share\...` name the same files as the plain forms.
+    let (prefix, rest) = if let Some(rest) = cleaned.strip_prefix(r"\\?\unc\") {
+        (r"\\", rest)
+    } else if let Some(rest) = cleaned.strip_prefix(r"\\?\") {
+        ("", rest)
+    } else if let Some(rest) = cleaned.strip_prefix(r"\\") {
+        (r"\\", rest)
+    } else {
+        ("", cleaned.as_str())
+    };
+    // Doubled separators (a path pasted from a JSON file) mean nothing.
+    let mut out = String::from(prefix);
+    let mut previous_was_separator = false;
+    for ch in rest.chars() {
+        if ch == '\\' && previous_was_separator {
+            continue;
+        }
+        previous_was_separator = ch == '\\';
+        out.push(ch);
+    }
+    out
 }
 
-/// `true` when `exe_name` is on the user's "always treat as a game" list.
-pub fn is_user_forced_exe(exe_name: &str, forced_exes: &[String]) -> bool {
+/// `1.0.9035`, `120.0.6099.130`: digits in two or more dot-separated groups.
+fn is_version_text(text: &str) -> bool {
+    let mut groups = 0;
+    for group in text.split('.') {
+        if group.is_empty() || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        groups += 1;
+    }
+    groups >= 2
+}
+
+/// A normalized path with the folder names that change on every update made equal. Apps
+/// that update themselves live in a versioned folder: `...\Discord\app-1.0.9035\`, a bare
+/// `...\120.0.6099.130\`, or a Store package `...\WindowsApps\Name_1.2.3.0_x64__publisher\`.
+/// A path entry has to keep matching the program after such an update.
+fn update_stable_path(normalized: &str) -> String {
+    normalized
+        .split('\\')
+        .map(|part| {
+            if is_version_text(part) {
+                return "*".to_string();
+            }
+            if part.strip_prefix("app-").is_some_and(is_version_text) {
+                return "app-*".to_string();
+            }
+            // Store package folder: Name_Version_Architecture_ResourceId_PublisherId.
+            let fields: Vec<&str> = part.split('_').collect();
+            if fields.len() == 5 && is_version_text(fields[1]) {
+                return format!("{}_*_{}", fields[0], fields[4]);
+            }
+            part.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+/// Whether one entry of the ignore / "always treat as a game" lists names this program.
+///
+/// An entry with a folder in it (`D:\Games\Foo\launcher.exe`) is a full path and matches
+/// that one program only (also after it updated into a new versioned folder). A bare file
+/// name (`launcher.exe`, what older versions stored and what a user may type) matches
+/// every program with that name.
+pub fn exe_entry_matches(entry: &str, exe_name: &str, full_path: Option<&str>) -> bool {
+    let entry = normalized_exe_entry(entry);
+    if entry.is_empty() {
+        return false;
+    }
+    if entry.contains('\\') {
+        full_path.is_some_and(|path| {
+            let path = normalized_exe_entry(path);
+            path == entry || update_stable_path(&path) == update_stable_path(&entry)
+        })
+    } else {
+        entry == exe_name.trim().to_lowercase()
+    }
+}
+
+pub fn is_user_ignored_exe(exe_name: &str, full_path: Option<&str>, ignored_exes: &[String]) -> bool {
+    ignored_exes
+        .iter()
+        .any(|ig| exe_entry_matches(ig, exe_name, full_path))
+}
+
+/// `true` when the program is on the user's "always treat as a game" list.
+pub fn is_user_forced_exe(exe_name: &str, full_path: Option<&str>, forced_exes: &[String]) -> bool {
     forced_exes
         .iter()
-        .any(|f| f.trim().eq_ignore_ascii_case(exe_name))
+        .any(|f| exe_entry_matches(f, exe_name, full_path))
+}
+
+/// Puts a program on the ignore list and takes it off the "always treat as a game" list.
+/// It is stored by full path when that is known, so ignoring one `launcher.exe` leaves
+/// every other program with that name alone: a bare-name "always a game" entry is kept in
+/// that case (the ignore list wins for this program anyway) and only removed when the
+/// ignore is itself by name. Returns whether a list changed.
+pub fn add_to_ignore_list(
+    ignored: &mut Vec<String>,
+    forced: &mut Vec<String>,
+    exe_name: &str,
+    full_path: Option<&str>,
+) -> bool {
+    let forced_before = forced.len();
+    forced.retain(|entry| {
+        let names_only_this_program = normalized_exe_entry(entry).contains('\\');
+        !(exe_entry_matches(entry, exe_name, full_path)
+            && (names_only_this_program || full_path.is_none()))
+    });
+    let mut changed = forced.len() != forced_before;
+    if !is_user_ignored_exe(exe_name, full_path, ignored) {
+        ignored.push(full_path.unwrap_or(exe_name).trim().to_string());
+        changed = true;
+    }
+    changed
 }
 
 /// `true` for executables that live inside the Windows installation folder (`%SystemRoot%`,
@@ -991,7 +1104,7 @@ pub fn classify_likely_game(
     forced_exes: &[String],
 ) -> bool {
     // Privacy Guard and the user's ignore list always win.
-    if is_privacy_blocked || is_user_ignored_exe(exe_name, ignored_exes) {
+    if is_privacy_blocked || is_user_ignored_exe(exe_name, full_path, ignored_exes) {
         return false;
     }
     // The user's "always treat as a game" list is checked BEFORE every automatic veto
@@ -1000,7 +1113,7 @@ pub fn classify_likely_game(
     // on Qt/CEF/Electron or running windowed outside a known library - and there was no way
     // to override them. Only the minimum window size still applies, so launcher splash screens
     // of a forced executable are not recorded.
-    if is_user_forced_exe(exe_name, forced_exes) {
+    if is_user_forced_exe(exe_name, full_path, forced_exes) {
         return is_windowed_game_rect(width, height);
     }
     if is_non_game_exe(exe_name) {
@@ -1010,7 +1123,7 @@ pub fn classify_likely_game(
         if is_system_app_path(path) {
             return false;
         }
-    } else if exe_name.eq_ignore_ascii_case("unknown.exe") && window_title.trim().is_empty() {
+    } else if exe_name.eq_ignore_ascii_case(UNKNOWN_EXE_NAME) && window_title.trim().is_empty() {
         // Avoid locking onto unnamed protected system overlays when OpenProcess fails
         return false;
     }
@@ -1121,8 +1234,120 @@ mod tests {
             "myqtgame.exe", path, "Splash", 640, 360, false, false, false, false, &[], &forced,
         ));
 
-        assert!(is_user_forced_exe("MyQtGame.exe", &forced));
-        assert!(!is_user_forced_exe("other.exe", &forced));
+        assert!(is_user_forced_exe("MyQtGame.exe", None, &forced));
+        assert!(!is_user_forced_exe("other.exe", None, &forced));
+    }
+
+    #[test]
+    fn a_path_entry_names_one_program_and_a_bare_name_every_program_called_that() {
+        let minecraft = r"C:\Program Files\Java\bin\javaw.exe";
+        let other_tool = r"D:\Tools\SomeTool\javaw.exe";
+
+        // Stored by path: only that program.
+        let by_path = vec![r"c:/program files/java/BIN/javaw.exe".to_string()];
+        assert!(is_user_ignored_exe("javaw.exe", Some(minecraft), &by_path));
+        assert!(!is_user_ignored_exe("javaw.exe", Some(other_tool), &by_path));
+        // A program whose file cannot be read never matches a path entry.
+        assert!(!is_user_ignored_exe("javaw.exe", None, &by_path));
+
+        // A bare name (older config files, or typed by hand): every program with that name.
+        let by_name = vec![" JavaW.exe ".to_string()];
+        assert!(is_user_ignored_exe("javaw.exe", Some(minecraft), &by_name));
+        assert!(is_user_ignored_exe("javaw.exe", Some(other_tool), &by_name));
+        assert!(is_user_ignored_exe("javaw.exe", None, &by_name));
+
+        // Quotes from "Copy as path" are accepted; empty entries match nothing.
+        let quoted = vec![format!("\"{other_tool}\""), "  ".to_string()];
+        assert!(is_user_forced_exe("javaw.exe", Some(other_tool), &quoted));
+        assert!(!is_user_forced_exe("", None, &quoted));
+
+        // Other spellings of the same file.
+        for spelling in [
+            r"\\?\C:\Program Files\Java\bin\javaw.exe",
+            r"C:\\Program Files\\Java\\bin\\javaw.exe",
+            r#""C:\Program Files\Java\bin\javaw.exe""#,
+        ] {
+            assert!(
+                is_user_ignored_exe("javaw.exe", Some(minecraft), &[spelling.to_string()]),
+                "{spelling}"
+            );
+        }
+        let share = r"\\nas\games\Foo\foo.exe";
+        assert!(exe_entry_matches(r"\\?\UNC\nas\games\Foo\foo.exe", "foo.exe", Some(share)));
+        assert!(!exe_entry_matches(r"\\nas\other\Foo\foo.exe", "foo.exe", Some(share)));
+
+        // The whole decision: ignoring one javaw.exe leaves the other one detectable.
+        let detect = |path: &str, ignored: &[String]| {
+            classify_likely_game("javaw.exe", Some(path), "Game", 1920, 1080, true, false, false, false, ignored, &[])
+        };
+        assert!(detect(other_tool, &[]), "sanity: detected without an ignore list");
+        assert!(!detect(minecraft, &by_path));
+        assert!(detect(other_tool, &by_path));
+    }
+
+    #[test]
+    fn a_path_entry_still_matches_after_the_app_updated_itself() {
+        let one = |entry: &str, now: &str| exe_entry_matches(entry, "app.exe", Some(now));
+        // Squirrel (Discord, Slack, ...): a new app-<version> folder per update.
+        assert!(one(
+            r"C:\Users\me\AppData\Local\Discord\app-1.0.9035\app.exe",
+            r"C:\Users\me\AppData\Local\Discord\app-1.0.9044\app.exe",
+        ));
+        // Store / MSIX package: the version sits inside the package folder name.
+        assert!(one(
+            r"C:\Program Files\WindowsApps\Vendor.Player_1.2.3.0_x64__8wekyb3d8bbwe\app.exe",
+            r"C:\Program Files\WindowsApps\Vendor.Player_1.2.40.0_x64__8wekyb3d8bbwe\app.exe",
+        ));
+        // A folder that is nothing but a version number.
+        assert!(one(r"D:\Tools\Thing\120.0.1\app.exe", r"D:\Tools\Thing\121.0.0\app.exe"));
+
+        // Still one program only: another app, another publisher, another folder.
+        assert!(!one(
+            r"C:\Users\me\AppData\Local\Discord\app-1.0.9035\app.exe",
+            r"C:\Users\me\AppData\Local\Slack\app-1.0.9035\app.exe",
+        ));
+        assert!(!one(
+            r"C:\Program Files\WindowsApps\Vendor.Player_1.2.3.0_x64__8wekyb3d8bbwe\app.exe",
+            r"C:\Program Files\WindowsApps\Vendor.Player_1.2.3.0_x64__otherpublisher\app.exe",
+        ));
+        assert!(!one(r"D:\Games\Foo2\app.exe", r"D:\Games\Foo3\app.exe"));
+        assert!(!one(r"D:\Games\app-store\app.exe", r"D:\Games\app-other\app.exe"));
+    }
+
+    #[test]
+    fn ignoring_an_app_stores_its_path_and_clears_it_from_the_forced_list() {
+        let path = r"D:\Games\Foo\launcher.exe";
+        let mut ignored = vec!["notes.exe".to_string()];
+        let mut forced = vec![
+            "Launcher.exe".to_string(),
+            r"E:\Other\launcher.exe".to_string(),
+            r"d:/games/foo/LAUNCHER.exe".to_string(),
+        ];
+
+        assert!(add_to_ignore_list(&mut ignored, &mut forced, "launcher.exe", Some(path)));
+        assert_eq!(ignored, vec!["notes.exe".to_string(), path.to_string()]);
+        // Only the forced entry for this very program goes. "Every Launcher.exe is a game"
+        // still holds for the other launchers (the ignore list wins for this one), and
+        // another program's path entry is untouched.
+        assert_eq!(forced, vec!["Launcher.exe".to_string(), r"E:\Other\launcher.exe".to_string()]);
+        assert!(!classify_likely_game(
+            "launcher.exe", Some(path), "Foo", 1920, 1080, true, false, false, false, &ignored, &forced,
+        ));
+
+        // Ignored by name (path unknown): the bare-name force contradicts it and is removed.
+        let mut forced_by_name = vec!["Tool.EXE".to_string()];
+        let mut ignored_by_name = Vec::new();
+        assert!(add_to_ignore_list(&mut ignored_by_name, &mut forced_by_name, "tool.exe", None));
+        assert!(forced_by_name.is_empty());
+
+        // Again: nothing to do.
+        assert!(!add_to_ignore_list(&mut ignored, &mut forced, "launcher.exe", Some(path)));
+        assert_eq!(ignored.len(), 2);
+
+        // Path unknown: falls back to the name. Already covered by a name entry: no duplicate.
+        assert!(add_to_ignore_list(&mut ignored, &mut forced, "tool.exe", None));
+        assert_eq!(ignored.last().map(String::as_str), Some("tool.exe"));
+        assert!(!add_to_ignore_list(&mut ignored, &mut forced, "NOTES.EXE", Some(r"C:\x\notes.exe")));
     }
 
     /// Regression: `\\windows\\` was matched anywhere in the path, so games shipped in a folder
