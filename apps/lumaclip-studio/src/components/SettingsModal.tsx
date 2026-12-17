@@ -31,6 +31,7 @@ import {
   type ResolvedProgramPath,
   type UnsavedRecordingsInfo,
   type UnsavedRetryInfo,
+  SIZE_CHOICES_MB,
   exeEntriesOverlap,
   isUnidentifiedExeEntry,
   mergeAppLists,
@@ -1622,7 +1623,7 @@ export function SettingsModal({
                     Default Discord Size Cap
                     <HelpTip
                       text="Automatically fits clip bitrate and resolution under your Discord server upload limit."
-                      recommendation="10 MB for free Discord accounts; 50 or 500 MB for Nitro."
+                      recommendation="10 MB for free Discord accounts; 50 MB for Nitro Basic; 100 MB for a fully boosted server."
                     />
                   </span>
                   <select
@@ -1641,7 +1642,14 @@ export function SettingsModal({
                     <option value={20}>20 MB</option>
                     <option value={25}>25 MB</option>
                     <option value={50}>50 MB (Nitro Basic)</option>
-                    <option value={500}>500 MB (Nitro)</option>
+                    <option value={100}>100 MB (Boosted server)</option>
+                    {!SIZE_CHOICES_MB.includes(draft.upload.default_discord_limit_mb) && (
+                      // A size from an earlier version (500 MB) or typed into the settings
+                      // file: shown and kept until another one is picked.
+                      <option value={draft.upload.default_discord_limit_mb}>
+                        {draft.upload.default_discord_limit_mb} MB
+                      </option>
+                    )}
                   </select>
                 </label>
 

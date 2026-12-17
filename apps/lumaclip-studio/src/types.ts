@@ -350,6 +350,58 @@ export interface DiscordFitPlan {
   fits_limit?: boolean;
   /** Longest selection (seconds, after speed changes) that would fit the limit. */
   max_fit_duration_secs?: number;
+  /** True when the clip fits, but 720p gets too few bits to look sharp. */
+  below_sharpness_floor?: boolean;
+}
+
+/** Sizes the size-fitter offers as buttons, in MB; any other size can be typed. */
+export const SIZE_CHOICES_MB = [10, 20, 25, 50, 100];
+/** Range of a typed size, in MB. */
+export const CUSTOM_SIZE_MIN_MB = 5;
+export const CUSTOM_SIZE_MAX_MB = 500;
+
+/** A typed size as a whole number of MB within the allowed range, or null. */
+export function parseCustomSizeMb(text: string): number | null {
+  if (!/^\s*\d+\s*$/.test(text)) return null;
+  const mb = Number(text);
+  return mb >= CUSTOM_SIZE_MIN_MB && mb <= CUSTOM_SIZE_MAX_MB ? mb : null;
+}
+
+export type ExportQuality = "smaller" | "balanced" | "best";
+export type ExportCodec = "auto" | "h264" | "hevc" | "av1";
+
+/** The Export tab's choices for an SDR export. */
+export interface OutputOptions {
+  quality: ExportQuality;
+  codec: ExportCodec;
+  /** Scale down to this height if the picture is taller; null keeps the size. */
+  max_height: number | null;
+  /** Reduce to this frame rate if the clip's is higher; null keeps it. */
+  max_fps: number | null;
+}
+
+/** NVENC's H.264 encoder cannot take a picture wider or taller than this many pixels. */
+export const H264_MAX_DIMENSION = 4096;
+
+/**
+ * The size an SDR export of a `width` x `height` picture comes out at under a height limit,
+ * as the exporter computes it: never below 720p, never enlarged, even numbers.
+ */
+export function exportPictureSize(
+  width: number,
+  height: number,
+  maxHeight: number | null
+): { width: number; height: number } {
+  const cap = maxHeight === null ? null : Math.max(720, maxHeight);
+  if (cap === null || height <= cap) return { width, height };
+  const h = cap - (cap % 2);
+  const w = Math.max(2, Math.round((width * h) / Math.max(1, height)));
+  return { width: w - (w % 2), height: h };
+}
+
+/** Heights (and frame rates) an export can be reduced to: those below the clip's own. */
+export function smallerChoices(choices: number[], own: number): number[] {
+  return choices.filter((c) => c < own);
 }
 
 export interface MonitorCapabilityInfo {

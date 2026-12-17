@@ -4,7 +4,7 @@ pub mod ffmpeg;
 pub mod tonemap;
 
 pub use clipboard::{copy_file_to_clipboard, copy_png_and_dib_to_clipboard};
-pub use discord_fit::{compute_discord_fit_plan, DiscordFitPlan};
+pub use discord_fit::{compute_discord_fit_plan, reduced_fps, DiscordFitPlan, MIN_OUTPUT_HEIGHT};
 pub use ffmpeg::{
     count_audio_streams, extract_audio_tracks_and_peaks, probe_video_codec_name, generate_filmstrip_frames, generate_preview_proxy,
     generate_tonemapped_thumbnail, grab_still_frame_to_clipboard, probe_ffmpeg_status,
@@ -14,6 +14,7 @@ pub use ffmpeg::{
 pub use tonemap::{ToneMapAlgorithm, ToneMapParams};
 
 use anyhow::{anyhow, Context, Result};
+use lumaclip_core::ClipCodec;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,7 +171,7 @@ pub enum ExportMode {
         tonemap: ToneMapParams,
         use_av1: bool,
     },
-    /// Smart BPP-aware Discord size-fitter (`10`, `25`, `50`, `500` MB) + optional auto-clipboard `CF_HDROP`.
+    /// Smart BPP-aware size-fitter for any limit in MB + optional auto-clipboard `CF_HDROP`.
     DiscordAutoFit {
         limit_mb: u32,
         use_av1: bool,
@@ -181,6 +182,73 @@ pub enum ExportMode {
 
 fn default_true() -> bool {
     true
+}
+
+/// How hard an SDR export is compressed.
+///
+/// Two things are set. The encoder's quality target ([`sdr_cq`]) decides the calm parts of a
+/// clip. The bitrate ceiling decides the busy parts, where every quality target asks for
+/// more than the ceiling allows, and each setting may use a share of it
+/// ([`ExportQuality::ceiling_share`]): all, three quarters or half of what the recording's
+/// busiest second takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportQuality {
+    Smaller,
+    #[default]
+    Balanced,
+    Best,
+}
+
+impl ExportQuality {
+    /// Share of the bitrate ceiling this setting may use.
+    fn ceiling_share(self) -> f64 {
+        match self {
+            ExportQuality::Smaller => 0.5,
+            ExportQuality::Balanced => 0.75,
+            ExportQuality::Best => 1.0,
+        }
+    }
+}
+
+/// The video format of an SDR export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportCodec {
+    /// H.264, the one that plays everywhere (AV1 or HEVC when the picture is too large for it).
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+    Av1,
+}
+
+/// The Export tab's choices for an SDR export ([`ExportMode::GpuToneMapSdr`]).
+///
+/// A request without them ([`ExportRequest::output`] is `None`: clips saved to the Library)
+/// is encoded as before these existed: one fixed quality at every size, the picture and the
+/// frame rate of the source, and a bitrate ceiling that does not look at the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OutputOptions {
+    #[serde(default)]
+    pub quality: ExportQuality,
+    #[serde(default)]
+    pub codec: ExportCodec,
+    /// Scale the picture down to this height if it is taller (never below
+    /// [`MIN_OUTPUT_HEIGHT`]). `None`: keep the size.
+    #[serde(default)]
+    pub max_height: Option<u32>,
+    /// Reduce the frame rate to this if it is higher (see [`reduced_fps`]). `None`: keep it.
+    #[serde(default)]
+    pub max_fps: Option<u32>,
+}
+
+/// What is known of the video that an export keeps of its source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceVideo {
+    /// Bitrate of the busiest second of the kept footage.
+    pub peak_kbps: u32,
+    pub codec: ClipCodec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +275,12 @@ pub struct ExportRequest {
     /// Clip / Overwrite Original) so the per-lane mixer keeps working on the result.
     #[serde(default)]
     pub preserve_audio_tracks: bool,
+    /// The Export tab's choices. `None`: see [`OutputOptions`].
+    #[serde(default)]
+    pub output: Option<OutputOptions>,
+    /// Measured by the export itself when `output` is set; a caller leaves it `None`.
+    #[serde(skip)]
+    pub src_video: Option<SourceVideo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +454,28 @@ where
     }
 
     let tmp_output = temp_mp4_path(&req.output_path);
+
+    // An SDR export with the Export tab's choices does not spend more per second than the
+    // busiest second of the footage it keeps takes up in the source, so that is measured
+    // first. If it cannot be, the export goes ahead without that ceiling.
+    let measured;
+    let req = if req.output.is_some()
+        && req.src_video.is_none()
+        && matches!(req.mode, ExportMode::GpuToneMapSdr { .. })
+    {
+        let kept_secs: Vec<(f64, f64)> = kept_segments
+            .iter()
+            .map(|&(s, e)| (s as f64 / 1000.0, e as f64 / 1000.0))
+            .collect();
+        let src_video = measure_source_video(&ffmpeg_bin, &req.input_path, &kept_secs);
+        if src_video.is_none() {
+            tracing::warn!("Could not measure the source's bitrate; exporting without the source ceiling");
+        }
+        measured = ExportRequest { src_video, ..req.clone() };
+        &measured
+    } else {
+        req
+    };
 
     // For single-segment LosslessHdr Smart-Cut (without crop/speed/cuts), align start to the
     // preceding keyframe PTS via ffprobe so stream-copied video and mixed AAC audio start at t=0.
@@ -648,6 +744,186 @@ fn sdr_video_encoder(
         "av1_nvenc"
     } else {
         "hevc_nvenc"
+    }
+}
+
+/// Bitrate a codec needs for the same picture, relative to H.264. Rules of thumb, not
+/// measurements: they only decide how far above or below the source's bitrate the ceiling of
+/// an export in another format is set.
+fn codec_bitrate_weight(codec: ClipCodec) -> f64 {
+    match codec {
+        ClipCodec::H264 => 1.0,
+        ClipCodec::Hevc10Bit => 0.7,
+        ClipCodec::Av110Bit => 0.6,
+    }
+}
+
+fn codec_of_encoder(encoder: &str) -> ClipCodec {
+    match encoder {
+        "av1_nvenc" => ClipCodec::Av110Bit,
+        "hevc_nvenc" => ClipCodec::Hevc10Bit,
+        _ => ClipCodec::H264,
+    }
+}
+
+/// The busiest second of the `kept` ranges (seconds) of `input` and its codec, or `None`
+/// when either cannot be read or the codec is not one LumaClip records.
+fn measure_source_video(ffmpeg_bin: &Path, input: &Path, kept: &[(f64, f64)]) -> Option<SourceVideo> {
+    let peak_kbps = ffmpeg::probe_busiest_second_kbps(ffmpeg_bin, input, kept)?;
+    let codec = ffmpeg::probe_video_codec_name_now(ffmpeg_bin, input)
+        .and_then(|name| ClipCodec::from_ffmpeg_name(&name))?;
+    Some(SourceVideo { peak_kbps, codec })
+}
+
+/// How long NVENC's opening burst lasts, in seconds of the ceiling's bitrate: measured,
+/// an encode spends 0.5 to 0.7 s worth more than its ceiling times its length.
+const NVENC_OPENING_BURST_SECS: f64 = 0.6;
+
+/// The bitrate ceiling (`-maxrate`) above which an export would spend more on a second of
+/// picture than the busiest second of its source holds.
+///
+/// NVENC applies the ceiling to every second or so, not to the file as a whole, so it has
+/// to come from the source's busiest second: a ceiling at the source's average starves the
+/// busy parts of a clip that is partly calm. Converted from there:
+/// - for the other codec ([`codec_bitrate_weight`]);
+/// - for a smaller picture: `pixel_ratio` (output over source) to the power of 0.75, since
+///   half the pixels need more than half the bits;
+/// - for the frames shown per second: in proportion, `out_fps` over `src_fps`;
+/// - for frames that lie further apart in the recording than they did (a lower frame rate,
+///   or a speed-up): each costs more, by the fourth root of how much further. Together with
+///   the line above, half the frame rate needs 0.5^0.75 of the bits, a slow-motion export at
+///   half the frame rate exactly half, and a double-speed export 1.19 times as much;
+/// - for a short clip, the opening burst is taken off ([`NVENC_OPENING_BURST_SECS`]);
+/// - 5 % off, because the ceiling is not exact: measured, AV1 came out up to 6 % above it.
+fn source_matched_maxrate_kbps(
+    src: SourceVideo,
+    encoder: &str,
+    pixel_ratio: f64,
+    src_fps: u32,
+    out_fps: u32,
+    speed: f32,
+    out_secs: f64,
+) -> u32 {
+    let codec = codec_bitrate_weight(codec_of_encoder(encoder)) / codec_bitrate_weight(src.codec);
+    let size = pixel_ratio.clamp(0.01, 1.0).powf(0.75);
+    let (src_fps, out_fps) = (src_fps.max(1) as f64, out_fps.max(1) as f64);
+    let further_apart = (speed as f64 * src_fps / out_fps).max(1.0);
+    let frames = out_fps / src_fps * further_apart.powf(0.25);
+    let burst = out_secs.max(1.0) / (out_secs.max(1.0) + NVENC_OPENING_BURST_SECS);
+    ((src.peak_kbps as f64) * codec * size * frames * burst * 0.95).round().max(500.0) as u32
+}
+
+/// NVENC's quality target (`-cq`, lower is better) for an SDR export. Balanced at 1080p is
+/// what every export used before there was a choice (21 for H.264, 23 HEVC, 24 AV1). A larger
+/// picture gets a slightly higher number: the same number on more pixels is finer than the
+/// eye needs, and costs size.
+fn sdr_cq(encoder: &str, out_height: u32, quality: ExportQuality) -> u32 {
+    let by_codec = match encoder {
+        "av1_nvenc" => 24,
+        "hevc_nvenc" => 23,
+        _ => 21,
+    };
+    let by_size = match out_height {
+        0..=1080 => 0,
+        1081..=1440 => 1,
+        _ => 2,
+    };
+    match quality {
+        ExportQuality::Smaller => by_codec + by_size + 4,
+        ExportQuality::Balanced => by_codec + by_size,
+        ExportQuality::Best => by_codec + by_size - 3,
+    }
+}
+
+/// Everything about the video of an SDR export that the command line needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SdrVideoPlan {
+    encoder: &'static str,
+    cq: u32,
+    /// `Some` when the picture is scaled down.
+    scale_to: Option<(u32, u32)>,
+    /// `Some` when the frame rate is reduced.
+    fps: Option<u32>,
+    maxrate_kbps: u32,
+    bufsize_kbps: u32,
+}
+
+/// The video plan of an SDR export of a picture of `eff_w` x `eff_h` (after cropping).
+/// `mode_wants_av1` is the mode's own switch, used when the request has no
+/// [`OutputOptions`].
+fn sdr_video_plan(
+    req: &ExportRequest,
+    eff_w: u32,
+    eff_h: u32,
+    mode_wants_av1: bool,
+    speed: f32,
+    out_secs: f64,
+) -> SdrVideoPlan {
+    let Some(out) = req.output else {
+        let encoder = sdr_video_encoder(mode_wants_av1, req.supports_av1_hw, eff_w, eff_h);
+        let maxrate_kbps = sdr_maxrate_cap_kbps(eff_h, req.src_fps, encoder == "av1_nvenc");
+        return SdrVideoPlan {
+            encoder,
+            cq: sdr_cq(encoder, 1080, ExportQuality::Balanced),
+            scale_to: None,
+            fps: None,
+            maxrate_kbps,
+            bufsize_kbps: maxrate_kbps,
+        };
+    };
+
+    let (out_w, out_h) = match out.max_height.map(|h| h.max(MIN_OUTPUT_HEIGHT)) {
+        Some(max_h) if eff_h > max_h => {
+            let h = max_h & !1;
+            let w = ((eff_w as f64 * h as f64 / eff_h.max(1) as f64).round() as u32).max(2) & !1;
+            (w, h)
+        }
+        _ => (eff_w, eff_h),
+    };
+    // In slow motion fewer frames a second reach the encoder than the source has. FFmpeg
+    // would still tell NVENC the source's rate, and NVENC would spend half its ceiling
+    // (measured), so the real rate is stated with an `fps` step. A speed-up needs none:
+    // FFmpeg drops the surplus frames itself and the rate stays the source's.
+    let played_fps = if speed < 0.99 {
+        ((req.src_fps as f32 * speed).round() as u32).max(1)
+    } else {
+        req.src_fps
+    };
+    let out_fps = out
+        .max_fps
+        .filter(|&cap| cap > 0)
+        .map_or(played_fps, |cap| reduced_fps(played_fps, cap));
+    let encoder = match out.codec {
+        ExportCodec::Hevc => "hevc_nvenc",
+        ExportCodec::Av1 => sdr_video_encoder(true, req.supports_av1_hw, out_w, out_h),
+        ExportCodec::Auto | ExportCodec::H264 => {
+            sdr_video_encoder(false, req.supports_av1_hw, out_w, out_h)
+        }
+    };
+
+    let table_cap = sdr_maxrate_cap_kbps(out_h, out_fps, encoder == "av1_nvenc");
+    let source_cap = req.src_video.map(|src| {
+        let pixels = |w: u32, h: u32| w as f64 * h as f64;
+        source_matched_maxrate_kbps(
+            src,
+            encoder,
+            pixels(out_w, out_h) / pixels(req.src_width, req.src_height).max(1.0),
+            req.src_fps,
+            out_fps,
+            speed,
+            out_secs,
+        )
+    });
+    let ceiling = source_cap.map_or(table_cap, |cap| cap.min(table_cap));
+    let maxrate_kbps = (ceiling as f64 * out.quality.ceiling_share()).round() as u32;
+    SdrVideoPlan {
+        encoder,
+        cq: sdr_cq(encoder, out_h, out.quality),
+        scale_to: ((out_w, out_h) != (eff_w, eff_h)).then_some((out_w, out_h)),
+        fps: (out_fps != req.src_fps).then_some(out_fps),
+        maxrate_kbps,
+        // Measured: with a quality target the buffer size changes nothing in NVENC's output.
+        bufsize_kbps: maxrate_kbps,
     }
 }
 
@@ -1041,6 +1317,13 @@ pub(crate) fn build_export_args_for_segments(
                     steps.push(tm_filter);
                 }
                 append_crop_and_speed(&mut steps);
+                let plan = sdr_video_plan(req, eff_w, eff_h, *use_av1, speed, effective_dur_secs);
+                if let Some((w, h)) = plan.scale_to {
+                    steps.push(format!("scale={w}:{h}:flags=lanczos"));
+                }
+                if let Some(fps) = plan.fps {
+                    steps.push(format!("fps={fps}"));
+                }
                 steps.push("format=nv12".into());
                 filter_parts.push(format!("{video_base_label}{}[vout]", steps.join(",")));
 
@@ -1049,26 +1332,21 @@ pub(crate) fn build_export_args_for_segments(
                 for amap in &audio_map_labels {
                     args.extend(["-map".into(), amap.clone()]);
                 }
-                let encoder = sdr_video_encoder(*use_av1, req.supports_av1_hw, eff_w, eff_h);
-                let use_av1 = encoder == "av1_nvenc";
-                args.extend(["-c:v".into(), encoder.into(), "-preset".into(), "p5".into()]);
-                match encoder {
-                    "av1_nvenc" => args.extend(["-cq".into(), "24".into()]),
-                    "hevc_nvenc" => {
-                        args.extend(["-cq".into(), "23".into(), "-tag:v".into(), "hvc1".into()])
-                    }
-                    _ => args.extend(["-cq".into(), "21".into(), "-profile:v".into(), "high".into()]),
+                args.extend(["-c:v".into(), plan.encoder.into(), "-preset".into(), "p5".into()]);
+                args.extend(["-cq".into(), plan.cq.to_string()]);
+                match plan.encoder {
+                    "av1_nvenc" => {}
+                    "hevc_nvenc" => args.extend(["-tag:v".into(), "hvc1".into()]),
+                    _ => args.extend(["-profile:v".into(), "high".into()]),
                 }
                 args.extend(["-rc".into(), "vbr".into()]);
-                let maxrate_kbps = sdr_maxrate_cap_kbps(eff_h, req.src_fps, use_av1);
-                let maxrate_str = format!("{maxrate_kbps}k");
                 args.extend([
                     "-b:v".into(),
                     "0".into(),
                     "-maxrate".into(),
-                    maxrate_str.clone(),
+                    format!("{}k", plan.maxrate_kbps),
                     "-bufsize".into(),
-                    maxrate_str,
+                    format!("{}k", plan.bufsize_kbps),
                     "-rc-lookahead".into(),
                     "0".into(),
                     "-spatial-aq".into(),
@@ -1281,6 +1559,8 @@ mod tests {
             edits: EditOptions::default(),
             supports_av1_hw: true,
             preserve_audio_tracks: false,
+            output: None,
+            src_video: None,
         }
     }
 
@@ -1693,6 +1973,235 @@ mod tests {
         assert!(!args_of(true, 1).contains("loudnorm"), "{}", args_of(true, 1));
     }
 
+    fn sdr_req(output: Option<OutputOptions>) -> ExportRequest {
+        let mut req = sample_req(ExportMode::GpuToneMapSdr {
+            tonemap: ToneMapParams::default(),
+            use_av1: false,
+        });
+        req.output = output;
+        req
+    }
+
+    fn sdr_args(req: &ExportRequest) -> String {
+        build_export_args(req, &req.output_path, 1.0, 10.0, true, None).join(" ")
+    }
+
+    #[test]
+    fn an_export_without_choices_is_encoded_as_before_there_were_any() {
+        // Clips saved to the Library: one quality at every size, no scaling, the old ceiling.
+        let joined = sdr_args(&sdr_req(None));
+        assert!(joined.contains(
+            "-c:v h264_nvenc -preset p5 -cq 21 -profile:v high -rc vbr -b:v 0 -maxrate 58500k -bufsize 58500k"
+        ), "{joined}");
+        assert!(!joined.contains("scale=") && !joined.contains("fps="), "{joined}");
+        // Even when the source's bitrate is known.
+        let mut req = sdr_req(None);
+        req.src_video = Some(SourceVideo { peak_kbps: 9_000, codec: ClipCodec::Av110Bit });
+        assert!(sdr_args(&req).contains("-maxrate 58500k -bufsize 58500k"));
+    }
+
+    #[test]
+    fn export_choices_set_the_quality_the_codec_the_size_and_the_frame_rate() {
+        let with = |f: &dyn Fn(&mut OutputOptions)| {
+            let mut out = OutputOptions::default();
+            f(&mut out);
+            sdr_req(Some(out))
+        };
+        // Quality, on the 4K source: two steps above the 1080p numbers.
+        assert!(sdr_args(&with(&|_| {})).contains("-c:v h264_nvenc -preset p5 -cq 23 -profile:v high"));
+        assert!(sdr_args(&with(&|o| o.quality = ExportQuality::Best)).contains("-cq 20 "));
+        assert!(sdr_args(&with(&|o| o.quality = ExportQuality::Smaller)).contains("-cq 27 "));
+
+        // Size: scaled after the tone-map, before the pixel format; quality follows the result.
+        let hd = sdr_args(&with(&|o| o.max_height = Some(1080)));
+        assert!(hd.contains(",scale=1920:1080:flags=lanczos,format=nv12[vout]"), "{hd}");
+        assert!(hd.contains("-cq 21 "), "{hd}");
+        assert!(sdr_args(&with(&|o| o.max_height = Some(1440))).contains("scale=2560:1440:flags=lanczos"));
+        // Never below 720p, never enlarged.
+        assert!(sdr_args(&with(&|o| o.max_height = Some(360))).contains("scale=1280:720:flags=lanczos"));
+        assert!(!sdr_args(&with(&|o| o.max_height = Some(4320))).contains("scale="));
+
+        // Codec.
+        let hevc = sdr_args(&with(&|o| o.codec = ExportCodec::Hevc));
+        assert!(hevc.contains("-c:v hevc_nvenc -preset p5 -cq 25 -tag:v hvc1 -rc vbr"), "{hevc}");
+        let av1 = sdr_args(&with(&|o| {
+            o.codec = ExportCodec::Av1;
+            o.max_height = Some(1440);
+        }));
+        assert!(av1.contains("-c:v av1_nvenc -preset p5 -cq 25 -rc vbr"), "{av1}");
+        // AV1 on a GPU that cannot encode it: H.264.
+        let mut no_av1 = with(&|o| o.codec = ExportCodec::Av1);
+        no_av1.supports_av1_hw = false;
+        assert!(sdr_args(&no_av1).contains("-c:v h264_nvenc"));
+        // H.264 cannot hold a 5120 px wide picture; scaled to 3840x1080 it can.
+        let mut wide = with(&|o| o.codec = ExportCodec::H264);
+        (wide.src_width, wide.src_height) = (5120, 1440);
+        assert!(sdr_args(&wide).contains("-c:v av1_nvenc"));
+        wide.output = Some(OutputOptions { max_height: Some(1080), ..Default::default() });
+        let wide_hd = sdr_args(&wide);
+        assert!(wide_hd.contains("scale=3840:1080:flags=lanczos") && wide_hd.contains("-c:v h264_nvenc"));
+
+        // Frame rate: nothing to do at 60; a 144 fps clip becomes 48 under a limit of 60.
+        assert!(!sdr_args(&with(&|o| o.max_fps = Some(60))).contains("fps="));
+        let mut fast = with(&|o| o.max_fps = Some(60));
+        fast.src_fps = 144;
+        assert!(sdr_args(&fast).contains(",fps=48,format=nv12[vout]"));
+        fast.output = Some(OutputOptions { max_fps: Some(30), ..Default::default() });
+        assert!(sdr_args(&fast).contains(",fps=24,format=nv12[vout]"));
+    }
+
+    /// The `-maxrate` of an FFmpeg command line, in kbit/s. The buffer is always the same.
+    fn maxrate_of(joined: &str) -> u32 {
+        let value = |flag: &str| -> u32 {
+            let rest = &joined[joined.find(flag).unwrap() + flag.len()..];
+            rest[..rest.find('k').unwrap()].parse().unwrap()
+        };
+        assert_eq!(value("-maxrate "), value("-bufsize "), "{joined}");
+        value("-maxrate ")
+    }
+
+    fn assert_kbps(actual: u32, expected: f64, what: &str) {
+        assert!((actual as f64 - expected).abs() <= 1.0, "{what}: {actual}, expected {expected:.1}");
+    }
+
+    #[test]
+    fn the_bitrate_ceiling_follows_the_busiest_second_of_the_source() {
+        let best = |f: &dyn Fn(&mut OutputOptions)| {
+            let mut out = OutputOptions { quality: ExportQuality::Best, ..Default::default() };
+            f(&mut out);
+            Some(out)
+        };
+        // The test export is 10 s long: 10 / 10.6 of the ceiling is left after the opening
+        // burst, and 5 % comes off for NVENC's overshoot.
+        let allow = 10.0 / 10.6 * 0.95;
+        let mut req = sdr_req(best(&|_| {}));
+        // Not measured (ffprobe failed): only the ceiling for the picture size.
+        assert_eq!(maxrate_of(&sdr_args(&req)), 58_500);
+
+        // A recording whose busiest second is 12 Mbit/s of AV1, as H.264 at the same size:
+        // 12 / 0.6 = 20 Mbit/s, not the 58.5 the size alone would allow.
+        req.src_video = Some(SourceVideo { peak_kbps: 12_000, codec: ClipCodec::Av110Bit });
+        assert_kbps(maxrate_of(&sdr_args(&req)), 20_000.0 * allow, "AV1 to H.264");
+        // As AV1 again: the source's own.
+        req.output = best(&|o| o.codec = ExportCodec::Av1);
+        assert_kbps(maxrate_of(&sdr_args(&req)), 12_000.0 * allow, "AV1 to AV1");
+        // As HEVC.
+        req.output = best(&|o| o.codec = ExportCodec::Hevc);
+        assert_kbps(maxrate_of(&sdr_args(&req)), 12_000.0 * 0.7 / 0.6 * allow, "AV1 to HEVC");
+        // Scaled to 1080p (a quarter of the pixels), and to half the frame rate as well.
+        req.output = best(&|o| o.max_height = Some(1080));
+        assert_kbps(maxrate_of(&sdr_args(&req)), 20_000.0 * 0.25f64.powf(0.75) * allow, "1080p");
+        req.output = best(&|o| {
+            o.max_height = Some(1080);
+            o.max_fps = Some(30);
+        });
+        assert_kbps(maxrate_of(&sdr_args(&req)), 20_000.0 * 0.125f64.powf(0.75) * allow, "1080p30");
+
+        // Balanced may use three quarters of the ceiling and Smaller half, so the three
+        // settings differ in the busy parts of a clip, where the ceiling decides.
+        req.output = Some(OutputOptions::default());
+        assert_kbps(maxrate_of(&sdr_args(&req)), 20_000.0 * allow * 0.75, "Balanced");
+        req.output = Some(OutputOptions { quality: ExportQuality::Smaller, ..Default::default() });
+        assert_kbps(maxrate_of(&sdr_args(&req)), 20_000.0 * allow * 0.5, "Smaller");
+
+        // A source richer than the size's own ceiling: that ceiling stays.
+        req.output = best(&|_| {});
+        req.src_video = Some(SourceVideo { peak_kbps: 200_000, codec: ClipCodec::H264 });
+        assert_eq!(maxrate_of(&sdr_args(&req)), 58_500);
+
+        // A speed change keeps the source ceiling and converts it. Half speed: the same
+        // frames at half the rate (stated to the encoder with an fps step), so half the
+        // bits a second, over twice the time (20 s).
+        req.src_video = Some(SourceVideo { peak_kbps: 12_000, codec: ClipCodec::Av110Bit });
+        req.edits.speed = 0.5;
+        let half = sdr_args(&req);
+        assert!(half.contains(&format!("fps={}", req.src_fps / 2)), "{half}");
+        assert_kbps(maxrate_of(&half), 20_000.0 * 0.5 * 20.0 / 20.6 * 0.95, "half speed");
+        // Half speed and at most half the frame rate: nothing more to drop, the same again.
+        req.output = best(&|o| o.max_fps = Some(req.src_fps / 2));
+        assert_kbps(maxrate_of(&sdr_args(&req)), 20_000.0 * 0.5 * 20.0 / 20.6 * 0.95, "half, capped");
+        // Double speed: every second frame of twice the footage, 2^0.25 times the bits a
+        // second, over half the time (5 s). FFmpeg drops the frames; no fps step.
+        req.output = best(&|_| {});
+        req.edits.speed = 2.0;
+        let double = sdr_args(&req);
+        assert!(!double.contains("fps="), "{double}");
+        assert_kbps(maxrate_of(&double), 20_000.0 * 2f64.powf(0.25) * 5.0 / 5.6 * 0.95, "double speed");
+
+        // A very short clip: the opening burst is most of it. 1 s is treated as the least.
+        req.edits.speed = 1.0;
+        let short = build_export_args(&req, &req.output_path, 1.0, 0.4, true, None).join(" ");
+        assert_kbps(maxrate_of(&short), 20_000.0 / 1.6 * 0.95, "0.4 s");
+
+        // A frame-rate limit of 0 from a malformed request is no limit.
+        req.output = Some(OutputOptions { max_fps: Some(0), ..Default::default() });
+        assert!(!sdr_args(&req).contains("fps="));
+    }
+
+    #[test]
+    fn the_busiest_second_is_found_inside_the_kept_ranges_only() {
+        // 10 packets a second. Second 0 is quiet (1 000 bytes each), second 1 busy (25 000),
+        // second 2 quiet again.
+        let mut csv = String::new();
+        for n in 0..30 {
+            let size = if (10..20).contains(&n) { 25_000 } else { 1_000 };
+            csv.push_str(&format!("{:.6},{size}\n", n as f64 / 10.0));
+        }
+        // The whole of it: the busy second, 250 000 bytes = 2 Mbit/s.
+        assert_eq!(ffmpeg::busiest_second_kbps(&csv, &[(0.0, 3.0)]), Some(2_000));
+        // Only the quiet seconds are kept: what was cut out does not count.
+        assert_eq!(ffmpeg::busiest_second_kbps(&csv, &[(0.0, 1.0), (2.0, 3.0)]), Some(80));
+        // A kept range of 1.5 s is two windows of 0.75 s. The second holds two quiet packets
+        // and five busy ones: 127 000 bytes in 0.75 s.
+        assert_eq!(ffmpeg::busiest_second_kbps(&csv, &[(0.0, 1.5)]), Some(1_355));
+        // ffprobe hands out packets before a range, and the same one twice for near ranges.
+        let twice = format!("{csv}{csv}");
+        assert_eq!(ffmpeg::busiest_second_kbps(&twice, &[(1.0, 2.0)]), Some(2_000));
+        // Lines that are not packets are skipped; too little to tell is "unknown".
+        assert_eq!(ffmpeg::busiest_second_kbps("N/A,25000\n\n1.0,25000,\n", &[(0.0, 3.0)]), None);
+        assert_eq!(ffmpeg::busiest_second_kbps("", &[(0.0, 3.0)]), None);
+        assert_eq!(ffmpeg::busiest_second_kbps(&csv, &[]), None);
+        assert_eq!(ffmpeg::busiest_second_kbps(&csv, &[(5.0, 6.0)]), None);
+    }
+
+    /// Against a real FFmpeg (skipped when FFmpeg is not installed).
+    #[test]
+    fn the_busiest_second_of_a_real_file_is_measured_and_cuts_are_left_out() {
+        let Ok(ffmpeg_bin) = resolve_ffmpeg_binary(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("lumaclip_peak_it_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Four seconds: a grey picture, with heavy noise over the third second only.
+        let clip = dir.join("quiet_busy_quiet.mp4");
+        let made = std::process::Command::new(&ffmpeg_bin)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=gray:size=320x180:rate=10:duration=4,noise=alls=80:allf=t:enable='between(t,2,2.95)'")
+            .args(["-c:v", "mpeg4", "-q:v", "4", "-g", "10"])
+            .arg(&clip)
+            .status();
+        if !matches!(made, Ok(s) if s.success()) {
+            eprintln!("skipping: could not synthesize a test clip with this ffmpeg build");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let peak = |kept: &[(f64, f64)]| ffmpeg::probe_busiest_second_kbps(&ffmpeg_bin, &clip, kept).unwrap();
+        let whole = peak(&[(0.0, 4.0)]);
+        let busy_only = peak(&[(2.0, 3.0)]);
+        let quiet_only = peak(&[(0.0, 2.0), (3.0, 4.0)]);
+        // The busy second sets the peak of the whole clip, far above the file's average.
+        let average_kbps = std::fs::metadata(&clip).unwrap().len() as f64 * 8.0 / 4.0 / 1000.0;
+        assert_eq!(whole, busy_only);
+        assert!(whole as f64 > average_kbps * 2.0, "peak {whole}, average {average_kbps:.0}");
+        // With the busy second cut out, what is kept is quiet.
+        assert!(quiet_only * 5 < whole, "quiet {quiet_only}, whole {whole}");
+        // No such file: unknown. The codec is not one LumaClip records: no ceiling at all.
+        assert_eq!(ffmpeg::probe_busiest_second_kbps(&ffmpeg_bin, &dir.join("no.mp4"), &[(0.0, 1.0)]), None);
+        assert_eq!(measure_source_video(&ffmpeg_bin, &clip, &[(0.0, 4.0)]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Against a real FFmpeg (skipped when FFmpeg is not installed).
     #[test]
     fn audio_streams_are_counted_and_the_video_codec_is_named() {
@@ -1955,7 +2464,7 @@ mod tests {
         let err = run_export(&req, |_| {}).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("too long to fit in 10 MB"), "{msg}");
-        assert!(msg.contains("3 min"), "{msg}");
+        assert!(msg.contains("4 min 4 s"), "{msg}");
     }
 
     #[test]

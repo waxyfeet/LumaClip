@@ -26,6 +26,7 @@ use lumaclip_export::{
     run_export_cancellable,
     try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
     CropSettings, DiscordFitPlan, EditOptions, ExportMode, ExportRequest, ExportResult,
+    OutputOptions,
     ToneMapParams, TrackMixSetting,
 };
 use lumaclip_upload::{
@@ -131,6 +132,9 @@ struct StudioExportPayload {
     output_filename: Option<String>,
     #[serde(default)]
     edits: EditOptions,
+    /// The Export tab's quality, codec, size and frame-rate choices for an SDR export.
+    #[serde(default)]
+    output: Option<OutputOptions>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1044,6 +1048,8 @@ async fn export_clip(
             edits: payload.edits,
             supports_av1_hw: cached_supports_av1_hw(),
             preserve_audio_tracks: false,
+            output: payload.output,
+            src_video: None,
         };
 
         let result = run_export_cancellable(&req, &cancel_for_blocking, |p| {
@@ -1166,6 +1172,9 @@ async fn save_trimmed_clip(
         edits: payload.edits,
         supports_av1_hw: cached_supports_av1_hw(),
         preserve_audio_tracks: true,
+        // A clip that stays in the Library is not given the Export tab's choices.
+        output: None,
+        src_video: None,
     };
 
     let cancel_for_blocking = Arc::clone(&cancel_flag);
@@ -1308,6 +1317,9 @@ async fn overwrite_original_clip(
         edits: payload.edits,
         supports_av1_hw: cached_supports_av1_hw(),
         preserve_audio_tracks: true,
+        // A clip that stays in the Library is not given the Export tab's choices.
+        output: None,
+        src_video: None,
     };
 
     let cancel_for_blocking = Arc::clone(&cancel_flag);
