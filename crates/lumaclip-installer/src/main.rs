@@ -50,7 +50,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
-    EnumWindows, GetClientRect, GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    EnumWindows, FindWindowW, GetClientRect, GetDlgItem, GetMessageW, GetPropW, GetSystemMetrics,
+    GetWindowLongPtrW, RegisterWindowMessageW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, LoadCursorW, MessageBoxW,
     PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
@@ -882,10 +883,59 @@ fn find_pids_by_exe_names(names: &[&str]) -> Result<Vec<u32>> {
     Ok(pids)
 }
 
-fn stop_running_lumaclip_processes() -> Result<()> {
+/// LumaClip's tray window, the message that asks it to quit, and the window property by
+/// which a LumaClip that understands the message is recognised. The same three names are
+/// in the app (`tray.rs`); a test there compares them.
+const TRAY_WINDOW_CLASS: PCWSTR = w!("LumaClipUnifiedTrayWindow");
+const QUIT_MSG_NAME: PCWSTR = w!("LumaClipQuit");
+const ACCEPTS_QUIT_PROP: PCWSTR = w!("LumaClipAcceptsQuit");
+
+/// How long a LumaClip that was asked to quit gets to write a recording in progress and
+/// finish its saves before it is ended like one that was not asked.
+const GRACEFUL_QUIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Asks the LumaClip whose tray window has class `tray_class` to quit, as "Quit" in its
+/// tray menu does. Returns the id of the process that was asked, if one that understands
+/// the request was found; an older LumaClip has the window but not the property and is
+/// left to the caller.
+fn request_graceful_quit(tray_class: PCWSTR) -> Option<u32> {
+    unsafe {
+        let hwnd = FindWindowW(tray_class, PCWSTR::null()).ok()?;
+        if hwnd.0.is_null() || GetPropW(hwnd, ACCEPTS_QUIT_PROP).0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let quit = RegisterWindowMessageW(QUIT_MSG_NAME);
+        if pid == 0 || quit == 0 {
+            return None;
+        }
+        PostMessageW(hwnd, quit, WPARAM(0), LPARAM(0)).ok()?;
+        Some(pid)
+    }
+}
+
+/// `note`: told what is being waited for once a LumaClip was asked to quit.
+fn stop_running_lumaclip_processes(mut note: impl FnMut(&str)) -> Result<()> {
     let targets = [APP_EXE_NAME, LEGACY_STUDIO_EXE_NAME, LEGACY_DAEMON_EXE_NAME];
+    if find_pids_by_exe_names(&targets)?.is_empty() {
+        return Ok(());
+    }
+
+    // Ending the process cuts off a save that is being written, and leaves a recording
+    // in progress to be recovered at the next start. A LumaClip that can be asked to quit
+    // is asked first and given time. Only that one process is waited for: a LumaClip in
+    // another user's session cannot be asked and would use up the whole wait.
+    if let Some(asked) = request_graceful_quit(TRAY_WINDOW_CLASS) {
+        note("Waiting for LumaClip to finish saving and close...");
+        let deadline = Instant::now() + GRACEFUL_QUIT_WAIT;
+        while Instant::now() < deadline && find_pids_by_exe_names(&targets)?.contains(&asked) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     let pids = find_pids_by_exe_names(&targets)?;
     if pids.is_empty() {
+        std::thread::sleep(Duration::from_millis(120));
         return Ok(());
     }
 
@@ -1287,7 +1337,7 @@ where
     let bundle = parse_appended_bundle(&current_exe)?;
 
     on_progress(10, "Stopping running LumaClip processes...");
-    stop_running_lumaclip_processes()?;
+    stop_running_lumaclip_processes(|waiting_for| on_progress(10, waiting_for))?;
 
     on_progress(25, "Creating installation directory...");
     fs::create_dir_all(&paths.install_dir)
@@ -1470,7 +1520,7 @@ where
     let paths = InstallPaths::resolve(install_dir.to_path_buf());
 
     on_progress(15, "Stopping running LumaClip processes...");
-    stop_running_lumaclip_processes()?;
+    stop_running_lumaclip_processes(|waiting_for| on_progress(15, waiting_for))?;
 
     on_progress(35, "Removing startup entry...");
     set_autostart_registry(false, &paths.app_exe)?;
@@ -2847,6 +2897,102 @@ mod tests {
         assert!(!autostart_choice(false, true, false, true));
         // --no-autostart always wins.
         assert!(!autostart_choice(true, true, true, true));
+    }
+
+    unsafe extern "system" fn stand_in_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// A window like LumaClip's tray window, under a class name of its own so that the
+    /// test can never reach a LumaClip that is really running. Sends its handle when it
+    /// is up, and at the end whether the request to quit arrived.
+    fn tray_stand_in(
+        class_name: String,
+        accepts_quit: bool,
+    ) -> (isize, std::sync::mpsc::Receiver<bool>) {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SetPropW};
+        let (up_tx, up_rx) = std::sync::mpsc::channel();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let class = to_wide(&class_name);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(stand_in_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(class.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(class.as_ptr()),
+                w!("stand-in"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+            if accepts_quit {
+                SetPropW(hwnd, ACCEPTS_QUIT_PROP, HANDLE(1 as *mut c_void)).unwrap();
+            }
+            let quit = RegisterWindowMessageW(QUIT_MSG_NAME);
+            up_tx.send(hwnd.0 as isize).unwrap();
+            let mut msg = MSG::default();
+            let mut seen = false;
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == quit {
+                    seen = true;
+                    break;
+                }
+                if msg.message == WM_APP + 99 {
+                    break; // the test is done with this window
+                }
+                DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(hwnd);
+            seen_tx.send(seen).unwrap();
+        });
+        (up_rx.recv().unwrap(), seen_rx)
+    }
+
+    #[test]
+    fn a_running_lumaclip_is_asked_to_quit_only_if_it_understands_the_request() {
+        let wait = Duration::from_secs(10);
+        // One that understands: asked, and the request arrives in its message loop.
+        let class = format!("LumaClipTestTrayNew{}", std::process::id());
+        let (_hwnd, seen) = tray_stand_in(class.clone(), true);
+        let wide = to_wide(&class);
+        assert_eq!(
+            request_graceful_quit(PCWSTR(wide.as_ptr())),
+            Some(std::process::id()),
+            "the process that owns the window is the one to wait for"
+        );
+        assert!(seen.recv_timeout(wait).unwrap(), "the request did not arrive");
+
+        // An older one (the window, but not the property): not asked, nothing is posted.
+        let class = format!("LumaClipTestTrayOld{}", std::process::id());
+        let (hwnd, seen) = tray_stand_in(class.clone(), false);
+        let wide = to_wide(&class);
+        assert_eq!(request_graceful_quit(PCWSTR(wide.as_ptr())), None);
+        unsafe {
+            PostMessageW(HWND(hwnd as *mut c_void), WM_APP + 99, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        assert!(!seen.recv_timeout(wait).unwrap(), "a request was posted to it");
+
+        // None running at all.
+        let wide = to_wide(&format!("LumaClipTestTrayNone{}", std::process::id()));
+        assert_eq!(request_graceful_quit(PCWSTR(wide.as_ptr())), None);
     }
 
     #[test]

@@ -451,6 +451,7 @@ impl RecorderHandle {
     }
 
     pub fn update_config(&self, new_cfg: AppConfig) -> Result<()> {
+        new_cfg.check_changed_paths(&self.config.read())?;
         new_cfg.save(&self.paths.config_file)?;
         let prev_enabled = self.config.read().replay_enabled;
         let next_enabled = new_cfg.replay_enabled;

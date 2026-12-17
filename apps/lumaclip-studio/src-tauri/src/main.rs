@@ -2364,6 +2364,23 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// The installer is a separate program and repeats these names.
+    #[test]
+    fn the_installer_asks_the_tray_window_to_quit_by_the_names_the_app_uses() {
+        let app = include_str!("tray.rs");
+        let installer = include_str!("../../../../crates/lumaclip-installer/src/main.rs");
+        for (constant, value) in [
+            ("TRAY_WINDOW_CLASS", "LumaClipUnifiedTrayWindow"),
+            ("QUIT_MSG_NAME", "LumaClipQuit"),
+            ("ACCEPTS_QUIT_PROP", "LumaClipAcceptsQuit"),
+        ] {
+            let app_line = format!("pub const {constant}: PCWSTR = w!(\"{value}\");");
+            let installer_line = format!("const {constant}: PCWSTR = w!(\"{value}\");");
+            assert!(app.contains(&app_line), "tray.rs: {app_line}");
+            assert!(installer.contains(&installer_line), "installer: {installer_line}");
+        }
+    }
+
     /// The version is written in four files. They have to agree: the installer and the
     /// app show one of them, and the recorder decides by another whether this is a new
     /// version that should try the set-aside recordings again.

@@ -1,0 +1,14 @@
+{
+  "version": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "files": {
+    "avcodec-63.dll": "681867c13355a458bfed0cd0308811947dbf7c0966980da8bf6fc1d8e3bb3c12",
+    "avdevice-63.dll": "37b6e1e1d24644c161cfb3f4fa960ee83f04d826403edfd3905a5dc8b76daa16",
+    "avfilter-12.dll": "d7a6efc95a3299dad4b1c1f46f45cf0a411864df1c77f9e5845601b5835eda10",
+    "avformat-63.dll": "cb0b375e21ac951f459ab6a537e9650c8f564c6ca2800604b954a8d33a3092a8",
+    "avutil-61.dll": "9f1310551040599ff02ffac0bfb8dfd64c39a418bf88fb4a023605169da9a36a",
+    "ffmpeg.exe": "d412d9e0370b8555f4a706442108761c11d9c874ab2881f35b27e653fd1c607e",
+    "ffprobe.exe": "c7732950f4a99f15e42e076a5490d5e0a2874c0648ee4ab95336cd378c03f86f",
+    "swresample-7.dll": "cb84faa87156cb6bed9eaf808057f26bfa075728488af498876ecc1d6a861847",
+    "swscale-10.dll": "65fdc78731a5f1cc3eeaac2aa16623ca4bc922731c0add73b95aee23a57d2b5c"
+  }
+}
