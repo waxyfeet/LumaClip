@@ -130,7 +130,7 @@ pub fn spawn_tray_thread(
     std::thread::Builder::new()
         .name("lumaclip-tray".into())
         .spawn(move || {
-            let hicon = match build_tray_hicon() {
+            let hicon = match tray_hicon() {
                 Ok(i) => i,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -763,6 +763,45 @@ fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+use windows::Win32::Foundation::HINSTANCE;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON,
+};
+
+/// The number tauri-build gives the app icon (`icons/icon.ico`) inside the executable.
+const APP_ICON_RESOURCE_ID: usize = 32512;
+
+/// The app icon out of the executable, in the picture closest to `size_px`. The caller
+/// destroys it.
+fn load_app_icon(size_px: i32) -> Option<HICON> {
+    unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        let handle = LoadImageW(
+            HINSTANCE::from(module),
+            PCWSTR(APP_ICON_RESOURCE_ID as *const u16),
+            IMAGE_ICON,
+            size_px,
+            size_px,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?;
+        (!handle.is_invalid()).then_some(HICON(handle.0))
+    }
+}
+
+/// The icon for the notification area: the app icon in the size Windows shows there at the
+/// current display scaling, or the drawn stand-in if the executable has none.
+fn tray_hicon() -> Result<HICON> {
+    let small = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    match load_app_icon(small) {
+        Some(icon) => Ok(icon),
+        None => {
+            tracing::warn!("No app icon in the executable; drawing the notification icon");
+            build_tray_hicon()
+        }
+    }
+}
+
 fn build_tray_hicon() -> Result<HICON> {
     const SIZE: i32 = 32;
     let mut bgra = vec![0u8; (SIZE * SIZE * 4) as usize];
@@ -814,5 +853,46 @@ fn build_tray_hicon() -> Result<HICON> {
         let _ = DeleteObject(hbm_color);
         let _ = DeleteObject(hbm_mask);
         icon.context("CreateIconIndirect failed for tray icon")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{GetBitmapBits, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::GetIconInfo;
+
+    /// Blue, green, red, opacity of every pixel of an icon, row by row from the top.
+    fn pixels(icon: HICON, size: usize) -> Vec<[u8; 4]> {
+        unsafe {
+            let mut info = ICONINFO::default();
+            GetIconInfo(icon, &mut info).unwrap();
+            let mut raw = vec![0u8; size * size * 4];
+            let copied = GetBitmapBits(info.hbmColor, raw.len() as i32, raw.as_mut_ptr() as *mut _);
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+            assert_eq!(copied as usize, raw.len(), "the icon is not {size} px at 32 bits");
+            raw.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+        }
+    }
+
+    /// The notification area and the window take the app icon out of the executable. Each
+    /// size Windows asks for has to be there under the number this file uses, and has to be
+    /// the disc: a bright cyan centre, dark around it, nothing in the corners.
+    #[test]
+    fn the_app_icon_is_in_the_executable_at_every_size_the_tray_can_ask_for() {
+        for size in [16usize, 20, 24, 32, 40, 48] {
+            let icon = load_app_icon(size as i32).unwrap_or_else(|| panic!("no {size} px app icon"));
+            let px = pixels(icon, size);
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+            let at = |x: usize, y: usize| px[y * size + x];
+            let [b, g, r, a] = at(size / 2, size / 2);
+            assert!(b > 200 && g > 150 && r < 80 && a == 255, "{size} px centre: {:?}", at(size / 2, size / 2));
+            let [b, g, r, a] = at(size / 2, size * 3 / 4);
+            assert!(b < 70 && g < 70 && r < 70 && a == 255, "{size} px disc: {:?}", [b, g, r, a]);
+            assert_eq!(at(0, 0)[3], 0, "{size} px: the corner is not transparent");
+        }
     }
 }
