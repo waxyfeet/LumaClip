@@ -185,6 +185,7 @@ export interface DiscordWebhookTarget {
 
 export interface YouTubeStatus {
   has_client_id: boolean;
+  has_client_secret: boolean;
   connected: boolean;
 }
 

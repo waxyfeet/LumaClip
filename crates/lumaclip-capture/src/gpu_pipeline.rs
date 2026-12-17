@@ -1,5 +1,5 @@
 use crate::display::{find_nvidia_adapter, NvidiaAdapterInfo};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use lumaclip_core::{compute_light_stats_from_histogram, HdrLightStats, NIT_HISTOGRAM_BINS};
 use std::ffi::CString;
@@ -334,6 +334,12 @@ impl ColorConvertPipeline {
 
             // Dispatch the exact shader matching the input surface format — prevents double-PQ!
             let shader = match src_desc.Format {
+                DXGI_FORMAT_R16G16B16A16_FLOAT if !is_hdr_mode => {
+                    // The scRGB shader writes PQ / BT.2020 values; the encoder for an SDR
+                    // epoch tags the stream BT.709. Skip the frame (a display switching
+                    // out of HDR delivers a few of these) instead of recording it wrong.
+                    bail!("FP16 capture surface while recording SDR; frame skipped");
+                }
                 DXGI_FORMAT_R16G16B16A16_FLOAT => &self.cs_scrgb_to_p010,
                 DXGI_FORMAT_R10G10B10A2_UNORM if is_hdr_mode => &self.cs_rgb10pq_to_p010,
                 _ => {

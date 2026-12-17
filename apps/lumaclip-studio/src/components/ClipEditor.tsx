@@ -164,6 +164,9 @@ function keyframeLeadInNote(extraMs: number): string {
   return ` — starts ${(extraMs / 1000).toFixed(1)}s before your in-point, on the nearest keyframe (lossless trims can't cut between keyframes)`;
 }
 
+/** Largest attachment any Discord server accepts from a webhook (boost level 3). */
+const WEBHOOK_MAX_MB = 100;
+
 export function ClipEditor({
   bundle,
   config,
@@ -1213,6 +1216,14 @@ export function ClipEditor({
 
   const handleDiscordExport = async (sendWebhook: boolean) => {
     if (nothingKept()) return;
+    if (sendWebhook && discordLimitMb > WEBHOOK_MAX_MB) {
+      // A webhook has no Nitro: its limit is the server's (at most 100 MB, at boost level
+      // 3). Say so now instead of after a full encode and upload.
+      setErrorMsg(
+        `A Discord webhook never accepts more than ${WEBHOOK_MAX_MB} MB (less on servers without boosts). Pick ${WEBHOOK_MAX_MB >= 50 ? "50 MB or smaller" : "a smaller size"} to post directly, or use Copy and paste the clip into Discord yourself.`
+      );
+      return;
+    }
     setBusyLabel(`Fitting into ${discordLimitMb} MB for Discord...`);
     setProgress(0);
     setErrorMsg(null);
@@ -1278,10 +1289,23 @@ export function ClipEditor({
       return;
     }
     if (nothingKept()) return;
-    setBusyLabel("Preparing clip for YouTube...");
+    setBusyLabel("Checking YouTube sign-in...");
     setProgress(0);
     setErrorMsg(null);
     setStatusMsg(null);
+    try {
+      // Before the export, not after it: an expired sign-in (Google ends them after 7 days
+      // for a Cloud project in Testing) used to surface only once the whole clip was encoded.
+      await invoke("verify_youtube_auth");
+    } catch (e) {
+      setBusyLabel(null);
+      setErrorMsg(String(e));
+      invoke<YouTubeStatus>("get_youtube_status")
+        .then(setYtStatus)
+        .catch(() => {});
+      return;
+    }
+    setBusyLabel("Preparing clip for YouTube...");
     try {
       const exp = await invoke<ExportResult>("export_clip", {
         payload: {
@@ -2547,12 +2571,15 @@ export function ClipEditor({
             <div className="mono" style={{ fontSize: 10.5, color: "var(--accent-amber)" }}>
               MaxCLL {clip.hdr_stats.max_cll} nits · MaxFALL {clip.hdr_stats.max_fall} nits
             </div>
+            <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+              Preview is approximate — the export is tone-mapped by FFmpeg.
+            </div>
 
             <div className="field-row">
               <span className="field-label-with-tip">
                 Algorithm
                 <HelpTip
-                  text="BT.2390 preserves true game colors; ACES Filmic adds contrast punch; Mobius protects bright sky/muzzle highlights."
+                  text="BT.2390 preserves true game colors; Filmic adds contrast punch; Mobius protects bright sky/muzzle highlights. The split-screen preview is a quick approximation: the exported file is tone-mapped by FFmpeg and can look somewhat different, so check a short export before a long one."
                   recommendation="BT.2390."
                 />
               </span>
@@ -2563,7 +2590,7 @@ export function ClipEditor({
                 }
               >
                 <option value="bt2390">BT.2390 (Broadcast)</option>
-                <option value="aces">ACES Filmic (Punchy)</option>
+                <option value="aces">Filmic (Punchy)</option>
                 <option value="mobius">Mobius (Highlights)</option>
               </select>
             </div>

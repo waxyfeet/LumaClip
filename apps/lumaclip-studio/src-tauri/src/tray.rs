@@ -12,6 +12,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -23,8 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -528,6 +530,30 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        // Shutdown, restart or sign-out. Windows ends the process shortly after these two
+        // messages; without them a manual recording in progress existed only as a spill file
+        // and replay saves were cut off mid-write.
+        WM_QUERYENDSESSION => {
+            // Shown on the "closing apps" screen if finishing takes more than a few seconds,
+            // and tells Windows to wait rather than kill the process.
+            let _ = ShutdownBlockReasonCreate(hwnd, w!("Saving your recording"));
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                ctx.shutting_down.store(true, Ordering::Release);
+                // Stops capture and waits for the recording to be written and for running
+                // saves to finish. Safe to call again from the normal exit path.
+                ctx.recorder.shutdown();
+                // Normally Windows ends the process next. When it does not (an installer's
+                // Restart Manager asks apps to close this way), leave through the normal
+                // exit path instead of staying in the tray with the recorder stopped.
+                PostQuitMessage(0);
+            }
+            // Also reached with wparam 0 when the user cancelled the shutdown.
+            let _ = ShutdownBlockReasonDestroy(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),

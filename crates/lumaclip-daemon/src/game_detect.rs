@@ -107,6 +107,8 @@ const NON_GAME_EXES: &[&str] = &[
     "pycharm64.exe",
     "sublimetext.exe",
     "sublime_text.exe",
+    // Lives under "\\Epic Games\\UE_5.x\\", which the game-path markers match.
+    "unrealeditor.exe",
     "wezterm-gui.exe",
     "alacritty.exe",
     "kitty.exe",
@@ -193,6 +195,9 @@ const KNOWN_GAME_PATH_MARKERS: &[&str] = &[
     "\\origin games\\",
     "\\ubisoft\\",
     "\\battle.net\\",
+    "\\rockstar games\\",
+    "\\amazon games\\",
+    "\\hoyoplay\\",
 ];
 
 const DESKTOP_UI_FRAMEWORK_NAMES: &[&str] = &[
@@ -1122,6 +1127,15 @@ mod tests {
 
     /// Regression: `\\windows\\` was matched anywhere in the path, so games shipped in a folder
     /// named `Windows` were classified as system apps and never recorded.
+    #[test]
+    fn more_launcher_folders_count_and_the_unreal_editor_does_not() {
+        assert!(is_known_game_path(r"D:\Rockstar Games\Grand Theft Auto V\GTA5.exe"));
+        assert!(is_known_game_path(r"C:\Amazon Games\Library\New World\Bin64\NewWorld.exe"));
+        assert!(is_known_game_path(r"C:\Program Files\HoYoPlay\games\Genshin Impact game\GenshinImpact.exe"));
+        // Installed under "\Epic Games\", which the markers match, but it is an editor.
+        assert!(is_non_game_exe("UnrealEditor.exe"));
+    }
+
     #[test]
     fn system_app_check_is_a_prefix_test_against_the_windows_folder() {
         let root = "C:\\Windows";

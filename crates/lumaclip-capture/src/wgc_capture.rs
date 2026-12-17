@@ -82,8 +82,10 @@ impl WgcWindowCapturer {
     pub fn attach(gpu: GpuDeviceContext, hwnd: HWND, capture_cursor: bool) -> Result<Self> {
         let ro_guard = RoInitGuard(unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() });
 
-        let color_epoch = query_monitor_color_epoch(&gpu.adapter, hwnd)
-            .unwrap_or(ColorSpaceEpoch::SdrRec709);
+        let color_epoch = query_monitor_color_epoch(&gpu.adapter, hwnd).unwrap_or_else(|e| {
+            tracing::warn!("Could not read the monitor's HDR state, recording as SDR: {e:#}");
+            ColorSpaceEpoch::SdrRec709
+        });
         let pixel_format = if color_epoch.is_hdr() {
             DirectXPixelFormat::R16G16B16A16Float
         } else {

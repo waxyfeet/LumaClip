@@ -18,6 +18,49 @@ const AAC_LC_48KHZ_STEREO_ASC: [u8; 2] = [0x11, 0x90];
 /// Spec-compliant ISO 14496-3 silent raw 48 kHz stereo AAC-LC frame (CPE with max_sfb=0 + ID_END).
 const AAC_SILENT_FRAME: [u8; 7] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E];
 const MAX_SILENCE_PAD_FRAMES_PER_GAP: usize = 28_125; // ~10 minutes safety cap
+/// A jump in the timestamps between two GOPs longer than this is a break in the recording
+/// (Pause, privacy blanking, standby between games, a long capture outage) and is cut out
+/// of the clip. Shorter jumps are kept as a held frame, as before.
+const SPLICE_GAP_US: i64 = 2_000_000;
+
+/// Tracks the time removed by splices. Video used to hold the last frame for at most 60 s
+/// while audio was padded with up to 10 min of silence, so every pause longer than a minute
+/// left the rest of the recording out of sync; shorter pauses became a frozen picture.
+/// Both muxer passes must drive this identically.
+#[derive(Default)]
+struct SpliceClock {
+    prev_end_us: Option<i64>,
+    removed_us: i64,
+}
+
+impl SpliceClock {
+    /// Returns how much to subtract from every timestamp that belongs to `gop`.
+    fn enter_gop(&mut self, gop: &GopChunk) -> i64 {
+        let (Some(first), Some(last)) = (gop.video_packets.first(), gop.video_packets.last())
+        else {
+            return self.removed_us;
+        };
+        if let Some(prev_end) = self.prev_end_us {
+            let gap = first.pts_us - prev_end;
+            if gap > SPLICE_GAP_US {
+                self.removed_us += gap;
+            }
+        }
+        self.prev_end_us = Some(last.pts_us + last.duration_us.max(0));
+        self.removed_us
+    }
+}
+
+/// What a single MP4 video track can describe: one size, one codec, HDR or not. The rest of
+/// the colour epoch (SDR white level, mastering metadata) is refreshed twice a second while
+/// recording and changes when the user moves the Windows brightness slider; that is still
+/// one valid stream and must not end the file.
+fn same_format(a: &GopChunk, b: &GopChunk) -> bool {
+    a.width == b.width
+        && a.height == b.height
+        && a.codec == b.codec
+        && a.color_epoch.is_hdr() == b.color_epoch.is_hdr()
+}
 
 #[derive(Debug, Clone)]
 pub struct MuxResult {
@@ -33,6 +76,10 @@ pub struct MuxResult {
     pub tracks: Vec<AudioTrackMeta>,
     pub markers: Vec<HighlightMarker>,
     pub nit_timeline: Vec<PerSecondNitSample>,
+    /// GOPs written to this file. Fewer than the reader supplied when the recording changed
+    /// resolution, codec or HDR state part-way: the file ends there and the caller can mux
+    /// the remainder as a separate clip.
+    pub gops_muxed: usize,
 }
 
 struct AudioTrackScan {
@@ -139,6 +186,9 @@ where
     let mut markers = Vec::new();
     let mut nit_timeline = Vec::with_capacity(gop_count_hint);
     let mut rel_offset = 0u64;
+    let mut gops_muxed = 0usize;
+    let mut first_format: Option<GopChunk> = None;
+    let mut splice = SpliceClock::default();
 
     // Pass 1: Metadata & size scan (zero full-clip payload retention)
     {
@@ -154,7 +204,20 @@ where
                 is_hdr = gop.color_epoch.is_hdr();
                 mastering_display = gop.color_epoch.mastering_display();
                 clip_start_us = gop.start_pts_us;
+                first_format = Some(GopChunk {
+                    video_packets: Vec::new(),
+                    audio_packets: Vec::new(),
+                    markers: Vec::new(),
+                    sequence_header: Vec::new(),
+                    ..gop.clone()
+                });
+            } else if first_format.as_ref().is_some_and(|f| !same_format(f, &gop)) {
+                // One track cannot change size, codec or colour space: the samples after
+                // this point would be decoded with the wrong headers. End the file here.
+                break;
             }
+            gops_muxed += 1;
+            let shift_us = splice.enter_gop(&gop);
             if !has_valid_seq_header(codec, &seq_header) && !gop.sequence_header.is_empty() {
                 if has_valid_seq_header(codec, &gop.sequence_header) {
                     seq_header = gop.sequence_header.clone();
@@ -163,7 +226,8 @@ where
 
             hdr_stats.merge(gop.hdr_stats);
             let sec_offset =
-                (((gop.start_pts_us - clip_start_us).max(0) + 500_000) / 1_000_000) as u32;
+                (((gop.start_pts_us - shift_us - clip_start_us).max(0) + 500_000) / 1_000_000)
+                    as u32;
             nit_timeline.push(PerSecondNitSample {
                 sec_offset,
                 peak_nits: gop.hdr_stats.max_cll,
@@ -173,7 +237,8 @@ where
             for m in &gop.markers {
                 let mut rel = m.clone();
                 rel.timestamp_ms =
-                    ((m.timestamp_ms as i64 * 1000 - clip_start_us).max(0) / 1000) as u64;
+                    ((m.timestamp_ms as i64 * 1000 - shift_us - clip_start_us).max(0) / 1000)
+                        as u64;
                 markers.push(rel);
             }
 
@@ -193,7 +258,7 @@ where
                 };
                 let sz_u32 =
                     u32::try_from(payload_len).context("Video sample size exceeds u32::MAX")?;
-                video_pts_us.push(vp.pts_us);
+                video_pts_us.push(vp.pts_us - shift_us);
                 video_raw_dur_us.push(vp.duration_us);
                 video_sizes.push(sz_u32);
                 if vp.is_keyframe {
@@ -235,7 +300,7 @@ where
                         clip_start_us,
                         &mut scan.expected_next_pts_us,
                         Some(&mut scan.initial_offset_us),
-                        ap.pts_us,
+                        ap.pts_us - shift_us,
                     ) {
                         AudioPacketAction::Drop => continue,
                         AudioPacketAction::Emit { pad_silence_frames } => {
@@ -378,9 +443,11 @@ where
         // Pass 2: Re-iterate GOPs streaming video & audio payloads directly to disk
         let mut pass2_written = 0u64;
         let mut pass2_audio_expected: BTreeMap<u8, Option<i64>> = BTreeMap::new();
-        let iter = iter_fn()?;
+        let mut splice = SpliceClock::default();
+        let iter = iter_fn()?.take(gops_muxed);
         for gop_res in iter {
             let gop = gop_res?;
+            let shift_us = splice.enter_gop(&gop);
             for vp in &gop.video_packets {
                 let n = match codec {
                     VideoCodec::Av110Bit => write_av1_stripped(&vp.data, &mut w)?,
@@ -399,7 +466,12 @@ where
             for (track_idx, pkts) in gop_audio_by_track {
                 let exp_slot = pass2_audio_expected.entry(track_idx).or_insert(None);
                 for ap in pkts {
-                    match classify_audio_packet(clip_start_us, exp_slot, None, ap.pts_us) {
+                    match classify_audio_packet(
+                        clip_start_us,
+                        exp_slot,
+                        None,
+                        ap.pts_us - shift_us,
+                    ) {
                         AudioPacketAction::Drop => continue,
                         AudioPacketAction::Emit { pad_silence_frames } => {
                             for _ in 0..pad_silence_frames {
@@ -468,6 +540,7 @@ where
         tracks: audio_metas,
         markers,
         nit_timeline,
+        gops_muxed,
     })
 }
 
@@ -550,7 +623,9 @@ fn build_ftyp(codec: VideoCodec) -> Result<Vec<u8>> {
     p.extend_from_slice(b"mp41");
     match codec {
         VideoCodec::Av110Bit => p.extend_from_slice(b"av01"),
-        VideoCodec::Hevc10Bit => p.extend_from_slice(b"hev1"),
+        // 'hvc1', not 'hev1': Apple players (QuickTime, Safari, iOS and macOS Discord) refuse
+        // 'hev1'. The hvcC box already carries complete VPS/SPS/PPS, as 'hvc1' requires.
+        VideoCodec::Hevc10Bit => p.extend_from_slice(b"hvc1"),
     }
     mp4_box(b"ftyp", &p)
 }
@@ -868,7 +943,7 @@ fn build_video_stsd(
         }
         VideoCodec::Hevc10Bit => {
             entry.extend_from_slice(&build_hvcc(width, height, fps, seq_header)?);
-            b"hev1"
+            b"hvc1"
         }
     };
 
@@ -2186,6 +2261,160 @@ mod tests {
             "expected 256000 bps in audio esds"
         );
 
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn test_gop(id: u64, start: i64, width: u32, marker_ms: Option<u64>) -> GopChunk {
+        GopChunk {
+            gop_id: id,
+            start_pts_us: start,
+            end_pts_us: start + 1_000_000,
+            width,
+            height: 1080,
+            fps: 60,
+            codec: VideoCodec::Av110Bit,
+            color_epoch: ColorSpaceEpoch::SdrRec709,
+            hdr_stats: HdrLightStats::default(),
+            sequence_header: make_synthetic_av1_seq_obu(0, 9, 0, 0, 1),
+            // 60 frames filling the whole second.
+            video_packets: (0..60i64)
+                .map(|f| StoredVideoPacket {
+                    data: vec![0x32, 0x01, f as u8],
+                    pts_us: start + f * 16_667,
+                    duration_us: 16_667,
+                    is_keyframe: f == 0,
+                })
+                .collect(),
+            // 46 AAC frames = ~0.98 s of audio.
+            audio_packets: (0..46i64)
+                .map(|a| StoredAudioPacket {
+                    track_index: 0,
+                    track_name: "Game".into(),
+                    data: vec![0x21, 0x10, a as u8],
+                    pts_us: start + a * 21_333,
+                    duration_us: 21_333,
+                })
+                .collect(),
+            markers: marker_ms
+                .map(|ms| {
+                    vec![HighlightMarker {
+                        id: "pin".into(),
+                        timestamp_ms: ms,
+                        kind: lumaclip_core::MarkerKind::ManualPin,
+                        label: None,
+                    }]
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn audio_sample_count(mp4: &[u8]) -> u32 {
+        let moov = find_box(mp4, b"moov").unwrap();
+        let traks = find_all_boxes(moov, b"trak");
+        let mdia = find_box(traks[1], b"mdia").unwrap();
+        let minf = find_box(mdia, b"minf").unwrap();
+        let stbl = find_box(minf, b"stbl").unwrap();
+        let stsz = find_box(stbl, b"stsz").unwrap();
+        u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]])
+    }
+
+    #[test]
+    fn a_long_pause_is_cut_out_and_audio_stays_in_sync() {
+        let tmp = std::env::temp_dir().join("lumaclip_test_splice.mp4");
+        let _ = std::fs::remove_file(&tmp);
+
+        // 1 s of recording, a 5-minute pause, then 2 more seconds with a pin in the last one.
+        let pause = 300_000_000i64;
+        let gops = vec![
+            test_gop(0, 0, 1920, None),
+            test_gop(1, 1_000_000 + pause, 1920, None),
+            test_gop(2, 2_000_000 + pause, 1920, Some(((2_500_000 + pause) / 1000) as u64)),
+        ];
+        let res = mux_gops_to_mp4(&gops, &tmp).unwrap();
+
+        // Before: 1 s + a 60 s frozen frame + 2 s of video against 5 minutes of padded
+        // silence, i.e. everything after the pause 4 minutes out of sync.
+        assert!(
+            (2_950..=3_050).contains(&res.duration_ms),
+            "pause was not cut: {} ms",
+            res.duration_ms
+        );
+        assert_eq!(res.gops_muxed, 3);
+        let bytes = std::fs::read(&tmp).unwrap();
+        let audio = audio_sample_count(&bytes);
+        assert!(
+            (136..=142).contains(&audio),
+            "audio must be ~3 s (about 140 frames), got {audio} frames"
+        );
+        // The pin sits 2.5 s into the clip, not 5 minutes in.
+        assert_eq!(res.markers.len(), 1);
+        assert!((2_400..=2_600).contains(&res.markers[0].timestamp_ms), "{:?}", res.markers);
+        assert!(res.nit_timeline.iter().all(|s| s.sec_offset <= 3));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn a_short_hiccup_is_still_held_not_cut() {
+        let tmp = std::env::temp_dir().join("lumaclip_test_hiccup.mp4");
+        let _ = std::fs::remove_file(&tmp);
+        // 1.5 s without frames (below the splice threshold): timeline is preserved.
+        let gops = vec![test_gop(0, 0, 1920, None), test_gop(1, 2_500_000, 1920, None)];
+        let res = mux_gops_to_mp4(&gops, &tmp).unwrap();
+        assert!(
+            (3_450..=3_550).contains(&res.duration_ms),
+            "short gap must keep its length: {} ms",
+            res.duration_ms
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn the_file_ends_where_the_recording_changes_format() {
+        let tmp = std::env::temp_dir().join("lumaclip_test_epoch.mp4");
+        let _ = std::fs::remove_file(&tmp);
+        // Resolution changes after two GOPs (e.g. the game switched display mode).
+        let gops = vec![
+            test_gop(0, 0, 1920, None),
+            test_gop(1, 1_000_000, 1920, None),
+            test_gop(2, 2_000_000, 2560, None),
+            test_gop(3, 3_000_000, 2560, None),
+        ];
+        let first = mux_gops_to_mp4(&gops, &tmp).unwrap();
+        assert_eq!(first.gops_muxed, 2);
+        assert_eq!(first.width, 1920);
+        assert!((1_950..=2_050).contains(&first.duration_ms), "{}", first.duration_ms);
+
+        // The caller muxes the rest as its own clip.
+        let rest = mux_gops_to_mp4(&gops[first.gops_muxed..], &tmp).unwrap();
+        assert_eq!(rest.gops_muxed, 2);
+        assert_eq!(rest.width, 2560);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn a_brightness_slider_change_does_not_end_the_file() {
+        use lumaclip_core::MasteringDisplayMetadata;
+        let tmp = std::env::temp_dir().join("lumaclip_test_white_level.mp4");
+        let _ = std::fs::remove_file(&tmp);
+        let hdr = |nits: f32| ColorSpaceEpoch::HdrRec2020Pq {
+            mastering_display: MasteringDisplayMetadata::default(),
+            sdr_white_level_nits: nits,
+        };
+        // Same size, codec and HDR state; only the Windows "SDR content brightness" moved.
+        let mut gops = vec![
+            test_gop(0, 0, 1920, None),
+            test_gop(1, 1_000_000, 1920, None),
+            test_gop(2, 2_000_000, 1920, None),
+        ];
+        gops[0].color_epoch = hdr(200.0);
+        gops[1].color_epoch = hdr(200.0);
+        gops[2].color_epoch = hdr(320.0);
+        let res = mux_gops_to_mp4(&gops, &tmp).unwrap();
+        assert_eq!(res.gops_muxed, 3, "one stream, one file");
+
+        // HDR switched off is a different stream: the file ends there.
+        gops[2].color_epoch = ColorSpaceEpoch::SdrRec709;
+        assert_eq!(mux_gops_to_mp4(&gops, &tmp).unwrap().gops_muxed, 2);
         let _ = std::fs::remove_file(&tmp);
     }
 

@@ -268,23 +268,176 @@ fn open_default_endpoint(capture_mic: bool, device_id: Option<&str>) -> Result<I
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = match device_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => {
-                let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-                enumerator.GetDevice(PCWSTR(wide.as_ptr())).or_else(|_| {
-                    enumerator.GetDefaultAudioEndpoint(
-                        if capture_mic { eCapture } else { eRender },
-                        eConsole,
-                    )
-                })?
+        if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+            // `GetDevice` succeeds for every endpoint Windows remembers, including an
+            // unplugged or disabled one, so the chosen device only counts when it is active
+            // and really opens. Otherwise use the default device instead of recording an
+            // empty track.
+            let configured = enumerator
+                .GetDevice(PCWSTR(wide.as_ptr()))
+                .ok()
+                .filter(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE))
+                .and_then(|d| d.Activate::<IAudioClient>(CLSCTX_ALL, None).ok());
+            if let Some(client) = configured {
+                return Ok(client);
             }
-            None => enumerator.GetDefaultAudioEndpoint(
-                if capture_mic { eCapture } else { eRender },
-                eConsole,
-            )?,
-        };
+        }
+        let device = enumerator.GetDefaultAudioEndpoint(
+            if capture_mic { eCapture } else { eRender },
+            eConsole,
+        )?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         Ok(client)
+    }
+}
+
+/// Endpoint ID of the current default device for one direction, if there is one.
+fn default_endpoint_id(capture: bool) -> Option<String> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        enumerator
+            .GetDefaultAudioEndpoint(if capture { eCapture } else { eRender }, eConsole)
+            .ok()
+            .and_then(|dev| dev.GetId().ok())
+            .map(|p| pwstr_to_string_and_free(p))
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// True when the endpoint with this ID is plugged in and enabled.
+fn endpoint_is_active(device_id: &str) -> bool {
+    unsafe {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+        enumerator
+            .GetDevice(PCWSTR(wide.as_ptr()))
+            .and_then(|d| d.GetState())
+            .is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
+    }
+}
+
+/// Lets a running endpoint stream notice that it is no longer on the right device. Windows
+/// raises no error when the default device changes while the old one stays connected, so
+/// without this a headset plugged in mid-session was ignored until the next game.
+struct EndpointWatch {
+    capture: bool,
+    default_id_at_open: Option<String>,
+    configured_mic: Option<String>,
+    configured_mic_was_active: bool,
+}
+
+impl EndpointWatch {
+    /// `None` for per-process streams, which do not depend on an endpoint.
+    fn for_stream(
+        is_mic: bool,
+        watched: WatchedProcessState,
+        target: &AudioTrackTarget,
+    ) -> Option<Self> {
+        if watched.is_process_loopback {
+            return None;
+        }
+        let configured_mic = match target {
+            AudioTrackTarget::Microphone(Some(id)) if !id.trim().is_empty() => {
+                Some(id.trim().to_string())
+            }
+            _ => None,
+        };
+        let configured_mic_was_active = configured_mic.as_deref().is_some_and(endpoint_is_active);
+        Some(Self {
+            capture: is_mic,
+            default_id_at_open: default_endpoint_id(is_mic),
+            configured_mic,
+            configured_mic_was_active,
+        })
+    }
+
+    fn should_reopen(&self) -> bool {
+        let configured_active_now = match &self.configured_mic {
+            // Only asked while the stream runs on the default device instead.
+            Some(id) if !self.configured_mic_was_active => Some(endpoint_is_active(id)),
+            Some(_) => None,
+            None => None,
+        };
+        endpoint_stream_is_stale(
+            self.configured_mic.is_some(),
+            self.configured_mic_was_active,
+            configured_active_now.unwrap_or(false),
+            self.default_id_at_open.as_deref(),
+            default_endpoint_id(self.capture).as_deref(),
+        )
+    }
+}
+
+/// The decision behind [`EndpointWatch::should_reopen`], separated from the COM calls.
+fn endpoint_stream_is_stale(
+    has_configured_mic: bool,
+    configured_was_active_at_open: bool,
+    configured_active_now: bool,
+    default_at_open: Option<&str>,
+    default_now: Option<&str>,
+) -> bool {
+    if has_configured_mic {
+        if configured_was_active_at_open {
+            // Capturing the chosen microphone: WASAPI reports its removal as an error.
+            return false;
+        }
+        if configured_active_now {
+            return true; // the chosen microphone is back: return to it
+        }
+    }
+    // On the default device: follow Windows when it switches to another one.
+    default_now.is_some() && default_now != default_at_open
+}
+
+/// Limits how often the Game track leaves the system-wide fallback to try per-process
+/// capture again. The fallback used to be permanent for the rest of the game session, so
+/// one failed attempt at launch (when the system is busiest) meant every clip of that
+/// session had Discord, music and notifications mixed into the game track.
+#[derive(Default)]
+struct GameFallbackRetry {
+    pid: u32,
+    attempts: u32,
+}
+
+impl GameFallbackRetry {
+    /// How long the fallback stream that is about to start may run before per-process
+    /// capture is tried again: 10 s, 30 s, 90 s, then `None` (stay on the fallback; a failed
+    /// attempt can cost seconds of audio, so it is not repeated forever).
+    fn next_wait(&mut self, game_pid: u32) -> Option<Duration> {
+        if self.pid != game_pid {
+            self.pid = game_pid;
+            self.attempts = 0;
+        }
+        if self.attempts >= 3 {
+            return None;
+        }
+        let wait = Duration::from_secs(10 * 3u64.pow(self.attempts));
+        self.attempts += 1;
+        Some(wait)
+    }
+}
+
+/// Captured audio is always slightly in the past, so the feed clock normally trails the wall
+/// clock. It can only run ahead when more samples were fed than time has passed: a capture
+/// device whose clock runs fast, or silence that was inserted for a stall whose audio then
+/// arrived after all. Nothing used to correct that direction, so audio drifted later and
+/// later against the video over a long session. Dropping a packet pulls it back; quiet
+/// packets are dropped early (inaudible), audible ones only when the offset is clearly
+/// noticeable.
+fn should_drop_ahead_input(ahead_us: i64, rms_db: f32) -> bool {
+    const QUIET_DB: f32 = -50.0;
+    const QUIET_AHEAD_US: i64 = 10_000;
+    const AUDIBLE_AHEAD_US: i64 = 60_000;
+    if rms_db <= QUIET_DB {
+        ahead_us > QUIET_AHEAD_US
+    } else {
+        ahead_us > AUDIBLE_AHEAD_US
     }
 }
 
@@ -419,6 +572,14 @@ impl AudioTimelineClock {
         self.fed_samples_48k += stereo_frames as u64;
     }
 
+    /// After the encoder lost input (a failed call), move the output timeline up to what
+    /// was fed so later packets are not stamped early by the lost stretch.
+    fn resync_emitted_to_fed(&mut self) {
+        self.emitted_frames = self
+            .emitted_frames
+            .max(self.fed_samples_48k / AAC_SAMPLES_PER_FRAME);
+    }
+
     fn next_emitted_frame_timing(&mut self) -> (i64, i64) {
         let cur_samples = self.emitted_frames as i128 * AAC_SAMPLES_PER_FRAME as i128;
         let next_samples = (self.emitted_frames + 1) as i128 * AAC_SAMPLES_PER_FRAME as i128;
@@ -459,6 +620,13 @@ fn update_smoothed_peak_db(peak_atom: &AtomicU32, sample_db: f32) {
     }
     .clamp(-96.0, 0.0);
     peak_atom.store(next.to_bits(), Ordering::Relaxed);
+}
+
+/// Whether the Game track is recording something other than the game's own audio. Its two
+/// fallbacks are the default render endpoint and, when a voice app runs, "everything except
+/// the voice app": the latter is a process loopback too, so that flag alone cannot tell.
+fn game_track_is_on_fallback(watched: WatchedProcessState) -> bool {
+    watched.game_pid > 0 && !(watched.is_process_loopback && watched.voice_pid.is_none())
 }
 
 fn open_game_render_fallback(
@@ -527,6 +695,7 @@ fn run_track_loop(
     let mut next_retry_at = Instant::now();
     let mut last_logged_voice_pid: Option<u32> = None;
     let mut last_warn_at: Option<Instant> = None;
+    let mut game_fallback = GameFallbackRetry::default();
 
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() < next_retry_at {
@@ -706,6 +875,17 @@ fn run_track_loop(
         };
 
         let is_mic = matches!(target, AudioTrackTarget::Microphone(_));
+        // The Game track can already start on the system-wide fallback (per-process
+        // activation failed above); it must not stay there for the whole session.
+        let on_game_fallback =
+            matches!(target, AudioTrackTarget::GameProcess(_)) && game_track_is_on_fallback(watched);
+        let main_retry_at = if on_game_fallback {
+            game_fallback
+                .next_wait(watched.game_pid)
+                .map(|w| Instant::now() + w)
+        } else {
+            None
+        };
         let pump_res = pump_wasapi_client(
             &client,
             is_mic,
@@ -722,6 +902,7 @@ fn run_track_loop(
             &peak_atom,
             &stop,
             &tx,
+            main_retry_at,
         );
 
         if let Err(e) = pump_res {
@@ -757,6 +938,9 @@ fn run_track_loop(
                     )
                 };
 
+                let fb_retry_at = game_fallback
+                    .next_wait(watched.game_pid)
+                    .map(|w| Instant::now() + w);
                 if let Ok(fb_client) = fb_res {
                     let fb_pump = pump_wasapi_client(
                         &fb_client,
@@ -774,6 +958,7 @@ fn run_track_loop(
                         &peak_atom,
                         &stop,
                         &tx,
+                        fb_retry_at,
                     );
                     if let Err(fb_err) = fb_pump {
                         warn_throttled(&mut last_warn_at, || {
@@ -805,6 +990,7 @@ fn run_track_loop(
                                     &peak_atom,
                                     &stop,
                                     &tx,
+                                    fb_retry_at,
                                 ) {
                                     warn_throttled(&mut last_warn_at, || {
                                         format!(
@@ -977,6 +1163,9 @@ fn pump_wasapi_client(
     peak_atom: &Arc<AtomicU32>,
     stop: &Arc<AtomicBool>,
     tx: &Sender<EncodedAudioPacket>,
+    // Set while the Game track runs on the system-wide fallback: the pump ends then so the
+    // caller can try per-process capture again.
+    retry_better_source_at: Option<Instant>,
 ) -> Result<()> {
     unsafe {
         let ch_fmt = if watched.is_process_loopback {
@@ -1015,8 +1204,15 @@ fn pump_wasapi_client(
 
         let mut resampler = AudioResampler::new(ch_fmt, 48_000);
         let mut last_pid_poll = Instant::now();
+        let endpoint_watch = EndpointWatch::for_stream(is_mic, watched, target);
+        let mut last_encode_warn: Option<Instant> = None;
 
         while !stop.load(Ordering::Relaxed) {
+            if retry_better_source_at.is_some_and(|t| Instant::now() >= t) {
+                tracing::debug!("Track {track_name}: leaving fallback to retry per-process capture");
+                break;
+            }
+
             // Immediate check for sticky Game PID change
             match target {
                 AudioTrackTarget::GameProcess(atom) => {
@@ -1035,6 +1231,10 @@ fn pump_wasapi_client(
             // Periodic poll (~750ms) for VoiceApps restart/exit or OtherDesktop voice exclusion in DXGI mode
             if last_pid_poll.elapsed() >= Duration::from_millis(750) {
                 last_pid_poll = Instant::now();
+                if endpoint_watch.as_ref().is_some_and(|w| w.should_reopen()) {
+                    tracing::info!("Track {track_name}: audio device changed, re-opening");
+                    break;
+                }
                 match target {
                     AudioTrackTarget::VoiceApps(exes) => {
                         let current_voice_pid =
@@ -1111,25 +1311,42 @@ fn pump_wasapi_client(
                 update_smoothed_peak_db(peak_atom, rms_db);
 
                 let stereo_frames = pcm_scratch.len() / 2;
-                if stereo_frames > 0 {
+                let ahead_us = clock.next_feed_pts_us() - qpc_now_us();
+                if stereo_frames > 0 && !should_drop_ahead_input(ahead_us, rms_db) {
                     clock.record_fed_samples(stereo_frames);
-                    if encoder.encode_into(pcm_scratch, aac_scratch).is_ok() {
-                        for frame in aac_scratch.drain(..) {
-                            let (pts_us, duration_us) = clock.next_emitted_frame_timing();
-                            if !send_packet_with_backpressure(
-                                tx,
-                                stop,
-                                EncodedAudioPacket {
-                                    track_index,
-                                    track_name: Arc::clone(track_name),
-                                    data: frame,
-                                    pts_us,
-                                    duration_us,
-                                    rms_db,
-                                },
-                            ) {
+                    match encoder.encode_into(pcm_scratch, aac_scratch) {
+                        Ok(()) => {
+                            for frame in aac_scratch.drain(..) {
+                                let (pts_us, duration_us) = clock.next_emitted_frame_timing();
+                                if !send_packet_with_backpressure(
+                                    tx,
+                                    stop,
+                                    EncodedAudioPacket {
+                                        track_index,
+                                        track_name: Arc::clone(track_name),
+                                        data: frame,
+                                        pts_us,
+                                        duration_us,
+                                        rms_db,
+                                    },
+                                ) {
+                                    let _ = client.Stop();
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            // The input is gone either way. Say so, keep the timeline
+                            // honest, and replace the encoder: a failed call can leave it
+                            // refusing everything that follows.
+                            warn_throttled(&mut last_encode_warn, || {
+                                format!("Track {track_name}: AAC encode failed, restarting encoder: {e:#}")
+                            });
+                            aac_scratch.clear();
+                            clock.resync_emitted_to_fed();
+                            if let Err(reset_err) = encoder.reset() {
                                 let _ = client.Stop();
-                                return Ok(());
+                                return Err(reset_err.context("AAC encoder could not be restarted"));
                             }
                         }
                     }
@@ -1240,6 +1457,76 @@ fn send_packet_with_backpressure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_stream_follows_the_default_device_and_returns_to_the_chosen_mic() {
+        // Default device (no microphone chosen): reopen only when the default changes.
+        assert!(!endpoint_stream_is_stale(false, false, false, Some("a"), Some("a")));
+        assert!(endpoint_stream_is_stale(false, false, false, Some("a"), Some("b")));
+        // No default device at the moment (all unplugged): nothing better to open.
+        assert!(!endpoint_stream_is_stale(false, false, false, Some("a"), None));
+
+        // Chosen microphone in use: left alone even if the default device changes.
+        assert!(!endpoint_stream_is_stale(true, true, true, Some("a"), Some("b")));
+        // Chosen microphone was missing, so the default is in use: go back when it returns,
+        // and follow the default meanwhile.
+        assert!(endpoint_stream_is_stale(true, false, true, Some("a"), Some("a")));
+        assert!(!endpoint_stream_is_stale(true, false, false, Some("a"), Some("a")));
+        assert!(endpoint_stream_is_stale(true, false, false, Some("a"), Some("b")));
+    }
+
+    #[test]
+    fn game_fallback_retries_three_times_per_game_then_stays() {
+        let state = |game_pid, voice_pid, is_process_loopback| WatchedProcessState {
+            game_pid,
+            voice_pid,
+            is_process_loopback,
+        };
+        // The game's own audio: nothing to retry.
+        assert!(!game_track_is_on_fallback(state(100, None, true)));
+        // Both fallbacks, including "everything except Discord" (also a process loopback).
+        assert!(game_track_is_on_fallback(state(100, None, false)));
+        assert!(game_track_is_on_fallback(state(100, Some(7), true)));
+        // No game running: the default endpoint is the intended source.
+        assert!(!game_track_is_on_fallback(state(0, None, false)));
+
+        let mut retry = GameFallbackRetry::default();
+        assert_eq!(retry.next_wait(100), Some(Duration::from_secs(10)));
+        assert_eq!(retry.next_wait(100), Some(Duration::from_secs(30)));
+        assert_eq!(retry.next_wait(100), Some(Duration::from_secs(90)));
+        assert_eq!(retry.next_wait(100), None, "no endless retry loop for one game");
+        // A new game starts fresh.
+        assert_eq!(retry.next_wait(200), Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn input_is_only_dropped_when_the_feed_clock_runs_ahead_of_real_time() {
+        // Normal operation: captured audio is in the past, so the clock trails.
+        assert!(!should_drop_ahead_input(-40_000, -96.0));
+        assert!(!should_drop_ahead_input(-40_000, -12.0));
+        assert!(!should_drop_ahead_input(5_000, -96.0));
+        // Ahead: quiet packets go first, audible ones only at a clearly noticeable offset.
+        assert!(should_drop_ahead_input(15_000, -96.0));
+        assert!(!should_drop_ahead_input(15_000, -12.0));
+        assert!(should_drop_ahead_input(70_000, -12.0));
+    }
+
+    #[test]
+    fn clock_resync_never_moves_the_output_timeline_backwards() {
+        let mut clock = AudioTimelineClock::new(0);
+        clock.record_fed_samples(10 * 1024);
+        // Three frames came out before the encoder failed and lost the rest.
+        for _ in 0..3 {
+            clock.next_emitted_frame_timing();
+        }
+        clock.resync_emitted_to_fed();
+        let (pts_us, _) = clock.next_emitted_frame_timing();
+        assert_eq!(pts_us, 10 * 1024 * 1_000_000 / 48_000);
+        // Already ahead of the feed (cannot happen in practice): unchanged.
+        let before = clock.emitted_frames;
+        clock.resync_emitted_to_fed();
+        assert_eq!(clock.emitted_frames, before);
+    }
 
     #[test]
     fn audio_timeline_clock_increments_rationally_without_aliasing() {

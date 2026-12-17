@@ -605,6 +605,17 @@ fn mark_pipeline_dead(telemetry: &RwLock<DaemonTelemetry>) {
     tel.audio_peak_db = -96.0;
 }
 
+/// A break between two captured frames longer than this ends the open GOP (same length as
+/// the muxer's splice threshold, so the break is then cut out of saved clips).
+const CAPTURE_GAP_SEAL_US: i64 = 2_000_000;
+
+/// Where to end the open GOP when the next frame arrives long after the last one; `None`
+/// for normal frame pacing.
+fn capture_gap_seal_end(last_pts_us: i64, last_duration_us: i64, next_pts_us: i64) -> Option<i64> {
+    let end_us = last_pts_us + last_duration_us.max(0);
+    (next_pts_us - end_us > CAPTURE_GAP_SEAL_US).then_some(end_us)
+}
+
 /// A manual recording is refused when its spill folder has less free space than this.
 const MANUAL_RECORD_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -2230,11 +2241,23 @@ fn run_pipeline_thread(
         let target_gop_frames =
             (cfg.video.fps.max(1) as usize).saturating_mul(DEFAULT_GOP_SECS as usize);
         let mut flushed_gop_stats: Option<HdrLightStats> = None;
-        if ap.cur_video.len() >= target_gop_frames {
+        // Frames stopped arriving for a while (desktop duplication is unavailable on the
+        // lock screen and during UAC prompts) and are back. End the open GOP where the
+        // picture stopped, so the muxer cuts the outage out like any other pause instead of
+        // holding a frozen frame; what was heard meanwhile goes with it.
+        let gap_seal_end_us = ap
+            .cur_video
+            .last()
+            .and_then(|last| capture_gap_seal_end(last.pts_us, last.duration_us, frame_pts_us));
+        if let Some(end_us) = gap_seal_end_us {
+            ap.cur_audio.retain(|a| a.pts_us < end_us);
+            ap.cur_markers.retain(|m| (m.timestamp_ms as i64) * 1000 < end_us);
+        }
+        if ap.cur_video.len() >= target_gop_frames || gap_seal_end_us.is_some() {
             let hdr_stats = flush_current_gop(
                 &mut gop_counter,
                 ap.cur_gop_start_us,
-                frame_pts_us,
+                gap_seal_end_us.unwrap_or(frame_pts_us),
                 ap.out_w,
                 ap.out_h,
                 cfg.video.fps,
@@ -2831,7 +2854,7 @@ fn spawn_manual_save_job(
             match res {
                 Ok((id, path, dur_ms)) => {
                     // Only now is the footage safely in an MP4: the spill can go.
-                    let _ = std::fs::remove_file(&spill_path);
+                    remove_spill_and_progress(&spill_path);
                     tracing::info!("Saved manual recording {id} -> {}", path.display());
                     ui_notifier.notify(DaemonUiEvent::ReplaySaved {
                         clip_id: id,
@@ -2979,7 +3002,12 @@ fn recover_orphaned_manual_spills(
                         "Discarding manual recording spill with no intact footage: {}",
                         spill_path.display()
                     );
-                    let _ = std::fs::remove_file(&spill_path);
+                    remove_spill_and_progress(&spill_path);
+                    continue;
+                }
+                if read_spill_progress(&spill_path) >= readable {
+                    // Every part was saved; only the clean-up was interrupted.
+                    remove_spill_and_progress(&spill_path);
                     continue;
                 }
                 match execute_spill_save_job(
@@ -2992,7 +3020,7 @@ fn recover_orphaned_manual_spills(
                     &ui_notifier,
                 ) {
                     Ok((id, path, dur_ms)) => {
-                        let _ = std::fs::remove_file(&spill_path);
+                        remove_spill_and_progress(&spill_path);
                         tracing::info!(
                             "Recovered manual recording {id} ({readable} GOPs) -> {}",
                             path.display()
@@ -3096,18 +3124,41 @@ fn execute_replay_save_job(
                     "Replay buffer is still filling — try again in 2 seconds"
                 ));
             }
-            mux_gop_reader_to_mp4(
-                slots.len(),
-                || {
-                    let snap = snapshotter.clone();
-                    Ok(slots
-                        .clone()
-                        .into_iter()
-                        .map(move |slot| snap.read_gop_slot(&slot)))
-                },
-                cfg.audio.aac_bitrate_kbps,
-                &mp4_path,
-            )?
+            let mux_slots = |slots: Vec<_>| {
+                mux_newest_run(
+                    slots.len(),
+                    |start| {
+                        let part = slots[start..].to_vec();
+                        mux_gop_reader_to_mp4(
+                            part.len(),
+                            || {
+                                let snap = snapshotter.clone();
+                                Ok(part
+                                    .clone()
+                                    .into_iter()
+                                    .map(move |slot| snap.read_gop_slot(&slot)))
+                            },
+                            cfg.audio.aac_bitrate_kbps,
+                            &mp4_path,
+                        )
+                    },
+                    |mux| mux.gops_muxed,
+                )
+            };
+            match mux_slots(slots) {
+                Ok(mux) => mux,
+                Err(first_err) => {
+                    // The recorder keeps writing while a save reads: on a nearly full ring
+                    // the oldest slot of the snapshot can be overwritten before it is read.
+                    // A fresh snapshot no longer contains that slot, so try once more.
+                    tracing::warn!("Replay save failed ({first_err:#}); retrying with a fresh snapshot");
+                    let slots = snapshotter.snapshot_slots(duration_secs)?;
+                    if slots.is_empty() {
+                        return Err(first_err);
+                    }
+                    mux_slots(slots)?
+                }
+            }
         }
         RingStorageMode::RamOnly => {
             let gops = snapshotter.snapshot_last(duration_secs)?;
@@ -3116,11 +3167,17 @@ fn execute_replay_save_job(
                     "Replay buffer is still filling — try again in 2 seconds"
                 ));
             }
-            mux_gop_reader_to_mp4(
+            mux_newest_run(
                 gops.len(),
-                || Ok(gops.iter().cloned().map(Ok)),
-                cfg.audio.aac_bitrate_kbps,
-                &mp4_path,
+                |start| {
+                    mux_gop_reader_to_mp4(
+                        gops.len() - start,
+                        || Ok(gops[start..].iter().cloned().map(Ok)),
+                        cfg.audio.aac_bitrate_kbps,
+                        &mp4_path,
+                    )
+                },
+                |mux| mux.gops_muxed,
             )?
         }
     };
@@ -3138,6 +3195,61 @@ fn execute_replay_save_job(
     )
 }
 
+/// A replay is about the newest footage. The muxer ends a file where the recording changes
+/// size, codec or HDR state, so when the buffer spans such a change the file is written
+/// again from that point, until it holds the newest run. `mux(start)` muxes the GOPs from
+/// index `start` on and `muxed` says how many of them the file took.
+fn mux_newest_run<R>(
+    total: usize,
+    mut mux: impl FnMut(usize) -> Result<R>,
+    muxed: impl Fn(&R) -> usize,
+) -> Result<R> {
+    let mut start = 0usize;
+    loop {
+        let res = mux(start)?;
+        let taken = muxed(&res);
+        if taken == 0 || start + taken >= total {
+            return Ok(res);
+        }
+        start += taken;
+    }
+}
+
+/// Next to a spill file: how many of its GOPs are already saved as clips. A recording that
+/// changes format is saved as several clips; if a later one fails, the retry must not save
+/// the earlier ones again (on every start, for a part that can never be muxed).
+fn spill_progress_path(spill_path: &Path) -> PathBuf {
+    let mut name = spill_path.as_os_str().to_owned();
+    name.push(".saved");
+    PathBuf::from(name)
+}
+
+fn read_spill_progress(spill_path: &Path) -> usize {
+    std::fs::read_to_string(spill_progress_path(spill_path))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn write_spill_progress(spill_path: &Path, saved_gops: usize) {
+    if let Err(e) = std::fs::write(spill_progress_path(spill_path), saved_gops.to_string()) {
+        tracing::warn!(
+            "Could not note save progress for {}: {e}",
+            spill_path.display()
+        );
+    }
+}
+
+/// Removes a spill file whose footage is safely saved (or has none), with its progress note.
+fn remove_spill_and_progress(spill_path: &Path) {
+    let _ = std::fs::remove_file(spill_path);
+    let _ = std::fs::remove_file(spill_progress_path(spill_path));
+}
+
+/// Saves a manual-recording spill as one clip, or as several when the recording changed
+/// resolution, codec or HDR state part-way (the muxer ends a file there). Returns the first
+/// clip saved by this call. On an error the spill is left for a retry, which continues
+/// after the parts that are already saved.
 fn execute_spill_save_job(
     spill_path: &Path,
     gop_count: usize,
@@ -3147,36 +3259,50 @@ fn execute_spill_save_job(
     paths: &LumaClipPaths,
     ui_notifier: &UiNotifier,
 ) -> Result<(String, PathBuf, u64)> {
-    let clip_id = Uuid::new_v4().to_string();
-    let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
+    let mut saved_gops = read_spill_progress(spill_path).min(gop_count);
+    let mut first: Option<(String, PathBuf, u64)> = None;
 
-    // `take(gop_count)`: recovery passes the number of intact records so a spill cut short by a
-    // crash still yields everything recorded before the damaged tail.
-    let mux = mux_gop_reader_to_mp4(
-        gop_count,
-        || Ok(GopSpillIter::open(spill_path)?.take(gop_count)),
-        cfg.audio.aac_bitrate_kbps,
-        &mp4_path,
-    )?;
-
-    let written_mp4 = mp4_path.clone();
-    let res = finalize_saved_clip(
-        clip_id,
-        now,
-        mp4_path,
-        mux,
-        game_name,
-        game_exe,
-        cfg,
-        paths,
-        ui_notifier,
-    );
-    if res.is_err() {
-        // The spill file is kept and will be muxed again, so drop this uncatalogued MP4
-        // instead of leaving one more full-size orphan behind on every retry.
-        let _ = std::fs::remove_file(&written_mp4);
+    while saved_gops < gop_count {
+        let skip = saved_gops;
+        let clip_id = Uuid::new_v4().to_string();
+        let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
+        // `take`: recovery passes the number of intact records so a spill cut short by a
+        // crash still yields everything recorded before the damaged tail.
+        let mux = mux_gop_reader_to_mp4(
+            gop_count - skip,
+            || Ok(GopSpillIter::open(spill_path)?.skip(skip).take(gop_count - skip)),
+            cfg.audio.aac_bitrate_kbps,
+            &mp4_path,
+        )?;
+        let muxed = mux.gops_muxed.max(1);
+        let written_mp4 = mp4_path.clone();
+        match finalize_saved_clip(
+            clip_id,
+            now,
+            mp4_path,
+            mux,
+            game_name,
+            game_exe,
+            cfg,
+            paths,
+            ui_notifier,
+        ) {
+            Ok(saved) => {
+                saved_gops += muxed;
+                if saved_gops < gop_count {
+                    write_spill_progress(spill_path, saved_gops);
+                }
+                first.get_or_insert(saved);
+            }
+            Err(e) => {
+                // The spill is kept and this part will be muxed again, so drop the
+                // uncatalogued MP4 instead of leaving a full-size orphan on every retry.
+                let _ = std::fs::remove_file(&written_mp4);
+                return Err(e);
+            }
+        }
     }
-    res
+    first.ok_or_else(|| anyhow!("This recording was already saved"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3271,6 +3397,63 @@ fn finalize_saved_clip(
 mod tests {
     use super::*;
     use lumaclip_core::LumaClipPaths;
+
+    #[test]
+    fn a_replay_spanning_a_format_change_keeps_the_newest_part() {
+        // Eight GOPs; the stream changes format after GOP 3 and again after GOP 5. The
+        // (fake) muxer takes GOPs up to the next change, like the real one.
+        let run_end = |start: usize| if start < 3 { 3 } else if start < 5 { 5 } else { 8 };
+        let mut calls = Vec::new();
+        let res = mux_newest_run(
+            8,
+            |start| {
+                calls.push(start);
+                Ok((start, run_end(start) - start))
+            },
+            |r| r.1,
+        )
+        .unwrap();
+        assert_eq!(calls, vec![0, 3, 5]);
+        assert_eq!(res, (5, 3), "the file holds GOPs 5..8, the newest footage");
+
+        // The usual case is one pass.
+        let mut passes = 0;
+        mux_newest_run(4, |_| { passes += 1; Ok(4usize) }, |n| *n).unwrap();
+        assert_eq!(passes, 1);
+        // A muxer that takes nothing cannot loop forever.
+        mux_newest_run(4, |_| Ok(0usize), |n| *n).unwrap();
+        // An error is passed on.
+        assert!(mux_newest_run(4, |_| Err::<usize, _>(anyhow!("disk")), |n| *n).is_err());
+    }
+
+    #[test]
+    fn a_capture_outage_ends_the_open_gop_where_the_picture_stopped() {
+        // Normal 60 fps pacing, and a short hiccup: keep going.
+        assert_eq!(capture_gap_seal_end(1_000_000, 16_667, 1_016_667), None);
+        assert_eq!(capture_gap_seal_end(1_000_000, 16_667, 2_500_000), None);
+        // Frames resume 30 s later: the GOP ends right after its last frame.
+        assert_eq!(capture_gap_seal_end(1_000_000, 16_667, 31_000_000), Some(1_016_667));
+    }
+
+    #[test]
+    fn spill_save_progress_survives_a_failed_later_part() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_spill_prog_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spill = dir.join("manual_abc.luma");
+        std::fs::write(&spill, b"x").unwrap();
+
+        assert_eq!(read_spill_progress(&spill), 0, "no note: nothing saved yet");
+        write_spill_progress(&spill, 7);
+        assert_eq!(read_spill_progress(&spill), 7);
+        // The note must not look like a recording to the orphan scan.
+        assert!(find_orphaned_manual_spills(&dir, Duration::ZERO)
+            .iter()
+            .all(|p| p == &spill));
+
+        remove_spill_and_progress(&spill);
+        assert!(!spill.exists() && !spill_progress_path(&spill).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn recorder_handle_respects_replay_enabled_false_with_zero_threads() {
