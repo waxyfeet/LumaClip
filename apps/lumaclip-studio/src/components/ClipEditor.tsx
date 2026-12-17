@@ -164,6 +164,9 @@ function keyframeLeadInNote(extraMs: number): string {
   return ` — starts ${(extraMs / 1000).toFixed(1)}s before your in-point, on the nearest keyframe (lossless trims can't cut between keyframes)`;
 }
 
+/** Largest attachment any Discord server accepts from a webhook (boost level 3). */
+const WEBHOOK_MAX_MB = 100;
+
 export function ClipEditor({
   bundle,
   config,
@@ -1213,6 +1216,14 @@ export function ClipEditor({
 
   const handleDiscordExport = async (sendWebhook: boolean) => {
     if (nothingKept()) return;
+    if (sendWebhook && discordLimitMb > WEBHOOK_MAX_MB) {
+      // A webhook has no Nitro: its limit is the server's (at most 100 MB, at boost level
+      // 3). Say so now instead of after a full encode and upload.
+      setErrorMsg(
+        `A Discord webhook never accepts more than ${WEBHOOK_MAX_MB} MB (less on servers without boosts). Pick ${WEBHOOK_MAX_MB >= 50 ? "50 MB or smaller" : "a smaller size"} to post directly, or use Copy and paste the clip into Discord yourself.`
+      );
+      return;
+    }
     setBusyLabel(`Fitting into ${discordLimitMb} MB for Discord...`);
     setProgress(0);
     setErrorMsg(null);
@@ -1278,10 +1289,23 @@ export function ClipEditor({
       return;
     }
     if (nothingKept()) return;
-    setBusyLabel("Preparing clip for YouTube...");
+    setBusyLabel("Checking YouTube sign-in...");
     setProgress(0);
     setErrorMsg(null);
     setStatusMsg(null);
+    try {
+      // Before the export, not after it: an expired sign-in (Google ends them after 7 days
+      // for a Cloud project in Testing) used to surface only once the whole clip was encoded.
+      await invoke("verify_youtube_auth");
+    } catch (e) {
+      setBusyLabel(null);
+      setErrorMsg(String(e));
+      invoke<YouTubeStatus>("get_youtube_status")
+        .then(setYtStatus)
+        .catch(() => {});
+      return;
+    }
+    setBusyLabel("Preparing clip for YouTube...");
     try {
       const exp = await invoke<ExportResult>("export_clip", {
         payload: {

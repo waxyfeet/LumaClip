@@ -91,6 +91,8 @@ export function SettingsModal({
   const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
   const [ytStatus, setYtStatus] = useState<YouTubeStatus | null>(null);
+  // Typed here, sent once on Connect, kept only in Windows Credential Manager.
+  const [ytClientSecret, setYtClientSecret] = useState("");
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
 
   const [forcedExeDraft, setForcedExeDraft] = useState("");
@@ -231,7 +233,11 @@ export function SettingsModal({
     setErrMsg(null);
     setMsg("Opening browser for Google sign-in...");
     try {
-      await invoke("connect_youtube", { clientId });
+      await invoke("connect_youtube", {
+        clientId,
+        clientSecret: ytClientSecret.trim() || null,
+      });
+      setYtClientSecret("");
       setDraft((d) => ({
         ...d,
         upload: { ...d.upload, youtube_client_id: clientId },
@@ -1501,7 +1507,7 @@ export function SettingsModal({
                 <span className="field-label-with-tip">
                   <span className="panel-label">YouTube</span>
                   <HelpTip
-                    text="Create a free Desktop App OAuth Client ID in Google Cloud Console (YouTube Data API v3), paste it here, and click Connect YouTube to sign in via browser."
+                    text="Create a free Desktop App OAuth client in Google Cloud Console (YouTube Data API v3), paste its Client ID and Client secret here, and click Connect YouTube to sign in via browser. The secret is stored in Windows Credential Manager, not in the settings file."
                     recommendation="Use Unlisted visibility when sharing clips with friends."
                   />
                 </span>
@@ -1520,6 +1526,16 @@ export function SettingsModal({
                       upload: { ...draft.upload, youtube_client_id: e.target.value },
                     })
                   }
+                  style={{ flex: 1 }}
+                />
+                <input
+                  type="password"
+                  autoComplete="off"
+                  placeholder={
+                    ytStatus?.has_client_secret ? "Client secret (saved)" : "Client secret"
+                  }
+                  value={ytClientSecret}
+                  onChange={(e) => setYtClientSecret(e.target.value)}
                   style={{ flex: 1 }}
                 />
                 <button type="button" className="btn btn-amber" onClick={handleConnectYt}>

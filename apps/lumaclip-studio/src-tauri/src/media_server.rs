@@ -19,24 +19,64 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/filmstrip/<clip_id>/<idx>` -> timeline filmstrip JPEG frames
 /// - `/proxy/<clip_id>` -> optional on-demand GPU tone-mapped H.264 preview proxy
 /// - `/audio/<clip_id>/<track_idx>` -> demuxed `.m4a` audio lanes for real-time Web Audio mixing
-pub async fn start_media_server(paths: LumaClipPaths) -> anyhow::Result<u16> {
+///
+/// Every path is prefixed with a random per-launch token (`/<token>/video/<clip_id>`), handed
+/// only to the Studio window. Without it any web page open in the user's browser could read
+/// clips from this port once it learned a clip id, and ids are written to the log.
+pub async fn start_media_server(paths: LumaClipPaths) -> anyhow::Result<MediaServer> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let video_cache: VideoPathCache = Arc::new(RwLock::new(HashMap::new()));
+    // UUID v4 is filled from the OS random generator: 122 unpredictable bits.
+    let token: Arc<str> = Arc::from(uuid::Uuid::new_v4().simple().to_string());
+    let conn_token = Arc::clone(&token);
 
     tokio::spawn(async move {
         loop {
             if let Ok((stream, _)) = listener.accept().await {
                 let p = paths.clone();
                 let vc = Arc::clone(&video_cache);
+                let tk = Arc::clone(&conn_token);
                 tokio::spawn(async move {
-                    let _ = handle_conn(stream, p, vc).await;
+                    let _ = handle_conn(stream, p, vc, tk, port).await;
                 });
             }
         }
     });
 
-    Ok(port)
+    Ok(MediaServer {
+        port,
+        token: token.to_string(),
+    })
+}
+
+/// Where the media server listens and the token its paths must start with.
+#[derive(Debug, Clone)]
+pub struct MediaServer {
+    pub port: u16,
+    pub token: String,
+}
+
+impl MediaServer {
+    /// `http://127.0.0.1:<port>/<token>`: append `/video/<id>` and so on.
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/{}", self.port, self.token)
+    }
+}
+
+/// A browser tricked into treating another name as this server (DNS rebinding) still sends
+/// that name in `Host`. Only the loopback names are served.
+fn host_is_local(host: &str, port: u16) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let own_port = format!(":{port}");
+    let name = host.strip_suffix(own_port.as_str()).unwrap_or(&host);
+    name == "127.0.0.1" || name == "localhost"
+}
+
+/// `/<token>/video/x` -> `/video/x`; `None` when the token is missing or wrong.
+fn strip_access_token<'a>(path: &'a str, token: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix('/')?.strip_prefix(token)?;
+    rest.starts_with('/').then_some(rest)
 }
 
 async fn read_http_headers(stream: &mut TcpStream) -> anyhow::Result<Option<String>> {
@@ -77,6 +117,8 @@ async fn handle_conn(
     mut stream: TcpStream,
     paths: LumaClipPaths,
     video_cache: VideoPathCache,
+    token: Arc<str>,
+    port: u16,
 ) -> anyhow::Result<()> {
     let Some(req_str) = read_http_headers(&mut stream).await? else {
         return Ok(());
@@ -90,12 +132,22 @@ async fn handle_conn(
     let clean_path = raw_path.split('?').next().unwrap_or("/");
 
     let mut range_hdr: Option<String> = None;
+    let mut host_hdr: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("range") {
                 range_hdr = Some(v.trim().to_string());
+            } else if k.trim().eq_ignore_ascii_case("host") {
+                host_hdr = Some(v.trim().to_string());
             }
         }
+    }
+
+    if host_hdr.as_deref().is_some_and(|h| !host_is_local(h, port)) {
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
     }
 
     if method == "OPTIONS" {
@@ -111,8 +163,10 @@ async fn handle_conn(
         return Ok(());
     }
 
-    let resolved: Option<(PathBuf, &'static str)> =
-        resolve_route_async(clean_path, &paths, &video_cache).await;
+    let resolved: Option<(PathBuf, &'static str)> = match strip_access_token(clean_path, &token) {
+        Some(route) => resolve_route_async(route, &paths, &video_cache).await,
+        None => None,
+    };
     let Some((file_path, mime)) = resolved else {
         stream
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -318,6 +372,29 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use uuid::Uuid;
 
+    async fn request(port: u16, raw: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[test]
+    fn only_loopback_host_names_and_the_right_token_are_accepted() {
+        assert!(host_is_local("127.0.0.1:5000", 5000));
+        assert!(host_is_local("LocalHost:5000", 5000));
+        assert!(host_is_local("127.0.0.1", 5000));
+        assert!(!host_is_local("evil.example:5000", 5000));
+        assert!(!host_is_local("127.0.0.1.evil.example", 5000));
+        assert!(!host_is_local("127.0.0.1:6000", 5000));
+
+        assert_eq!(strip_access_token("/abc/video/x", "abc"), Some("/video/x"));
+        assert_eq!(strip_access_token("/abcd/video/x", "abc"), None);
+        assert_eq!(strip_access_token("/video/x", "abc"), None);
+        assert_eq!(strip_access_token("/abc", "abc"), None);
+    }
+
     #[test]
     fn parse_byte_range_handles_suffix_open_bounded_and_invalid() {
         assert_eq!(parse_byte_range("bytes=-5", 100), Ok((95, 99, true)));
@@ -407,17 +484,30 @@ mod tests {
         .unwrap();
         drop(db);
 
-        let port = start_media_server(paths).await.unwrap();
-        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(b"GET /video/vid1 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=2-5\r\n\r\n")
-            .await
-            .unwrap();
-        let mut resp = Vec::new();
-        s.read_to_end(&mut resp).await.unwrap();
-        let resp_str = String::from_utf8_lossy(&resp);
+        let server = start_media_server(paths).await.unwrap();
+        let (port, token) = (server.port, server.token.clone());
+        assert_eq!(server.base_url(), format!("http://127.0.0.1:{port}/{token}"));
+        let resp_str = request(
+            port,
+            &format!("GET /{token}/video/vid1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=2-5\r\n\r\n"),
+        )
+        .await;
         assert!(resp_str.starts_with("HTTP/1.1 206 Partial Content"));
         assert!(resp_str.contains("Content-Range: bytes 2-5/10"));
         assert!(resp_str.ends_with("\r\n\r\nCDEF"));
+
+        // Without the per-launch token, or with a wrong one, nothing is served.
+        for path in ["/video/vid1".to_string(), format!("/{}/video/vid1", "0".repeat(32))] {
+            let denied = request(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).await;
+            assert!(denied.starts_with("HTTP/1.1 404"), "{path}: {denied}");
+        }
+        // Right token under a foreign Host name (DNS rebinding) is refused too.
+        let rebound = request(
+            port,
+            &format!("GET /{token}/video/vid1 HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -443,11 +533,12 @@ mod tests {
             previews_dir: previews,
         };
 
-        let port = start_media_server(paths).await.unwrap();
+        let server = start_media_server(paths).await.unwrap();
+        let (port, token) = (server.port, server.token);
 
         // 1. HEAD must return Content-Length: 10 and zero body bytes
         let mut s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s1.write_all(b"HEAD /proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        s1.write_all(format!("HEAD /{token}/proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
             .await
             .unwrap();
         let mut head_resp = Vec::new();
@@ -459,7 +550,7 @@ mod tests {
 
         // 2. Suffix range bytes=-4 must return "6789" with 206 Partial Content
         let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s2.write_all(b"GET /proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=-4\r\n\r\n")
+        s2.write_all(format!("GET /{token}/proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=-4\r\n\r\n").as_bytes())
             .await
             .unwrap();
         let mut range_resp = Vec::new();
@@ -471,7 +562,7 @@ mod tests {
 
         // 3. Invalid range must return 416
         let mut s3 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s3.write_all(b"GET /proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=50-60\r\n\r\n")
+        s3.write_all(format!("GET /{token}/proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=50-60\r\n\r\n").as_bytes())
             .await
             .unwrap();
         let mut r416 = Vec::new();

@@ -27,8 +27,10 @@ use lumaclip_export::{
 };
 use lumaclip_upload::{
     authorize_youtube_pkce, delete_secret, disconnect_youtube as clear_youtube_auth,
-    has_youtube_auth, load_secret, save_secret, upload_to_discord_webhook,
-    upload_youtube_resumable, validate_discord_webhook_url, YouTubeUploadMetadata,
+    has_youtube_auth, has_youtube_client_secret, load_secret, save_secret,
+    save_youtube_client_secret, upload_to_discord_webhook, upload_youtube_resumable,
+    validate_discord_webhook_url, verify_youtube_auth as check_youtube_auth,
+    YouTubeUploadMetadata,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -65,7 +67,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 struct StudioState {
     paths: LumaClipPaths,
-    media_port: u16,
+    /// `http://127.0.0.1:<port>/<token>` of the local media server.
+    media_base: String,
     recorder: Arc<RecorderHandle>,
     db: Arc<Mutex<ClipCatalog>>,
     last_reconcile_ms: Arc<AtomicU64>,
@@ -119,6 +122,8 @@ struct StorageStats {
 #[derive(Debug, Clone, Serialize)]
 struct YouTubeStatus {
     has_client_id: bool,
+    /// Whether a client secret is stored. The secret itself never leaves the keyring.
+    has_client_secret: bool,
     connected: bool,
 }
 
@@ -338,7 +343,7 @@ fn load_config_for(paths: &LumaClipPaths) -> Result<AppConfig, String> {
 
 #[tauri::command]
 fn get_media_base_url(state: State<'_, StudioState>) -> String {
-    format!("http://127.0.0.1:{}", state.media_port)
+    state.media_base.clone()
 }
 
 #[tauri::command]
@@ -610,7 +615,7 @@ async fn prune_unstarred(state: State<'_, StudioState>) -> Result<usize, String>
 
 fn build_audio_lanes_from_previews(
     clip: &ClipRecord,
-    media_port: u16,
+    media_base: &str,
     extracted: Vec<AudioTrackPreview>,
 ) -> Vec<PreparedAudioLane> {
     extracted
@@ -625,7 +630,7 @@ fn build_audio_lanes_from_previews(
                 track_index: t.track_index,
                 name,
                 audio_url: format!(
-                    "http://127.0.0.1:{media_port}/audio/{}/{}?v={}",
+                    "{media_base}/audio/{}/{}?v={}",
                     clip.id, t.track_index, clip.file_size_bytes
                 ),
                 peaks: t.peaks,
@@ -641,7 +646,7 @@ async fn prepare_clip_editor(
 ) -> Result<PreparedEditorBundle, String> {
     validate_safe_id(&clip_id, "clip_id")?;
     let paths = state.paths.clone();
-    let media_port = state.media_port;
+    let media_base = state.media_base.clone();
     let db_arc = Arc::clone(&state.db);
 
     tokio::task::spawn_blocking(move || -> Result<PreparedEditorBundle, String> {
@@ -663,19 +668,19 @@ async fn prepare_clip_editor(
         let proxy_path = cache_dir.join("proxy.mp4");
         let proxy_url = proxy_path.is_file().then(|| {
             format!(
-                "http://127.0.0.1:{media_port}/proxy/{}?v={}",
+                "{media_base}/proxy/{}?v={}",
                 clip.id, clip.file_size_bytes
             )
         });
         let video_url = format!(
-            "http://127.0.0.1:{media_port}/video/{}?v={}",
+            "{media_base}/video/{}?v={}",
             clip.id, clip.file_size_bytes
         );
 
         let track_count = clip.tracks.len().max(1);
         let (audio_tracks, audio_ready) =
             if let Some(cached) = try_load_cached_audio_tracks_and_peaks(&cache_dir, track_count) {
-                (build_audio_lanes_from_previews(&clip, media_port, cached), true)
+                (build_audio_lanes_from_previews(&clip, &media_base, cached), true)
             } else {
                 let stubs = if clip.tracks.is_empty() {
                     vec![PreparedAudioLane {
@@ -703,7 +708,7 @@ async fn prepare_clip_editor(
                 (0..frames.len())
                     .map(|idx| {
                         format!(
-                            "http://127.0.0.1:{media_port}/filmstrip/{}/{}?v={}",
+                            "{media_base}/filmstrip/{}/{}?v={}",
                             clip.id, idx, clip.file_size_bytes
                         )
                     })
@@ -731,7 +736,7 @@ async fn prepare_editor_audio(
 ) -> Result<Vec<PreparedAudioLane>, String> {
     validate_safe_id(&clip_id, "clip_id")?;
     let paths = state.paths.clone();
-    let media_port = state.media_port;
+    let media_base = state.media_base.clone();
     let cfg = load_config_for(&paths)?;
     let clip = {
         let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
@@ -749,7 +754,7 @@ async fn prepare_editor_audio(
             cfg.ffmpeg_path.as_deref(),
         )
         .map_err(|e| format!("Audio demux failed: {e:#}"))?;
-        Ok(build_audio_lanes_from_previews(&clip, media_port, extracted))
+        Ok(build_audio_lanes_from_previews(&clip, &media_base, extracted))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -762,7 +767,7 @@ async fn prepare_editor_filmstrip(
 ) -> Result<Vec<String>, String> {
     validate_safe_id(&clip_id, "clip_id")?;
     let paths = state.paths.clone();
-    let media_port = state.media_port;
+    let media_base = state.media_base.clone();
     let cfg = load_config_for(&paths)?;
     let clip = {
         let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
@@ -786,7 +791,7 @@ async fn prepare_editor_filmstrip(
         Ok((0..frames.len())
             .map(|idx| {
                 format!(
-                    "http://127.0.0.1:{media_port}/filmstrip/{}/{}?v={}",
+                    "{media_base}/filmstrip/{}/{}?v={}",
                     clip.id, idx, clip.file_size_bytes
                 )
             })
@@ -803,7 +808,7 @@ async fn generate_hdr_preview_proxy(
 ) -> Result<String, String> {
     validate_safe_id(&clip_id, "clip_id")?;
     let paths = state.paths.clone();
-    let media_port = state.media_port;
+    let media_base = state.media_base.clone();
     let cfg = load_config_for(&paths)?;
     let clip = {
         let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
@@ -823,7 +828,7 @@ async fn generate_hdr_preview_proxy(
         )
         .map_err(|e| format!("Preview proxy failed: {e:#}"))?;
         Ok(format!(
-            "http://127.0.0.1:{media_port}/proxy/{}?v={}",
+            "{media_base}/proxy/{}?v={}",
             clip.id, clip.file_size_bytes
         ))
     })
@@ -1518,8 +1523,10 @@ async fn get_youtube_status(state: State<'_, StudioState>) -> Result<YouTubeStat
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
         let connected = has_youtube_auth().map_err(|e| format!("{e:#}"))?;
+        let has_client_secret = has_youtube_client_secret().unwrap_or(false);
         Ok(YouTubeStatus {
             has_client_id,
+            has_client_secret,
             connected,
         })
     })
@@ -1528,10 +1535,19 @@ async fn get_youtube_status(state: State<'_, StudioState>) -> Result<YouTubeStat
 }
 
 #[tauri::command]
-async fn connect_youtube(state: State<'_, StudioState>, client_id: String) -> Result<(), String> {
+async fn connect_youtube(
+    state: State<'_, StudioState>,
+    client_id: String,
+    client_secret: Option<String>,
+) -> Result<(), String> {
     let trimmed = client_id.trim().to_string();
     if trimmed.is_empty() {
         return Err("Enter your Google Cloud Desktop OAuth Client ID first".into());
+    }
+    // A blank field keeps the secret that is already stored (it is never sent back to the
+    // window, so "Reconnect" cannot re-supply it).
+    if let Some(secret) = client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        save_youtube_client_secret(secret).map_err(|e| format!("{e:#}"))?;
     }
     let mut cfg = load_config_for(&state.paths)?;
     cfg.upload.youtube_client_id = Some(trimmed.clone());
@@ -1541,6 +1557,24 @@ async fn connect_youtube(state: State<'_, StudioState>, client_id: String) -> Re
         .map_err(|e| format!("{e:#}"))?;
 
     authorize_youtube_pkce(&trimmed, open_url_shell)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Confirms the stored YouTube sign-in still works. The editor calls this before the export
+/// that precedes an upload, so an expired sign-in costs a second instead of a full export.
+#[tauri::command]
+async fn verify_youtube_auth(state: State<'_, StudioState>) -> Result<(), String> {
+    let cfg = load_config_for(&state.paths)?;
+    let client_id = cfg
+        .upload
+        .youtube_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Configure your YouTube OAuth Client ID in Settings first".to_string())?
+        .to_string();
+    check_youtube_auth(&client_id)
         .await
         .map_err(|e| format!("{e:#}"))
 }
@@ -2199,8 +2233,8 @@ fn main() {
         }
     };
 
-    let media_port = match rt.block_on(media_server::start_media_server(paths.clone())) {
-        Ok(port) => port,
+    let media_base = match rt.block_on(media_server::start_media_server(paths.clone())) {
+        Ok(server) => server.base_url(),
         Err(e) => {
             show_fatal_error(&format!("Failed to start local media server:\n{e:#}"));
             std::process::exit(1);
@@ -2229,7 +2263,7 @@ fn main() {
     let app_builder = tauri::Builder::default()
         .manage(StudioState {
             paths,
-            media_port,
+            media_base,
             recorder: Arc::clone(&recorder),
             db: Arc::new(Mutex::new(db)),
             last_reconcile_ms: Arc::new(AtomicU64::new(0)),
@@ -2293,6 +2327,7 @@ fn main() {
             share_to_discord_webhook,
             get_youtube_status,
             connect_youtube,
+            verify_youtube_auth,
             disconnect_youtube,
             upload_to_youtube,
             get_system_hardware,
