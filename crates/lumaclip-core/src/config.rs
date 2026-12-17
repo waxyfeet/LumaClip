@@ -135,7 +135,8 @@ pub struct VideoConfig {
     pub quality_tier: QualityTier,
     pub custom_cq: u8,
     pub custom_max_bitrate_mbps: u32,
-    /// Keeps Lookahead & Temporal AQ OFF so NVENC uses 0% CUDA/3D shaders.
+    /// Keeps Temporal AQ OFF so NVENC uses 0% CUDA/3D shaders. (Lookahead is always off: the
+    /// synchronous encode session cannot consume NVENC's delayed lookahead output.)
     pub zero_cuda_contention: bool,
     /// Enables Dual-NVENC Split-Frame encoding on RTX 4070 Ti / 4080 / 4090 / 5080 / 5090.
     pub dual_nvenc_split_frame: bool,
@@ -149,6 +150,11 @@ pub struct VideoConfig {
     /// User-ignored non-game executables excluded from automatic game detection.
     #[serde(default)]
     pub ignored_game_executables: Vec<String>,
+    /// Executables the user says ARE games. They are recorded even when automatic detection
+    /// would reject them (built on Qt/Electron/CEF, windowed outside a known library folder,
+    /// installed under a folder named `Windows`, ...). The ignore list and Privacy Guard win.
+    #[serde(default)]
+    pub forced_game_executables: Vec<String>,
 }
 
 impl Default for VideoConfig {
@@ -168,6 +174,7 @@ impl Default for VideoConfig {
             monitor_index: 0,
             allow_desktop_recording: false,
             ignored_game_executables: Vec::new(),
+            forced_game_executables: Vec::new(),
         }
     }
 }
@@ -425,6 +432,16 @@ impl Default for AppConfig {
     }
 }
 
+/// Result of [`AppConfig::load_or_recover`].
+#[derive(Debug, Clone)]
+pub struct ConfigLoad {
+    pub config: AppConfig,
+    /// Human-readable notes about problems that were worked around while loading.
+    pub notes: Vec<String>,
+    /// `true` when a damaged `config.toml` was replaced with defaults.
+    pub config_was_reset: bool,
+}
+
 impl AppConfig {
     pub fn default_with_clips_dir(clips_dir: PathBuf) -> Self {
         Self {
@@ -443,20 +460,102 @@ impl AppConfig {
         }
     }
 
+    /// Loads the config for normal use (called by every Studio command).
+    ///
+    /// An unavailable clips folder is tolerated (external/network drive unplugged) so the app
+    /// keeps working and the folder can be changed. A config that cannot be parsed is an error
+    /// here and is never modified: only [`Self::load_or_recover`], which runs once at startup
+    /// and tells the user, may replace a damaged file.
     pub fn load_or_create(path: &Path, default_clips_dir: PathBuf) -> Result<Self> {
-        if path.exists() {
+        let config = if path.exists() {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config at {}", path.display()))?;
-            let cfg: Self = toml::from_str(&text)
-                .with_context(|| format!("Failed to parse config at {}", path.display()))?;
-            std::fs::create_dir_all(&cfg.buffer.clips_dir)?;
-            Ok(cfg)
+            toml::from_str::<Self>(&text)
+                .with_context(|| format!("Failed to parse config at {}", path.display()))?
         } else {
             let cfg = Self::default_with_clips_dir(default_clips_dir);
-            std::fs::create_dir_all(&cfg.buffer.clips_dir)?;
             cfg.save(path)?;
-            Ok(cfg)
+            cfg
+        };
+        if let Err(e) = std::fs::create_dir_all(&config.buffer.clips_dir) {
+            tracing::debug!(
+                "Clips folder {} is not available ({e})",
+                config.buffer.clips_dir.display()
+            );
         }
+        Ok(config)
+    }
+
+    /// Startup variant of [`Self::load_or_create`] that also recovers from a damaged
+    /// `config.toml` (unparseable or not valid UTF-8): the file is preserved as
+    /// `config.toml.corrupt-<timestamp>` and defaults are written in its place. If the damaged
+    /// file cannot be preserved it is left untouched and an error is returned.
+    ///
+    /// Anything worth telling the user is returned in [`ConfigLoad::notes`].
+    pub fn load_or_recover(path: &Path, default_clips_dir: PathBuf) -> Result<ConfigLoad> {
+        let mut notes = Vec::new();
+        let mut config_was_reset = false;
+
+        let config = if path.exists() {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("Failed to read config at {}", path.display()))?;
+            let parsed = std::str::from_utf8(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|text| toml::from_str::<Self>(text).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(cfg) => cfg,
+                Err(parse_err) => {
+                    let backup = path.with_extension(format!(
+                        "toml.corrupt-{}",
+                        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                    ));
+                    // Preserve the damaged file first; never overwrite it without a copy.
+                    if std::fs::rename(path, &backup).is_err() {
+                        std::fs::copy(path, &backup).with_context(|| {
+                            format!(
+                                "Config at {} is damaged ({parse_err}) and could not be backed up to {}",
+                                path.display(),
+                                backup.display()
+                            )
+                        })?;
+                    }
+                    tracing::error!(
+                        "Config at {} is damaged ({parse_err}); starting from defaults. Old file kept at {}",
+                        path.display(),
+                        backup.display()
+                    );
+                    notes.push(format!(
+                        "Your LumaClip settings file was damaged and has been reset to defaults. A copy of the old file was kept at {}.",
+                        backup.display()
+                    ));
+                    config_was_reset = true;
+                    let cfg = Self::default_with_clips_dir(default_clips_dir);
+                    cfg.save(path)?;
+                    cfg
+                }
+            }
+        } else {
+            let cfg = Self::default_with_clips_dir(default_clips_dir);
+            cfg.save(path)?;
+            cfg
+        };
+
+        if let Err(e) = std::fs::create_dir_all(&config.buffer.clips_dir) {
+            tracing::warn!(
+                "Clips folder {} is not available ({e}); continuing so it can be changed in Settings",
+                config.buffer.clips_dir.display()
+            );
+            notes.push(format!(
+                "Your clips folder {} is not available right now ({e}). Reconnect the drive or pick another folder in Settings; clips cannot be saved until then.",
+                config.buffer.clips_dir.display()
+            ));
+        }
+
+        Ok(ConfigLoad {
+            config,
+            notes,
+            config_was_reset,
+        })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -486,6 +585,79 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lumaclip_cfg_{tag}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Regression: an unplugged external/network clips drive made every config load fail,
+    /// which stopped the app (and every Tauri command) from working at all.
+    #[test]
+    fn load_survives_an_unreachable_clips_folder() {
+        let root = temp_root("noclips");
+        let cfg_path = root.join("config.toml");
+        // A folder underneath a regular file can never be created, like a missing drive.
+        let blocker = root.join("not_a_dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let unreachable = blocker.join("Clips");
+        AppConfig::default_with_clips_dir(unreachable.clone())
+            .save(&cfg_path)
+            .unwrap();
+
+        let loaded = AppConfig::load_or_recover(&cfg_path, root.join("Default")).unwrap();
+        assert_eq!(loaded.config.buffer.clips_dir, unreachable);
+        assert!(!loaded.config_was_reset);
+        assert_eq!(loaded.notes.len(), 1);
+        assert!(loaded.notes[0].contains("not available"), "{}", loaded.notes[0]);
+        // The convenience wrapper must succeed too (it is called by every Studio command).
+        assert!(AppConfig::load_or_create(&cfg_path, root.join("Default")).is_ok());
+
+        // First run with an unreachable default folder also starts.
+        let fresh = root.join("fresh.toml");
+        let first = AppConfig::load_or_recover(&fresh, unreachable).unwrap();
+        assert!(fresh.exists());
+        assert_eq!(first.notes.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn damaged_config_is_backed_up_and_reset_instead_of_blocking_startup() {
+        let root = temp_root("corrupt");
+        let cfg_path = root.join("config.toml");
+        std::fs::write(&cfg_path, "replay_enabled = tru\n[video\nthis is not toml").unwrap();
+        let clips = root.join("Clips");
+
+        // The per-command loader must report the problem and leave the file alone: only the
+        // startup path may replace it (a typo made while the app runs must not wipe settings).
+        assert!(AppConfig::load_or_create(&cfg_path, clips.clone()).is_err());
+        assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("not toml"));
+
+        let loaded = AppConfig::load_or_recover(&cfg_path, clips.clone()).unwrap();
+        assert!(loaded.config_was_reset);
+        assert_eq!(loaded.config.buffer.clips_dir, clips);
+        assert!(loaded.notes.iter().any(|n| n.contains("reset to defaults")));
+
+        let backups: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("config.toml.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "the damaged file must be kept for the user");
+        assert!(std::fs::read_to_string(backups[0].path()).unwrap().contains("not toml"));
+
+        // The rewritten file is valid, so the next start is clean.
+        let again = AppConfig::load_or_recover(&cfg_path, clips.clone()).unwrap();
+        assert!(!again.config_was_reset);
+        assert!(again.notes.is_empty());
+
+        // A file that is not even valid UTF-8 is recovered the same way.
+        std::fs::write(&cfg_path, [0xFFu8, 0xFE, 0x00, 0xC3, 0x28]).unwrap();
+        let binary = AppConfig::load_or_recover(&cfg_path, clips).unwrap();
+        assert!(binary.config_was_reset);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn resolution_preserves_ultrawide_and_never_upscales() {

@@ -100,6 +100,13 @@ impl GpuDeviceContext {
             })
         }
     }
+
+    /// `true` once the D3D11 device has been removed or reset (driver update, GPU crash,
+    /// sleep/resume, adapter change). A lost device never recovers: every resource created on it
+    /// keeps failing, so the whole context must be recreated with [`Self::create_nvidia`].
+    pub fn is_device_lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason().is_err() }
+    }
 }
 
 struct OutputSlot {

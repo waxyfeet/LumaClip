@@ -642,15 +642,14 @@ fn apply_rate_control_params(rc: &mut NV_ENC_RC_PARAMS, params: &ResolvedEncodeP
     rc.set_enableAQ(1);
     rc.set_aqStrength(8);
 
-    if params.zero_cuda_contention {
-        rc.set_enableLookahead(0);
-        rc.lookaheadDepth = 0;
-        rc.set_enableTemporalAQ(0);
-    } else {
-        rc.set_enableLookahead(1);
-        rc.lookaheadDepth = 16;
-        rc.set_enableTemporalAQ(1);
-    }
+    // Lookahead stays OFF in both modes. With lookahead NVENC buffers input and answers
+    // `NV_ENC_ERR_NEED_MORE_INPUT` for the first frames; this session is strictly
+    // one-frame-in / one-packet-out and treats any non-success status as fatal, so enabling it
+    // tore the encoder down on every frame and the recorder silently captured nothing.
+    // Turning "Zero CUDA Contention" off therefore only enables Temporal AQ.
+    rc.set_enableLookahead(0);
+    rc.lookaheadDepth = 0;
+    rc.set_enableTemporalAQ(if params.zero_cuda_contention { 0 } else { 1 });
 }
 
 fn check_nv(status: NVENCSTATUS, op: &str) -> Result<()> {
@@ -711,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_cuda_contention_toggles_lookahead_and_temporal_aq() {
+    fn zero_cuda_contention_toggles_temporal_aq_and_never_enables_lookahead() {
         let mut rc_zero_cuda = unsafe { std::mem::MaybeUninit::<NV_ENC_RC_PARAMS>::zeroed().assume_init() };
         let zero_cfg = sample_session_config(true);
         apply_rate_control_params(&mut rc_zero_cuda, &zero_cfg.rate_control);
@@ -724,8 +723,10 @@ mod tests {
         let mut rc_lookahead = unsafe { std::mem::MaybeUninit::<NV_ENC_RC_PARAMS>::zeroed().assume_init() };
         let lookahead_cfg = sample_session_config(false);
         apply_rate_control_params(&mut rc_lookahead, &lookahead_cfg.rate_control);
-        assert_eq!(rc_lookahead.enableLookahead(), 1);
-        assert_eq!(rc_lookahead.lookaheadDepth, 16);
+        // Lookahead would make NVENC return NEED_MORE_INPUT, which this one-in/one-out session
+        // cannot handle, so it must stay off even when CUDA contention is allowed.
+        assert_eq!(rc_lookahead.enableLookahead(), 0);
+        assert_eq!(rc_lookahead.lookaheadDepth, 0);
         assert_eq!(rc_lookahead.enableTemporalAQ(), 1);
 
         let mut nv12_cfg = sample_session_config(true);

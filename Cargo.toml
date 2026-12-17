@@ -28,7 +28,10 @@ bytemuck = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 crossbeam-channel = "0.5"
 directories = "5"
-keyring = "3"
+# `windows-native` is required: keyring v3 has no default credential store, and without a
+# platform feature it silently falls back to an in-memory mock that forgets every secret
+# when the process exits.
+keyring = { version = "3", features = ["windows-native"] }
 libloading = "0.8"
 parking_lot = "0.12"
 rand = "0.8"

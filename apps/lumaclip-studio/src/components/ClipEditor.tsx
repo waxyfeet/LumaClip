@@ -143,6 +143,12 @@ interface ClipEditorProps {
   onNotify: (msg: string) => void;
 }
 
+/** Status-line suffix explaining why a lossless (stream-copied) trim is longer than the selection. */
+function keyframeLeadInNote(extraMs: number): string {
+  if (!Number.isFinite(extraMs) || extraMs < 150) return "";
+  return ` — starts ${(extraMs / 1000).toFixed(1)}s before your in-point, on the nearest keyframe (lossless trims can't cut between keyframes)`;
+}
+
 export function ClipEditor({
   bundle,
   config,
@@ -963,7 +969,9 @@ export function ClipEditor({
       onClipChanged();
       onNotify(`Saved new clip "${created.title}" (${formatBytes(created.file_size_bytes)})!`);
       setStatusMsg(
-        `Added to Library (${formatBytes(created.file_size_bytes)}) -> ${created.file_path}`
+        `Added to Library (${formatBytes(created.file_size_bytes)}) -> ${created.file_path}${keyframeLeadInNote(
+          created.duration_ms - effectiveKeptMs
+        )}`
       );
     } catch (err) {
       setErrorMsg(String(err));
@@ -996,7 +1004,20 @@ export function ClipEditor({
           normalize_loudness: normalizeLoudness,
         },
       });
+      const leadInNote = keyframeLeadInNote(updated.duration_ms - effectiveKeptMs);
       setClip(updated);
+      // The file now has freshly numbered audio streams with gains/noise reduction baked in:
+      // start the mixer from neutral so nothing is applied twice on the next save or export.
+      setAudioTracks([]);
+      setLanes(
+        updated.tracks.map((t) => ({
+          track_index: t.index,
+          muted: false,
+          solo: false,
+          gain: 1.0,
+          noise_reduction: false,
+        }))
+      );
       setStartMs(0);
       setEndMs(updated.duration_ms);
       setCurrentMs(0);
@@ -1016,7 +1037,9 @@ export function ClipEditor({
       setReloadRev((r) => r + 1);
       onClipUpdated(updated);
       onNotify(`Overwrote original clip (${formatBytes(updated.file_size_bytes)})!`);
-      setStatusMsg(`Original replaced in-place (${formatBytes(updated.file_size_bytes)}).`);
+      setStatusMsg(
+        `Original replaced in-place (${formatBytes(updated.file_size_bytes)}).${leadInNote}`
+      );
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -1088,8 +1111,12 @@ export function ClipEditor({
           edits: editOptions,
         },
       });
+      const requestedStartMs = keptSegments.length > 0 ? keptSegments[0][0] : Math.round(startMs);
+      const actualStartMs = res.kept_segments_ms?.[0]?.[0] ?? requestedStartMs;
       setStatusMsg(
-        `Exported (${formatBytes(res.file_size_bytes)}) -> ${res.output_path}`
+        `Exported (${formatBytes(res.file_size_bytes)}) -> ${res.output_path}${
+          res.video_stream_copied ? keyframeLeadInNote(requestedStartMs - actualStartMs) : ""
+        }`
       );
       if (deleteOriginal) {
         onClipChanged();
@@ -1894,7 +1921,7 @@ export function ClipEditor({
               type="button"
               className="btn btn-primary"
               disabled={!!busyLabel}
-              title="Save trimmed & edited clip as a new item in your Clip Library"
+              title="Save trimmed & edited clip as a new item in your Clip Library. A plain trim is instant and lossless, and starts on the nearest keyframe (up to 3 s before your in-point); adding a snip, crop or speed change re-encodes frame-accurately."
               onClick={handleSaveAsNewClip}
             >
               <Save size={13} /> Save as New Clip
@@ -1914,8 +1941,15 @@ export function ClipEditor({
                   boxShadow: "0 0 0 1px rgba(251, 113, 133, 0.2)",
                 }}
               >
-                <span style={{ fontSize: 11.5, fontWeight: 600, color: "#fecdd3" }}>
-                  Replace original ({formatTimecode(effectiveKeptMs)} kept)?
+                <span
+                  style={{ fontSize: 11.5, fontWeight: 600, color: "#fecdd3" }}
+                  title="This cannot be undone. Muted audio lanes are removed and lane volume / noise reduction are baked into the file. HDR is always kept; Export-tab options (Preserve HDR, Normalize Loudness) do not apply here."
+                >
+                  Replace original ({formatTimecode(effectiveKeptMs)} kept
+                  {lanes.some((l) => l.muted || (lanes.some((x) => x.solo) && !l.solo))
+                    ? ", muted lanes removed"
+                    : ""}
+                  )? Can't be undone.
                 </span>
                 <button
                   type="button"
@@ -1938,7 +1972,7 @@ export function ClipEditor({
                 type="button"
                 className="btn btn-amber"
                 disabled={!!busyLabel}
-                title="Replace the raw replay file on disk with your trimmed edit to save space"
+                title="Replace the raw replay file on disk with your trimmed edit to save space. Keeps HDR and separate audio lanes; muted lanes are removed. Cannot be undone."
                 onClick={() => setConfirmOverwrite(true)}
               >
                 <Scissors size={13} /> Overwrite Original

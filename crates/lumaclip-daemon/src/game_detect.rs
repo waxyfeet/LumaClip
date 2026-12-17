@@ -228,18 +228,27 @@ pub struct ForegroundWindowInfo {
 /// Inspects the current foreground window and, if the foreground is LumaClip itself or a
 /// non-game application, falls back to top-to-bottom `EnumWindows` Z-order scanning so
 /// launching LumaClip mid-game immediately detects already-running games.
+/// The user's per-executable overrides for automatic game detection.
+#[derive(Debug, Clone, Copy)]
+pub struct GameLists<'a> {
+    /// `video.ignored_game_executables`: never treat as a game.
+    pub ignored: &'a [String],
+    /// `video.forced_game_executables`: always treat as a game.
+    pub forced: &'a [String],
+}
+
 pub fn find_active_game_window(
     privacy: &PrivacyGuardConfig,
-    ignored_exes: &[String],
+    lists: GameLists<'_>,
 ) -> Option<ForegroundWindowInfo> {
-    let fg = inspect_foreground_window(privacy, ignored_exes);
+    let fg = inspect_foreground_window(privacy, lists);
     if let Some(ref info) = fg {
         if info.is_privacy_blocked || info.is_likely_game {
             return fg;
         }
     }
 
-    if let Some(z_game) = find_top_z_order_game_window(privacy, ignored_exes) {
+    if let Some(z_game) = find_top_z_order_game_window(privacy, lists) {
         return Some(z_game);
     }
 
@@ -248,18 +257,18 @@ pub fn find_active_game_window(
 
 pub fn inspect_foreground_window(
     privacy: &PrivacyGuardConfig,
-    ignored_exes: &[String],
+    lists: GameLists<'_>,
 ) -> Option<ForegroundWindowInfo> {
     unsafe {
         let hwnd = GetForegroundWindow();
-        inspect_window_hwnd(hwnd, privacy, ignored_exes, false)
+        inspect_window_hwnd(hwnd, privacy, lists, false)
     }
 }
 
 unsafe fn inspect_window_hwnd(
     hwnd: HWND,
     privacy: &PrivacyGuardConfig,
-    ignored_exes: &[String],
+    lists: GameLists<'_>,
     require_title_and_non_toolwindow: bool,
 ) -> Option<ForegroundWindowInfo> {
     if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -287,11 +296,15 @@ unsafe fn inspect_window_hwnd(
     let (w, h, is_fullscreen_coverage) = query_window_geometry_and_coverage(hwnd);
     let known_game_path = full_path.as_deref().is_some_and(is_known_game_path);
     let is_overlay_style = is_overlay_window_style(ex_style, known_game_path);
-    let non_game_candidate = is_non_game_exe(&exe_name)
-        || is_user_ignored_exe(&exe_name, ignored_exes)
-        || full_path.as_deref().is_some_and(is_system_app_path)
-        || is_overlay_style
-        || (!is_fullscreen_coverage && !known_game_path);
+    let is_ignored = is_user_ignored_exe(&exe_name, lists.ignored);
+    // "Always treat as a game" beats every automatic heuristic, but never the ignore list.
+    let is_forced = !is_ignored && is_user_forced_exe(&exe_name, lists.forced);
+    let non_game_candidate = !is_forced
+        && (is_non_game_exe(&exe_name)
+            || is_ignored
+            || full_path.as_deref().is_some_and(is_system_app_path)
+            || is_overlay_style
+            || (!is_fullscreen_coverage && !known_game_path));
 
     // In background EnumWindows Z-order scans, skip non-candidates before SendMessage(WM_GETTEXT) or toolhelp snapshots.
     if require_title_and_non_toolwindow && non_game_candidate {
@@ -309,6 +322,7 @@ unsafe fn inspect_window_hwnd(
     let is_privacy_blocked = is_privacy_blocked_window(privacy, &exe_name, &window_title);
     let is_ui_framework = !is_privacy_blocked
         && !non_game_candidate
+        && !is_forced
         && has_desktop_ui_framework(pid, full_path.as_deref());
 
     let is_likely_game = classify_likely_game(
@@ -321,7 +335,8 @@ unsafe fn inspect_window_hwnd(
         is_ui_framework,
         is_overlay_style,
         is_privacy_blocked,
-        ignored_exes,
+        lists.ignored,
+        lists.forced,
     );
 
     Some(ForegroundWindowInfo {
@@ -337,13 +352,13 @@ unsafe fn inspect_window_hwnd(
 
 struct EnumGameSearch<'a> {
     privacy: &'a PrivacyGuardConfig,
-    ignored_exes: &'a [String],
+    lists: GameLists<'a>,
     found: Option<ForegroundWindowInfo>,
 }
 
 unsafe extern "system" fn enum_game_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let state = &mut *(lparam.0 as *mut EnumGameSearch<'_>);
-    if let Some(info) = inspect_window_hwnd(hwnd, state.privacy, state.ignored_exes, true) {
+    if let Some(info) = inspect_window_hwnd(hwnd, state.privacy, state.lists, true) {
         if info.is_likely_game && !info.is_privacy_blocked {
             state.found = Some(info);
             return BOOL(0);
@@ -354,11 +369,11 @@ unsafe extern "system" fn enum_game_window_proc(hwnd: HWND, lparam: LPARAM) -> B
 
 fn find_top_z_order_game_window(
     privacy: &PrivacyGuardConfig,
-    ignored_exes: &[String],
+    lists: GameLists<'_>,
 ) -> Option<ForegroundWindowInfo> {
     let mut state = EnumGameSearch {
         privacy,
-        ignored_exes,
+        lists,
         found: None,
     };
     unsafe {
@@ -796,9 +811,34 @@ pub fn is_user_ignored_exe(exe_name: &str, ignored_exes: &[String]) -> bool {
         .any(|ig| ig.trim().eq_ignore_ascii_case(exe_name))
 }
 
+/// `true` when `exe_name` is on the user's "always treat as a game" list.
+pub fn is_user_forced_exe(exe_name: &str, forced_exes: &[String]) -> bool {
+    forced_exes
+        .iter()
+        .any(|f| f.trim().eq_ignore_ascii_case(exe_name))
+}
+
+/// `true` for executables that live inside the Windows installation folder (`%SystemRoot%`,
+/// which also contains `SystemApps`).
 pub fn is_system_app_path(full_path: &str) -> bool {
-    let lower = full_path.replace('/', "\\").to_ascii_lowercase();
-    lower.contains("\\windows\\") || lower.contains("\\systemapps\\")
+    let system_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("windir"))
+        .unwrap_or_else(|_| "C:\\Windows".to_string());
+    is_path_under_dir(full_path, &system_root)
+}
+
+/// Case-insensitive "is `full_path` inside `dir`" test on whole path components. The previous
+/// check looked for the substring `\\windows\\` anywhere, which rejected real games installed
+/// in folders such as `...\\Binaries\\Windows\\Game.exe`.
+pub fn is_path_under_dir(full_path: &str, dir: &str) -> bool {
+    let path = full_path.replace('/', "\\").to_ascii_lowercase();
+    let dir = dir.replace('/', "\\").to_ascii_lowercase();
+    let dir = dir.trim_end_matches('\\');
+    if dir.is_empty() {
+        return false;
+    }
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 pub fn is_known_game_path(full_path: &str) -> bool {
@@ -940,11 +980,22 @@ pub fn classify_likely_game(
     is_overlay_style: bool,
     is_privacy_blocked: bool,
     ignored_exes: &[String],
+    forced_exes: &[String],
 ) -> bool {
-    if is_privacy_blocked
-        || is_non_game_exe(exe_name)
-        || is_user_ignored_exe(exe_name, ignored_exes)
-    {
+    // Privacy Guard and the user's ignore list always win.
+    if is_privacy_blocked || is_user_ignored_exe(exe_name, ignored_exes) {
+        return false;
+    }
+    // The user's "always treat as a game" list is checked BEFORE every automatic veto
+    // (built-in non-game list, system folder, UI-framework and overlay heuristics, missing
+    // fullscreen/library-path signal). Those heuristics have false negatives - e.g. games built
+    // on Qt/CEF/Electron or running windowed outside a known library - and there was no way
+    // to override them. Only the minimum window size still applies, so launcher splash screens
+    // of a forced executable are not recorded.
+    if is_user_forced_exe(exe_name, forced_exes) {
+        return is_windowed_game_rect(width, height);
+    }
+    if is_non_game_exe(exe_name) {
         return false;
     }
     if let Some(path) = full_path {
@@ -1023,6 +1074,76 @@ unsafe fn query_window_geometry_and_coverage(hwnd: HWND) -> (i32, i32, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: the UI-framework / overlay / "no fullscreen or library path" vetoes ran
+    /// before any positive signal and could not be overridden, so some real games (Qt/CEF/
+    /// Electron based, or windowed outside a known library) could never be recorded.
+    #[test]
+    fn forced_game_list_overrides_every_automatic_veto_but_not_ignore_or_privacy() {
+        let forced = vec!["  MyQtGame.exe ".to_string()];
+        let path = Some("E:\\Stuff\\MyQtGame\\myqtgame.exe");
+
+        // Windowed, unknown install folder, UI framework detected, overlay-style window.
+        let auto = classify_likely_game(
+            "myqtgame.exe", path, "My Qt Game", 1280, 720, false, true, true, false, &[], &[],
+        );
+        assert!(!auto, "sanity: automatic detection rejects this window");
+        assert!(classify_likely_game(
+            "myqtgame.exe", path, "My Qt Game", 1280, 720, false, true, true, false, &[], &forced,
+        ));
+
+        // Also beats the built-in non-game list and the system-folder veto.
+        let forced_builtin = vec![NON_GAME_EXES[0].to_string()];
+        assert!(!classify_likely_game(
+            NON_GAME_EXES[0], None, "App", 1920, 1080, true, false, false, false, &[], &[],
+        ));
+        assert!(classify_likely_game(
+            NON_GAME_EXES[0], None, "App", 1920, 1080, true, false, false, false, &[], &forced_builtin,
+        ));
+
+        // The ignore list and Privacy Guard always win; tiny splash windows are still skipped.
+        let ignored = vec!["MYQTGAME.EXE".to_string()];
+        assert!(!classify_likely_game(
+            "myqtgame.exe", path, "My Qt Game", 1280, 720, true, false, false, false, &ignored, &forced,
+        ));
+        assert!(!classify_likely_game(
+            "myqtgame.exe", path, "My Qt Game", 1280, 720, true, false, false, true, &[], &forced,
+        ));
+        assert!(!classify_likely_game(
+            "myqtgame.exe", path, "Splash", 640, 360, false, false, false, false, &[], &forced,
+        ));
+
+        assert!(is_user_forced_exe("MyQtGame.exe", &forced));
+        assert!(!is_user_forced_exe("other.exe", &forced));
+    }
+
+    /// Regression: `\\windows\\` was matched anywhere in the path, so games shipped in a folder
+    /// named `Windows` were classified as system apps and never recorded.
+    #[test]
+    fn system_app_check_is_a_prefix_test_against_the_windows_folder() {
+        let root = "C:\\Windows";
+        assert!(is_path_under_dir("C:\\Windows\\System32\\notepad.exe", root));
+        assert!(is_path_under_dir("c:/windows/SystemApps/Shell/host.exe", root));
+        assert!(is_path_under_dir("C:\\WINDOWS\\explorer.exe", "C:\\Windows\\"));
+
+        for game in [
+            "D:\\SteamLibrary\\steamapps\\common\\Game\\Binaries\\Windows\\Game.exe",
+            "E:\\Games\\Windows\\Game.exe",
+            "C:\\WindowsGames\\Game.exe",
+            "C:\\Windows.old\\Game.exe",
+        ] {
+            assert!(!is_path_under_dir(game, root), "{game} is not a system app");
+        }
+        assert!(!is_path_under_dir("C:\\Windows", root), "the folder itself is not inside it");
+        assert!(!is_path_under_dir("C:\\Windows\\x.exe", ""));
+
+        // And the real check on this machine.
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        assert!(is_system_app_path(&format!("{sysroot}\\System32\\cmd.exe")));
+        assert!(!is_system_app_path(
+            "D:\\SteamLibrary\\steamapps\\common\\Game\\Binaries\\Windows\\Game.exe"
+        ));
+    }
 
     #[test]
     fn clean_game_name_prefers_short_title_and_falls_back_to_exe_stem() {
@@ -1152,6 +1273,7 @@ mod tests {
                 false,
                 false,
                 &[],
+                &[],
             ));
         }
     }
@@ -1170,6 +1292,7 @@ mod tests {
             false,
             false,
             &[],
+            &[],
         ));
 
         // UI framework (Qt6/Electron/CEF/WebView2/WPF) is rejected even if fullscreen
@@ -1183,6 +1306,7 @@ mod tests {
             true,
             false,
             false,
+            &[],
             &[],
         ));
         assert!(is_desktop_ui_framework_name("Qt6Core.dll"));
@@ -1206,6 +1330,7 @@ mod tests {
             true,
             false,
             &[],
+            &[],
         ));
         // Layered privacy-blocked app still reports is_privacy_blocked_window = true
         assert!(is_privacy_blocked_window(
@@ -1226,6 +1351,7 @@ mod tests {
             false,
             false,
             &["Wallpaper_App.exe".into()],
+            &[],
         ));
 
         // Known game install paths are accepted even when windowed (>= 800x600)
@@ -1251,6 +1377,7 @@ mod tests {
                 false,
                 false,
                 &[],
+                &[],
             ));
         }
 
@@ -1266,6 +1393,7 @@ mod tests {
             false,
             false,
             &[],
+            &[],
         ));
 
         // Windows\ and SystemApps\ processes rejected even if fullscreen
@@ -1279,6 +1407,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
             &[],
         ));
 
@@ -1315,6 +1444,7 @@ mod tests {
             false,
             false,
             &[],
+            &[],
         ));
         // Unnamed protected overlay rejected
         assert!(!classify_likely_game(
@@ -1327,6 +1457,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
             &[],
         ));
     }

@@ -130,9 +130,7 @@ pub(crate) fn probe_preceding_keyframe_secs(
         return Some(0.0);
     }
     let ffprobe = resolve_ffprobe_binary(ffmpeg_bin);
-    let probe_start = (target_secs - 5.0).max(0.0);
-    let span = (target_secs - probe_start) + 1.0;
-    let interval = format!("{probe_start:.3}%+{span:.3}");
+    let interval = keyframe_probe_interval(target_secs);
 
     let output = Command::new(&ffprobe)
         .args([
@@ -173,6 +171,49 @@ pub(crate) fn probe_preceding_keyframe_secs(
         }
     }
     best_kf
+}
+
+/// `-read_intervals` window used to find the keyframe at/before `target_secs`.
+///
+/// The end MUST be an absolute position. A relative `%+span` end is measured from the point
+/// ffprobe's seek actually lands on (the keyframe before `probe_start`, up to one GOP earlier),
+/// so the window could close before reaching `target_secs` and the nearest keyframe was missed,
+/// snapping "lossless" trims a whole extra GOP early.
+fn keyframe_probe_interval(target_secs: f64) -> String {
+    let probe_start = (target_secs - 5.0).max(0.0);
+    let probe_end = target_secs + 1.0;
+    format!("{probe_start:.3}%{probe_end:.3}")
+}
+
+/// Returns the container duration of `path` in milliseconds, or `None` if ffprobe is missing
+/// or the file cannot be parsed.
+pub fn probe_media_duration_ms(ffmpeg_bin: &Path, path: &Path) -> Option<u64> {
+    let ffprobe = resolve_ffprobe_binary(ffmpeg_bin);
+    let output = Command::new(&ffprobe)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+            &path.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let secs: f64 = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .trim_end_matches(',')
+        .parse()
+        .ok()?;
+    (secs.is_finite() && secs > 0.0).then(|| (secs * 1000.0).round() as u64)
 }
 
 fn tmp_path_with_ext(target: &Path, ext: &str) -> PathBuf {
@@ -1003,6 +1044,15 @@ pub fn grab_still_frame_to_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyframe_probe_window_uses_an_absolute_end_past_the_target() {
+        // A relative "%+span" end is measured from where ffprobe's seek lands, which can be a
+        // whole GOP before `probe_start`, closing the window before the target is reached.
+        assert_eq!(keyframe_probe_interval(10.2), "5.200%11.200");
+        assert_eq!(keyframe_probe_interval(2.0), "0.000%3.000");
+        assert!(!keyframe_probe_interval(42.0).contains("%+"));
+    }
 
     #[test]
     fn resolve_ffmpeg_and_ffprobe_prefer_sibling_binaries_first() {

@@ -64,6 +64,21 @@ pub struct ClipRecord {
     pub uploads: Vec<UploadRecord>,
 }
 
+/// New media-describing fields written by [`ClipCatalog::update_clip_after_overwrite`].
+#[derive(Debug, Clone, Copy)]
+pub struct ClipOverwriteUpdate<'a> {
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub codec: VideoCodec,
+    pub is_hdr: bool,
+    pub file_size_bytes: u64,
+    pub tracks: &'a [AudioTrackMeta],
+    pub markers: &'a [HighlightMarker],
+    pub nit_timeline: &'a [PerSecondNitSample],
+    pub thumbnail_path: Option<&'a Path>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClipQuery {
     pub game_name: Option<String>,
@@ -318,28 +333,24 @@ impl ClipCatalog {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_clip_after_overwrite(
-        &self,
-        id: &str,
-        duration_ms: u64,
-        width: u32,
-        height: u32,
-        file_size_bytes: u64,
-        tracks: &[AudioTrackMeta],
-        thumbnail_path: Option<&Path>,
-    ) -> Result<()> {
-        let tracks_json = serde_json::to_string(tracks)?;
+    /// Rewrites every catalog field that describes the media file after "Overwrite Original"
+    /// replaced it in place. Codec, HDR flag, markers and the nit timeline are included so the
+    /// Library never describes the file that used to be there.
+    pub fn update_clip_after_overwrite(&self, id: &str, upd: &ClipOverwriteUpdate<'_>) -> Result<()> {
         self.conn.execute(
-            "UPDATE clips SET duration_ms = ?2, width = ?3, height = ?4, file_size_bytes = ?5, tracks_json = ?6, thumbnail_path = ?7 WHERE id = ?1",
+            "UPDATE clips SET duration_ms = ?2, width = ?3, height = ?4, file_size_bytes = ?5,              tracks_json = ?6, thumbnail_path = ?7, codec = ?8, is_hdr = ?9, markers_json = ?10,              nit_timeline_json = ?11 WHERE id = ?1",
             params![
                 id,
-                duration_ms as i64,
-                width as i64,
-                height as i64,
-                file_size_bytes as i64,
-                tracks_json,
-                thumbnail_path.map(|p| p.to_string_lossy().into_owned()),
+                upd.duration_ms as i64,
+                upd.width as i64,
+                upd.height as i64,
+                upd.file_size_bytes as i64,
+                serde_json::to_string(upd.tracks)?,
+                upd.thumbnail_path.map(|p| p.to_string_lossy().into_owned()),
+                serde_json::to_string(&upd.codec)?,
+                upd.is_hdr as i32,
+                serde_json::to_string(upd.markers)?,
+                serde_json::to_string(upd.nit_timeline)?,
             ],
         )?;
         Ok(())
@@ -1022,17 +1033,38 @@ mod tests {
             channels: 2,
         }];
         let new_thumb = PathBuf::from("C:\\thumbs\\ov1_new.webp");
+        let new_markers = vec![HighlightMarker {
+            id: "m-remapped".into(),
+            timestamp_ms: 1_234,
+            kind: MarkerKind::ManualPin,
+            label: None,
+        }];
+        let new_codec = match clip.codec {
+            VideoCodec::Av110Bit => VideoCodec::Hevc10Bit,
+            VideoCodec::Hevc10Bit => VideoCodec::Av110Bit,
+        };
         db.update_clip_after_overwrite(
             "ov1",
-            25_000,
-            1080,
-            1920,
-            42_000_000,
-            &new_tracks,
-            Some(&new_thumb),
+            &ClipOverwriteUpdate {
+                duration_ms: 25_000,
+                width: 1080,
+                height: 1920,
+                codec: new_codec,
+                is_hdr: !clip.is_hdr,
+                file_size_bytes: 42_000_000,
+                tracks: &new_tracks,
+                markers: &new_markers,
+                nit_timeline: &[],
+                thumbnail_path: Some(&new_thumb),
+            },
         )
         .unwrap();
         let overwritten = db.get_clip("ov1").unwrap().unwrap();
+        assert_eq!(overwritten.codec, new_codec);
+        assert_eq!(overwritten.is_hdr, !clip.is_hdr);
+        assert_eq!(overwritten.markers.len(), 1);
+        assert_eq!(overwritten.markers[0].timestamp_ms, 1_234);
+        assert!(overwritten.nit_timeline.is_empty());
         assert_eq!(overwritten.duration_ms, 25_000);
         assert_eq!(overwritten.width, 1080);
         assert_eq!(overwritten.height, 1920);

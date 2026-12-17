@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    name: Build & test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/lumaclip-studio/src-tauri -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/lumaclip-studio/package-lock.json
+
+      # FFmpeg lets the export tests run against a real binary. They skip themselves when it
+      # is missing, so a flaky package download must not fail the build.
+      - name: Install FFmpeg (optional)
+        continue-on-error: true
+        run: choco install ffmpeg --no-progress -y
+
+      # Hosted runners have no NVIDIA GPU, no audio endpoint and (on Server SKUs) possibly no
+      # Media Foundation AAC encoder. Tests that need that hardware are excluded here and run
+      # in the informational step below. Tests that need a GPU *and* can detect its absence
+      # (lumaclip-daemon) skip themselves instead.
+      - name: Rust tests (workspace, hardware-independent)
+        run: >
+          cargo test --workspace --locked --
+          --skip gpu_color_bars_conversion_matches_bt709_and_bt2020_specs
+          --skip process_loopback_activates_and_initializes_on_windows_11
+          --skip list_input_devices_enumerates_without_error
+          --skip encodes_stereo_pcm_without_com_leaks
+          --skip mf_aac_sine_wave_roundtrips_through_mp4_muxer_with_expected_volume
+
+      - name: Rust tests (hardware-dependent, informational)
+        continue-on-error: true
+        run: >
+          cargo test --workspace --locked --
+          gpu_color_bars_conversion
+          process_loopback_activates
+          list_input_devices_enumerates
+          encodes_stereo_pcm
+          mf_aac_sine_wave
+
+      - name: Frontend type-check & build
+        working-directory: apps/lumaclip-studio
+        run: |
+          npm ci
+          npm run build
+
+      # The Tauri host embeds the built frontend (apps/lumaclip-studio/dist), so it is checked
+      # after the frontend build.
+      - name: Tauri host tests
+        working-directory: apps/lumaclip-studio/src-tauri
+        run: cargo test --locked
