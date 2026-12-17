@@ -73,6 +73,11 @@ jobs:
           npm ci
           npm run build
 
+      # Its own step: in a step with several commands only the last one decides the result.
+      - name: Frontend unit tests
+        working-directory: apps/lumaclip-studio
+        run: npm test
+
       # The Tauri host embeds the built frontend (apps/lumaclip-studio/dist), so it is checked
       # after the frontend build.
       - name: Tauri host tests

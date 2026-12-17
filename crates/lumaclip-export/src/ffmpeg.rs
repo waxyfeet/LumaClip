@@ -187,6 +187,58 @@ fn keyframe_probe_interval(target_secs: f64) -> String {
     format!("{probe_start:.3}%{probe_end:.3}")
 }
 
+/// One value per stream of `path` that `streams` selects (ffprobe's stream specifier),
+/// `None` when ffprobe could not be run or could not read the file.
+fn probe_stream_values(
+    ffmpeg_bin: &Path,
+    path: &Path,
+    streams: &str,
+    entry: &str,
+    spawn_flags: u32,
+) -> Option<Vec<String>> {
+    let ffprobe = resolve_ffprobe_binary(ffmpeg_bin);
+    let output = Command::new(&ffprobe)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-select_streams",
+            streams,
+            "-show_entries",
+            entry,
+            "-of",
+            "csv=p=0",
+            &path.to_string_lossy(),
+        ])
+        .creation_flags(spawn_flags)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.trim().trim_end_matches(',').to_string())
+            .filter(|line| !line.is_empty())
+            .collect(),
+    )
+}
+
+/// How many audio streams `path` has. `None`: unknown (ffprobe missing, file unreadable).
+pub fn count_audio_streams(ffmpeg_bin: &Path, path: &Path) -> Option<usize> {
+    probe_stream_values(ffmpeg_bin, path, "a", "stream=index", CREATE_NO_WINDOW)
+        .map(|streams| streams.len())
+}
+
+/// FFmpeg's name for the codec of the first video stream of `path` ("h264", "hevc", "av1").
+/// Runs at below-normal priority: nothing waits for it on screen.
+pub fn probe_video_codec_name(ffmpeg_bin: &Path, path: &Path) -> Option<String> {
+    probe_stream_values(ffmpeg_bin, path, "v:0", "stream=codec_name", BACKGROUND_SPAWN_FLAGS)?
+        .into_iter()
+        .next()
+}
+
 /// Returns the container duration of `path` in milliseconds, or `None` if ffprobe is missing
 /// or the file cannot be parsed.
 pub fn probe_media_duration_ms(ffmpeg_bin: &Path, path: &Path) -> Option<u64> {
