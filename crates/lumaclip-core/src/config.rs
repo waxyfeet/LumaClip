@@ -511,6 +511,16 @@ impl Default for AppConfig {
     }
 }
 
+/// Held for every write of the settings file by this process, and across the read and the
+/// write of a change made on top of what is on disk ([`AppConfig::update_on_disk`]).
+/// Without it a whole-settings save landing between that read and that write was undone.
+static CONFIG_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn config_file_guard() -> std::sync::MutexGuard<'static, ()> {
+    // A panic while the lock was held does not make the file any less writable.
+    CONFIG_FILE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Result of [`AppConfig::load_or_recover`].
 #[derive(Debug, Clone)]
 pub struct ConfigLoad {
@@ -673,6 +683,43 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Changes the settings as they are on disk and saves the result, with no other save by
+    /// this process in between. `change` returns whether it changed anything; an unchanged
+    /// file is not rewritten. Returns the settings now on disk.
+    ///
+    /// This is how one setting is written without rewriting the others from a copy that may
+    /// be out of date. A caller that also keeps the settings in memory changes its copy
+    /// FIRST: a whole-settings save made from memory, before or after this call, then
+    /// carries the change too. A missing file is created from the defaults. A file that
+    /// cannot be parsed is an error and is left as it is.
+    pub fn update_on_disk(
+        path: &Path,
+        default_clips_dir: PathBuf,
+        change: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<Self> {
+        let _guard = config_file_guard();
+        // Read directly: the usual loader also looks at the clips folder, which can take
+        // seconds on an unreachable network drive, and the lock is held meanwhile.
+        let (mut on_disk, existed) = match std::fs::read_to_string(path) {
+            Ok(text) => (
+                toml::from_str::<Self>(&text)
+                    .with_context(|| format!("Failed to parse config at {}", path.display()))?,
+                true,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (Self::default_with_clips_dir(default_clips_dir), false)
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to read config at {}", path.display()))
+            }
+        };
+        if change(&mut on_disk) || !existed {
+            on_disk.save_unlocked(path)?;
+        }
+        Ok(on_disk)
+    }
+
     /// Writes `choices` as the Export tab's starting point, on top of what is on disk, and
     /// returns what was written. Only this setting changes: a whole-config write from the
     /// editor would also rewrite settings changed elsewhere since the editor opened.
@@ -682,28 +729,21 @@ impl AppConfig {
         choices: OutputOptions,
     ) -> Result<OutputOptions> {
         let choices = choices.sanitized();
-        // Read as directly as possible: the time between this read and the write below is
-        // when a whole-config save from elsewhere would be undone, and the usual loader
-        // also looks at the clips folder, which can be slow when it is on a network drive.
-        let mut on_disk = match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str::<Self>(&text)
-                .with_context(|| format!("Failed to parse config at {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Self::load_or_create(path, default_clips_dir)?
-            }
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("Failed to read config at {}", path.display()))
-            }
-        };
-        if on_disk.export_choices != choices {
-            on_disk.export_choices = choices;
-            on_disk.save(path)?;
-        }
+        Self::update_on_disk(path, default_clips_dir, |cfg| {
+            let changed = cfg.export_choices != choices;
+            cfg.export_choices = choices;
+            changed
+        })?;
         Ok(choices)
     }
 
+    /// Writes the whole settings file. Waits for any other write by this process.
     pub fn save(&self, path: &Path) -> Result<()> {
+        let _guard = config_file_guard();
+        self.save_unlocked(path)
+    }
+
+    fn save_unlocked(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -746,6 +786,77 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The way the recorder uses the two kinds of save: a change to one setting goes to
+    /// memory first and then onto what is on disk, while a whole-settings save is made from
+    /// memory. Run at the same moment, neither may undo the other. Without the lock the
+    /// one-setting change could read the file, lose the processor to the whole save, and
+    /// write its stale copy back over it.
+    #[test]
+    fn a_change_to_one_setting_and_a_whole_save_do_not_undo_each_other() {
+        use std::sync::{Arc, Barrier, RwLock};
+        let dir = std::env::temp_dir().join(format!("lumaclip_cfg_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let clips = dir.join("clips");
+        let memory = Arc::new(RwLock::new(AppConfig::default_with_clips_dir(clips.clone())));
+        memory.read().unwrap().save(&path).unwrap();
+
+        for round in 0..150u32 {
+            let start = Arc::new(Barrier::new(2));
+            let whole = {
+                let (memory, path, start) = (Arc::clone(&memory), path.clone(), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut cfg = memory.write().unwrap();
+                    cfg.upload.default_discord_limit_mb = 1_000 + round;
+                    cfg.save(&path).unwrap();
+                })
+            };
+            let one = {
+                let (memory, path, start, clips) =
+                    (Arc::clone(&memory), path.clone(), Arc::clone(&start), clips.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let fps = Some(24 + round % 200);
+                    memory.write().unwrap().export_choices.max_fps = fps;
+                    AppConfig::update_on_disk(&path, clips, |cfg| {
+                        cfg.export_choices.max_fps = fps;
+                        true
+                    })
+                    .unwrap();
+                })
+            };
+            whole.join().unwrap();
+            one.join().unwrap();
+            let on_disk: AppConfig =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let in_memory = memory.read().unwrap();
+            assert_eq!(
+                (on_disk.upload.default_discord_limit_mb, on_disk.export_choices.max_fps),
+                (1_000 + round, Some(24 + round % 200)),
+                "round {round}: the file lost a change"
+            );
+            assert_eq!(on_disk.export_choices, in_memory.export_choices, "round {round}");
+        }
+
+        // An unchanged file is not rewritten; a missing one is created from the defaults.
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let same = AppConfig::update_on_disk(&path, clips.clone(), |_| false).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
+        assert_eq!(same.upload.default_discord_limit_mb, 1_149);
+        std::fs::remove_file(&path).unwrap();
+        let created = AppConfig::update_on_disk(&path, clips.clone(), |_| false).unwrap();
+        assert!(path.exists());
+        assert_eq!(created.buffer.clips_dir, clips);
+        // A damaged file is an error and is left alone.
+        std::fs::write(&path, "video = 3").unwrap();
+        assert!(AppConfig::update_on_disk(&path, clips, |_| true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "video = 3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn export_choices_are_remembered_without_touching_other_settings() {

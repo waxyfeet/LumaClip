@@ -561,13 +561,14 @@ impl RecorderHandle {
     /// Records that the first-run wizard was seen. Only this flag is written, on top of what
     /// is on disk: a whole-config write from here would also rewrite unrelated settings.
     pub fn mark_onboarding_completed(&self) -> Result<()> {
+        // Memory first, then the file: see `AppConfig::update_on_disk`.
         self.config.write().onboarding_completed = true;
         let clips_dir = self.config.read().buffer.clips_dir.clone();
-        let mut on_disk = AppConfig::load_or_create(&self.paths.config_file, clips_dir)?;
-        if !on_disk.onboarding_completed {
+        AppConfig::update_on_disk(&self.paths.config_file, clips_dir, |on_disk| {
+            let changed = !on_disk.onboarding_completed;
             on_disk.onboarding_completed = true;
-            on_disk.save(&self.paths.config_file)?;
-        }
+            changed
+        })?;
         Ok(())
     }
 
@@ -577,11 +578,11 @@ impl RecorderHandle {
         &self,
         choices: lumaclip_core::OutputOptions,
     ) -> Result<lumaclip_core::OutputOptions> {
+        let choices = choices.sanitized();
+        // Memory first, then the file: see `AppConfig::update_on_disk`.
+        self.config.write().export_choices = choices;
         let clips_dir = self.config.read().buffer.clips_dir.clone();
-        let written =
-            AppConfig::remember_export_choices(&self.paths.config_file, clips_dir, choices)?;
-        self.config.write().export_choices = written;
-        Ok(written)
+        AppConfig::remember_export_choices(&self.paths.config_file, clips_dir, choices)
     }
 
     /// One more attempt at saving the recordings that were set aside. Blocks until done.
@@ -940,12 +941,17 @@ fn run_pipeline_thread(
         *config_arc.write() = cfg.clone();
         // Persist only the codec: `cfg` may carry in-memory overrides (the smoke test forces
         // replay and desktop recording on) that must not leak into the user's config file.
-        match AppConfig::load_or_create(&paths.config_file, cfg.buffer.clips_dir.clone()) {
-            Ok(mut on_disk) => {
+        let persisted = AppConfig::update_on_disk(
+            &paths.config_file,
+            cfg.buffer.clips_dir.clone(),
+            |on_disk| {
+                let changed = on_disk.video.codec != effective_codec;
                 on_disk.video.codec = effective_codec;
-                let _ = on_disk.save(&paths.config_file);
-            }
-            Err(e) => tracing::warn!("Could not persist codec fallback: {e:#}"),
+                changed
+            },
+        );
+        if let Err(e) = persisted {
+            tracing::warn!("Could not persist codec fallback: {e:#}");
         }
         telemetry_arc.write().codec = effective_codec;
         ui_notifier.notify(DaemonUiEvent::StatusChanged);
@@ -1248,7 +1254,17 @@ fn run_pipeline_thread(
                                 effective
                             );
                             new_cfg.video.codec = effective;
-                            let _ = new_cfg.save(&paths.config_file);
+                            // Only the codec goes to the file: this copy of the settings
+                            // came through a queue and may be older than what is on disk.
+                            let _ = AppConfig::update_on_disk(
+                                &paths.config_file,
+                                new_cfg.buffer.clips_dir.clone(),
+                                |on_disk| {
+                                    let changed = on_disk.video.codec != effective;
+                                    on_disk.video.codec = effective;
+                                    changed
+                                },
+                            );
                         }
                     }
                     let old_cfg = cfg.clone();

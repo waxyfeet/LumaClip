@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod discord_fit;
 pub mod ffmpeg;
+pub mod shrink;
 pub mod tonemap;
 
 pub use clipboard::{copy_file_to_clipboard, copy_png_and_dib_to_clipboard};

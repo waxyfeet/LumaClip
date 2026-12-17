@@ -488,6 +488,22 @@ impl ClipCatalog {
         Ok(())
     }
 
+    /// Records that a clip's file was replaced by a more compressed copy of itself: only
+    /// its size and codec are new. Everything else in the row is left as it is, including
+    /// what may have been written to it while the copy was being made.
+    pub fn update_clip_after_shrink(&self, id: &str, file_size_bytes: u64, codec: ClipCodec) -> Result<()> {
+        self.conn.execute(
+            "UPDATE clips SET file_size_bytes = ?2, codec = ?3, exact_codec = ?4 WHERE id = ?1",
+            params![
+                id,
+                file_size_bytes as i64,
+                serde_json::to_string(&codec.legacy_column_value())?,
+                serde_json::to_string(&codec)?,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn add_upload_record(&self, clip_id: &str, provider: &str, url: &str) -> Result<UploadRecord> {
         let tx = ImmediateTxGuard::begin(&self.conn)?;
         let mut clip = self
@@ -1165,6 +1181,23 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_clip("hevc").unwrap().unwrap().codec, ClipCodec::H264);
         assert!(serde_json::from_str::<VideoCodec>(&columns("hevc").0).is_ok());
+
+        // Shrinking a clip changes its size and codec and nothing else in its row.
+        db.conn
+            .execute("UPDATE clips SET thumbnail_path = 'thumb.webp', starred = 1 WHERE id = 'av1'", [])
+            .unwrap();
+        let before = db.get_clip("av1").unwrap().unwrap();
+        db.update_clip_after_shrink("av1", 1234, ClipCodec::Hevc10Bit).unwrap();
+        let after = db.get_clip("av1").unwrap().unwrap();
+        assert_eq!((after.file_size_bytes, after.codec), (1234, ClipCodec::Hevc10Bit));
+        assert_eq!(columns("av1"), ("\"hevc10_bit\"".to_string(), Some("\"hevc10_bit\"".to_string())));
+        assert_eq!(after.thumbnail_path, Some(PathBuf::from("thumb.webp")));
+        assert!(after.starred);
+        assert_eq!(
+            (after.duration_ms, after.width, after.height, after.is_hdr, after.title),
+            (before.duration_ms, before.width, before.height, before.is_hdr, before.title)
+        );
+        db.update_clip_after_shrink("av1", before.file_size_bytes, ClipCodec::Av110Bit).unwrap();
 
         // A row an earlier version wrote (no exact codec), and one whose exact codec is a
         // later version's: both read by the column that has always been there.

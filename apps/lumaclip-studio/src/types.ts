@@ -312,6 +312,25 @@ export interface UnsavedRecordingsInfo {
   folders: string[];
 }
 
+/** How much smaller "Shrink Recording" should make the file. */
+export type ShrinkStrength = "light" | "strong";
+
+/** What `shrink_clip` did. `shrunk: false`: the recording was left as it was (see `note`). */
+export interface ShrinkClipOutcome {
+  clip: ClipRecord;
+  shrunk: boolean;
+  note: string | null;
+  before_bytes: number;
+  after_bytes: number;
+}
+
+/** "120.0 MB to 84.2 MB, 30% smaller": what a shrink saved, in the app's own units. */
+export function shrinkSaving(beforeBytes: number, afterBytes: number): string {
+  const percent =
+    beforeBytes > 0 ? Math.round(((beforeBytes - afterBytes) / beforeBytes) * 100) : 0;
+  return `${formatBytes(beforeBytes)} to ${formatBytes(afterBytes)}, ${percent}% smaller`;
+}
+
 export interface ExportResult {
   output_path: string;
   file_size_bytes: number;

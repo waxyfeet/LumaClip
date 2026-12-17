@@ -207,3 +207,9 @@ test("presets set the choices and are recognised while those are in effect", () 
   eq(m.presetLimitExceeded(byId("vertical"), 60, 9e9), null, "no size limit known");
   eq(m.presetLimitExceeded(byId("youtube_sdr"), 9999, 9e12), null, "no limits");
 });
+
+test("a shrink reports its saving in the units the Library shows", () => {
+  eq(m.shrinkSaving(122_039_396, 85_897_868), "116.4 MB to 81.9 MB, 30% smaller", "megabytes");
+  eq(m.shrinkSaving(3 * 1024 ** 3, 1.5 * 1024 ** 3), "3.00 GB to 1.50 GB, 50% smaller", "gigabytes");
+  eq(m.shrinkSaving(0, 0), "0 B to 0 B, 0% smaller", "nothing to divide by");
+});
