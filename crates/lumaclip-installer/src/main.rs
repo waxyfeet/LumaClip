@@ -2769,6 +2769,29 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// The icon file is shared with the app. The installer window takes its picture from
+    /// it, and Windows takes the sizes for the taskbar, the Start menu and shortcuts.
+    #[test]
+    fn the_app_icon_holds_the_sizes_windows_asks_for_and_loads() {
+        let count = u16::from_le_bytes([PAYLOAD_ICON[4], PAYLOAD_ICON[5]]) as usize;
+        let widths: Vec<u32> = (0..count)
+            .map(|i| match PAYLOAD_ICON[6 + i * 16] {
+                0 => 256,
+                w => w as u32,
+            })
+            .collect();
+        for wanted in [16, 24, 32, 48, 256] {
+            assert!(widths.contains(&wanted), "no {wanted} px picture in icon.ico: {widths:?}");
+        }
+        for px in [16, 32, 256] {
+            let icon = load_embedded_icon(px);
+            assert!(!icon.is_invalid() && !icon.0.is_null(), "the {px} px picture did not load");
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+
     #[test]
     fn install_dir_is_made_safe_for_the_dll_cleanup() {
         let root = std::env::temp_dir().join(format!("lumaclip_inst_{}", std::process::id()));
