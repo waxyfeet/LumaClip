@@ -8,9 +8,11 @@ use chrono::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket};
 use lumaclip_buffer::{
-    count_readable_spill_gops, free_space_bytes, mux_gop_reader_to_mp4, open_split, GopChunk, GopSpillFile,
-    GopSpillIter, RingSnapshotter, RingWriter, StoredAudioPacket, StoredVideoPacket,
+    free_space_bytes, mux_gop_reader_to_mp4, open_split, scan_spill_gops, GopChunk, GopSpillFile,
+    GopSpillIter, RingSnapshotter, RingWriter, SpillReadFailure, SpillScan, StoredAudioPacket,
+    StoredVideoPacket,
 };
+use crate::game_detect::GameQualifier;
 use lumaclip_capture::{
     qpc_now_us, CfrFramePacer, ColorConvertPipeline, DxgiOutputCapturer, GpuDeviceContext,
     WgcWindowCapturer,
@@ -967,6 +969,7 @@ fn run_pipeline_thread(
     let mut gop_counter = 0u64;
 
     let mut sticky_game: Option<StickyGame> = None;
+    let mut game_qualifier = GameQualifier::default();
     let mut active_game_name = String::from("Desktop");
     let mut active_game_exe = String::from("explorer.exe");
     let mut active_game_path: Option<String> = None;
@@ -1572,7 +1575,8 @@ fn run_pipeline_thread(
         }
 
         // 2. Periodically detect active game (foreground + EnumWindows Z-order fallback) every 250 ms
-        //    Also runs immediately on iteration 0 so already-running games are detected at startup.
+        //    Also runs immediately on iteration 0, so a game that is already running is
+        //    picked up as soon as it has qualified (see `GameQualifier`).
         if last_game_poll.elapsed().as_millis() >= 250 {
             last_game_poll = Instant::now();
 
@@ -1585,8 +1589,32 @@ fn run_pipeline_thread(
             );
             privacy_blanked = detected.as_ref().is_some_and(|f| f.is_privacy_blocked);
 
+            // A window new to us has to look like a game for a moment before it is treated
+            // as one. No waiting for the game we already have, nor for a program the user
+            // listed as a game. The qualifier itself lets a new window of the process that
+            // was the game a moment ago through (games recreate their window when the
+            // display mode changes): by then `sticky_game` and `active_game_pid` are
+            // already cleared, here or by the per-frame capture check, so it keeps its
+            // own note of that process.
+            let game_admitted = {
+                let poll_at = Instant::now();
+                if sticky_game.is_some() {
+                    game_qualifier.note_active_game(active_game_pid, poll_at);
+                }
+                let likely = detected.as_ref().filter(|f| f.is_likely_game);
+                let trusted = likely.is_some_and(|f| {
+                    sticky_game.as_ref().is_some_and(|sg| sg.hwnd_raw == f.hwnd_raw)
+                        || is_user_forced_exe(
+                            &f.exe_name,
+                            f.full_path.as_deref(),
+                            &cfg.video.forced_game_executables,
+                        )
+                });
+                game_qualifier.admit(likely.map(|f| (f.hwnd_raw, f.pid)), trusted, poll_at)
+            };
+
             if let Some(ref f) = detected {
-                if f.is_likely_game {
+                if f.is_likely_game && game_admitted {
                     let gname = resolve_game_name(
                         f.pid,
                         &f.exe_name,
@@ -3082,17 +3110,84 @@ fn recover_one_spill(
     ui_notifier: &UiNotifier,
     discard_unreadable: bool,
 ) -> SpillRecovery {
-    let readable = match count_readable_spill_gops(spill_path) {
-        Ok(n) => n,
+    recover_scanned_spill(
+        spill_path,
+        scan_spill_gops(spill_path),
+        ui_notifier,
+        discard_unreadable,
+        |gop_count| {
+            execute_spill_save_job(
+                spill_path,
+                gop_count,
+                "Recovered Recording",
+                "unknown.exe",
+                cfg,
+                paths,
+                ui_notifier,
+            )
+        },
+    )
+}
+
+/// `scan`: what [`scan_spill_gops`] found in the file. `save(n)`: saves what is not saved
+/// yet of its first `n` records ([`execute_spill_save_job`] outside tests).
+fn recover_scanned_spill(
+    spill_path: &Path,
+    scan: Result<SpillScan>,
+    ui_notifier: &UiNotifier,
+    discard_unreadable: bool,
+    mut save: impl FnMut(usize) -> Result<(String, PathBuf, u64)>,
+) -> SpillRecovery {
+    let saved_notice = |(id, path, dur_ms): (String, PathBuf, u64)| {
+        ui_notifier.notify(DaemonUiEvent::ReplaySaved {
+            clip_id: id,
+            file_path: path.to_string_lossy().into_owned(),
+            game_name: "Recovered Recording".into(),
+            duration_ms: dur_ms,
+        });
+    };
+    let scan = match scan {
+        Ok(scan) => scan,
         Err(e) => {
-            // Could not be opened or read (locked, drive trouble): kept, and reported, so
-            // a file that stays unreadable does not sit there unnoticed for ever.
+            // Could not be opened (locked, drive trouble): kept, and reported, so a file
+            // that stays unreadable does not sit there unnoticed for ever.
             return SpillRecovery::Failed {
-                error: e.context(SpillSaveStage::Read),
+                error: e.context(SpillReadFailure).context(SpillSaveStage::Read),
                 crashed: false,
             };
         }
     };
+    let readable = scan.readable;
+    if let Some(read_error) = scan.read_failure {
+        // A stretch of the file could not be read. Footage may follow it, so the file is
+        // kept whatever else happens. What comes before it is saved now rather than
+        // never: a stretch that stays unreadable (a failing disk) would otherwise hold
+        // back the whole recording. The progress note makes a later attempt, should the
+        // rest become readable, continue after this part instead of saving it twice.
+        let mut error = read_error.context(SpillSaveStage::Read);
+        if readable > read_spill_progress(spill_path) {
+            match save(readable) {
+                Ok(saved) => {
+                    write_spill_progress(spill_path, readable);
+                    tracing::warn!(
+                        "Saved the {readable} GOPs before an unreadable stretch of {} -> {}",
+                        spill_path.display(),
+                        saved.1.display()
+                    );
+                    saved_notice(saved);
+                    error = error.context("the part before the unreadable stretch was saved as a clip");
+                }
+                Err(save_error) => tracing::warn!(
+                    "Could not save the readable part of {}: {save_error:#}",
+                    spill_path.display()
+                ),
+            }
+        }
+        return SpillRecovery::Failed {
+            error,
+            crashed: false,
+        };
+    }
     if readable == 0 {
         if !discard_unreadable {
             return SpillRecovery::Failed {
@@ -3108,41 +3203,31 @@ fn recover_one_spill(
         remove_spill_and_progress(spill_path);
         return SpillRecovery::Discarded;
     }
-    if read_spill_progress(spill_path) >= readable {
-        if !discard_unreadable {
-            // It had unsaved parts when it was set aside, so fewer can be read now than
-            // then. Same answer as above: kept.
-            return SpillRecovery::Failed {
-                error: anyhow!("nothing more could be read from it than was saved before")
-                    .context(SpillSaveStage::Read),
-                crashed: false,
-            };
-        }
-        // Every part was saved; only the clean-up was interrupted.
+    let saved_before = read_spill_progress(spill_path);
+    if saved_before > readable && !discard_unreadable {
+        // Fewer parts can be read from it now than were saved from it once: something
+        // happened to the file or to how it is read. Same answer as above: kept.
+        return SpillRecovery::Failed {
+            error: anyhow!("fewer parts of it can be read now than were saved before")
+                .context(SpillSaveStage::Read),
+            crashed: false,
+        };
+    }
+    if saved_before >= readable {
+        // Every part that is in it was saved; only the clean-up was interrupted (the save
+        // job notes its progress after the last part too).
         remove_spill_and_progress(spill_path);
         return SpillRecovery::Discarded;
     }
-    match execute_spill_save_job(
-        spill_path,
-        readable,
-        "Recovered Recording",
-        "unknown.exe",
-        cfg,
-        paths,
-        ui_notifier,
-    ) {
-        Ok((id, path, dur_ms)) => {
+    match save(readable) {
+        Ok(saved) => {
             remove_spill_and_progress(spill_path);
             tracing::info!(
-                "Recovered manual recording {id} ({readable} GOPs) -> {}",
-                path.display()
+                "Recovered manual recording {} ({readable} GOPs) -> {}",
+                saved.0,
+                saved.1.display()
             );
-            ui_notifier.notify(DaemonUiEvent::ReplaySaved {
-                clip_id: id,
-                file_path: path.to_string_lossy().into_owned(),
-                game_name: "Recovered Recording".into(),
-                duration_ms: dur_ms,
-            });
+            saved_notice(saved);
             SpillRecovery::Saved
         }
         Err(error) => SpillRecovery::Failed {
@@ -3200,7 +3285,11 @@ fn recover_spills_at_startup(
         };
         // A crash is never the disk's doing: it counts against the recording, so a file
         // that crashes the saver each time is set aside instead of retried for ever.
-        let environmental = !crashed && save_failure_is_environmental(&e, spill_path, cfg);
+        // Nor is a file that cannot be read left to be reported at every start for ever:
+        // after as many occasions it is set aside (kept, with Try Again) like the others.
+        let unreadable = e.downcast_ref::<SpillReadFailure>().is_some();
+        let environmental =
+            !crashed && !unreadable && save_failure_is_environmental(&e, spill_path, cfg);
         match note_failed_recovery(spill_path, environmental) {
             FailedRecovery::WillRetry => {
                 tracing::warn!(
@@ -3217,6 +3306,12 @@ fn recover_spills_at_startup(
                 if let Some(folder) = kept.parent() {
                     remember_unsaved_folder(&paths.cache_dir, folder);
                 }
+                if unreadable {
+                    // Nothing is wrong with the recording as far as anyone knows. Forget
+                    // that this version is done with the set-aside recordings, so the
+                    // next starts try it again by themselves (a few times at most).
+                    let _ = std::fs::remove_file(paths.cache_dir.join(UNSAVED_TRIED_BY_FILE));
+                }
                 tracing::error!(
                     "Giving up on manual recording {} after {MAX_SPILL_RECOVERY_ATTEMPTS} failed recoveries; kept at {}: {e:#}",
                     spill_path.display(),
@@ -3225,10 +3320,17 @@ fn recover_spills_at_startup(
                 ui_notifier.notify(DaemonUiEvent::PipelineError {
                     // The path comes first: the tray balloon cuts long
                     // messages, and this is the only place it is shown.
-                    message: format!(
-                        "An earlier recording could not be saved and LumaClip has stopped retrying. It was kept, not deleted: {} (see README.txt there). Reason: {e:#}",
-                        kept.display()
-                    ),
+                    message: if read_spill_progress(&kept) > 0 {
+                        format!(
+                            "Only part of an earlier recording could be saved and LumaClip has stopped retrying. The part is in your clips; the recording itself was kept, not deleted: {} (see README.txt there). Reason: {e:#}",
+                            kept.display()
+                        )
+                    } else {
+                        format!(
+                            "An earlier recording could not be saved and LumaClip has stopped retrying. It was kept, not deleted: {} (see README.txt there). Reason: {e:#}",
+                            kept.display()
+                        )
+                    },
                 });
             }
         }
@@ -3322,17 +3424,55 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// fair try of its own.
 const UNSAVED_TRIED_BY_FILE: &str = "unsaved-recordings-tried-by.txt";
 
-fn note_unsaved_tried_by(cache_dir: &Path, version: &str) {
-    if let Err(e) = std::fs::write(cache_dir.join(UNSAVED_TRIED_BY_FILE), version) {
+/// A version whose tries keep failing for reasons outside the recordings stops after this
+/// many (a stretch that never becomes readable would otherwise be read again at every start).
+const MAX_POSTPONED_UNSAVED_RETRIES: u32 = 3;
+
+fn write_unsaved_retry_note(cache_dir: &Path, text: &str) {
+    if let Err(e) = std::fs::write(cache_dir.join(UNSAVED_TRIED_BY_FILE), text) {
         tracing::warn!("Could not note which version tried the set-aside recordings: {e}");
     }
 }
 
-fn unsaved_tried_by(cache_dir: &Path) -> Option<String> {
+/// `version` is done with the set-aside recordings.
+fn note_unsaved_tried_by(cache_dir: &Path, version: &str) {
+    write_unsaved_retry_note(cache_dir, version);
+}
+
+/// `version` has tried `tries` times and something outside the recordings was in the way.
+fn note_unsaved_postponed(cache_dir: &Path, version: &str, tries: u32) {
+    write_unsaved_retry_note(cache_dir, &format!("{version} postponed {tries}"));
+}
+
+fn read_unsaved_retry_note(cache_dir: &Path) -> Vec<String> {
     std::fs::read_to_string(cache_dir.join(UNSAVED_TRIED_BY_FILE))
+        .map(|text| text.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The version that is done with the set-aside recordings, if the note names one.
+fn unsaved_tried_by(cache_dir: &Path) -> Option<String> {
+    match read_unsaved_retry_note(cache_dir).as_slice() {
+        [version] => Some(version.clone()),
+        _ => None,
+    }
+}
+
+/// How often `version` has tried without a fair result, and how long ago the last time
+/// was (`None`: unknown, the clock was set back since).
+fn unsaved_postponed_tries(cache_dir: &Path, version: &str) -> Option<(u32, Option<Duration>)> {
+    let note = read_unsaved_retry_note(cache_dir);
+    let [noted, word, tries] = note.as_slice() else {
+        return None;
+    };
+    if noted != version || word != "postponed" {
+        return None;
+    }
+    let age = std::fs::metadata(cache_dir.join(UNSAVED_TRIED_BY_FILE))
         .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok());
+    Some((tries.parse().ok()?, age))
 }
 
 /// A newer LumaClip may be able to save what an older one could not (a fixed muxer, say).
@@ -3341,9 +3481,11 @@ fn unsaved_tried_by(cache_dir: &Path) -> Option<String> {
 /// is left alone until the next version or a click on Try Again.
 ///
 /// "Tried" means a fair try: while any of them fails for a reason outside the recording
-/// (clips drive not there yet or full, file busy or unreadable) the version is not noted
-/// and the next start tries again. A recording this version set aside itself gets one
-/// such extra try as well; that costs one attempt and keeps the note to a single writer.
+/// (clips drive not there yet or full, file busy or unreadable) the version is not done
+/// and a later start tries again: at most [`MAX_POSTPONED_UNSAVED_RETRIES`] times, and not
+/// within [`SPILL_FAILURE_SPACING`] of the last one. A recording this version set aside
+/// itself gets one such extra try as well; that costs one attempt and keeps the note to a
+/// single writer.
 fn retry_unsaved_after_update(
     cfg: AppConfig,
     paths: LumaClipPaths,
@@ -3352,6 +3494,18 @@ fn retry_unsaved_after_update(
 ) -> Option<JoinHandle<()>> {
     if unsaved_tried_by(&paths.cache_dir).as_deref() == Some(version) {
         return None;
+    }
+    let postponed = unsaved_postponed_tries(&paths.cache_dir, version);
+    match postponed {
+        // Tried a moment ago; whatever was in the way most likely still is.
+        Some((_, Some(age))) if age < SPILL_FAILURE_SPACING => return None,
+        // The note is dated in the future (the clock was set back since), so it cannot
+        // say how long ago that was. Date it again and wait from now.
+        Some((tries, None)) => {
+            note_unsaved_postponed(&paths.cache_dir, version, tries);
+            return None;
+        }
+        _ => {}
     }
     if list_unsaved_recordings(&cfg, &paths).count == 0 {
         return None; // nothing to try; the note is written when something is set aside
@@ -3371,8 +3525,11 @@ fn retry_unsaved_after_update(
                     .map(|e| format!(" ({e})"))
                     .unwrap_or_default()
             );
-            if outcome.postponed == 0 {
+            let tries = postponed.map_or(0, |(tries, _)| tries) + 1;
+            if outcome.postponed == 0 || tries >= MAX_POSTPONED_UNSAVED_RETRIES {
                 note_unsaved_tried_by(&paths.cache_dir, version);
+            } else {
+                note_unsaved_postponed(&paths.cache_dir, version, tries);
             }
         })
         .ok()
@@ -3591,7 +3748,19 @@ fn write_spill_progress(spill_path: &Path, saved_gops: usize) {
 
 /// Removes a spill file whose footage is safely saved (or has none), with its notes.
 fn remove_spill_and_progress(spill_path: &Path) {
-    let _ = std::fs::remove_file(spill_path);
+    match std::fs::remove_file(spill_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            // Still there (held open by another program): its notes stay with it, so the
+            // next start sees what was saved and removes it instead of saving it again.
+            tracing::warn!(
+                "Could not remove the recording file {} yet: {e}",
+                spill_path.display()
+            );
+            return;
+        }
+    }
     let _ = std::fs::remove_file(spill_progress_path(spill_path));
     let _ = std::fs::remove_file(spill_failures_path(spill_path));
 }
@@ -3908,9 +4077,9 @@ fn execute_spill_save_job(
         ) {
             Ok(saved) => {
                 saved_gops += muxed;
-                if saved_gops < gop_count {
-                    write_spill_progress(spill_path, saved_gops);
-                }
+                // Also after the last part: if the caller then cannot remove the spill,
+                // the next start sees that everything in it is saved already.
+                write_spill_progress(spill_path, saved_gops);
                 first.get_or_insert(saved);
             }
             Err(e) => {
@@ -3995,7 +4164,7 @@ fn finalize_saved_clip(
         width: mux.width,
         height: mux.height,
         fps: mux.fps,
-        codec: mux.codec,
+        codec: mux.codec.into(),
         is_hdr: mux.is_hdr,
         hdr_stats: mux.hdr_stats,
         mastering_display: mux.mastering_display,
@@ -4326,7 +4495,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
-            codec: lumaclip_core::VideoCodec::Hevc10Bit,
+            codec: lumaclip_core::ClipCodec::Hevc10Bit,
             is_hdr: false,
             hdr_stats: HdrLightStats::default(),
             mastering_display: None,
@@ -4398,7 +4567,7 @@ mod tests {
         }
         assert!(spill.exists(), "kept: nothing is known about what is in it");
 
-        // The recovery pass at start says so and does not count it against the recording.
+        // The recovery pass at start says so, and counts the occasion.
         recover_spills_at_startup(&[spill.clone()], &cfg, &paths, &ui, |path| {
             recover_one_spill(path, &cfg, &paths, &ui, true)
         });
@@ -4410,7 +4579,9 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         assert!(spill.exists());
-        assert!(!spill_failures_path(&spill).exists(), "not held against the recording");
+        // One occasion on which it could not be read. After three it is set aside (kept)
+        // rather than reported at every start for ever.
+        assert_eq!(std::fs::read_to_string(spill_failures_path(&spill)).unwrap(), "1");
 
         holder.unlock().unwrap();
         drop(holder);
@@ -4419,6 +4590,213 @@ mod tests {
             SpillRecovery::Discarded
         ));
         assert!(!spill.exists(), "readable now, and there really is nothing in it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_comes_before_an_unreadable_stretch_is_saved_and_the_recording_kept() {
+        let (root, _paths, _cfg) = temp_paths("spill_badpart");
+        let spill = root.join("manual_aaaa.luma");
+        std::fs::write(&spill, b"stands in for a recording").unwrap();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui = UiNotifier::new(Some(ui_tx));
+        let unreadable_after = |readable: usize| {
+            Ok(SpillScan {
+                readable,
+                read_failure: Some(
+                    anyhow::Error::new(std::io::Error::other("bad sector")).context(SpillReadFailure),
+                ),
+            })
+        };
+        let readable_to = |readable: usize| {
+            Ok(SpillScan {
+                readable,
+                read_failure: None,
+            })
+        };
+        let saved_clip = || Ok(("clip".to_string(), root.join("clip.mp4"), 1_000u64));
+        let saves = std::cell::RefCell::new(Vec::new());
+        let save = |gop_count: usize| {
+            saves.borrow_mut().push(gop_count);
+            saved_clip()
+        };
+        let expect_read_failure = |outcome: SpillRecovery| match outcome {
+            SpillRecovery::Failed { error, crashed } => {
+                assert!(!crashed);
+                assert!(error.downcast_ref::<SpillReadFailure>().is_some(), "{error:#}");
+                format!("{error:#}")
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+
+        // Two parts can be read, then the disk gives up: those two are saved, the file
+        // stays, and the note says how far the saved part goes.
+        let text = expect_read_failure(recover_scanned_spill(&spill, unreadable_after(2), &ui, true, save));
+        assert!(text.contains("the part before the unreadable stretch was saved as a clip"), "{text}");
+        assert_eq!(*saves.borrow(), vec![2]);
+        assert_eq!(read_spill_progress(&spill), 2);
+        assert!(spill.exists());
+        assert!(matches!(ui_rx.try_recv().unwrap(), DaemonUiEvent::ReplaySaved { .. }));
+
+        // The next start finds the same: nothing is saved twice, nothing is deleted.
+        let text = expect_read_failure(recover_scanned_spill(&spill, unreadable_after(2), &ui, true, save));
+        assert!(!text.contains("was saved as a clip"), "{text}");
+        assert_eq!(*saves.borrow(), vec![2]);
+        assert!(spill.exists() && ui_rx.try_recv().is_err());
+
+        // Even when nothing at all precedes the unreadable stretch, the file is not
+        // discarded as empty.
+        let fresh = root.join("manual_bbbb.luma");
+        std::fs::write(&fresh, b"x").unwrap();
+        expect_read_failure(recover_scanned_spill(&fresh, unreadable_after(0), &ui, true, save));
+        assert!(fresh.exists());
+        assert_eq!(*saves.borrow(), vec![2]);
+
+        // The readable part fails to save: the read failure is still what is reported.
+        expect_read_failure(recover_scanned_spill(&fresh, unreadable_after(3), &ui, true, |_| {
+            Err(anyhow!("clips drive is full"))
+        }));
+        assert!(fresh.exists());
+        assert_eq!(read_spill_progress(&fresh), 0);
+
+        // Later the whole file can be read: the rest is saved (the save job continues
+        // after the progress note) and the recording is done with.
+        assert!(matches!(
+            recover_scanned_spill(&spill, readable_to(5), &ui, true, save),
+            SpillRecovery::Saved
+        ));
+        assert_eq!(*saves.borrow(), vec![2, 5]);
+        assert!(!spill.exists() && !spill_progress_path(&spill).exists());
+
+        // A set-aside recording (`false`) whose every readable part is saved is done with
+        // too; one with fewer readable parts than were saved from it is kept.
+        let aside = root.join("manual_cccc.luma");
+        std::fs::write(&aside, b"x").unwrap();
+        write_spill_progress(&aside, 4);
+        match recover_scanned_spill(&aside, readable_to(3), &ui, false, save) {
+            SpillRecovery::Failed { error, .. } => {
+                assert!(format!("{error:#}").contains("fewer parts"), "{error:#}");
+                assert!(failure_is_the_recordings_fault(&error));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(aside.exists());
+        assert!(matches!(
+            recover_scanned_spill(&aside, readable_to(4), &ui, false, save),
+            SpillRecovery::Discarded
+        ));
+        assert!(!aside.exists() && !spill_progress_path(&aside).exists());
+        assert_eq!(*saves.borrow(), vec![2, 5], "neither was saved again");
+
+        // The file cannot even be opened: kept, and it is a read failure too.
+        expect_read_failure(recover_scanned_spill(
+            &fresh,
+            Err(anyhow::Error::new(std::io::Error::other("sharing violation"))),
+            &ui,
+            true,
+            save,
+        ));
+        assert!(fresh.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Another program holds the file without allowing it to be deleted.
+    #[cfg(windows)]
+    #[test]
+    fn a_saved_recording_that_cannot_be_removed_keeps_its_notes_and_is_not_saved_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, _paths, _cfg) = temp_paths("spill_undeletable");
+        let spill = root.join("manual_aaaa.luma");
+        std::fs::write(&spill, b"stands in for a recording").unwrap();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let ui = UiNotifier::new(Some(ui_tx));
+        let saves = std::cell::Cell::new(0);
+        // What the real save job does: save, and note that all three parts are saved.
+        let save = |gop_count: usize| {
+            saves.set(saves.get() + 1);
+            write_spill_progress(&spill, gop_count);
+            Ok(("clip".to_string(), root.join("clip.mp4"), 1_000u64))
+        };
+        let whole = || {
+            Ok(SpillScan {
+                readable: 3,
+                read_failure: None,
+            })
+        };
+
+        const FILE_SHARE_READ: u32 = 1; // no FILE_SHARE_DELETE
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&spill)
+            .unwrap();
+        assert!(matches!(
+            recover_scanned_spill(&spill, whole(), &ui, true, save),
+            SpillRecovery::Saved
+        ));
+        assert!(spill.exists(), "could not be removed while it is held");
+        assert_eq!(read_spill_progress(&spill), 3, "so the note that it is saved stays");
+
+        // The next start: nothing left to save, and now it can be removed.
+        drop(holder);
+        assert!(matches!(
+            recover_scanned_spill(&spill, whole(), &ui, true, save),
+            SpillRecovery::Discarded
+        ));
+        assert_eq!(saves.get(), 1, "saved once");
+        assert!(!spill.exists() && !spill_progress_path(&spill).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_recording_that_stays_unreadable_is_set_aside_with_its_saved_part_named() {
+        let (root, paths, cfg) = temp_paths("spill_unreadable_cap");
+        let spill = root.join("manual_aaaa.luma");
+        std::fs::write(&spill, b"stands in for a recording").unwrap();
+        write_spill_progress(&spill, 2); // its readable part was saved on an earlier start
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui = UiNotifier::new(Some(ui_tx));
+        let unreadable = || SpillRecovery::Failed {
+            error: anyhow::Error::new(std::io::Error::other("bad sector"))
+                .context(SpillReadFailure)
+                .context(SpillSaveStage::Read),
+            crashed: false,
+        };
+        let backdate = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        };
+        let message = || match ui_rx.try_recv().unwrap() {
+            DaemonUiEvent::PipelineError { message } => message,
+            other => panic!("unexpected event: {other:?}"),
+        };
+
+        note_unsaved_tried_by(&paths.cache_dir, APP_VERSION);
+        for occasion in 1..MAX_SPILL_RECOVERY_ATTEMPTS {
+            recover_spills_at_startup(&[spill.clone()], &cfg, &paths, &ui, |_| unreadable());
+            assert!(message().contains("could not be recovered yet"));
+            assert_eq!(
+                std::fs::read_to_string(spill_failures_path(&spill)).unwrap(),
+                occasion.to_string()
+            );
+            backdate(&spill_failures_path(&spill));
+        }
+        recover_spills_at_startup(&[spill.clone()], &cfg, &paths, &ui, |_| unreadable());
+        let kept = root.join(UNSAVED_RECORDINGS_DIR).join("manual_aaaa.luma");
+        assert!(kept.exists() && !spill.exists(), "set aside, not deleted");
+        assert_eq!(read_spill_progress(&kept), 2, "a later try continues after the saved part");
+        assert_eq!(
+            unsaved_tried_by(&paths.cache_dir),
+            None,
+            "this version is no longer done: later starts try the unreadable one again"
+        );
+        let text = message();
+        assert!(text.contains("Only part of an earlier recording could be saved"), "{text}");
+        assert!(text.contains("kept, not deleted"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4457,16 +4835,49 @@ mod tests {
         // version's turn: here the file cannot be read (Windows: locked by another handle).
         #[cfg(windows)]
         {
+            let note = paths.cache_dir.join(UNSAVED_TRIED_BY_FILE);
+            // Pretend the last try was on an earlier occasion.
+            let backdate = || {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&note)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+                    .unwrap();
+            };
             let holder = std::fs::OpenOptions::new().read(true).write(true).open(&kept).unwrap();
             holder.lock().unwrap();
             assert!(try_as("1.2.0"));
-            assert_eq!(unsaved_tried_by(&paths.cache_dir).as_deref(), Some("1.1.0"));
-            assert!(try_as("1.2.0"), "the next start tries again");
+            assert_eq!(unsaved_tried_by(&paths.cache_dir), None, "1.2.0 is not done");
+            assert!(matches!(
+                unsaved_postponed_tries(&paths.cache_dir, "1.2.0"),
+                Some((1, Some(_)))
+            ));
+            // Not again within minutes (the recorder can restart several times a minute)...
+            assert!(!try_as("1.2.0"));
+            // ...but on a later occasion, and then it can be read: a fair try, done.
+            backdate();
             holder.unlock().unwrap();
-            drop(holder);
             assert!(try_as("1.2.0"));
             assert_eq!(unsaved_tried_by(&paths.cache_dir).as_deref(), Some("1.2.0"));
             assert!(!try_as("1.2.0"));
+
+            // A file that never becomes readable does not make every start try for ever.
+            holder.lock().unwrap();
+            for tries in 1..MAX_POSTPONED_UNSAVED_RETRIES {
+                assert!(try_as("1.3.0"));
+                assert!(matches!(
+                    unsaved_postponed_tries(&paths.cache_dir, "1.3.0"),
+                    Some((n, _)) if n == tries
+                ));
+                backdate();
+            }
+            assert!(try_as("1.3.0"));
+            assert_eq!(unsaved_tried_by(&paths.cache_dir).as_deref(), Some("1.3.0"));
+            backdate();
+            assert!(!try_as("1.3.0"));
+            holder.unlock().unwrap();
+            drop(holder);
             assert!(kept.exists(), "never deleted along the way");
         }
         let _ = std::fs::remove_dir_all(&root);

@@ -1047,15 +1047,50 @@ pub fn count_readable_spill_gops(path: &Path) -> Result<usize> {
 }
 
 fn count_readable(records: impl Iterator<Item = Result<GopChunk>>) -> Result<usize> {
-    let mut readable = 0;
+    let scan = scan_records(records);
+    match scan.read_failure {
+        Some(e) => Err(e),
+        None => Ok(scan.readable),
+    }
+}
+
+/// What a spill file holds, as far as it could be read.
+#[derive(Debug)]
+pub struct SpillScan {
+    /// Intact records at the start of the file.
+    pub readable: usize,
+    /// Set when the scan stopped because a read failed (see [`SpillReadFailure`]), not
+    /// because the file ended or its data is damaged: more footage may follow that spot.
+    pub read_failure: Option<anyhow::Error>,
+}
+
+/// Like [`count_readable_spill_gops`], but a read that fails part-way is reported next to
+/// the number of records before it, so the caller can save those and keep the file.
+/// An error only when the file cannot be opened.
+pub fn scan_spill_gops(path: &Path) -> Result<SpillScan> {
+    let mut scan = scan_records(GopSpillIter::open(path)?);
+    scan.read_failure = scan
+        .read_failure
+        .map(|e| e.context(format!("Failed to read GOP spill file {}", path.display())));
+    Ok(scan)
+}
+
+fn scan_records(records: impl Iterator<Item = Result<GopChunk>>) -> SpillScan {
+    let mut scan = SpillScan {
+        readable: 0,
+        read_failure: None,
+    };
     for record in records {
         match record {
-            Ok(_) => readable += 1,
-            Err(e) if e.downcast_ref::<SpillReadFailure>().is_some() => return Err(e),
+            Ok(_) => scan.readable += 1,
+            Err(e) if e.downcast_ref::<SpillReadFailure>().is_some() => {
+                scan.read_failure = Some(e);
+                break;
+            }
             Err(_) => break, // damaged or cut short: the recording ends before this record
         }
     }
-    Ok(readable)
+    scan
 }
 
 impl Iterator for GopSpillIter {
@@ -1550,6 +1585,69 @@ mod tests {
         std::fs::write(&path, b"not a spill file").unwrap();
         assert_eq!(count_readable_spill_gops(&path).unwrap(), 0);
         assert!(count_readable_spill_gops(&dir.join("missing.luma")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    extern "system" {
+        fn LockFile(
+            file: std::os::windows::io::RawHandle,
+            offset_low: u32,
+            offset_high: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+        ) -> i32;
+    }
+
+    /// A stretch of the file that cannot be read, as a failing disk sector would be: a
+    /// Windows byte-range lock held through another handle (released when it is dropped).
+    #[cfg(windows)]
+    #[test]
+    fn a_spill_with_an_unreadable_stretch_reports_what_comes_before_it() {
+        use std::os::windows::io::AsRawHandle;
+        let dir = std::env::temp_dir().join(format!("lumaclip_spill_badpart_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manual_x.luma");
+        let mut spill = GopSpillFile::create(&path).unwrap();
+        spill.push_gop(&make_gop(0, false)).unwrap();
+        spill.push_gop(&make_gop(1, false)).unwrap();
+        // Large, so that reading ahead while on the first two records stays clear of the
+        // locked bytes at its end.
+        spill
+            .push_gop(&make_gop_with(2, 3840, 2160, 60, VideoCodec::Av110Bit, false, 1_500_000))
+            .unwrap();
+        spill.flush().unwrap();
+        drop(spill);
+        let len = std::fs::metadata(&path).unwrap().len();
+
+        let holder = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let tail = len - 4096;
+        let locked = unsafe {
+            LockFile(holder.as_raw_handle(), tail as u32, (tail >> 32) as u32, 4096, 0)
+        };
+        assert_ne!(locked, 0, "could not lock the end of the file");
+
+        let scan = scan_spill_gops(&path).unwrap();
+        assert_eq!(scan.readable, 2, "the records before the unreadable stretch");
+        let failure = scan.read_failure.expect("the read failure is reported");
+        assert!(failure.downcast_ref::<SpillReadFailure>().is_some(), "{failure:#}");
+        // The plain count refuses to call that the length of the recording.
+        assert!(count_readable_spill_gops(&path).is_err());
+
+        drop(holder);
+        let scan = scan_spill_gops(&path).unwrap();
+        assert_eq!(scan.readable, 3);
+        assert!(scan.read_failure.is_none());
+
+        // A damaged tail is not a read failure: the recording simply ends before it.
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(len - 100).unwrap();
+        drop(f);
+        let scan = scan_spill_gops(&path).unwrap();
+        assert_eq!(scan.readable, 2);
+        assert!(scan.read_failure.is_none());
+        assert!(scan_spill_gops(&dir.join("missing.luma")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

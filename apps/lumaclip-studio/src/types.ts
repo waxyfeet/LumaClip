@@ -1,4 +1,6 @@
 export type VideoCodec = "av110_bit" | "hevc10_bit";
+/** A Library clip's codec: a capture codec, or H.264 for a clip made by an SDR export. */
+export type ClipCodec = VideoCodec | "h264";
 export type CaptureMode = "wgc_game_window" | "dxgi_monitor";
 export type ResolutionPreset = "native" | "p1080" | "p1440" | "p2160";
 export type QualityTier = "compact" | "balanced" | "archival" | "custom";
@@ -57,7 +59,7 @@ export interface ClipRecord {
   width: number;
   height: number;
   fps: number;
-  codec: VideoCodec;
+  codec: ClipCodec;
   is_hdr: boolean;
   hdr_stats: HdrLightStats;
   file_size_bytes: number;
@@ -325,6 +327,8 @@ export interface ExportResult {
   tonemap_cpu_fallback?: boolean;
   /** Why the GPU attempt failed, when the export fell back to the CPU tone-mapper. */
   tonemap_fallback_cause?: "filter_missing" | "attempt_failed" | null;
+  /** FFmpeg video encoder that wrote the file, or "copy" for a stream copy. */
+  video_encoder?: string | null;
 }
 
 export interface DiscordWebhookTarget {
