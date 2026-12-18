@@ -84,6 +84,31 @@ impl From<VideoCodec> for ClipCodec {
     }
 }
 
+/// One screenshot in the library. Screenshots have a table of their own: every row of
+/// `clips` is treated as a video (probed, trimmed, shrunk, pruned to the storage cap), by
+/// this version and by every earlier one that may open the same file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotRecord {
+    pub id: String,
+    pub title: String,
+    pub game_name: String,
+    pub game_exe: String,
+    /// The PNG.
+    pub file_path: PathBuf,
+    /// The untouched HDR capture (JPEG XR), for a screenshot taken in HDR that kept one.
+    pub hdr_original_path: Option<PathBuf>,
+    pub thumbnail_path: Option<PathBuf>,
+    pub created_at: DateTime<Utc>,
+    pub width: u32,
+    pub height: u32,
+    pub is_hdr: bool,
+    /// Brightest part of an HDR screenshot in nits; 0 for SDR.
+    pub peak_nits: u16,
+    /// The PNG and the HDR original together.
+    pub file_size_bytes: u64,
+    pub starred: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipRecord {
     pub id: String,
@@ -263,6 +288,148 @@ impl ClipCatalog {
             }
             tx.commit()?;
         }
+        if user_version < 3 {
+            // Screenshots. A new table: an earlier version opening this file does not look
+            // at it, and finds `clips` exactly as it knows it.
+            let tx = ImmediateTxGuard::begin(&self.conn)?;
+            let now: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if now < 3 {
+                self.conn.execute_batch(
+                    r#"
+                    CREATE TABLE IF NOT EXISTS screenshots (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        game_name TEXT NOT NULL,
+                        game_exe TEXT NOT NULL,
+                        file_path TEXT NOT NULL,
+                        hdr_original_path TEXT,
+                        thumbnail_path TEXT,
+                        created_at TEXT NOT NULL,
+                        width INTEGER NOT NULL,
+                        height INTEGER NOT NULL,
+                        is_hdr INTEGER NOT NULL,
+                        peak_nits INTEGER NOT NULL DEFAULT 0,
+                        file_size_bytes INTEGER NOT NULL,
+                        starred INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_screenshots_created_at ON screenshots(created_at DESC);
+                    PRAGMA user_version = 3;
+                    "#,
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn insert_screenshot(&self, shot: &ScreenshotRecord) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT OR REPLACE INTO screenshots (
+                id, title, game_name, game_exe, file_path, hdr_original_path, thumbnail_path,
+                created_at, width, height, is_hdr, peak_nits, file_size_bytes, starred
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "#,
+            params![
+                shot.id,
+                shot.title,
+                shot.game_name,
+                shot.game_exe,
+                shot.file_path.to_string_lossy().as_ref(),
+                shot.hdr_original_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                shot.thumbnail_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                shot.created_at.to_rfc3339(),
+                shot.width as i64,
+                shot.height as i64,
+                shot.is_hdr as i32,
+                shot.peak_nits as i64,
+                shot.file_size_bytes as i64,
+                shot.starred as i32,
+            ],
+        )?;
+        Ok(())
+    }
+
+    const SCREENSHOT_COLUMNS: &'static str =
+        "id, title, game_name, game_exe, file_path, hdr_original_path, thumbnail_path, \
+         created_at, width, height, is_hdr, peak_nits, file_size_bytes, starred";
+
+    fn row_to_screenshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScreenshotRecord> {
+        let id: String = r.get(0)?;
+        let created_str: String = r.get(7)?;
+        let path = |v: Option<String>| v.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        Ok(ScreenshotRecord {
+            title: r.get(1)?,
+            game_name: r.get(2)?,
+            game_exe: r.get(3)?,
+            file_path: PathBuf::from(r.get::<_, String>(4)?),
+            hdr_original_path: path(r.get(5)?),
+            thumbnail_path: path(r.get(6)?),
+            created_at: Self::parse_created_at(&id, &created_str)?,
+            width: r.get::<_, i64>(8)?.max(0) as u32,
+            height: r.get::<_, i64>(9)?.max(0) as u32,
+            is_hdr: r.get::<_, i64>(10)? != 0,
+            peak_nits: r.get::<_, i64>(11)?.clamp(0, u16::MAX as i64) as u16,
+            file_size_bytes: r.get::<_, i64>(12)?.max(0) as u64,
+            starred: r.get::<_, i64>(13)? != 0,
+            id,
+        })
+    }
+
+    /// Every screenshot, newest first.
+    pub fn list_screenshots(&self) -> Result<Vec<ScreenshotRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM screenshots ORDER BY created_at DESC",
+            Self::SCREENSHOT_COLUMNS
+        ))?;
+        let rows = stmt
+            .query_map([], Self::row_to_screenshot)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_screenshot(&self, id: &str) -> Result<Option<ScreenshotRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {} FROM screenshots WHERE id = ?1", Self::SCREENSHOT_COLUMNS),
+                params![id],
+                Self::row_to_screenshot,
+            )
+            .optional()?)
+    }
+
+    pub fn update_screenshot_thumbnail(&self, id: &str, thumb_path: Option<&Path>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE screenshots SET thumbnail_path = ?2 WHERE id = ?1",
+            params![id, thumb_path.map(|p| p.to_string_lossy().to_string())],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a screenshot from the library and, with `delete_files`, its PNG, its HDR
+    /// original and its thumbnail from disk.
+    pub fn delete_screenshot(&self, id: &str, delete_files: bool) -> Result<()> {
+        if delete_files {
+            let paths: Option<(String, Option<String>, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT file_path, hdr_original_path, thumbnail_path FROM screenshots WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((file_path, original, thumb)) = paths {
+                remove_file_if_exists(Path::new(&file_path))?;
+                for extra in [original, thumb].into_iter().flatten() {
+                    if !extra.trim().is_empty() {
+                        remove_file_if_exists(Path::new(&extra))?;
+                    }
+                }
+            }
+        }
+        self.conn
+            .execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -947,7 +1114,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     #[test]
@@ -1302,7 +1469,7 @@ mod tests {
         }
         let db = ClipCatalog::open(&path).unwrap();
         let version: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(db.get_clip("old").unwrap().unwrap().codec, ClipCodec::Av110Bit);
         let mut clip = make_test_clip("new", "New", "Game", dir.join("new.mp4"));
         clip.codec = ClipCodec::H264;
@@ -1612,6 +1779,122 @@ mod tests {
         assert!(existing_thumb.exists());
         assert!(!orphaned_thumb.exists());
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_screenshot(id: &str, dir: &Path, seconds_ago: i64) -> ScreenshotRecord {
+        ScreenshotRecord {
+            id: id.to_string(),
+            title: format!("Shot {id}"),
+            game_name: "Game".into(),
+            game_exe: "game.exe".into(),
+            file_path: dir.join(format!("{id}.png")),
+            hdr_original_path: None,
+            thumbnail_path: None,
+            created_at: Utc::now() - ChronoDuration::seconds(seconds_ago),
+            width: 3840,
+            height: 2160,
+            is_hdr: false,
+            peak_nits: 0,
+            file_size_bytes: 1234,
+            starred: false,
+        }
+    }
+
+    #[test]
+    fn screenshots_are_stored_listed_newest_first_and_kept_apart_from_clips() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_shots_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open_in_memory().unwrap();
+
+        let older = make_test_screenshot("older", &dir, 60);
+        let mut newer = make_test_screenshot("newer", &dir, 5);
+        newer.is_hdr = true;
+        newer.peak_nits = 1200;
+        newer.hdr_original_path = Some(dir.join("newer.jxr"));
+        db.insert_screenshot(&older).unwrap();
+        db.insert_screenshot(&newer).unwrap();
+        let clip = make_test_clip("clip", "Clip", "Game", dir.join("clip.mp4"));
+        db.insert_clip(&clip).unwrap();
+
+        let listed = db.list_screenshots().unwrap();
+        assert_eq!(listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["newer", "older"]);
+        // What went in comes out (times are stored to the second or better).
+        let got = db.get_screenshot("newer").unwrap().unwrap();
+        assert_eq!(got.created_at.timestamp(), newer.created_at.timestamp());
+        assert_eq!(ScreenshotRecord { created_at: newer.created_at, ..got }, newer);
+        assert!(db.get_screenshot("missing").unwrap().is_none());
+
+        // A screenshot is not a clip and a clip is not a screenshot.
+        assert_eq!(db.list_clips(&ClipQuery::default()).unwrap().len(), 1);
+        assert!(db.get_clip("newer").unwrap().is_none());
+        assert!(db.get_screenshot("clip").unwrap().is_none());
+        // Screenshots do not count towards the cap that deletes old unstarred clips.
+        assert_eq!(db.unstarred_storage_bytes().unwrap(), clip.file_size_bytes);
+
+        db.update_screenshot_thumbnail("older", Some(&dir.join("older.webp"))).unwrap();
+        assert_eq!(
+            db.get_screenshot("older").unwrap().unwrap().thumbnail_path,
+            Some(dir.join("older.webp"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_screenshot_removes_its_three_files_and_only_those() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_shotdel_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let mut shot = make_test_screenshot("a", &dir, 1);
+        shot.hdr_original_path = Some(dir.join("a.jxr"));
+        shot.thumbnail_path = Some(dir.join("a.webp"));
+        let keep = make_test_screenshot("b", &dir, 2);
+        for name in ["a.png", "a.jxr", "a.webp", "b.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        db.insert_screenshot(&shot).unwrap();
+        db.insert_screenshot(&keep).unwrap();
+
+        // Out of the library only: the files stay.
+        db.delete_screenshot("b", false).unwrap();
+        assert!(dir.join("b.png").exists());
+        assert!(db.get_screenshot("b").unwrap().is_none());
+
+        db.delete_screenshot("a", true).unwrap();
+        for name in ["a.png", "a.jxr", "a.webp"] {
+            assert!(!dir.join(name).exists(), "{name} should be gone");
+        }
+        assert!(dir.join("b.png").exists());
+        assert!(db.list_screenshots().unwrap().is_empty());
+        // Deleting what is not there is not an error, with files already gone or not.
+        db.delete_screenshot("a", true).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_library_from_before_screenshots_gets_the_table_and_keeps_its_clips() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_dbv2_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.db");
+        {
+            let db = ClipCatalog::open(&path).unwrap();
+            db.insert_clip(&make_test_clip("old", "Old", "Game", dir.join("old.mp4"))).unwrap();
+            // Put it back the way the previous version left it.
+            db.conn
+                .execute_batch("DROP TABLE screenshots; PRAGMA user_version = 2;")
+                .unwrap();
+        }
+        let db = ClipCatalog::open(&path).unwrap();
+        let version: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 3);
+        assert!(db.get_clip("old").unwrap().is_some());
+        assert!(db.list_screenshots().unwrap().is_empty());
+        db.insert_screenshot(&make_test_screenshot("s", &dir, 0)).unwrap();
+        drop(db);
+        // Opening it again changes nothing.
+        let db = ClipCatalog::open(&path).unwrap();
+        assert_eq!(db.list_screenshots().unwrap().len(), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,13 +4,30 @@ export type HotkeyField =
   | "save_replay"
   | "drop_marker"
   | "toggle_manual_record"
-  | "toggle_replay";
+  | "toggle_replay"
+  | "take_screenshot";
+
+/** The hotkeys that may be left without a key. */
+const OPTIONAL_HOTKEY_FIELDS: ReadonlySet<HotkeyField> = new Set<HotkeyField>([
+  "toggle_replay",
+  "take_screenshot",
+]);
+
+/** Every hotkey, in the order Settings lists them. */
+const HOTKEY_FIELDS: HotkeyField[] = [
+  "save_replay",
+  "drop_marker",
+  "toggle_manual_record",
+  "toggle_replay",
+  "take_screenshot",
+];
 
 export const HOTKEY_FIELD_LABELS: Record<HotkeyField, string> = {
   save_replay: "Save Replay",
   drop_marker: "Drop Highlight Pin",
   toggle_manual_record: "Toggle Manual Recording",
   toggle_replay: "Toggle Instant Replay",
+  take_screenshot: "Take Screenshot",
 };
 
 const SINGLE_KEY_ALLOWED = new Set([
@@ -151,18 +168,13 @@ export function assignExclusiveHotkey(
 ): {
   nextHotkeys: AppConfig["hotkeys"];
   swappedWithLabel: string | null;
+  /** Set when nothing was changed: the action that has the key and cannot give it up. */
+  takenByLabel: string | null;
 } {
   const norm = newCombo.trim().toLowerCase();
   const currentTargetVal = hotkeys[targetField] ?? null;
-  const fields: HotkeyField[] = [
-    "save_replay",
-    "drop_marker",
-    "toggle_manual_record",
-    "toggle_replay",
-  ];
-
   let swappedWith: HotkeyField | null = null;
-  for (const f of fields) {
+  for (const f of HOTKEY_FIELDS) {
     if (f === targetField) continue;
     const val = hotkeys[f];
     if (val && val.trim().toLowerCase() === norm) {
@@ -171,30 +183,37 @@ export function assignExclusiveHotkey(
     }
   }
 
-  const nextHotkeys: AppConfig["hotkeys"] = { ...hotkeys };
-  nextHotkeys[targetField] = newCombo;
-  if (swappedWith) {
-    if (swappedWith === "toggle_replay") {
-      nextHotkeys.toggle_replay = currentTargetVal;
-    } else if (currentTargetVal) {
-      nextHotkeys[swappedWith] = currentTargetVal;
-    }
+  // A swap hands the other action the target's old key. An optional action can take "no
+  // key" in exchange; a required one cannot, so an unset hotkey does not take its key
+  // (that used to leave both on one key under a notice that said "swapped").
+  if (swappedWith && !currentTargetVal && !OPTIONAL_HOTKEY_FIELDS.has(swappedWith)) {
+    return {
+      nextHotkeys: hotkeys,
+      swappedWithLabel: null,
+      takenByLabel: HOTKEY_FIELD_LABELS[swappedWith],
+    };
   }
+
+  // Typed as plain strings for the writes below; an optional hotkey may also hold null.
+  const next: Partial<Record<HotkeyField, string | null>> = { ...hotkeys };
+  next[targetField] = newCombo;
+  if (swappedWith) {
+    next[swappedWith] = currentTargetVal;
+  }
+  const nextHotkeys = next as AppConfig["hotkeys"];
 
   return {
     nextHotkeys,
     swappedWithLabel: swappedWith ? HOTKEY_FIELD_LABELS[swappedWith] : null,
+    takenByLabel: null,
   };
 }
 
 export function findDuplicateHotkeys(hotkeys: AppConfig["hotkeys"]): string | null {
   const seen = new Map<string, string>();
-  const entries: Array<[HotkeyField, string | null | undefined]> = [
-    ["save_replay", hotkeys.save_replay],
-    ["drop_marker", hotkeys.drop_marker],
-    ["toggle_manual_record", hotkeys.toggle_manual_record],
-    ["toggle_replay", hotkeys.toggle_replay],
-  ];
+  const entries: Array<[HotkeyField, string | null | undefined]> = HOTKEY_FIELDS.map(
+    (field) => [field, hotkeys[field]]
+  );
   for (const [field, val] of entries) {
     const trimmed = val?.trim();
     if (!trimmed) continue;

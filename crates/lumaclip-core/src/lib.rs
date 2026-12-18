@@ -1,5 +1,6 @@
 pub mod config;
 pub mod db;
+pub mod frame;
 pub mod hdr;
 pub mod ipc;
 
@@ -11,6 +12,7 @@ use uuid::Uuid;
 pub use chrono;
 pub use config::*;
 pub use db::*;
+pub use frame::*;
 pub use hdr::*;
 pub use ipc::*;
 
@@ -28,18 +30,21 @@ pub fn is_safe_id(id: &str) -> bool {
 /// - If `configured_dir` already ends with `LumaClip` (case-insensitive), it is used directly as `root`.
 /// - Otherwise (e.g. `F:\` or `D:\Recordings`), nests inside `<configured_dir>\LumaClip`.
 /// - Stores all captured/trimmed clips in `root\Clips` and shared/transcoded exports in `root\Exports`.
+/// - Stores screenshots in `root\Screenshots`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageLayout {
     pub root: PathBuf,
     pub clips_dir: PathBuf,
     pub exports_dir: PathBuf,
+    pub screenshots_dir: PathBuf,
 }
 
 pub fn resolve_storage_layout(configured_dir: &Path) -> StorageLayout {
     use std::path::Component;
 
-    // Picking the existing `...\LumaClip\Clips` (or `Exports`) folder - the one Explorer shows
-    // the clips in - must resolve to the same root, not nest a second `LumaClip\Clips` in it.
+    // Picking the existing `...\LumaClip\Clips` (or `Exports`, `Screenshots`) folder - the one
+    // Explorer shows the clips in - must resolve to the same root, not nest a second
+    // `LumaClip\Clips` in it.
     let names: Vec<String> = configured_dir
         .components()
         .filter_map(|c| match c {
@@ -48,7 +53,7 @@ pub fn resolve_storage_layout(configured_dir: &Path) -> StorageLayout {
         })
         .collect();
     if let [.., parent, last] = names.as_slice() {
-        if parent == "lumaclip" && (last == "clips" || last == "exports") {
+        if parent == "lumaclip" && matches!(last.as_str(), "clips" | "exports" | "screenshots") {
             if let Some(root) = configured_dir.parent() {
                 return resolve_storage_layout(root);
             }
@@ -82,6 +87,7 @@ pub fn resolve_storage_layout(configured_dir: &Path) -> StorageLayout {
     StorageLayout {
         clips_dir: root.join("Clips"),
         exports_dir: root.join("Exports"),
+        screenshots_dir: root.join("Screenshots"),
         root,
     }
 }
@@ -249,7 +255,12 @@ mod tests {
         let root = Path::new("D:\\Videos\\LumaClip");
         let expected = resolve_storage_layout(root);
         assert_eq!(expected.clips_dir, root.join("Clips"));
-        for picked in ["D:\\Videos\\LumaClip\\Clips", "D:\\Videos\\lumaclip\\exports\\"] {
+        assert_eq!(expected.screenshots_dir, root.join("Screenshots"));
+        for picked in [
+            "D:\\Videos\\LumaClip\\Clips",
+            "D:\\Videos\\lumaclip\\exports\\",
+            "D:\\Videos\\LumaClip\\Screenshots",
+        ] {
             let layout = resolve_storage_layout(Path::new(picked));
             assert!(
                 layout.clips_dir.to_string_lossy().eq_ignore_ascii_case("D:\\Videos\\LumaClip\\Clips"),

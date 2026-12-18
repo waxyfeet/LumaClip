@@ -13,9 +13,10 @@ pub const HK_SAVE_REPLAY: i32 = 1;
 pub const HK_DROP_MARKER: i32 = 2;
 pub const HK_MANUAL_REC: i32 = 3;
 pub const HK_TOGGLE_REPLAY: i32 = 4;
+pub const HK_TAKE_SCREENSHOT: i32 = 5;
 
 /// Registers global hotkeys for Save Replay, Drop Highlight Pin, Toggle Manual Record,
-/// and optional Toggle Instant Replay. Returns human-readable conflict/parse warnings
+/// and the optional Toggle Instant Replay and Take Screenshot. Returns human-readable conflict/parse warnings
 /// suitable for `DaemonTelemetry.hotkey_warnings`.
 pub fn register_hotkeys(cfg: &HotkeyConfig) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -52,6 +53,14 @@ pub fn register_hotkeys(cfg: &HotkeyConfig) -> Vec<String> {
     {
         check_and_reg(HK_TOGGLE_REPLAY, "Toggle Instant Replay", combo);
     }
+    if let Some(combo) = cfg
+        .take_screenshot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        check_and_reg(HK_TAKE_SCREENSHOT, "Take Screenshot", combo);
+    }
     warnings
 }
 
@@ -67,6 +76,7 @@ pub fn unregister_hotkeys() {
         let _ = UnregisterHotKey(None, HK_DROP_MARKER);
         let _ = UnregisterHotKey(None, HK_MANUAL_REC);
         let _ = UnregisterHotKey(None, HK_TOGGLE_REPLAY);
+        let _ = UnregisterHotKey(None, HK_TAKE_SCREENSHOT);
     }
 }
 
@@ -83,6 +93,7 @@ fn register_one(id: i32, action_label: &str, combo: &str) -> Option<String> {
                 if combo.eq_ignore_ascii_case("Alt+F10")
                     || combo.eq_ignore_ascii_case("Alt+F9")
                     || combo.eq_ignore_ascii_case("Alt+F8")
+                    || combo.eq_ignore_ascii_case("Alt+F1")
                 {
                     " (already claimed by another app such as NVIDIA Overlay / GeForce Experience)"
                 } else {
