@@ -23,6 +23,20 @@ export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [clips, setClips] = useState<ClipRecord[]>([]);
   const [storage, setStorage] = useState({ unstarred_bytes: 0, cap_gb: 50 });
+  // Whether the storage figures have been read at least once (they are zeros until then).
+  const [storageKnown, setStorageKnown] = useState(false);
+  // Whether the clip list has been read at least once, and why the last read failed (null
+  // when it worked). Until the first answer `clips` is empty without meaning "no clips".
+  const [libraryLoaded, setLibraryLoaded] = useState(false);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const libraryErrorRef = useRef<string | null>(null);
+  libraryErrorRef.current = libraryError;
+  // True while a refresh the user asked for (Try Again, the refresh button, F5) is running.
+  const [libraryRetrying, setLibraryRetrying] = useState(false);
+  // Refreshes of the clip list overlap (a save, a focus change and a recorder event can
+  // each start one), so their answers can arrive out of order. Numbered in starting order:
+  // the last one started, the newest whose list is on screen, the newest that failed.
+  const librarySeqRef = useRef({ started: 0, applied: 0, failed: 0 });
 
   const [filter, setFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
@@ -78,22 +92,45 @@ export function App() {
       })
       .catch((e) => console.error(e));
 
-    try {
-      const [list, st] = await Promise.all([
-        invoke<ClipRecord[]>("list_clips", {
-          query: { hdr_only: false, starred_only: false },
-        }),
-        invoke<{ unstarred_bytes: number; cap_gb: number }>("get_storage_stats"),
-      ]);
+    const seqs = librarySeqRef.current;
+    const seq = ++seqs.started;
+    // The list and the storage figures are read separately: the figures failing (they need
+    // the settings file) must not be reported as the clip list failing.
+    const [listResult, storageResult] = await Promise.allSettled([
+      invoke<ClipRecord[]>("list_clips", {
+        query: { hdr_only: false, starred_only: false },
+      }),
+      invoke<{ unstarred_bytes: number; cap_gb: number }>("get_storage_stats"),
+    ]);
+
+    if (listResult.status === "fulfilled") {
+      // An older answer arriving late must not replace a newer list.
+      if (seq < seqs.applied) return;
+      seqs.applied = seq;
+      const list = listResult.value;
       setClips(list);
-      setStorage(st);
+      setLibraryLoaded(true);
+      // A newer refresh has already failed: this list is the newest there is, and still
+      // possibly out of date, so that failure stays on screen.
+      if (seqs.failed < seq) setLibraryError(null);
       setActiveBundle((prev) => {
         if (!prev) return null;
         const updated = list.find((c) => c.id === prev.clip.id);
         return updated ? { ...prev, clip: updated } : prev;
       });
-    } catch (e) {
-      console.error(e);
+      if (storageResult.status === "fulfilled") {
+        setStorage(storageResult.value);
+        setStorageKnown(true);
+      } else {
+        // The last figures that were read stay (or the dash, if none were).
+        console.error(storageResult.reason);
+      }
+    } else {
+      console.error(listResult.reason);
+      seqs.failed = Math.max(seqs.failed, seq);
+      // The list on screen (if any) stays: it is the last one that was read. A failure
+      // older than that list says nothing about it.
+      if (seq > seqs.applied) setLibraryError(String(listResult.reason));
     }
   }, []);
 
@@ -101,12 +138,14 @@ export function App() {
     async (force: boolean) => {
       try {
         const removed = await invoke<number>("reconcile_library", { force });
-        if (removed > 0 || force) {
+        // While the last read is shown as failed, every chance to read again is taken
+        // (coming back to the window is one): the error would otherwise stay until asked.
+        if (removed > 0 || force || libraryErrorRef.current !== null) {
           await refreshLibrary();
         }
       } catch (e) {
         console.warn("Library reconcile failed:", e);
-        if (force) {
+        if (force || libraryErrorRef.current !== null) {
           await refreshLibrary();
         }
       }
@@ -384,6 +423,10 @@ export function App() {
       ) : (
         <ClipLibrary
           clips={clips}
+          libraryLoaded={libraryLoaded}
+          libraryError={libraryError}
+          libraryRetrying={libraryRetrying}
+          storageKnown={storageKnown}
           mediaBaseUrl={mediaBaseUrl}
           thumbVersions={thumbVersions}
           telemetry={telemetry}
@@ -399,7 +442,11 @@ export function App() {
           onFilterChange={setFilter}
           onSearchChange={setSearch}
           onOpenClip={handleOpenClip}
-          onRefreshLibrary={() => void reconcileAndRefresh(true)}
+          onRefreshLibrary={() => {
+            if (libraryRetrying) return;
+            setLibraryRetrying(true);
+            void reconcileAndRefresh(true).finally(() => setLibraryRetrying(false));
+          }}
           onOpenSettings={() => openSettings("video")}
           onToggleStar={async (clip) => {
             try {

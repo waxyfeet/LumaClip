@@ -499,6 +499,10 @@ select,
   padding: 16px 18px 20px;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  /* Rows keep the height of their cards. With the default (auto) a card that clips its
+     overflow may be shrunk to nothing, so a library taller than the window squeezed every
+     row to fit instead of scrolling. */
+  grid-auto-rows: max-content;
   gap: 16px;
   align-content: start;
 }

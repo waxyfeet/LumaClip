@@ -24,8 +24,22 @@ import {
   type HardwareCapabilities,
 } from "../types";
 
+/**
+ * Where the clip grid was scrolled to. The Library is taken off screen while the editor is
+ * open and built again on the way back; without this it would come back at the top.
+ */
+let lastGridScrollTop = 0;
+
 interface ClipLibraryProps {
   clips: ClipRecord[];
+  /** False until the clip list has been read once: `clips` is empty, not "no clips". */
+  libraryLoaded: boolean;
+  /** Why the last read of the clip list failed; null when it worked. */
+  libraryError: string | null;
+  /** True while a refresh the user asked for is running. */
+  libraryRetrying: boolean;
+  /** False until the storage figures have been read once. */
+  storageKnown: boolean;
   mediaBaseUrl: string;
   thumbVersions: Record<string, number>;
   telemetry: DaemonTelemetry | null;
@@ -53,6 +67,10 @@ interface ClipLibraryProps {
 
 export function ClipLibrary({
   clips,
+  libraryLoaded,
+  libraryError,
+  libraryRetrying,
+  storageKnown,
   mediaBaseUrl,
   thumbVersions,
   telemetry,
@@ -79,6 +97,13 @@ export function ClipLibrary({
 }: ClipLibraryProps) {
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const confirmBarRef = useRef<HTMLDivElement | null>(null);
+
+  // The confirmation opens under its card: on the last visible row that is below the fold.
+  useEffect(() => {
+    if (confirmDeleteId) confirmBarRef.current?.scrollIntoView({ block: "nearest" });
+  }, [confirmDeleteId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -166,7 +191,7 @@ export function ClipLibrary({
             <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
               <Film size={14} /> All Clips
             </span>
-            <span className="mono" style={{ fontSize: 11 }}>{clips.length}</span>
+            <span className="mono" style={{ fontSize: 11 }}>{libraryLoaded ? clips.length : "–"}</span>
           </button>
           <button
             type="button"
@@ -176,7 +201,7 @@ export function ClipLibrary({
             <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
               <Sparkles size={14} color="var(--accent-amber)" /> HDR 10-Bit
             </span>
-            <span className="mono" style={{ fontSize: 11 }}>{hdrCount}</span>
+            <span className="mono" style={{ fontSize: 11 }}>{libraryLoaded ? hdrCount : "–"}</span>
           </button>
           <button
             type="button"
@@ -186,7 +211,7 @@ export function ClipLibrary({
             <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
               <Star size={14} color="#fbbf24" /> Starred
             </span>
-            <span className="mono" style={{ fontSize: 11 }}>{starredCount}</span>
+            <span className="mono" style={{ fontSize: 11 }}>{libraryLoaded ? starredCount : "–"}</span>
           </button>
         </div>
 
@@ -211,12 +236,14 @@ export function ClipLibrary({
           <div className="field-row">
             <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>Unstarred Cap</span>
             <span className="mono" style={{ fontSize: 11 }}>
-              {capGb > 0
+              {!storageKnown
+                ? "–"
+                : capGb > 0
                 ? `${formatBytes(unstarredBytes)} / ${capGb} GB`
                 : `${formatBytes(unstarredBytes)} · auto-cleanup off`}
             </span>
           </div>
-          {capGb > 0 && (
+          {storageKnown && capGb > 0 && (
             <div className="storage-bar">
               <div className="storage-fill" style={{ width: `${pct}%` }} />
             </div>
@@ -250,9 +277,11 @@ export function ClipLibrary({
                 ? "Starred Highlights"
                 : selectedFilter}
             </h2>
-            <span className="mono" style={{ color: "var(--text-muted)", fontSize: 12 }}>
-              {filtered.length} clips
-            </span>
+            {libraryLoaded && (
+              <span className="mono" style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                {filtered.length} clips
+              </span>
+            )}
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -425,7 +454,103 @@ export function ClipLibrary({
           </div>
         </div>
 
-        {filtered.length === 0 ? (
+        {/* A refresh failed after the list had been read: the last list stays, and says so. */}
+        {libraryLoaded && libraryError && (
+          <div
+            className="status-banner"
+            role="alert"
+            style={{
+              borderColor: "rgba(251, 113, 133, 0.55)",
+              background: "rgba(127, 29, 29, 0.22)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+              <AlertTriangle size={18} color="#fb7185" />
+              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: "#fecdd3" }}>
+                  Could not refresh the clip library
+                </div>
+                <div
+                  className="selectable"
+                  style={{
+                    fontSize: 11.5,
+                    color: "rgba(254, 205, 211, 0.85)",
+                    wordBreak: "break-word",
+                  }}
+                >
+                  This list is from the last time it could be read and may be out of date. (
+                  {libraryError})
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              disabled={libraryRetrying}
+              onClick={onRefreshLibrary}
+            >
+              <RefreshCw size={13} /> {libraryRetrying ? "Trying Again..." : "Try Again"}
+            </button>
+          </div>
+        )}
+
+        {!libraryLoaded ? (
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 10,
+              color: "var(--text-secondary)",
+              padding: 24,
+            }}
+          >
+            {libraryError ? (
+              <div
+                role="alert"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                <AlertTriangle size={36} color="#fb7185" />
+                <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)" }}>
+                  Could not load the clip library
+                </div>
+                <div style={{ maxWidth: 460, textAlign: "center", lineHeight: 1.5 }}>
+                  The list of clips could not be read, so none can be shown. Recordings are kept
+                  as files in your clips folder; the folder button in the top bar opens it.
+                </div>
+                <div
+                  className="selectable mono"
+                  style={{
+                    maxWidth: 460,
+                    textAlign: "center",
+                    fontSize: 11.5,
+                    color: "#fda4af",
+                    wordBreak: "break-word",
+                  }}
+                >
+                  {libraryError}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={libraryRetrying}
+                  onClick={onRefreshLibrary}
+                >
+                  <RefreshCw size={13} /> {libraryRetrying ? "Trying Again..." : "Try Again"}
+                </button>
+              </div>
+            ) : (
+              <div role="status">Loading clips...</div>
+            )}
+          </div>
+        ) : filtered.length === 0 ? (
           <div
             style={{
               flex: 1,
@@ -454,13 +579,30 @@ export function ClipLibrary({
             </div>
           </div>
         ) : (
-          <div className="clip-grid">
+          <div
+            className="clip-grid"
+            ref={(el) => {
+              // Only when the grid is put on screen, not on every redraw.
+              if (el && gridRef.current !== el) {
+                gridRef.current = el;
+                el.scrollTop = lastGridScrollTop;
+              }
+            }}
+            onScroll={(e) => {
+              lastGridScrollTop = e.currentTarget.scrollTop;
+            }}
+          >
             {filtered.map((clip) => (
               <article key={clip.id} className="clip-card">
                 <button
                   type="button"
                   className="clip-card-open-btn"
-                  onClick={() => onOpenClip(clip)}
+                  onClick={() => {
+                    // Taken here too: the scroll event for the last movement may not
+                    // have arrived yet.
+                    if (gridRef.current) lastGridScrollTop = gridRef.current.scrollTop;
+                    onOpenClip(clip);
+                  }}
                 >
                   <div className="clip-thumb-wrap">
                     {clip.thumbnail_path && mediaBaseUrl ? (
@@ -548,7 +690,7 @@ export function ClipLibrary({
                 </div>
 
                 {confirmDeleteId === clip.id && (
-                  <div className="delete-confirm-bar">
+                  <div className="delete-confirm-bar" ref={confirmBarRef}>
                     <span style={{ color: "#fda4af", fontWeight: 600 }}>Delete MP4 from disk?</span>
                     <div style={{ display: "flex", gap: 6 }}>
                       <button

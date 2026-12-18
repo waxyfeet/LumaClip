@@ -235,6 +235,9 @@ export function TopBar({
           type="button"
           className="btn btn-primary"
           disabled={!replayEnabled || savingReplay}
+          // The text label is hidden in a narrow window: without these the button had no name.
+          title={savingReplay ? "Saving Replay..." : "Save Replay"}
+          aria-label={savingReplay ? "Saving Replay..." : "Save Replay"}
           onClick={onSaveReplay}
         >
           <Save size={13} />
