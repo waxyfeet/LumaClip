@@ -32,7 +32,7 @@
           <div class="hero-side">
             <p class="lead">Built for RTX 40-series AV1 capture, inline trimming, and one-click Discord fitting.</p>
             <div class="actions">
-              <a class="btn btn--primary" href="https://github.com/waxyfeet/LumaClip/releases" target="_blank" rel="noopener">Download v1.0.0</a>
+              <a class="btn btn--primary" href="https://github.com/waxyfeet/LumaClip/releases/latest" target="_blank" rel="noopener">Download v1.0.0</a>
               <a class="btn" href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub Repo</a>
             </div>
           </div>
@@ -116,8 +116,8 @@
               </div>
             </div>
             <figcaption class="print-caption">
-              <span class="plate-num">Plate 02 — HDR Lab Split (Original vs. BT.2390 100-nit tone-map, MaxCLL 622 nits)</span>
-              <span>3-way HLSL capture shader</span>
+              <span class="plate-num">Plate 02 — HDR Lab Split (approximate preview; FFmpeg libplacebo renders the export, MaxCLL 622 nits)</span>
+              <span>Zero-copy HLSL capture shaders</span>
             </figcaption>
           </figure>
         </div>
@@ -128,8 +128,8 @@
       <div class="container split-grid">
         <div class="split-copy">
           <h2>Cut inline, paste in Discord.</h2>
-          <p class="lead">No second editor and no bitrate guesswork. Split and remove dead sections right on the timeline, mute Discord chatter on its own audio lane, and fit to 10, 20, 25, 50, or 100 MB in one click.</p>
-          <p class="muted">WASAPI Process Loopback captures Game, Voice, Mic, and Other Desktop on separate tracks so you can pull a loud voice call out of a clean clutch clip.</p>
+          <p class="lead">No second editor and no bitrate guesswork. Split dead sections on the timeline, shrink clips in place, export for Shorts/Reels/TikTok or X, or fit to 10, 20, 25, 50, 100 MB (or any custom size) for Discord in one click.</p>
+          <p class="muted">WASAPI Process Loopback captures Game, Voice, Mic, and Other Desktop into separate AAC tracks (Other Desktop also carries voice apps, and Game falls back to system audio when per-app loopback isn't available).</p>
         </div>
 
         <figure>
@@ -164,8 +164,8 @@
           <div class="sheet-row">
             <span class="small">Video Hardware</span>
             <div>
-              <div class="sheet-value">NVIDIA RTX 40-Series+ AV1 10-Bit Dual-NVENC</div>
-              <p class="sheet-sub">Zero CUDA contention with Split-Frame encode; automatic HEVC 10-bit fallback on RTX 20 and 30-series.</p>
+              <div class="sheet-value">NVIDIA RTX 40/50-Series AV1 10-Bit NVENC</div>
+              <p class="sheet-sub">Zero CUDA contention with Dual-NVENC Split-Frame on dual-encoder RTX 40/50 cards; automatic HEVC 10-bit fallback on RTX 20 and 30-series.</p>
             </div>
           </div>
           <div class="sheet-row">
@@ -179,7 +179,7 @@
             <span class="small">Audio Routing</span>
             <div>
               <div class="sheet-value">4-Track WASAPI Process Loopback</div>
-              <p class="sheet-sub">Independent Game, Discord/Voice, Mic, and Other Desktop tracks with mute, solo, and gain.</p>
+              <p class="sheet-sub">Separate Game, Discord/Voice, Mic, and Other Desktop tracks with mute, solo, gain, and noise reduction (Other Desktop includes voice apps).</p>
             </div>
           </div>
           <div class="sheet-row">
