@@ -254,16 +254,18 @@ export function SettingsModal({
       const combo = parsed.combo;
       // Computed outside the state updater: an updater may run later, during render, after
       // the notice below was already set - which dropped the "swapped" message.
-      const { nextHotkeys, swappedWithLabel } = assignExclusiveHotkey(
+      const { nextHotkeys, swappedWithLabel, takenByLabel } = assignExclusiveHotkey(
         draftRef.current.hotkeys,
         capturingKey,
         combo
       );
       setDraft((d) => ({ ...d, hotkeys: nextHotkeys }));
       setHotkeyNotice(
-        swappedWithLabel
-          ? `Swapped "${combo}" with ${swappedWithLabel} so every hotkey stays unique.`
-          : null
+        takenByLabel
+          ? `"${combo}" is the ${takenByLabel} hotkey. Pick another combination, or change that hotkey first.`
+          : swappedWithLabel
+            ? `Swapped "${combo}" with ${swappedWithLabel} so every hotkey stays unique.`
+            : null
       );
       setCapturingKey(null);
     };
@@ -1239,7 +1241,7 @@ export function SettingsModal({
                 <span className="field-label-with-tip">
                   <span className="panel-label">Global Hotkeys</span>
                   <HelpTip
-                    text="Works while playing fullscreen games. Single keys work for F1–F12, PageUp/Down, Insert, Home, End, Pause, and Numpad 0–9. Duplicate hotkeys automatically swap cleanly."
+                    text="Works while playing fullscreen games. Single keys work for F1–F12, PageUp/Down, Insert, Home, End, Pause, and Numpad 0–9. A key that another action already has is swapped with it."
                     recommendation="F9 / F10 or Alt+F9 / Alt+F10."
                   />
                 </span>
@@ -1256,6 +1258,7 @@ export function SettingsModal({
                         drop_marker: "Alt+F9",
                         toggle_manual_record: "Alt+F8",
                         toggle_replay: null,
+                        take_screenshot: "Alt+F1",
                       },
                     }));
                   }}
@@ -1349,6 +1352,44 @@ export function SettingsModal({
                         setDraft((d) => ({
                           ...d,
                           hotkeys: { ...d.hotkeys, toggle_replay: null },
+                        }))
+                      }
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="field-row">
+                <span>Take Screenshot (Optional)</span>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`btn hotkey-btn ${
+                      capturingKey === "take_screenshot" ? "recording" : ""
+                    }`}
+                    onClick={() => {
+                      setHotkeyNotice(null);
+                      setCapturingKey("take_screenshot");
+                    }}
+                  >
+                    <span>
+                      {capturingKey === "take_screenshot"
+                        ? "Press key..."
+                        : draft.hotkeys.take_screenshot || "Not Set"}
+                    </span>
+                    <Keyboard size={12} />
+                  </button>
+                  {draft.hotkeys.take_screenshot && (
+                    <button
+                      type="button"
+                      className="btn btn-icon"
+                      title="Clear hotkey"
+                      aria-label="Clear take screenshot hotkey"
+                      onClick={() =>
+                        setDraft((d) => ({
+                          ...d,
+                          hotkeys: { ...d.hotkeys, take_screenshot: null },
                         }))
                       }
                     >

@@ -665,6 +665,53 @@ pub fn generate_tonemapped_thumbnail(
     finalize_tmp_file(&tmp_path, thumb_path)
 }
 
+/// Makes the Library thumbnail (640 wide WebP, like a clip's) of a picture that is already
+/// SDR, such as a screenshot's PNG.
+pub fn generate_image_thumbnail(
+    image_path: &Path,
+    thumb_path: &Path,
+    ffmpeg_override: Option<&Path>,
+) -> Result<()> {
+    let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
+    if let Some(parent) = thumb_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = tmp_path_with_ext(thumb_path, "webp");
+    let out = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-i",
+            &image_path.to_string_lossy(),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=640:-2:flags=lanczos",
+            "-c:v",
+            "libwebp",
+            "-quality",
+            "82",
+            &tmp_path.to_string_lossy(),
+        ])
+        .creation_flags(BACKGROUND_SPAWN_FLAGS)
+        .output()
+        .context("Failed to run ffmpeg for thumbnail generation")?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!(
+            "Thumbnail generation failed with {}: {}",
+            out.status,
+            err.trim()
+        ));
+    }
+    finalize_tmp_file(&tmp_path, thumb_path)
+}
+
 /// Generates a fast GPU tone-mapped 1080p SDR H.264 preview proxy for WebView2 playback.
 /// Uses NVDEC hardware decode (`-hwaccel cuda`) + GPU Vulkan `libplacebo` first, with automatic
 /// software-decode and CPU `zscale` fallback, and writes atomically.

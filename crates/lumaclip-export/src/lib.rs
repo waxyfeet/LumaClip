@@ -2,16 +2,18 @@ pub mod clipboard;
 pub mod discord_fit;
 pub mod ffmpeg;
 pub mod shrink;
+pub mod still;
 pub mod tonemap;
 
 pub use clipboard::{copy_file_to_clipboard, copy_png_and_dib_to_clipboard};
 pub use discord_fit::{compute_discord_fit_plan, reduced_fps, DiscordFitPlan, MIN_OUTPUT_HEIGHT};
 pub use ffmpeg::{
-    count_audio_streams, extract_audio_tracks_and_peaks, probe_video_codec_name, generate_filmstrip_frames, generate_preview_proxy,
+    count_audio_streams, extract_audio_tracks_and_peaks, probe_video_codec_name, generate_filmstrip_frames, generate_image_thumbnail, generate_preview_proxy,
     generate_tonemapped_thumbnail, grab_still_frame_to_clipboard, probe_ffmpeg_status,
     resolve_ffmpeg_binary, run_ffmpeg_with_progress, run_ffmpeg_with_progress_cancellable,
     try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
 };
+pub use still::{write_still, WrittenStill};
 pub use tonemap::{ToneMapAlgorithm, ToneMapParams};
 
 use anyhow::{anyhow, Context, Result};

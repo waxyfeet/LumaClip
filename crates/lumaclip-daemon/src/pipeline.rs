@@ -23,10 +23,12 @@ use lumaclip_core::{
     RingStorageMode,
 };
 use lumaclip_encode::{NvencEncoder, NvencSessionConfig, DEFAULT_GOP_SECS};
+use crate::screenshot::{make_screenshot_thumbnail, save_screenshot, ScreenshotMeta};
+use lumaclip_capture::PendingFrameGrab;
 use lumaclip_export::generate_tonemapped_thumbnail;
 use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender as UiSender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -61,6 +63,17 @@ pub enum DaemonUiEvent {
     },
     ThumbnailReady {
         clip_id: String,
+        thumbnail_path: String,
+    },
+    /// A screenshot asked for by hotkey or tray menu was saved.
+    ScreenshotSaved {
+        screenshot_id: String,
+        file_path: String,
+        game_name: String,
+        is_hdr: bool,
+    },
+    ScreenshotThumbnailReady {
+        screenshot_id: String,
         thumbnail_path: String,
     },
     MarkerDropped {
@@ -106,6 +119,11 @@ pub enum PipelineCommand {
     },
     DropMarker {
         label: Option<String>,
+    },
+    /// Save a picture of the next captured frame. Without `reply` (hotkey, tray) the
+    /// outcome is reported as a UI event instead.
+    TakeScreenshot {
+        reply: Option<Sender<Result<(String, PathBuf)>>>,
     },
     SetPaused(bool),
     ToggleManualRecord,
@@ -419,6 +437,45 @@ impl RecorderHandle {
             // A save hotkey that does nothing must say so instead of failing silently.
             self.ui_notifier.notify(DaemonUiEvent::PipelineError {
                 message: "Nothing was saved: Instant Replay is not running. Turn it on to start buffering.".into(),
+            });
+        }
+    }
+
+    /// Takes a screenshot and waits until it is saved: its id and the PNG's path.
+    pub fn take_screenshot_blocking(&self) -> Result<(String, String)> {
+        let cmd_tx = self
+            .live_cmd_tx()
+            .ok_or_else(|| anyhow!("{SCREENSHOT_NOT_CAPTURING}"))?;
+        let (tx, rx) = bounded(1);
+        cmd_tx
+            .send(PipelineCommand::TakeScreenshot { reply: Some(tx) })
+            .context("Pipeline thread is not running")?;
+        drop(cmd_tx);
+        // Never wait without end: a request that is still in the queue when the recorder
+        // stops (Instant Replay switched off, quitting) is not answered and, because the
+        // queue outlives the thread, its reply channel does not close either.
+        let (id, path) = match rx.recv_timeout(SCREENSHOT_REPLY_TIMEOUT) {
+            Ok(answer) => answer?,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                return Err(anyhow!("No screenshot taken: the recorder did not answer in time"));
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!("No screenshot taken: the recorder stopped"));
+            }
+        };
+        Ok((id, path.to_string_lossy().into_owned()))
+    }
+
+    /// Takes a screenshot without waiting (hotkey, tray menu). Success and failure both
+    /// come back as UI events.
+    pub fn send_take_screenshot(&self) {
+        let delivered = self
+            .live_cmd_tx()
+            .is_some_and(|tx| tx.send(PipelineCommand::TakeScreenshot { reply: None }).is_ok());
+        if !delivered {
+            // A hotkey that does nothing must say so instead of failing silently.
+            self.ui_notifier.notify(DaemonUiEvent::PipelineError {
+                message: format!("No screenshot taken: {SCREENSHOT_NOT_CAPTURING}."),
             });
         }
     }
@@ -1007,6 +1064,12 @@ fn run_pipeline_thread(
     let mut encoder_failures = 0u32;
     let mut encoder_retry_at = Instant::now();
     let mut last_hotkey_save_at: Option<Instant> = None;
+    // A screenshot waits here for the next captured frame, then for the graphics card to
+    // copy that frame out, and is then handed to a worker thread.
+    let mut shot_request: Option<ScreenshotRequest> = None;
+    let mut shot_in_flight: Option<ScreenshotInFlight> = None;
+    let mut last_hotkey_shot_at: Option<Instant> = None;
+    let shots_being_saved = Arc::new(AtomicUsize::new(0));
 
     // Finish saving manual recordings that a crash or a failed save left on disk.
     if let Some(h) = recover_orphaned_manual_spills(
@@ -1038,6 +1101,41 @@ fn run_pipeline_thread(
                 if !remove_stale_ring_file(&stale, active_disk_ring.as_deref()) {
                     stale_ring_file = Some(stale);
                 }
+            }
+        }
+
+        // A screenshot that was asked for: give up if no frame came, hand over once the
+        // graphics card has copied the frame out. Checked here so it also happens when
+        // capture stops or pauses in between.
+        if shot_request
+            .as_ref()
+            .is_some_and(|r| r.asked_at.elapsed() > SCREENSHOT_STEP_TIMEOUT)
+        {
+            let req = shot_request.take().expect("checked above");
+            fail_screenshot(req.reply, &ui_notifier, "no frame arrived from the capture");
+        }
+        if let Some(in_flight) = shot_in_flight.take() {
+            match in_flight.grab.is_ready() {
+                Ok(true) => {
+                    if let Some(h) = spawn_screenshot_worker(
+                        in_flight,
+                        cfg.clone(),
+                        paths.clone(),
+                        ui_notifier.clone(),
+                        shots_being_saved.clone(),
+                    ) {
+                        save_workers.push(h);
+                    }
+                }
+                Ok(false) if in_flight.grab.age() <= SCREENSHOT_STEP_TIMEOUT => {
+                    shot_in_flight = Some(in_flight);
+                }
+                Ok(false) => fail_screenshot(
+                    in_flight.reply,
+                    &ui_notifier,
+                    "the graphics card did not hand over the frame",
+                ),
+                Err(e) => fail_screenshot(in_flight.reply, &ui_notifier, &format!("{e:#}")),
             }
         }
 
@@ -1220,6 +1318,41 @@ fn run_pipeline_thread(
                     );
                     if let Some(h) = handle {
                         save_workers.push(h);
+                    }
+                }
+                PipelineCommand::TakeScreenshot { reply } => {
+                    // Hotkey-origin (no reply channel): a held or mashed key must not write
+                    // a row of identical pictures.
+                    if reply.is_none() {
+                        if last_hotkey_shot_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+                        {
+                            continue;
+                        }
+                        last_hotkey_shot_at = Some(Instant::now());
+                    }
+                    let refusal = if paused {
+                        Some("capture is paused")
+                    } else if privacy_blanked {
+                        Some("Privacy Guard is hiding this window")
+                    } else if active_pipe.is_none() {
+                        Some(SCREENSHOT_NOT_CAPTURING)
+                    } else if shot_request.is_some() || shot_in_flight.is_some() {
+                        Some("a screenshot is already being taken")
+                    } else if shots_being_saved.load(Ordering::Relaxed) >= MAX_SCREENSHOTS_BEING_SAVED
+                    {
+                        Some("earlier screenshots are still being saved")
+                    } else {
+                        None
+                    };
+                    match refusal {
+                        Some(why) => fail_screenshot(reply, &ui_notifier, why),
+                        None => {
+                            shot_request = Some(ScreenshotRequest {
+                                asked_at: Instant::now(),
+                                reply,
+                            })
+                        }
                     }
                 }
                 PipelineCommand::CaptureTestClip { secs, reply } => {
@@ -2205,6 +2338,41 @@ fn run_pipeline_thread(
         let (target_w, target_h) = cfg.video.resolution.resolve_dimensions(sw, sh);
         let target_p010 = new_epoch.is_hdr() || cfg.video.ten_bit_sdr;
 
+        // A screenshot takes this frame as it was captured: full size, before it is scaled
+        // and converted for the video. Only the copy is queued here; nothing waits.
+        if let Some(req) = shot_request.take() {
+            match PendingFrameGrab::begin(&gpu, &src_tex, sw, sh) {
+                // A display switching out of HDR delivers a few float frames that are still
+                // composed for HDR. The video skips them; so does the screenshot, which
+                // waits for the next frame (or gives up after the usual time).
+                Ok(grab)
+                    if grab.format() == lumaclip_core::RawPixelFormat::RgbaF16
+                        && !new_epoch.is_hdr() =>
+                {
+                    shot_request = Some(req);
+                }
+                Ok(grab) => {
+                    shot_in_flight = Some(ScreenshotInFlight {
+                        grab,
+                        meta: ScreenshotMeta {
+                            captured_in_hdr: new_epoch.is_hdr(),
+                            sdr_white_nits: match new_epoch {
+                                ColorSpaceEpoch::HdrRec2020Pq {
+                                    sdr_white_level_nits,
+                                    ..
+                                } => Some(sdr_white_level_nits),
+                                ColorSpaceEpoch::SdrRec709 => None,
+                            },
+                            game_name: active_game_name.clone(),
+                            game_exe: active_game_exe.clone(),
+                        },
+                        reply: req.reply,
+                    });
+                }
+                Err(e) => fail_screenshot(req.reply, &ui_notifier, &format!("{e:#}")),
+            }
+        }
+
         let need_reconfig = ap.encoder.is_none()
             || new_epoch != ap.current_epoch
             || new_px_fmt != ap.current_pixel_format
@@ -2875,6 +3043,134 @@ fn rebuild_gpu_stack(
         px_fmt,
         params,
     ))
+}
+
+/// Said when a screenshot is asked for while no game (or desktop) is being captured.
+const SCREENSHOT_NOT_CAPTURING: &str = "nothing is being captured right now";
+/// How long a screenshot waits for a frame, and then for the graphics card to copy it out.
+const SCREENSHOT_STEP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Each screenshot being saved holds a full frame in memory (66 MB for 4K HDR).
+const MAX_SCREENSHOTS_BEING_SAVED: usize = 2;
+/// How long [`RecorderHandle::take_screenshot_blocking`] waits: the two steps above plus
+/// writing the files, with room for a slow disk.
+const SCREENSHOT_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+type ScreenshotReply = Option<Sender<Result<(String, PathBuf)>>>;
+
+struct ScreenshotRequest {
+    asked_at: Instant,
+    reply: ScreenshotReply,
+}
+
+struct ScreenshotInFlight {
+    grab: PendingFrameGrab,
+    meta: ScreenshotMeta,
+    reply: ScreenshotReply,
+}
+
+/// Reports a screenshot that was not taken: to whoever waits for it, or, for a hotkey, as
+/// a UI event, so the key never does nothing without saying why.
+fn fail_screenshot(reply: ScreenshotReply, ui_notifier: &UiNotifier, why: &str) {
+    tracing::info!("No screenshot taken: {why}");
+    match reply {
+        Some(tx) => {
+            let _ = tx.send(Err(anyhow!("No screenshot taken: {why}")));
+        }
+        None => ui_notifier.notify(DaemonUiEvent::PipelineError {
+            message: format!("No screenshot taken: {why}."),
+        }),
+    }
+}
+
+/// Saves a screenshot whose frame the graphics card has finished copying: reads the
+/// pixels, writes the files, adds the library entry, then makes the thumbnail.
+fn spawn_screenshot_worker(
+    shot: ScreenshotInFlight,
+    cfg: AppConfig,
+    paths: LumaClipPaths,
+    ui_notifier: UiNotifier,
+    being_saved: Arc<AtomicUsize>,
+) -> Option<JoinHandle<()>> {
+    being_saved.fetch_add(1, Ordering::Relaxed);
+    let counter = being_saved.clone();
+    // Whoever waits for a reply gets the outcome there; a hotkey or tray request gets it
+    // as a UI event (like Save Replay, so a button in the app is not answered twice).
+    let from_hotkey = shot.reply.is_none();
+    let spawn_failure_notifier = ui_notifier.clone();
+    let spawned = thread::Builder::new()
+        .name("lumaclip-screenshot".into())
+        .spawn(move || {
+            let ScreenshotInFlight { grab, meta, reply } = shot;
+            let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let frame = grab.finish()?;
+                save_screenshot(frame, &meta, &cfg, &paths)
+            }))
+            .unwrap_or_else(|payload| Err(anyhow!("{}", panic_text(payload.as_ref()))));
+            counter.fetch_sub(1, Ordering::Relaxed);
+
+            let record = match saved {
+                Ok(record) => record,
+                Err(e) => {
+                    tracing::error!("Screenshot failed: {e:#}");
+                    match reply {
+                        Some(tx) => {
+                            let _ = tx.send(Err(e.context("Screenshot failed")));
+                        }
+                        None => ui_notifier.notify(DaemonUiEvent::PipelineError {
+                            message: format!("Screenshot failed: {e:#}"),
+                        }),
+                    }
+                    return;
+                }
+            };
+            tracing::info!(
+                "Screenshot saved: {} ({}x{}, {})",
+                record.file_path.display(),
+                record.width,
+                record.height,
+                if record.is_hdr { "HDR" } else { "SDR" }
+            );
+            match reply {
+                Some(tx) => {
+                    let _ = tx.send(Ok((record.id.clone(), record.file_path.clone())));
+                }
+                None => ui_notifier.notify(DaemonUiEvent::ScreenshotSaved {
+                    screenshot_id: record.id.clone(),
+                    file_path: record.file_path.to_string_lossy().into_owned(),
+                    game_name: record.game_name.clone(),
+                    is_hdr: record.is_hdr,
+                }),
+            }
+
+            // The thumbnail comes last: the screenshot is saved without it.
+            let thumb = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                make_screenshot_thumbnail(&record, &cfg, &paths)
+            }));
+            match thumb {
+                Ok(Ok(thumb_path)) => {
+                    ui_notifier.notify(DaemonUiEvent::ScreenshotThumbnailReady {
+                        screenshot_id: record.id,
+                        thumbnail_path: thumb_path.to_string_lossy().into_owned(),
+                    })
+                }
+                Ok(Err(e)) => tracing::warn!("No thumbnail for screenshot {}: {e:#}", record.id),
+                Err(_) => tracing::error!("Making the thumbnail of screenshot {} crashed", record.id),
+            }
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            // The closure (and the reply in it) is gone: whoever waits sees the channel close.
+            being_saved.fetch_sub(1, Ordering::Relaxed);
+            tracing::error!("Could not start the screenshot thread: {e}");
+            if from_hotkey {
+                spawn_failure_notifier.notify(DaemonUiEvent::PipelineError {
+                    message: "Screenshot failed: could not start saving it.".into(),
+                });
+            }
+            None
+        }
+    }
 }
 
 fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
@@ -3597,7 +3893,7 @@ fn set_aside_spills_in(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn sanitize_clip_stem(game_name: &str) -> String {
+pub(crate) fn sanitize_clip_stem(game_name: &str) -> String {
     let mut collapsed = String::new();
     let mut prev_sep = false;
     for ch in game_name.trim().chars() {
@@ -5314,6 +5610,102 @@ mod tests {
 
         rec.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Live GPU test (skipped where desktop capture is unavailable): a screenshot of what is
+    /// being captured lands in the Screenshots folder and the library, is refused while
+    /// capture is paused, and leaves the recording running.
+    #[test]
+    fn a_screenshot_is_taken_from_the_live_capture() {
+        let (root, paths, mut cfg) = temp_paths("live_shot");
+        cfg.buffer.storage_mode = RingStorageMode::RamOnly;
+        cfg.video.allow_desktop_recording = true;
+
+        let can_capture_desktop = GpuDeviceContext::create_nvidia()
+            .and_then(|g| DxgiOutputCapturer::new(g, cfg.video.monitor_index, cfg.video.capture_cursor))
+            .is_ok();
+        if !can_capture_desktop {
+            eprintln!("skipping: NVIDIA desktop capture is not available in this session");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        // The pictures are of this machine's real screen (and so are their thumbnails and
+        // the clip saved below): whatever happens in this test, they must not outlive it.
+        // Declared before the recorder, so it runs after the recorder is gone.
+        struct RemoveFolder(PathBuf);
+        impl Drop for RemoveFolder {
+            fn drop(&mut self) {
+                // A thumbnail still in the making keeps the folder for a moment.
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while self.0.exists() && Instant::now() < deadline {
+                    if std::fs::remove_dir_all(&self.0).is_err() {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                if self.0.exists() && !thread::panicking() {
+                    panic!("could not remove the test's captures in {}", self.0.display());
+                }
+            }
+        }
+        let _cleanup = RemoveFolder(root.clone());
+
+        let db_file = paths.db_file.clone();
+        let shots_dir = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir).screenshots_dir;
+        let rec = RecorderHandle::start(paths, cfg, None).expect("start recorder");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while rec.telemetry_snapshot().state != RecorderState::Buffering {
+            assert!(Instant::now() < deadline, "capture never started");
+            thread::sleep(Duration::from_millis(25));
+        }
+        thread::sleep(Duration::from_millis(300));
+
+        let (id, path_str) = rec.take_screenshot_blocking().expect("screenshot");
+        let png = Path::new(&path_str);
+        assert_eq!(png.parent().unwrap(), shots_dir);
+        let bytes = std::fs::read(png).expect("PNG on disk");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let shot = ClipCatalog::open(&db_file)
+            .unwrap()
+            .get_screenshot(&id)
+            .unwrap()
+            .expect("screenshot in the library");
+        // The frame as captured: at least as large as the video made from it.
+        let tel = rec.telemetry_snapshot();
+        assert!(shot.width >= tel.width && shot.height >= tel.height, "{shot:?} vs {}x{}", tel.width, tel.height);
+        assert!(shot.width >= 128 && shot.height >= 128);
+        assert_eq!(shot.is_hdr, shot.hdr_original_path.is_some());
+        if let Some(original) = &shot.hdr_original_path {
+            assert!(original.is_file());
+        }
+
+        // Paused: nothing may be captured, so nothing is.
+        rec.set_paused(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rec.telemetry_snapshot().state != RecorderState::Paused {
+            assert!(Instant::now() < deadline, "never paused");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let err = rec.take_screenshot_blocking().unwrap_err();
+        assert!(format!("{err:#}").contains("paused"), "{err:#}");
+        rec.set_paused(false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rec.telemetry_snapshot().state != RecorderState::Buffering {
+            assert!(Instant::now() < deadline, "never resumed");
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // A second one works, and the recording went on through both.
+        let (id2, _) = rec.take_screenshot_blocking().expect("second screenshot");
+        assert_ne!(id, id2);
+        assert_eq!(ClipCatalog::open(&db_file).unwrap().list_screenshots().unwrap().len(), 2);
+        thread::sleep(Duration::from_millis(1200));
+        assert!(rec.save_replay_blocking(Some(30)).is_ok(), "recording still runs");
+
+        rec.shutdown();
+        drop(rec);
+        drop(_cleanup);
+        assert!(!root.exists() && !png.exists());
     }
 
     /// Regression: a pipeline thread that died on its own stayed registered, so re-enabling

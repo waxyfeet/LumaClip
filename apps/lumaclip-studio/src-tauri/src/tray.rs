@@ -58,6 +58,7 @@ const IDM_DROP_MARKER: usize = 1004;
 const IDM_TOGGLE_MANUAL: usize = 1005;
 const IDM_TOGGLE_PAUSE: usize = 1006;
 const IDM_QUIT: usize = 1007;
+const IDM_TAKE_SCREENSHOT: usize = 1008;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -70,6 +71,16 @@ pub enum RecorderEventPayload {
     },
     ThumbnailReady {
         clip_id: String,
+        thumbnail_path: String,
+    },
+    ScreenshotSaved {
+        screenshot_id: String,
+        file_path: String,
+        game_name: String,
+        is_hdr: bool,
+    },
+    ScreenshotThumbnailReady {
+        screenshot_id: String,
         thumbnail_path: String,
     },
     MarkerDropped {
@@ -244,6 +255,9 @@ pub fn spawn_tray_thread(
                                         let _ = rec.set_replay_enabled(next);
                                     });
                             }
+                            hotkeys::HK_TAKE_SCREENSHOT => {
+                                recorder.send_take_screenshot();
+                            }
                             _ => {}
                         }
                     } else if msg.message == WM_APP_UI_EVENT {
@@ -292,6 +306,46 @@ pub fn spawn_tray_thread(
                                             file_path,
                                             game_name,
                                             duration_ms,
+                                        },
+                                    );
+                                }
+                                DaemonUiEvent::ScreenshotSaved {
+                                    screenshot_id,
+                                    file_path,
+                                    game_name,
+                                    is_hdr,
+                                } => {
+                                    // In a game this is the only sign that the key worked.
+                                    if show_toast {
+                                        let fname = std::path::Path::new(&file_path)
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| file_path.clone());
+                                        show_tray_toast(
+                                            tray_hwnd,
+                                            "LumaClip — Screenshot Saved",
+                                            &format!("{game_name} -> {fname}"),
+                                        );
+                                    }
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::ScreenshotSaved {
+                                            screenshot_id,
+                                            file_path,
+                                            game_name,
+                                            is_hdr,
+                                        },
+                                    );
+                                }
+                                DaemonUiEvent::ScreenshotThumbnailReady {
+                                    screenshot_id,
+                                    thumbnail_path,
+                                } => {
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::ScreenshotThumbnailReady {
+                                            screenshot_id,
+                                            thumbnail_path,
                                         },
                                     );
                                 }
@@ -547,6 +601,17 @@ unsafe extern "system" fn tray_wnd_proc(
                 IDM_DROP_MARKER => {
                     let _ = ctx.recorder.drop_marker(None);
                 }
+                IDM_TAKE_SCREENSHOT => {
+                    // Not at once: with the whole monitor being captured, the next frame
+                    // would still show this menu fading out.
+                    let rec = Arc::clone(&ctx.recorder);
+                    let _ = std::thread::Builder::new()
+                        .name("lumaclip-tray-screenshot".into())
+                        .spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(350));
+                            rec.send_take_screenshot();
+                        });
+                }
                 IDM_TOGGLE_MANUAL => {
                     let _ = ctx.recorder.toggle_manual_record();
                 }
@@ -624,6 +689,25 @@ unsafe fn show_tray_context_menu(hwnd: HWND, recorder: &Arc<RecorderHandle>) {
     });
     let save_label = to_wide_z(&format!("Save Replay ({})", hk.save_replay));
     let marker_label = to_wide_z(&format!("Drop Highlight Pin ({})", hk.drop_marker));
+    // A screenshot needs a frame: only while a game (or the desktop) is being captured.
+    let capturing = matches!(
+        tel.state,
+        RecorderState::Buffering | RecorderState::ManualRecording
+    );
+    let screenshot_flags = if capturing {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED
+    };
+    let screenshot_label = to_wide_z(&match hk
+        .take_screenshot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(combo) => format!("Take Screenshot ({combo})"),
+        None => "Take Screenshot".to_string(),
+    });
     let manual_label = to_wide_z(&format!(
         "{} ({})",
         if is_manual {
@@ -660,6 +744,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND, recorder: &Arc<RecorderHandle>) {
         replay_flags,
         IDM_DROP_MARKER,
         PCWSTR(marker_label.as_ptr()),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        screenshot_flags,
+        IDM_TAKE_SCREENSHOT,
+        PCWSTR(screenshot_label.as_ptr()),
     );
     let _ = AppendMenuW(
         hmenu,

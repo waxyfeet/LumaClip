@@ -248,6 +248,8 @@ export function App() {
           ...prev,
           [ev.clip_id]: (prev[ev.clip_id] ?? 0) + 1,
         }));
+      } else if (ev.kind === "screenshot_saved") {
+        showToast(`Screenshot saved: ${ev.game_name}${ev.is_hdr ? " (HDR)" : ""}`);
       } else if (ev.kind === "marker_dropped") {
         showToast(`Highlight pin dropped: ${ev.label}`);
       } else if (ev.kind === "manual_record_toggled") {
