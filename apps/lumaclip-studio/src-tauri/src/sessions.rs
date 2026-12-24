@@ -2,12 +2,15 @@
 //! line of the evening that the Library draws.
 //!
 //! [`look`] reads the recorder's status, [`Tracker`] decides what it means for the session,
-//! and the thread of [`spawn`] adds the clock and the catalogue.
+//! and the thread of [`spawn`] adds the clock and the catalogue. The same thread sees to it
+//! that the clips from before are listed under the same game ([`name_older_clips`]).
 
 use crate::*;
 use chrono::{DateTime, TimeDelta, Utc};
 use lumaclip_core::Lamp;
+use lumaclip_daemon::game_detect::is_name_for_every_clip;
 use parking_lot::Mutex;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 /// How often the recorder's status is looked at. One look copies a struct.
@@ -49,6 +52,15 @@ enum Seen {
     /// Nothing of a game is being recorded, and why, in the words the user reads. The game
     /// is named when it is there all the same.
     NotRecorded { game: Option<Game>, why: String },
+}
+
+impl Seen {
+    fn game(&self) -> Option<&Game> {
+        match self {
+            Seen::Recorded(game) => Some(game),
+            Seen::NotRecorded { game, .. } => game.as_ref(),
+        }
+    }
 }
 
 /// `still_runs` is asked when the recorder is off or has failed and so cannot say whether
@@ -170,10 +182,7 @@ impl Open {
 
     /// Takes one look in. `false`: the session is over and this look is not part of it.
     fn goes_on(&mut self, now: DateTime<Utc>, seen: &Seen) -> bool {
-        let game = match seen {
-            Seen::Recorded(game) => Some(game),
-            Seen::NotRecorded { game, .. } => game.as_ref(),
-        };
+        let game = seen.game();
         if game.is_some_and(|game| !game.is(&self.game)) || now - self.session.ended_at >= GONE_AFTER {
             return false;
         }
@@ -246,7 +255,12 @@ static KEEPER: Mutex<Option<Keeper>> = Mutex::new(None);
 
 /// Starts the thread that looks at the recorder's status every few seconds and keeps the
 /// session under way up to date in the catalogue.
-pub(crate) fn spawn(recorder: Arc<RecorderHandle>, paths: &LumaClipPaths, shutting_down: Arc<AtomicBool>) {
+pub(crate) fn spawn(
+    recorder: Arc<RecorderHandle>,
+    paths: &LumaClipPaths,
+    ui_tx: Sender<DaemonUiEvent>,
+    shutting_down: Arc<AtomicBool>,
+) {
     let db_file = paths.db_file.clone();
     let _ = std::thread::Builder::new()
         .name("lumaclip-sessions".into())
@@ -258,16 +272,22 @@ pub(crate) fn spawn(recorder: Arc<RecorderHandle>, paths: &LumaClipPaths, shutti
             }
             *KEEPER.lock() = Some(Keeper { tracker: Tracker { open: None }, db_file: db_file.clone() });
             let mut programs = Programs::default();
+            let mut named = Vec::new();
             while !shutting_down.load(Ordering::Acquire) {
                 let status = recorder.telemetry_snapshot();
                 let game = KEEPER.lock().as_ref().and_then(|k| Some(k.tracker.open.as_ref()?.game.clone()));
                 let seen = look(&status, || game.filter(|game| programs.is_running(&game.exe)));
+                let game = seen.game().cloned();
                 let changes = match KEEPER.lock().as_mut() {
                     Some(keeper) => keeper.tracker.observe(Utc::now(), seen),
                     // LumaClip is quitting.
                     None => return,
                 };
                 write(&db_file, &changes);
+                if let Some(game) = game.filter(|game| !named.contains(game)) {
+                    name_older_clips(&db_file, &game, &ui_tx);
+                    named.push(game);
+                }
                 std::thread::sleep(LOOK_EVERY);
             }
             finish();
@@ -303,6 +323,23 @@ fn write(db_file: &Path, changes: &[Change]) {
     });
     if let Err(e) = written {
         tracing::warn!("Could not write down the play session: {e:#}");
+    }
+}
+
+/// Up to version 1.2.1 a game was called what its window was called. Where the files of its
+/// store say its name now, its clips from then take that name: otherwise the Library would
+/// have the game twice.
+fn name_older_clips(db_file: &Path, game: &Game, ui_tx: &Sender<DaemonUiEvent>) {
+    if !game.path.as_ref().is_some_and(|path| is_name_for_every_clip(&game.name, &game.exe, path)) {
+        return;
+    }
+    match ClipCatalog::open(db_file).and_then(|cat| cat.name_older_clips(&game.exe, &game.name)) {
+        Ok(0) => {}
+        Ok(clips) => {
+            tracing::info!("{clips} older clip(s) have got the name that a store gives their game");
+            let _ = ui_tx.send(DaemonUiEvent::LibraryChanged { removed: 0 });
+        }
+        Err(e) => tracing::warn!("Could not give older clips the name of their game: {e:#}"),
     }
 }
 
@@ -641,6 +678,42 @@ mod tests {
         let mut programs = Programs::default();
         assert!(programs.is_running(&own));
         assert!(!programs.is_running("No Such Game.exe"));
+    }
+
+    #[test]
+    fn older_clips_are_listed_under_the_name_that_the_game_has_now() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_older_clips_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("steamapps")).unwrap();
+        std::fs::write(
+            dir.join(r"steamapps\appmanifest_1.acf"),
+            "\"AppState\"\n{\n\t\"name\"\t\"Hades II\"\n\t\"installdir\"\t\"Hades II\"\n}\n",
+        )
+        .unwrap();
+        let db_file = dir.join("clips.db");
+        let cat = ClipCatalog::open(&db_file).unwrap();
+        cat.insert_clip(&ClipRecord {
+            id: "a".into(),
+            title: "Hades II - The Crossroads — Mar 14 20:11".into(),
+            game_name: "Hades II - The Crossroads".into(),
+            game_exe: "hades2.exe".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let path = dir.join(r"steamapps\common\Hades II\Hades2.exe");
+        let hades = game("Hades II", &path.to_string_lossy());
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        name_older_clips(&db_file, &hades, &ui_tx);
+        let clip = cat.get_clip("a").unwrap().unwrap();
+        assert_eq!((clip.game_name.as_str(), clip.title.as_str()), ("Hades II", "Hades II — Mar 14 20:11"));
+        assert!(matches!(ui_rx.try_recv(), Ok(DaemonUiEvent::LibraryChanged { removed: 0 })));
+
+        // Nothing left to do: the window is not bothered. Nor by a game without a path.
+        name_older_clips(&db_file, &hades, &ui_tx);
+        name_older_clips(&db_file, &Game { path: None, ..hades }, &ui_tx);
+        assert!(ui_rx.try_recv().is_err());
+        drop(cat);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

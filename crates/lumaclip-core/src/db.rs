@@ -2351,6 +2351,32 @@ impl ClipCatalog {
             sdr_white_nits: r.get::<_, Option<f64>>(29)?.map(|v| v as f32),
         })
     }
+
+    /// Gives the clips of a program the name that its game has now, the hidden ones too. A
+    /// title that LumaClip made up goes along ([`is_automatic_title`]); a name that the user
+    /// gave stays. Says how many clips there were.
+    ///
+    /// For the clips of earlier versions, which called a game what its window was called. A
+    /// name that a game with this program has been played under since ([`PlaySession`]) is
+    /// left alone: it is another game whose program has the same name, and the two would
+    /// take each other's clips in turns.
+    pub fn name_older_clips(&self, game_exe: &str, game_name: &str) -> Result<usize> {
+        // What a title says after the game's name, without the "(Trim)" of an edit.
+        const REST: &str = "rtrim(replace(substr(title, length(game_name) + 1), '(Trim)', ''))";
+        let sql = format!(
+            "UPDATE clips SET
+                 title = CASE WHEN substr(title, 1, length(game_name)) = game_name
+                         AND ({REST} = '' OR {REST}
+                             GLOB ' — [A-Z][a-z][a-z] [0-9][0-9] [0-9][0-9]:[0-9][0-9]')
+                     THEN ?2 || substr(title, length(game_name) + 1)
+                     ELSE title END,
+                 game_name = ?2
+             WHERE game_exe = ?1 COLLATE NOCASE AND game_name <> ?2
+               AND game_name NOT IN
+                   (SELECT game_name FROM play_sessions WHERE game_exe = ?1 COLLATE NOCASE)"
+        );
+        Ok(self.conn.execute(&sql, params![game_exe, game_name])?)
+    }
 }
 
 #[cfg(test)]
@@ -4404,6 +4430,72 @@ mod tests {
         ] {
             assert!(!is_automatic_title(own, game), "{own:?}");
         }
+    }
+
+    #[test]
+    fn older_clips_get_the_name_that_their_game_has_now() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let add = |title: &str, game: &str, game_exe: &str| {
+            let id = Uuid::new_v4().to_string();
+            let file = PathBuf::from(format!("C:\\{id}.mp4"));
+            let clip = make_test_clip(&id, title, game, file);
+            db.insert_clip(&ClipRecord { game_exe: game_exe.into(), ..clip }).unwrap();
+            id
+        };
+        let clip = |id: &str| db.get_clip(id).unwrap().unwrap();
+        let of = "ELDEN RING\u{2122}";
+        let automatic =
+            [" — Dec 24 21:14", " — Feb 29 00:00 (Trim)", " — Dec 24 21:14 (Trim) (Trim)", " (Trim)", ""]
+                .map(|rest| (rest, add(&format!("{of}{rest}"), of, "eldenring.exe")));
+        let untitled = add("", of, "EldenRing.exe");
+        let own = ["First win", "ELDEN RING\u{2122} — the first win", "ELDEN RING\u{2122} — Dec 24 21:14 at last"]
+            .map(|title| (title, add(title, of, "ELDENRING.EXE")));
+        let deleted = add("ELDEN RING\u{2122} — Dec 24 21:15", of, "eldenring.exe");
+        db.begin_delete("batch", &[(deleted.clone(), false)], Utc::now()).unwrap();
+        let other = add("ELDEN RING\u{2122} — Dec 24 21:16", of, "another program.exe");
+
+        assert_eq!(db.name_older_clips("eldenring.exe", "ELDEN RING").unwrap(), 10);
+        for (rest, id) in &automatic {
+            assert_eq!(clip(id).title, format!("ELDEN RING{rest}"));
+        }
+        for id in automatic.iter().map(|(_, id)| id).chain([&untitled]) {
+            assert_eq!(clip(id).game_name, "ELDEN RING");
+            assert!(!clip(id).has_own_name(), "{}", clip(id).title);
+        }
+        for (title, id) in &own {
+            assert_eq!((clip(id).title.as_str(), clip(id).game_name.as_str()), (*title, "ELDEN RING"));
+            assert!(clip(id).has_own_name());
+        }
+        assert_eq!(clip(&other).game_name, of);
+        db.undo_delete("batch", Utc::now()).unwrap();
+        assert_eq!(clip(&deleted).title, "ELDEN RING — Dec 24 21:15");
+        assert_eq!(db.name_older_clips("eldenring.exe", "ELDEN RING").unwrap(), 0);
+    }
+
+    #[test]
+    fn two_games_with_the_same_program_name_do_not_take_each_others_clips() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let play = |id: &str, game: &str| {
+            let now = Utc::now();
+            let session = PlaySession {
+                id: id.into(),
+                game_name: game.into(),
+                game_exe: "Portal2.exe".into(),
+                started_at: now,
+                ended_at: now,
+                gaps: Vec::new(),
+            };
+            db.save_session(&session).unwrap();
+            let named = db.name_older_clips("portal2.exe", game).unwrap();
+            let clip = make_test_clip(id, "", game, PathBuf::from(format!("C:\\{id}.mp4")));
+            db.insert_clip(&ClipRecord { game_exe: "portal2.exe".into(), ..clip }).unwrap();
+            named
+        };
+        assert_eq!(play("a", "Portal 2"), 0);
+        assert_eq!(play("b", "Portal Reloaded"), 0);
+        assert_eq!(play("c", "Portal 2"), 0);
+        let game = |id: &str| db.get_clip(id).unwrap().unwrap().game_name;
+        assert_eq!([game("a"), game("b"), game("c")], ["Portal 2", "Portal Reloaded", "Portal 2"]);
     }
 
     #[test]

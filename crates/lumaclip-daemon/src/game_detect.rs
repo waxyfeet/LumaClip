@@ -1,7 +1,9 @@
 mod names;
 mod private_windows;
 
-pub use names::{prettify_game_name, resolve_game_name, steam_title_for_path};
+pub use names::{
+    is_name_for_every_clip, prettify_game_name, resolve_game_name, steam_title_for_path,
+};
 pub use private_windows::{is_privacy_blocked_window, private_name, private_window_in};
 
 use lumaclip_core::PrivacyGuardConfig;

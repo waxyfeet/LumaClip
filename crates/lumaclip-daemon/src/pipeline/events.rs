@@ -83,7 +83,8 @@ pub enum DaemonUiEvent {
     /// The library was tidied after a save had already been reported (by `ReplaySaved`, or
     /// by the answer to the Save Replay button): `removed` entries went, old clips deleted
     /// to stay under the storage cap and entries whose file is gone. 0 when the tidying
-    /// stopped half-way, so that the number is not known.
+    /// stopped half-way, so that the number is not known, and when nothing went but older
+    /// clips got another name for their game.
     LibraryChanged {
         removed: usize,
     },
