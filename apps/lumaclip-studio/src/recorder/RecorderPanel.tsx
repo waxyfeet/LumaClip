@@ -111,7 +111,7 @@ const FIXES: Record<HealthFix, { label: string; run: () => void }> = {
   key_settings: { label: "Choose another key", run: () => openSettings("keys") },
   picture_settings: { label: "Picture settings", run: () => openSettings("recording") },
   privacy_settings: { label: "Privacy settings", run: () => openSettings("privacy") },
-  clips_folder: { label: "Choose another folder", run: () => openSettings("storage") },
+  clips_folder: { label: "Choose another folder", run: () => openSettings("storage", "clips-folder") },
 };
 
 function Problem({ problem, stopped, first }: { problem: HealthProblem; stopped: boolean; first: boolean }) {
@@ -147,7 +147,7 @@ function Idle({ health, paused }: { health: RecorderHealth; paused: boolean }) {
     return (
       <section className="rec-idle">
         <p>LumaClip records by itself as soon as a game runs. Until then nothing is recorded.</p>
-        <button type="button" className="btn" onClick={() => openSettings("recording")}>
+        <button type="button" className="btn" onClick={() => openSettings("recording", "always-games")}>
           My game is not recognised
         </button>
       </section>

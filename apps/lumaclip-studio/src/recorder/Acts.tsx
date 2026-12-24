@@ -20,6 +20,8 @@ import type { RecorderHealth } from "../types";
 import { clock } from "../utils/format";
 
 interface Act {
+  /** Stays the same while the label counts seconds. */
+  id: string;
   label: string;
   hotkey?: string | null;
   run: () => Promise<void>;
@@ -33,28 +35,23 @@ export function Acts({ health, paused }: { health: RecorderHealth; paused: boole
   if (isRecording(health)) {
     acts.push(
       {
+        id: "record",
         label: recording_secs === null ? "Record until I stop" : `Stop recording ${clock(recording_secs * 1000)}`,
         hotkey: keys?.toggle_manual_record,
         run: recordOrStop,
       },
-      { label: "Mark this moment", hotkey: keys?.drop_marker, run: mark },
-      { label: "Take a picture", hotkey: keys?.take_screenshot, run: picture }
+      { id: "mark", label: "Mark this moment", hotkey: keys?.drop_marker, run: mark },
+      { id: "picture", label: "Take a picture", hotkey: keys?.take_screenshot, run: picture }
     );
   }
   if (!paused && game !== null && lamp !== "closed" && lamp !== "stopped" && lamp !== "off") {
-    acts.push({ label: "Off until the next game", run: offUntilNextGame });
+    acts.push({ id: "off", label: "Off until the next game", run: offUntilNextGame });
   }
   if (acts.length === 0) return null;
   return (
     <section className="rec-acts">
       {acts.map((act) => (
-        // The label of the first one counts the seconds: it stays the same button.
-        <button
-          key={act.hotkey ?? act.label}
-          type="button"
-          className="btn"
-          onClick={() => void act.run()}
-        >
+        <button key={act.id} type="button" className="btn" onClick={() => void act.run()}>
           <span>{act.label}</span>
           {act.hotkey && <kbd>{keyCap(act.hotkey)}</kbd>}
         </button>
