@@ -181,7 +181,7 @@ pub(crate) fn replace<T>(
         tracing::warn!("'{}' was not replaced: {e}", recording.display());
         let why = match e.kind() {
             _ if matches!(e.raw_os_error(), Some(32 | 33)) => {
-                "Another program is using this clip. Close the program that has it open, and try again."
+                "This clip is being used right now. Close the program that has it open, and try again."
             }
             ErrorKind::PermissionDenied => {
                 "Windows does not let LumaClip change this clip. Close the program that has it open, and look whether the file is write-protected."

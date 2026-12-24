@@ -16,6 +16,7 @@ use lumaclip_export::{
 };
 use lumaclip_upload::{discord, load_secret, DiscordError, Posted, Sending};
 use std::collections::HashSet;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -150,9 +151,13 @@ impl Desk {
         Self { paths, db, outside, shrunk: Mutex::default(), made: Mutex::default() }
     }
 
-    /// Something short with the catalogue.
+    /// Something short with the catalogue. A crash in the middle of it ends the job, but
+    /// does not leave the catalogue locked for the rest of the program.
     pub(crate) fn catalogue<T>(&self, ask: impl FnOnce(&ClipCatalog) -> anyhow::Result<T>) -> Result<T, String> {
-        ask(&lock(&self.db)).map_err(|e| {
+        let db = lock(&self.db);
+        let answer = catch_unwind(AssertUnwindSafe(|| ask(&db)));
+        drop(db);
+        answer.unwrap_or_else(|crash| resume_unwind(crash)).map_err(|e| {
             tracing::warn!("A job could not use the catalogue: {e:#}");
             "The Library did not answer. Try again.".into()
         })

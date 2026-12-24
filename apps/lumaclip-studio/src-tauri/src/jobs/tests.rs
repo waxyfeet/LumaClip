@@ -166,6 +166,8 @@ impl Outside for Arc<World> {
 struct Bench {
     paths: LumaClipPaths,
     world: Arc<World>,
+    /// The connection that the rest of the program uses, too.
+    db: Arc<Mutex<ClipCatalog>>,
     desk: Arc<Desk>,
     queue: Arc<Queue>,
     told: Receiver<JobInfo>,
@@ -201,14 +203,14 @@ impl Bench {
         config.save(&paths.config_file).unwrap();
         let world = Arc::new(World { config: Mutex::new(config), ..Default::default() });
         let db = Arc::new(Mutex::new(ClipCatalog::open(&paths.db_file).unwrap()));
-        let desk = Arc::new(Desk::new(paths.clone(), db, Box::new(Arc::clone(&world))));
+        let desk = Arc::new(Desk::new(paths.clone(), Arc::clone(&db), Box::new(Arc::clone(&world))));
         let (tx, told) = channel();
         let tx = Mutex::new(tx);
         let queue = Queue::new(ClipsInUse::default(), move |job| {
             let _ = tx.lock().unwrap().send(job.clone());
         });
         std::fs::create_dir_all(resolve_storage_layout(&paths.default_clips_dir).clips_dir).unwrap();
-        Self { paths, world, desk, queue, told }
+        Self { paths, world, db, desk, queue, told }
     }
 
     fn clips_dir(&self) -> PathBuf {
@@ -697,6 +699,14 @@ fn a_job_that_waits_does_not_cut_a_recording_that_was_replaced() {
     assert!(bench.world.copies_made.lock().unwrap().is_empty());
     // To make it smaller no part is chosen.
     assert_eq!(bench.end(&smaller).state, JobState::Done);
+}
+
+#[test]
+fn a_crash_with_the_catalogue_in_hand_does_not_lock_it() {
+    let bench = Bench::new();
+    let crash = || bench.desk.catalogue::<()>(|_| panic!("the test wants this"));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(crash)).is_err());
+    assert!(bench.db.lock().is_ok());
 }
 
 #[test]

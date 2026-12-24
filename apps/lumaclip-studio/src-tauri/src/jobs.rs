@@ -249,6 +249,7 @@ fn clear_up(paths: &LumaClipPaths) -> Result<(), String> {
     for base in [&config.buffer.clips_dir, &paths.default_clips_dir] {
         let layout = resolve_storage_layout(base);
         let copies = Copies::within(&layout.exports_dir);
+        copies.remove_old(copies::now_ms());
         folders.extend([copies.folder().to_path_buf(), layout.clips_dir, layout.exports_dir]);
     }
     let size_in_catalogue = |file: &Path| {
@@ -256,9 +257,6 @@ fn clear_up(paths: &LumaClipPaths) -> Result<(), String> {
         Some(db.get_clip(id).ok()??.file_size_bytes)
     };
     files::clear_up(&folders, &size_in_catalogue);
-    for base in [&config.buffer.clips_dir, &paths.default_clips_dir] {
-        Copies::within(&resolve_storage_layout(base).exports_dir).remove_old(copies::now_ms());
-    }
     Ok(())
 }
 
@@ -319,12 +317,10 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
         }
     }
     let clip_ids: Vec<String> = asked.iter().map(|asked| asked.id.clone()).collect();
-    let takes_a_part = !matches!(request, Shrink { .. });
-    match asked.as_slice() {
-        [] => return Err("No clip is chosen.".into()),
-        // With several clips the others go on, and this one is told about at the end.
-        [Asked { part: Err(why), .. }] if takes_a_part => return Err(why.clone()),
-        _ => {}
+    let first = asked.first().cloned().ok_or("No clip is chosen.")?;
+    // With several clips the others go on, and this one is told about at the end.
+    if let (1, Err(why), false) = (asked.len(), &first.part, matches!(request, Shrink { .. })) {
+        return Err(why.clone());
     }
 
     let upload = desk.outside.config().upload;
@@ -348,16 +344,14 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
 
     let desk = Arc::clone(desk);
     let limit = |limit_mb: Option<u32>| limit_mb.unwrap_or(upload.default_discord_limit_mb);
-    let mut first = asked.clone().into_iter();
-    let mut one = || first.next().ok_or("No clip is chosen.");
     let work: Box<dyn Work> = match request {
         CopyForDiscord { limit_mb, .. } => Box::new(sending::CopyForDiscord::new(desk, asked, limit(limit_mb))),
         PostToChannel { limit_mb, webhook_id, caption, .. } => {
             Box::new(sending::PostToChannel::new(desk, asked, limit(limit_mb), webhook_id, caption))
         }
-        SaveFile { output, keep_hdr, .. } => Box::new(saving::SaveFile { desk, clip: one()?, output, keep_hdr }),
-        SaveAsClip { keep_hdr, .. } => Box::new(saving::SaveAsClip { desk, clip: one()?, keep_hdr }),
-        ReplaceOriginal { .. } => Box::new(saving::ReplaceOriginal { desk, clip: one()? }),
+        SaveFile { output, keep_hdr, .. } => Box::new(saving::SaveFile { desk, clip: first, output, keep_hdr }),
+        SaveAsClip { keep_hdr, .. } => Box::new(saving::SaveAsClip { desk, clip: first, keep_hdr }),
+        ReplaceOriginal { .. } => Box::new(saving::ReplaceOriginal { desk, clip: first }),
         Shrink { strength, .. } => Box::new(saving::Shrink { desk, clip_ids: clip_ids.clone(), strength }),
     };
     Ok(NewJob { kind, clip_ids, title, request: as_text, work })

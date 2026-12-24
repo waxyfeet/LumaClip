@@ -111,6 +111,10 @@ pub(crate) struct Queue {
 
 impl Queue {
     pub(crate) fn new(clips_in_use: ClipsInUse, tell: impl Fn(&JobInfo) + Send + Sync + 'static) -> Arc<Self> {
+        // Whoever hears of a job does not bring the queue down.
+        let tell = move |info: &JobInfo| {
+            let _ = catch_unwind(AssertUnwindSafe(|| tell(info)));
+        };
         Arc::new(Self { list: Mutex::default(), idle: Condvar::new(), clips_in_use, tell: Box::new(tell) })
     }
 
@@ -206,7 +210,7 @@ impl Queue {
                 Err(Failure::try_again("Something went wrong inside LumaClip. Try again."))
             });
             if matches!(ended, Err(Failure::Cancelled)) {
-                let _ = catch_unwind(AssertUnwindSafe(|| work.throw_away()));
+                throw_away(work.as_mut());
             }
             self.end(&id, ended, work);
         }
@@ -237,7 +241,7 @@ impl Queue {
         list.jobs.push(job);
         let gone = Self::the_oldest(&mut list);
         drop(list);
-        Self::throw_away(gone);
+        throw_all_away(gone);
     }
 
     /// Takes out what has been over for longest, so that [`KEPT`] stay.
@@ -250,13 +254,6 @@ impl Queue {
         });
         list.jobs = stay;
         gone
-    }
-
-    /// Not with the list locked: this deletes files.
-    fn throw_away(gone: Vec<Job>) {
-        for mut work in gone.into_iter().filter_map(|job| job.work) {
-            work.throw_away();
-        }
     }
 
     /// Takes a waiting job off, stops a running one: that takes a moment, and it says so
@@ -286,9 +283,9 @@ impl Queue {
         let gone = Self::the_oldest(&mut list);
         drop(list);
         if let Some(mut work) = work {
-            work.throw_away();
+            throw_away(work.as_mut());
         }
-        Self::throw_away(gone);
+        throw_all_away(gone);
         Ok(())
     }
 
@@ -303,7 +300,7 @@ impl Queue {
         }
         let job = list.jobs.remove(at);
         drop(list);
-        Self::throw_away(vec![job]);
+        throw_all_away(vec![job]);
         Ok(())
     }
 
@@ -342,6 +339,17 @@ impl Queue {
             told.set(Instant::now());
             (self.tell)(&job.info);
         }
+    }
+}
+
+/// Not with the list locked: this deletes files.
+fn throw_away(work: &mut dyn Work) {
+    let _ = catch_unwind(AssertUnwindSafe(|| work.throw_away()));
+}
+
+fn throw_all_away(gone: Vec<Job>) {
+    for mut work in gone.into_iter().filter_map(|job| job.work) {
+        throw_away(work.as_mut());
     }
 }
 
