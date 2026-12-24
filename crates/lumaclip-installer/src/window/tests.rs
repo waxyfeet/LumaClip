@@ -132,7 +132,7 @@ fn an_answer_counts_only_for_the_question_it_was_given_to() {
     let mut front = WindowFront { hwnd: 0, shared: Arc::default() };
     let second = Duration::from_secs(1);
     assert_eq!(front.busy(Busy::Exporting, second), Answer::Wait);
-    // The export ends by itself in the moment in which the user says "Stop the export".
+    // The export ends by itself in the moment in which the user says "Stop it now".
     lock(&front.shared).answer = Some((Busy::Exporting, Answer::StopIt));
     front.progress(70, "Closing LumaClip...");
     assert_eq!(front.busy(Busy::Saving, second), Answer::Wait);

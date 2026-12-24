@@ -240,12 +240,14 @@ impl Drop for OwnedMutex {
     }
 }
 
-/// LumaClip's tray window, the message that asks it to quit, and the window property by
-/// which a LumaClip that understands the message is recognised. The same three names are
-/// in the app (`tray.rs`); a test there compares them.
+/// LumaClip's tray window, the message that asks it to quit, the window property by which a
+/// LumaClip that understands the message is recognised, and the one that holds how many
+/// exports and posts are waiting or running. The same names are in the app (`tray.rs`); a test
+/// there compares them.
 const TRAY_WINDOW_CLASS: PCWSTR = w!("LumaClipUnifiedTrayWindow");
 const QUIT_MSG_NAME: PCWSTR = w!("LumaClipQuit");
 const ACCEPTS_QUIT_PROP: PCWSTR = w!("LumaClipAcceptsQuit");
+const UNFINISHED_JOBS_PROP: PCWSTR = w!("LumaClip.UnfinishedJobs");
 
 const USAGE: &str = "LumaClipSetup.exe [options]
 

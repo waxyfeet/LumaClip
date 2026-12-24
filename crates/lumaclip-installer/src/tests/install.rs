@@ -244,6 +244,105 @@ fn an_export_is_stopped_only_when_the_user_says_so_and_only_that_one() {
     assert_is_new_lumaclip(&dir);
 }
 
+/// Up to 1.2.1 an export that fails on the graphics card is tried once more on the processor.
+#[test]
+fn an_export_that_is_tried_again_after_it_was_stopped_is_stopped_too() {
+    let mut world = World::new("export_again");
+    let dir = world.dir.join("LumaClip");
+    world.put_old_lumaclip_in(&dir);
+    let lumaclip = world.computer.run_lumaclip(&dir);
+    let export = world.computer.run_export(&dir, Duration::from_secs(9999));
+    world.computer.change(export, |p| (p.is.parent, p.tries_left) = (lumaclip, 2));
+
+    world.front.answers = Some((Duration::ZERO, Answer::StopIt));
+    world.install(&dir).unwrap();
+    let (second, third) = (export + 1, export + 2);
+    let expected = [
+        format!("ended {export}"),
+        format!("ended {second}"),
+        format!("ended {third}"),
+        format!("asked {lumaclip}"),
+    ];
+    assert_eq!(world.computer.done()[..4], expected);
+    assert_eq!(world.front.was_asked, [Busy::Exporting]);
+    assert_is_new_lumaclip(&dir);
+}
+
+#[test]
+fn exports_that_never_stop_coming_do_not_hold_setup_up_for_ever() {
+    let mut world = World::new("export_endless");
+    let dir = world.dir.join("LumaClip");
+    world.put_old_lumaclip_in(&dir);
+    let lumaclip = world.computer.run_lumaclip(&dir);
+    let export = world.computer.run_export(&dir, Duration::from_secs(9999));
+    world.computer.change(export, |p| (p.is.parent, p.tries_left) = (lumaclip, u32::MAX));
+
+    world.front.answers = Some((Duration::ZERO, Answer::StopIt));
+    world.install(&dir).unwrap();
+    assert!(world.computer.clock.get() < Duration::from_secs(30));
+    assert!(world.computer.done().contains(&format!("asked {lumaclip}")));
+    assert_eq!(world.front.was_asked, [Busy::Exporting], "the last one is not asked about again");
+    assert_is_new_lumaclip(&dir);
+}
+
+/// The settings can name an FFmpeg that the user has.
+#[test]
+fn an_export_with_an_ffmpeg_from_another_folder_is_seen() {
+    let mut world = World::new("export_own_ffmpeg");
+    let dir = world.dir.join("LumaClip");
+    world.put_old_lumaclip_in(&dir);
+    let lumaclip = world.computer.run_lumaclip(&dir);
+    let tools = world.dir.join("Tools");
+    let long = Duration::from_secs(9999);
+    let export = world.computer.run_export(&tools, long);
+    world.computer.change(export, |p| p.is.parent = lumaclip);
+    // Started by a program that had LumaClip's number before LumaClip got it.
+    let older = world.computer.run_export(&tools, long);
+    world.computer.change(older, |p| (p.is.parent, p.is.age) = (lumaclip, 2 * long));
+
+    world.front.answers = Some((Duration::from_secs(10), Answer::StopIt));
+    world.install(&dir).unwrap();
+    assert_eq!(world.front.was_asked, [Busy::Exporting]);
+    let done = world.computer.done();
+    assert_eq!(done[..2], [format!("ended {export}"), format!("asked {lumaclip}")]);
+    assert!(!done.contains(&format!("ended {older}")));
+}
+
+/// It cannot be seen from outside. Versions after 1.2.1 say how many jobs they have.
+#[test]
+fn a_post_is_waited_for_though_no_ffmpeg_runs_for_it() {
+    let mut world = World::new("post");
+    let dir = world.dir.join("LumaClip");
+    world.put_old_lumaclip_in(&dir);
+    let lumaclip = world.computer.run_lumaclip(&dir);
+    world.computer.jobs.borrow_mut().push((lumaclip, Duration::from_secs(30)));
+
+    world.install(&dir).unwrap();
+    assert_eq!(world.front.was_asked, [Busy::Exporting]);
+    assert!(world.computer.clock.get() >= Duration::from_secs(30));
+    assert_is_new_lumaclip(&dir);
+}
+
+/// Ending the FFmpeg of one job would only let the next one begin.
+#[test]
+fn a_lumaclip_that_counts_its_jobs_ends_them_itself() {
+    let mut world = World::new("jobs");
+    let dir = world.dir.join("LumaClip");
+    world.put_old_lumaclip_in(&dir);
+    let lumaclip = world.computer.run_lumaclip(&dir);
+    let long = Duration::from_secs(9999);
+    let export = world.computer.run_export(&dir, long);
+    world.computer.change(export, |p| p.is.parent = lumaclip);
+    world.computer.jobs.borrow_mut().extend([(lumaclip, long), (lumaclip, long)]);
+
+    world.front.answers = Some((Duration::from_secs(5), Answer::StopIt));
+    world.install(&dir).unwrap();
+    assert_eq!(world.front.was_asked, [Busy::Exporting]);
+    let start = format!("started {}", dir.join(APP_EXE_NAME).display());
+    assert_eq!(world.computer.done(), [format!("asked {lumaclip}"), start]);
+    assert_is_new_lumaclip(&dir);
+}
+
 #[test]
 fn calling_it_off_during_an_export_changes_nothing() {
     let mut world = World::new("export_cancel");
@@ -459,4 +558,20 @@ fn no_folder_is_refused() {
     let mut world = World::new("no_folder");
     let error = world.install(Path::new("")).unwrap_err().to_string();
     assert!(error.contains("choose a folder"), "{error}");
+}
+
+/// Files that came out of an archive or a backup often have the attribute.
+#[test]
+fn files_that_are_read_only_are_replaced_like_the_others() {
+    let mut world = World::new("read_only");
+    let dir = world.dir.join("LumaClip");
+    world.put_old_lumaclip_in(&dir);
+    for file in fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_file()) {
+        let mut permissions = file.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(file.path(), permissions).unwrap();
+    }
+    assert_eq!(world.install(&dir).unwrap(), Vec::<String>::new());
+    assert_is_new_lumaclip(&dir);
+    assert!(!dir.join(".setup-old").exists());
 }

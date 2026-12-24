@@ -139,7 +139,7 @@ impl Phase {
         match self {
             Phase::Ready => ((verb, true), ("Cancel", true)),
             Phase::Working => ((verb, false), ("Cancel", false)),
-            Phase::InTheWay(Busy::Exporting) => (("Stop the export", true), ("Cancel", true)),
+            Phase::InTheWay(Busy::Exporting) => (("Stop it now", true), ("Cancel", true)),
             Phase::InTheWay(Busy::Saving) => (("Close it now", true), ("Cancel", true)),
             Phase::Done => (("Finish", true), ("", false)),
         }
@@ -629,7 +629,7 @@ impl Window {
             Some(what) => {
                 self.say(match what {
                     Busy::Exporting => {
-                        "LumaClip is exporting a clip. This goes on when the export is done, or stop it now. The clip itself stays."
+                        "LumaClip is still making copies or posting. This goes on when it is done. If you stop it now, the unfinished ones are lost. Your clips stay."
                     }
                     Busy::Saving => {
                         "LumaClip is still saving. This goes on when it is done. If you close it now, what it is saving can be lost."

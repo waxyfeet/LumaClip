@@ -15,6 +15,12 @@ const STEP: Duration = Duration::from_millis(100);
 const SHORT_WORK: Duration = Duration::from_secs(3);
 /// LumaClip may have more exports in a row, with a moment between them.
 const BETWEEN_EXPORTS: Duration = Duration::from_secs(2);
+/// Exports that were stopped are over when nothing has come after them for this long. LumaClip
+/// tries some of them again, and it deletes the unfinished files in this time.
+const STAYED_AWAY: Duration = Duration::from_secs(1);
+/// Setup goes on after this long even if LumaClip still starts new ones. It is asked to quit
+/// next.
+const ENOUGH_STOPPING: Duration = Duration::from_secs(15);
 /// A LumaClip that was asked to quit is usually gone by then. After that the user is asked.
 const QUICK_QUIT: Duration = Duration::from_secs(5);
 /// How long a silent run, which has nobody to ask, waits for an export or for a save.
@@ -29,7 +35,7 @@ pub(crate) trait Front {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Busy {
-    /// An export is running, which ends with LumaClip.
+    /// An export or a post is waiting or running, which ends with LumaClip.
     Exporting,
     /// LumaClip was asked to quit and is still writing a recording or a clip.
     Saving,
@@ -49,7 +55,7 @@ pub(crate) struct CalledOff(pub(crate) Busy);
 impl std::fmt::Display for CalledOff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.0 {
-            Busy::Exporting => "Nothing was changed. LumaClip is exporting: try again when that is done.",
+            Busy::Exporting => "Nothing was changed. LumaClip is still making copies or posting: try again when that is done.",
             Busy::Saving => "Nothing was changed. LumaClip is still saving and then closes: try again after that.",
         })
     }
@@ -86,40 +92,72 @@ pub(crate) fn make_way(
     closed: &mut Option<PathBuf>,
 ) -> Result<()> {
     // Exports first: they end when their LumaClip quits.
-    let mut with_exports = folders.to_vec();
-    if any_lumaclip {
-        let running = computer.running(&LUMACLIP_EXES)?;
-        with_exports.extend(running.iter().filter_map(|p| Some(p.path.as_ref()?.parent()?.into())));
-    }
-    wait_for_exports(computer, &with_exports, front)?;
+    let stopped = wait_for_exports(computer, folders, any_lumaclip, front)?;
     quit_lumaclip(computer, folders, any_lumaclip, front, closed)?;
     // LumaClip up to 1.2.1 leaves an export running when it quits.
-    wait_for_exports(computer, folders, front)
+    if stopped {
+        return stop_exports(computer, folders, false);
+    }
+    wait_for_exports(computer, folders, false, front).map(|_| ())
 }
 
+/// What LumaClip is still working on.
+struct Work {
+    /// Exports, but also thumbnails and previews.
+    ffmpeg: Vec<Running>,
+    /// Exports and posts that are waiting or running, as LumaClip itself counts them.
+    jobs: usize,
+}
+
+/// Looks at what the LumaClip in `folders` is working on, or at any LumaClip.
+///
+/// An FFmpeg belongs to the LumaClip that started it, wherever its file is: the settings can
+/// name one that the user has. One that runs from `folders` counts without its LumaClip too.
+fn work_of(computer: &dyn Computer, folders: &[PathBuf], any_lumaclip: bool) -> Result<Work> {
+    let running = computer.running(&[LUMACLIP_EXES.as_slice(), &FFMPEG_EXES].concat())?;
+    let (mut lumaclips, mut ffmpeg): (Vec<Running>, Vec<Running>) = running
+        .into_iter()
+        .partition(|p| LUMACLIP_EXES.iter().any(|name| name.eq_ignore_ascii_case(&p.name)));
+    lumaclips.retain(|p| any_lumaclip || runs_from(p, folders));
+    ffmpeg.retain(|p| runs_from(p, folders) || lumaclips.iter().any(|l| has_started(l, p)));
+    let jobs = computer.unfinished_jobs(&|pid| lumaclips.iter().any(|l| l.pid == pid));
+    Ok(Work { ffmpeg, jobs })
+}
+
+/// The number of a program that has ended is given to a new one some time. So the older one of
+/// the two has to be the one that started the other.
+fn has_started(lumaclip: &Running, program: &Running) -> bool {
+    program.parent == lumaclip.pid && lumaclip.age >= program.age
+}
+
+/// Returns true if the user did not want to wait and had them stopped.
 fn wait_for_exports(
     computer: &dyn Computer,
     folders: &[PathBuf],
+    any_lumaclip: bool,
     front: &mut dyn Front,
-) -> Result<()> {
+) -> Result<bool> {
     let mut waited = Duration::ZERO;
     let mut last_export = None;
     loop {
-        let mut ffmpeg = computer.running(&FFMPEG_EXES)?;
-        ffmpeg.retain(|p| runs_from(p, folders));
-        if ffmpeg.iter().any(|p| p.age >= SHORT_WORK) {
+        let Work { ffmpeg, jobs } = work_of(computer, folders, any_lumaclip)?;
+        let nothing = ffmpeg.is_empty() && jobs == 0;
+        if jobs > 0 || ffmpeg.iter().any(|p| p.age >= SHORT_WORK) {
             last_export = Some(waited);
         }
         match last_export {
-            None if ffmpeg.is_empty() || waited >= SHORT_WORK => return Ok(()),
-            Some(at) if ffmpeg.is_empty() && waited - at >= BETWEEN_EXPORTS => return Ok(()),
+            None if nothing || waited >= SHORT_WORK => return Ok(false),
+            Some(at) if nothing && waited - at >= BETWEEN_EXPORTS => return Ok(false),
             None => {}
             Some(_) => match front.busy(Busy::Exporting, waited) {
                 Answer::Wait => {}
                 Answer::StopIt => {
-                    ffmpeg.iter().for_each(|p| computer.end(p));
-                    computer.wait(Duration::from_secs(1)); // LumaClip removes the unfinished file
-                    return Ok(());
+                    // A LumaClip that counts its jobs also ends them when it quits, the ones
+                    // that are waiting too. One by one, each would only make room for the next.
+                    if jobs == 0 {
+                        stop_exports(computer, folders, any_lumaclip)?;
+                    }
+                    return Ok(true);
                 }
                 Answer::Cancel => return Err(CalledOff(Busy::Exporting).into()),
             },
@@ -127,6 +165,29 @@ fn wait_for_exports(
         computer.wait(STEP);
         waited += STEP;
     }
+}
+
+/// Ends every export, and every FFmpeg that LumaClip starts after it, until none comes any more.
+///
+/// LumaClip is still running meanwhile, and for 1.0 to 1.2.1 that is the safe order. An FFmpeg
+/// that setup ends reports an error (`ENDED_BY_SETUP` in running.rs), and those versions go by
+/// that: they delete the unfinished file and leave the export there. Where the graphics card
+/// was converting HDR they first try once more on the processor, which is ended here as well,
+/// with the same outcome. Only after an FFmpeg without an error do they replace the clip or
+/// delete the original, so a half-written file never gets that far.
+///
+/// With LumaClip closed first, its unfinished files would stay behind, and it could be cut off
+/// between replacing a clip and noting that in its catalogue.
+fn stop_exports(computer: &dyn Computer, folders: &[PathBuf], any_lumaclip: bool) -> Result<()> {
+    let (mut waited, mut quiet) = (Duration::ZERO, Duration::ZERO);
+    while quiet < STAYED_AWAY && waited < ENOUGH_STOPPING {
+        let ffmpeg = work_of(computer, folders, any_lumaclip)?.ffmpeg;
+        ffmpeg.iter().for_each(|p| computer.end(p));
+        quiet = if ffmpeg.is_empty() { quiet + STEP } else { Duration::ZERO };
+        computer.wait(STEP);
+        waited += STEP;
+    }
+    Ok(())
 }
 
 fn quit_lumaclip(

@@ -4,7 +4,7 @@ use super::*;
 use crate::files::is_in_use;
 use crate::folders::system32_dir;
 use crate::registration::{create_shortcut, remove_shortcuts_into, shortcut_target};
-use crate::running::{end, find_running, request_graceful_quit};
+use crate::running::{end, find_running, request_graceful_quit, unfinished_jobs};
 use std::ffi::c_void;
 use std::process::{Command, Stdio};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
@@ -29,6 +29,7 @@ unsafe extern "system" fn stand_in_wnd_proc(
 fn tray_stand_in(
     class_name: String,
     accepts_quit: bool,
+    jobs: usize,
 ) -> (isize, std::sync::mpsc::Receiver<bool>) {
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SetPropW};
     let (up_tx, up_rx) = std::sync::mpsc::channel();
@@ -60,6 +61,9 @@ fn tray_stand_in(
         .unwrap();
         if accepts_quit {
             SetPropW(hwnd, ACCEPTS_QUIT_PROP, HANDLE(1 as *mut c_void)).unwrap();
+        }
+        if jobs > 0 {
+            SetPropW(hwnd, UNFINISHED_JOBS_PROP, HANDLE(jobs as *mut c_void)).unwrap();
         }
         let quit = RegisterWindowMessageW(QUIT_MSG_NAME);
         up_tx.send(hwnd.0 as isize).unwrap();
@@ -93,7 +97,7 @@ fn a_running_lumaclip_is_asked_to_quit_only_if_it_understands_the_request() {
     let own_pid = std::process::id();
     // One that understands: asked, and the request arrives in its message loop.
     let class = format!("LumaClipTestTrayNew{own_pid}");
-    let (_window, seen) = tray_stand_in(class.clone(), true);
+    let (_window, seen) = tray_stand_in(class.clone(), true, 0);
     let wide = to_wide(&class);
     assert_eq!(
         request_graceful_quit(PCWSTR(wide.as_ptr()), &|pid| pid == own_pid),
@@ -104,7 +108,7 @@ fn a_running_lumaclip_is_asked_to_quit_only_if_it_understands_the_request() {
 
     // An older one (the window, but not the property): not asked, nothing is posted.
     let class = format!("LumaClipTestTrayOld{own_pid}");
-    let (window, seen) = tray_stand_in(class.clone(), false);
+    let (window, seen) = tray_stand_in(class.clone(), false, 0);
     let wide = to_wide(&class);
     assert_eq!(request_graceful_quit(PCWSTR(wide.as_ptr()), &|_| true), None);
     let_go(window);
@@ -112,7 +116,7 @@ fn a_running_lumaclip_is_asked_to_quit_only_if_it_understands_the_request() {
 
     // One that is not to be asked.
     let class = format!("LumaClipTestTrayOther{own_pid}");
-    let (window, seen) = tray_stand_in(class.clone(), true);
+    let (window, seen) = tray_stand_in(class.clone(), true, 0);
     let wide = to_wide(&class);
     assert_eq!(request_graceful_quit(PCWSTR(wide.as_ptr()), &|_| false), None);
     let_go(window);
@@ -121,6 +125,21 @@ fn a_running_lumaclip_is_asked_to_quit_only_if_it_understands_the_request() {
     // None running at all.
     let wide = to_wide(&format!("LumaClipTestTrayNone{own_pid}"));
     assert_eq!(request_graceful_quit(PCWSTR(wide.as_ptr()), &|_| true), None);
+}
+
+#[test]
+fn lumaclip_says_how_many_exports_and_posts_it_has() {
+    let own_pid = std::process::id();
+    for jobs in [0, 1, 3] {
+        let class = format!("LumaClipTestTrayJobs{jobs}x{own_pid}");
+        let (window, seen) = tray_stand_in(class.clone(), true, jobs);
+        let wide = to_wide(&class);
+        assert_eq!(unfinished_jobs(PCWSTR(wide.as_ptr()), &|pid| pid == own_pid), jobs);
+        assert_eq!(unfinished_jobs(PCWSTR(wide.as_ptr()), &|_| false), 0, "not its LumaClip");
+        let_go(window);
+        assert!(!seen.recv_timeout(Duration::from_secs(10)).unwrap(), "only looked at");
+        assert_eq!(unfinished_jobs(PCWSTR(wide.as_ptr()), &|_| true), 0, "the window is gone");
+    }
 }
 
 #[test]
@@ -137,6 +156,7 @@ fn a_program_is_found_with_its_file_and_only_that_one_is_ended() {
     let path = ours.path.clone().unwrap();
     assert!(path.to_string_lossy().eq_ignore_ascii_case(&ping.to_string_lossy()), "{path:?}");
     assert!(ours.age >= Duration::from_millis(400) && ours.age < Duration::from_secs(20), "{:?}", ours.age);
+    assert_eq!(ours.parent, std::process::id());
 
     // The number belongs to another program by now: not touched.
     end(&Running { path: Some(PathBuf::from(r"C:\LumaClip\ffmpeg.exe")), ..ours.clone() });
@@ -144,8 +164,9 @@ fn a_program_is_found_with_its_file_and_only_that_one_is_ended() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(child.try_wait().unwrap().is_none());
 
+    // LumaClip takes an FFmpeg that ended with 0 for a finished export.
     end(&ours);
-    assert!(child.wait().is_ok());
+    assert_eq!(child.wait().unwrap().code(), Some(1));
     assert!(!find_running(&["ping.exe"]).unwrap().iter().any(|p| p.pid == ours.pid));
 }
 
