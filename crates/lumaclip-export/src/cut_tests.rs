@@ -423,6 +423,21 @@ fn a_changed_lane_stays_in_step_next_to_a_copied_one() {
 }
 
 #[test]
+fn the_editor_plays_the_sound_of_a_trimmed_clip_in_step() {
+    let Some(bench) = Bench::new("lanes") else { return };
+    let clip = bench.clip("clip.mp4", 10, 2, "");
+    let cut = bench.path("cut.mp4");
+    run_export(&bench.request(&clip, "cut.mp4", (4_321, 8_000), 2), |_| {}).unwrap();
+    let folder = bench.path("lanes");
+    let lanes = extract_audio_tracks_and_peaks(&cut, &folder, 2, Some(&bench.ffmpeg)).unwrap();
+    assert_eq!(lanes.len(), 2);
+    for (n, lane) in lanes.iter().enumerate() {
+        let alone = bench.sound(&lane.audio_path, 0);
+        assert_eq!(found_at(&bench.sound(&cut, n as u32), &alone, 0), Some(0), "lane {n}");
+    }
+}
+
+#[test]
 fn a_recording_that_ends_too_soon_is_an_error_and_leaves_nothing_behind() {
     let Some(bench) = Bench::new("short") else { return };
     let clip = bench.clip("clip.mp4", 14, 1, "");

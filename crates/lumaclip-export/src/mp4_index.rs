@@ -183,7 +183,8 @@ impl Mp4Index {
                 _ => other_tracks += 1,
             }
         }
-        let video = video.context("no picture track")?;
+        // A file that was written in fragments has its pictures listed elsewhere.
+        let video = video.filter(|track| !track.frames.is_empty()).context("no pictures listed")?;
         Ok(Self { video, audio, other_tracks, bytes_needed })
     }
 }
@@ -513,6 +514,7 @@ pub(crate) mod tests {
         for len in 0..whole.len() {
             assert!(Mp4Index::parse(&whole[..len]).is_err(), "cut at {len}");
         }
+        assert!(Mp4Index::parse(&moov(&[trak(b"vide", 1000, &[], None, &[])])).is_err());
         // Tables that promise more than there is.
         for name in [b"stts", b"stsz", b"stsc", b"stco"] {
             let mut lies = whole.clone();
