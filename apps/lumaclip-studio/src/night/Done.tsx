@@ -49,12 +49,15 @@ export function Done({ evening, sum, leaving, onTakeBack, onFinish, onBack }: Do
       <div>
         <h1 id="night-done">Done with {eveningInWords(evening, new Date())}</h1>
         <dl className="night-facts-end">
-          {facts.map(([what, n]) => (
-            <div key={what}>
-              <dt>{what}</dt>
-              <dd className="num">{n}</dd>
-            </div>
-          ))}
+          {facts.map(
+            ([what, n]) =>
+              n > 0 && (
+                <div key={what}>
+                  <dt>{what}</dt>
+                  <dd>{n}</dd>
+                </div>
+              )
+          )}
         </dl>
         {sum.open > 0 && (
           <p className="soft night-open">

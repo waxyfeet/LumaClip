@@ -1,9 +1,9 @@
 /* "Go through the night": the film as large as it gets, the decision beside it, all clips
    of the evening below. */
-.night {
+.app.night {
   grid-template-rows: 58px minmax(0, 1fr) 132px;
 }
-.night:has(.night-end) {
+.app.night:has(.night-end) {
   grid-template-rows: 58px minmax(0, 1fr);
 }
 .night-title {
@@ -312,6 +312,7 @@
 }
 .night-facts-end div {
   display: flex;
+  align-items: baseline;
   justify-content: space-between;
   padding: 11px 0;
   border-bottom: 1px solid var(--line);
@@ -359,4 +360,41 @@
 }
 .night-buttons {
   margin-top: 28px;
+}
+
+/* The smallest window: the film still comes first. */
+@media (max-width: 1180px), (max-height: 720px) {
+  .night-mid {
+    grid-template-columns: minmax(0, 1fr) 288px;
+    gap: 22px;
+    padding: 16px 20px 8px;
+  }
+  .night-reel {
+    padding-inline: 20px;
+  }
+  .night-name {
+    padding-bottom: 6px;
+    font-size: 21px;
+  }
+  .night-light {
+    margin-top: 8px;
+  }
+  .night-again {
+    margin-top: 6px;
+  }
+  .night-acts {
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .night-acts button {
+    height: 48px;
+    padding: 0 10px;
+  }
+  .night-sofar {
+    margin-top: 10px;
+  }
+  .night-help {
+    margin-top: 6px;
+    font-size: 12px;
+  }
 }

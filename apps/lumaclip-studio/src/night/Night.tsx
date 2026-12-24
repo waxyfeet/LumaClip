@@ -119,11 +119,7 @@ export function Night({ evening }: { evening: string }) {
         <h1 className="night-title">Go through the night</h1>
         <span className="soft cut">
           {eveningName(evening, new Date())}
-          {!ended && (
-            <>
-              , clip <span className="num">{place}</span>
-            </>
-          )}
+          {!ended && `, clip ${place}`}
         </span>
         <span className="grow" />
         {!ended && (
