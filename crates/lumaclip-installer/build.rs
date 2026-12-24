@@ -33,6 +33,10 @@ fn main() {
     // Load the libraries this program is linked to from the system folder only. Otherwise one
     // of the same name next to setup, in the Downloads folder, would be taken.
     println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    // The C runtime goes into the program. As a library of its own (VCRUNTIME140.dll) it is not
+    // a part of Windows, and on a PC without it setup would not even open.
+    println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:msvcrt");
+    println!("cargo:rustc-link-arg-bins=/DEFAULTLIB:libcmt");
 }
 
 /// What the release script knows about this build: "b4549b8, 2026-12-25".

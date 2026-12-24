@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BN_DOUBLECLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
     ES_READONLY, GWLP_USERDATA, HICON, HMENU, HWND_TOP, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW,
     IDOK, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
-    SPI_GETWORKAREA, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_ACTIVATE, WM_APP, WM_CHANGEUISTATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
     WM_SETICON, WM_USER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
@@ -449,7 +449,7 @@ impl Window {
             );
             let x = work.left + (work.right - work.left - w) / 2;
             let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
-            let _ = SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOZORDER);
+            let _ = SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 
@@ -1025,3 +1025,6 @@ pub(crate) fn run_gui(task: Task, own_exe: PathBuf, user: UserFolders) -> Result
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

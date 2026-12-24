@@ -102,7 +102,7 @@ fn replace_files(
     // Everything that can go wrong with the download, the folder or the space on the drive
     // goes wrong here, while LumaClip is still running and nothing has been touched.
     front.progress(2, "Preparing...");
-    let bundle = parse_appended_bundle(setup_exe).context(DAMAGED_DOWNLOAD)?;
+    let bundle = parse_appended_bundle(setup_exe).map_err(|_| anyhow!(DAMAGED_DOWNLOAD))?;
     let new = NewFiles::prepare(&paths.install_dir)?;
     let size = unpack(setup_exe, &bundle, &new, front)?;
 
@@ -140,7 +140,13 @@ fn unpack(
     for (i, entry) in bundle.entries.iter().enumerate() {
         front.progress(5 + (i * 60 / bundle.entries.len()) as u32, &format!("Unpacking {}...", entry.name));
         extract_bundle_entry(setup_exe, bundle.zip_offset, entry, &new.dir().join(&entry.name))
-            .with_context(|| format!("{} could not be unpacked", entry.name))?;
+            .map_err(|e| {
+                if is_from_windows(&e) {
+                    e.context(format!("{} could not be unpacked", entry.name))
+                } else {
+                    anyhow!(DAMAGED_DOWNLOAD)
+                }
+            })?;
         size += entry.uncomp_size;
     }
     let uninstaller = new.dir().join(UNINSTALLER_EXE_NAME);
@@ -155,6 +161,15 @@ fn unpack(
     fs::write(new.dir().join(INSTALLED_LIST), installed_list_text(&names))
         .context("The list of installed files could not be written")?;
     Ok(size)
+}
+
+/// Whether an error is one of Windows (no space, no access). Anything else that goes wrong while
+/// unpacking is wrong with the download.
+fn is_from_windows(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.raw_os_error().is_some())
 }
 
 /// Removes LumaClip's files from the folder it was in before. False if some are left.
