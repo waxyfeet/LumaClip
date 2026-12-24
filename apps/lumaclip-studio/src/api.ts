@@ -28,6 +28,7 @@ import type {
   RecorderReport,
   RecorderUiEvent,
   ResolvedProgramPath,
+  RunningProgram,
   SoundKind,
   StorageOutlook,
   StripPicture,
@@ -185,6 +186,10 @@ export const checkFfmpeg = (overridePath: string | null) =>
   invoke<FfmpegStatus>("check_ffmpeg_status", { overridePath });
 export const resolveProgramPath = (path: string) =>
   invoke<ResolvedProgramPath>("resolve_program_path", { path });
+/** The programs that have a window right now, the one used last first; not LumaClip itself. */
+export const listRunningPrograms = () => invoke<RunningProgram[]>("list_running_programs");
+/** Windows' own dialog for a program file. */
+export const pickProgram = () => invoke<string | null>("pick_program");
 /** Keeps the address in Windows' own store; the settings only know its name. */
 export const addDiscordChannel = (name: string, webhookUrl: string) =>
   invoke<DiscordWebhookTarget>("save_discord_webhook", { name, webhookUrl });
