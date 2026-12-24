@@ -1018,7 +1018,13 @@ impl ClipCatalog {
         Ok(())
     }
 
+    /// Adds a clip, or writes it anew. It is on the disk when this returns: the recording that
+    /// the clip was made from is deleted next.
     pub fn insert_clip(&self, clip: &ClipRecord) -> Result<()> {
+        self.surely_written(|| self.write_clip(clip))
+    }
+
+    fn write_clip(&self, clip: &ClipRecord) -> Result<()> {
         self.conn.execute(
             r#"
             INSERT OR REPLACE INTO clips (
