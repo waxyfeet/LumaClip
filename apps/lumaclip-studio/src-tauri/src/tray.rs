@@ -1,39 +1,70 @@
-use anyhow::{anyhow, Context, Result};
-use lumaclip_core::{DaemonTelemetry, RecorderState, SaveInProgress, TidyReceipt};
-use lumaclip_daemon::{hotkeys, DaemonUiEvent, RecorderHandle};
+//! The icon in the notification area: the light, its menu and the balloons.
+//!
+//! Three threads share the work, so that none of them waits for another:
+//! - this one owns the icon and the window behind it. Whatever reaches it is answered in
+//!   the window procedure: an open menu or message box runs a message loop of its own,
+//!   which delivers to windows and drops everything else;
+//! - `events.rs` passes on what the recorder reports;
+//! - `keys.rs` has the global keys.
+
+use crate::light::{self, Picture, Taskbar};
+use crate::state::StudioState;
+use crate::tray_menu::{self, Choice, Line, NewestClip};
+use crate::{events, keys, main_window};
+use anyhow::{Context, Result};
+use lumaclip_core::{ClipQuery, DaemonTelemetry, Lamp};
+use lumaclip_daemon::hotkeys::{
+    HK_DROP_MARKER, HK_MANUAL_REC, HK_SAVE_LAST_30, HK_SAVE_REPLAY, HK_TAKE_SCREENSHOT,
+    HK_TOGGLE_REPLAY,
+};
+use lumaclip_daemon::{DaemonUiEvent, RecorderHandle};
 use parking_lot::Mutex;
-use serde::Serialize;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindowBuilder};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW,
-    SetPropW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
-    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer,
+    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, RemovePropW, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
-const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 1;
-const WM_APP_UI_EVENT: u32 = WM_APP + 11;
+/// Something happened to the icon (mouse, keyboard).
+const WM_APP_ICON: u32 = WM_APP + 1;
+/// The recorder's status may have changed.
+const WM_APP_LOOK: u32 = WM_APP + 2;
+/// There is a balloon to show.
+const WM_APP_BALLOON: u32 = WM_APP + 3;
+/// Another window has come to the front.
+const WM_APP_FRONT: u32 = WM_APP + 4;
+
 const TRAY_ICON_UID: u32 = 1;
-const IDT_TOOLTIP_REFRESH: usize = 1;
+/// The recorder is asked how it is doing this often. It cannot say by itself that nothing
+/// arrives any more.
+const LOOK_EVERY_MS: u32 = 2000;
+/// However much is reported, the status is looked at no more often than this.
+const LOOK_AT_MOST_EVERY: Duration = Duration::from_secs(1);
+const TIMER_LOOK: usize = 1;
+const TIMER_LOOK_SOON: usize = 2;
+
 pub const WAKE_STUDIO_MSG_NAME: PCWSTR = w!("LumaClipShowStudio");
 
 /// The installer and uninstaller find the tray window by its class, see from the
@@ -48,110 +79,69 @@ pub const TRAY_WINDOW_CLASS: PCWSTR = w!("LumaClipUnifiedTrayWindow");
 pub const QUIT_MSG_NAME: PCWSTR = w!("LumaClipQuit");
 pub const ACCEPTS_QUIT_PROP: PCWSTR = w!("LumaClipAcceptsQuit");
 
-/// The id Windows gave [`QUIT_MSG_NAME`]; 0 until the tray thread has registered it.
-static QUIT_MSG_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The window behind the icon, for the program's other threads; 0 until there is one.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Balloons that wait for the icon's thread, or for the icon.
+static BALLOONS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
 
-const IDM_OPEN_STUDIO: usize = 1001;
-const IDM_TOGGLE_REPLAY: usize = 1002;
-const IDM_SAVE_REPLAY: usize = 1003;
-const IDM_DROP_MARKER: usize = 1004;
-const IDM_TOGGLE_MANUAL: usize = 1005;
-const IDM_TOGGLE_PAUSE: usize = 1006;
-const IDM_QUIT: usize = 1007;
-const IDM_TAKE_SCREENSHOT: usize = 1008;
+fn tell(message: u32) {
+    let window = WINDOW.load(Ordering::Acquire);
+    if window != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(window as *mut _), message, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RecorderEventPayload {
-    ReplaySaved {
-        clip_id: String,
-        file_path: String,
-        game_name: String,
-        duration_ms: u64,
-        notes: Vec<String>,
-    },
-    /// A save was asked for and there was nothing to save.
-    NothingToSave {
-        message: String,
-    },
-    /// The storage rule removed clips; the receipt lists them.
-    LibraryTidied {
-        receipt: TidyReceipt,
-    },
-    ThumbnailReady {
-        clip_id: String,
-        thumbnail_path: String,
-    },
-    ScreenshotSaved {
-        screenshot_id: String,
-        file_path: String,
-        game_name: String,
-        is_hdr: bool,
-    },
-    ScreenshotThumbnailReady {
-        screenshot_id: String,
-        thumbnail_path: String,
-    },
-    MarkerDropped {
-        label: String,
-    },
-    ManualRecordToggled {
-        recording: bool,
-    },
-    ReplayToggled {
-        enabled: bool,
-    },
-    StatusChanged,
-    PipelineError {
-        message: String,
-    },
-    /// A save is under way: the same record the telemetry lists it with. One `SaveEnded`
-    /// with its id follows.
-    SaveStarted {
-        save: SaveInProgress,
-    },
-    /// That save is over; `clip_id` is the clip it made, null when it made none.
-    SaveEnded {
-        save_id: String,
-        clip_id: Option<String>,
-    },
+/// The recorder's status may have changed: the light is looked at soon.
+pub(crate) fn look() {
+    tell(WM_APP_LOOK);
+}
+
+/// Another window has come to the front: LumaClip's own may have to wake up.
+pub(crate) fn front_window_changed() {
+    tell(WM_APP_FRONT);
+}
+
+/// Shows a balloon at the icon, as soon as there is an icon.
+pub(crate) fn balloon(title: &str, body: &str) {
+    let mut waiting = BALLOONS.lock();
+    // Without an icon for a long time only the newest ones are still worth reading.
+    if waiting.len() >= 4 {
+        waiting.pop_front();
+    }
+    waiting.push_back((title.to_string(), body.to_string()));
+    drop(waiting);
+    tell(WM_APP_BALLOON);
 }
 
 struct TrayContext {
-    app_handle: AppHandle,
+    app: AppHandle,
     recorder: Arc<RecorderHandle>,
     shutting_down: Arc<AtomicBool>,
-    hicon: HICON,
-    last_tooltip: Mutex<String>,
-}
-
-pub fn open_or_focus_main_window(app_handle: &AppHandle) {
-    let handle = app_handle.clone();
-    let _ = app_handle.run_on_main_thread(move || {
-        if let Some(win) = handle.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-            return;
-        }
-        if let Some(win_cfg) = handle.config().app.windows.first() {
-            match WebviewWindowBuilder::from_config(&handle, win_cfg) {
-                Ok(builder) => match builder.build() {
-                    Ok(win) => {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                    Err(e) => tracing::error!("Failed to build main WebView window: {e}"),
-                },
-                Err(e) => tracing::error!("Failed to prepare main WebView builder: {e}"),
-            }
-        }
-    });
+    /// For what a menu line has to say, on the way the recorder's own events take.
+    notices: Sender<DaemonUiEvent>,
+    taskbar_created: u32,
+    open_window: u32,
+    quit: u32,
+    /// Read and written in short steps, never held across a call into Windows: that can
+    /// deliver the next message to this window before it returns.
+    icon: Cell<Option<(Picture, Taskbar, HICON)>>,
+    tip: RefCell<String>,
+    on_taskbar: Cell<bool>,
+    taskbar: Cell<Taskbar>,
+    /// Looks left at which the taskbar's size and colour are asked for again.
+    taskbar_checks: Cell<u8>,
+    looked_at: Cell<Instant>,
+    stopped: RefCell<StoppedNotice>,
+    playing: Cell<bool>,
+    asking_to_quit: Cell<bool>,
 }
 
 pub fn spawn_tray_thread(
-    app_handle: AppHandle,
+    app: AppHandle,
     recorder: Arc<RecorderHandle>,
+    ui_tx: Sender<DaemonUiEvent>,
     ui_rx: Receiver<DaemonUiEvent>,
     shutting_down: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -160,396 +150,72 @@ pub fn spawn_tray_thread(
     std::thread::Builder::new()
         .name("lumaclip-tray".into())
         .spawn(move || {
-            let hicon = match tray_hicon() {
-                Ok(i) => i,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-
-            let tray_hwnd = match create_hidden_tray_window() {
+            let hwnd = match create_hidden_tray_window() {
                 Ok(h) => h,
                 Err(e) => {
-                    unsafe {
-                        let _ = DestroyIcon(hicon);
-                    }
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
-
-            let ui_queue: Arc<Mutex<VecDeque<DaemonUiEvent>>> =
-                Arc::new(Mutex::new(VecDeque::new()));
-            let ui_queue_bridge = Arc::clone(&ui_queue);
-            let tray_hwnd_raw = tray_hwnd.0 as isize;
-            if let Err(e) = std::thread::Builder::new()
-                .name("lumaclip-ui-bridge".into())
-                .spawn(move || {
-                    while let Ok(ev) = ui_rx.recv() {
-                        ui_queue_bridge.lock().push_back(ev);
-                        unsafe {
-                            let _ = PostMessageW(
-                                HWND(tray_hwnd_raw as *mut _),
-                                WM_APP_UI_EVENT,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                })
-            {
-                unsafe {
-                    let _ = DestroyWindow(tray_hwnd);
-                    let _ = DestroyIcon(hicon);
-                }
-                let _ = ready_tx.send(Err(anyhow!("Failed to spawn UI bridge thread: {e}")));
-                return;
-            }
-
-            let initial_tip = tray_tooltip(&recorder.telemetry_snapshot());
-            let tray_ctx = Box::new(TrayContext {
-                app_handle: app_handle.clone(),
+            let register = |name| unsafe { RegisterWindowMessageW(name) };
+            let ctx = Box::into_raw(Box::new(TrayContext {
+                app: app.clone(),
                 recorder: Arc::clone(&recorder),
-                shutting_down: Arc::clone(&shutting_down),
-                hicon,
-                last_tooltip: Mutex::new(initial_tip.clone()),
-            });
-            let tray_ctx_ptr = Box::into_raw(tray_ctx);
+                shutting_down,
+                notices: ui_tx.clone(),
+                taskbar_created: register(w!("TaskbarCreated")),
+                open_window: register(WAKE_STUDIO_MSG_NAME),
+                quit: register(QUIT_MSG_NAME),
+                icon: Cell::new(None),
+                tip: RefCell::default(),
+                on_taskbar: Cell::new(false),
+                taskbar: Cell::new(light::taskbar()),
+                taskbar_checks: Cell::new(0),
+                looked_at: Cell::new(Instant::now()),
+                stopped: RefCell::default(),
+                playing: Cell::new(false),
+                asking_to_quit: Cell::new(false),
+            }));
             unsafe {
-                SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, tray_ctx_ptr as isize);
-            }
-
-            let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-            let wm_show_studio = unsafe { RegisterWindowMessageW(WAKE_STUDIO_MSG_NAME) };
-            let wm_quit_request = unsafe { RegisterWindowMessageW(QUIT_MSG_NAME) };
-            if wm_quit_request != 0 {
-                QUIT_MSG_ID.store(wm_quit_request, Ordering::Release);
-                unsafe {
-                    let _ = SetPropW(
-                        tray_hwnd,
-                        ACCEPTS_QUIT_PROP,
-                        windows::Win32::Foundation::HANDLE(1 as *mut _),
-                    );
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize);
+                if (*ctx).quit != 0 {
+                    let _ = SetPropW(hwnd, ACCEPTS_QUIT_PROP, HANDLE(1 as *mut _));
                 }
+                WINDOW.store(hwnd.0 as isize, Ordering::Release);
+                look_at_status(&*ctx, hwnd, true);
+                if !(*ctx).on_taskbar.get() {
+                    tracing::warn!("The icon could not be added to the taskbar yet; trying again");
+                }
+                SetTimer(hwnd, TIMER_LOOK, LOOK_EVERY_MS, None);
             }
 
-            if !add_tray_icon(tray_hwnd, hicon, &initial_tip) {
-                tracing::warn!(
-                    "Initial Shell_NotifyIconW(NIM_ADD) failed; will retry on TaskbarCreated"
-                );
-            }
-
-            unsafe {
-                let _ = SetTimer(tray_hwnd, IDT_TOOLTIP_REFRESH, 2000, None);
-            }
-
-            // Register global hotkeys on this Win32 message-pump thread
-            let hk_cfg = recorder.config.read().hotkeys.clone();
-            let hotkey_warnings = hotkeys::register_hotkeys(&hk_cfg);
-            recorder.set_hotkey_warnings(hotkey_warnings);
-
-            let _ = ready_tx.send(Ok(()));
+            let started = events::spawn(app.clone(), Arc::clone(&recorder), ui_rx)
+                .and_then(|()| keys::spawn(Arc::clone(&recorder), ui_tx));
+            let running = started.is_ok();
+            let _ = ready_tx.send(started);
 
             unsafe {
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    if msg.message == WM_HOTKEY {
-                        match msg.wParam.0 as i32 {
-                            hotkeys::HK_SAVE_REPLAY => {
-                                recorder.send_save_replay(None);
-                            }
-                            hotkeys::HK_DROP_MARKER => {
-                                let _ = recorder.drop_marker(None);
-                            }
-                            hotkeys::HK_MANUAL_REC => {
-                                let _ = recorder.toggle_manual_record();
-                            }
-                            hotkeys::HK_TOGGLE_REPLAY => {
-                                let rec = Arc::clone(&recorder);
-                                let next = !rec.telemetry_snapshot().replay_enabled;
-                                let _ = std::thread::Builder::new()
-                                    .name("lumaclip-tray-toggle".into())
-                                    .spawn(move || {
-                                        let _ = rec.set_replay_enabled(next);
-                                    });
-                            }
-                            hotkeys::HK_TAKE_SCREENSHOT => {
-                                recorder.send_take_screenshot();
-                            }
-                            _ => {}
-                        }
-                    } else if msg.message == WM_APP_UI_EVENT {
-                        while let Some(ev) = ui_queue.lock().pop_front() {
-                            let show_toast = recorder.config.read().show_save_toast;
-                            match ev {
-                                DaemonUiEvent::ReloadHotkeys => {
-                                    let hk = recorder.config.read().hotkeys.clone();
-                                    let warnings = hotkeys::re_register_hotkeys(&hk);
-                                    recorder.set_hotkey_warnings(warnings);
-                                }
-                                // Hotkeys belong to this thread, so releasing them for the
-                                // Settings hotkey capture has to happen here too.
-                                DaemonUiEvent::HotkeysSuspended { suspended: true } => {
-                                    hotkeys::unregister_hotkeys();
-                                }
-                                DaemonUiEvent::HotkeysSuspended { suspended: false } => {
-                                    let hk = recorder.config.read().hotkeys.clone();
-                                    let warnings = hotkeys::re_register_hotkeys(&hk);
-                                    recorder.set_hotkey_warnings(warnings);
-                                }
-                                DaemonUiEvent::ReplaySaved {
-                                    clip_id,
-                                    file_path,
-                                    game_name,
-                                    duration_ms,
-                                    notes,
-                                } => {
-                                    let balloon = show_toast.then(|| {
-                                        let fname = std::path::Path::new(&file_path)
-                                            .file_name()
-                                            .map(|s| s.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| file_path.clone());
-                                        format!(
-                                            "{game_name} ({:.1}s) -> {fname}",
-                                            (duration_ms as f64) / 1000.0
-                                        )
-                                    });
-                                    // The window first: the balloon is a call into the
-                                    // Windows shell, which answers when it gets to it.
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::ReplaySaved {
-                                            clip_id,
-                                            file_path,
-                                            game_name,
-                                            duration_ms,
-                                            notes,
-                                        },
-                                    );
-                                    if let Some(body) = balloon {
-                                        show_tray_toast(
-                                            tray_hwnd,
-                                            "LumaClip — Replay Saved",
-                                            &body,
-                                        );
-                                    }
-                                }
-                                DaemonUiEvent::NothingToSave { message } => {
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::NothingToSave {
-                                            message: message.clone(),
-                                        },
-                                    );
-                                    show_tray_toast(tray_hwnd, "LumaClip", &message);
-                                }
-                                DaemonUiEvent::LibraryTidied { receipt } => {
-                                    let removed = receipt.removed.len() + receipt.missing;
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::LibraryTidied { receipt },
-                                    );
-                                    let _ = app_handle.emit("library-reconciled", removed);
-                                }
-                                // No balloon for these two: the window shows a save
-                                // that is under way, and the balloon that counts is the
-                                // one that says how it ended.
-                                DaemonUiEvent::SaveStarted {
-                                    save_id,
-                                    kind,
-                                    game_name,
-                                } => {
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::SaveStarted {
-                                            save: SaveInProgress {
-                                                save_id,
-                                                kind,
-                                                game_name,
-                                            },
-                                        },
-                                    );
-                                }
-                                DaemonUiEvent::SaveEnded { save_id, clip_id } => {
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::SaveEnded { save_id, clip_id },
-                                    );
-                                }
-                                // The signal the library's own check against the files
-                                // sends when entries went: the Library reads its list again.
-                                DaemonUiEvent::LibraryChanged { removed } => {
-                                    let _ = app_handle.emit("library-reconciled", removed);
-                                }
-                                DaemonUiEvent::ScreenshotSaved {
-                                    screenshot_id,
-                                    file_path,
-                                    game_name,
-                                    is_hdr,
-                                } => {
-                                    // In a game this is the only sign that the key worked.
-                                    if show_toast {
-                                        let fname = std::path::Path::new(&file_path)
-                                            .file_name()
-                                            .map(|s| s.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| file_path.clone());
-                                        show_tray_toast(
-                                            tray_hwnd,
-                                            "LumaClip — Screenshot Saved",
-                                            &format!("{game_name} -> {fname}"),
-                                        );
-                                    }
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::ScreenshotSaved {
-                                            screenshot_id,
-                                            file_path,
-                                            game_name,
-                                            is_hdr,
-                                        },
-                                    );
-                                }
-                                DaemonUiEvent::ScreenshotThumbnailReady {
-                                    screenshot_id,
-                                    thumbnail_path,
-                                } => {
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::ScreenshotThumbnailReady {
-                                            screenshot_id,
-                                            thumbnail_path,
-                                        },
-                                    );
-                                }
-                                DaemonUiEvent::ThumbnailReady {
-                                    clip_id,
-                                    thumbnail_path,
-                                } => {
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::ThumbnailReady {
-                                            clip_id,
-                                            thumbnail_path,
-                                        },
-                                    );
-                                }
-                                DaemonUiEvent::MarkerDropped { label } => {
-                                    if show_toast {
-                                        show_tray_toast(
-                                            tray_hwnd,
-                                            "LumaClip — Highlight Pin Dropped",
-                                            &label,
-                                        );
-                                    }
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::MarkerDropped { label },
-                                    );
-                                }
-                                DaemonUiEvent::ManualRecordToggled { recording } => {
-                                    // The window hears "stopped" before the balloon here
-                                    // too. The start of the recording's save, next in
-                                    // the queue, is still handed on only when the balloon
-                                    // call below has returned (normally at once).
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::ManualRecordToggled { recording },
-                                    );
-                                    if show_toast {
-                                        let body = if recording {
-                                            "Manual recording started"
-                                        } else {
-                                            "Manual recording stopped — finalizing MP4"
-                                        };
-                                        show_tray_toast(
-                                            tray_hwnd,
-                                            "LumaClip — Manual Recording",
-                                            body,
-                                        );
-                                    }
-                                }
-                                DaemonUiEvent::ReplayToggled { enabled } => {
-                                    let tel = recorder.telemetry_snapshot();
-                                    let tip = tray_tooltip(&tel);
-                                    *(*tray_ctx_ptr).last_tooltip.lock() = tip.clone();
-                                    update_tray_tooltip(tray_hwnd, &tip);
-                                    if show_toast {
-                                        let body = if enabled {
-                                            if tel.active_game.is_none() && tel.width == 0 {
-                                                "Instant Replay ON — STANDBY (0% GPU until a game starts)"
-                                            } else {
-                                                "Instant Replay ON — buffering in background"
-                                            }
-                                        } else {
-                                            "Instant Replay OFF — 0% GPU/CPU/disk"
-                                        };
-                                        show_tray_toast(
-                                            tray_hwnd,
-                                            "LumaClip — Instant Replay",
-                                            body,
-                                        );
-                                    }
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::ReplayToggled { enabled },
-                                    );
-                                }
-                                DaemonUiEvent::StatusChanged => {
-                                    let tel = recorder.telemetry_snapshot();
-                                    let tip = tray_tooltip(&tel);
-                                    *(*tray_ctx_ptr).last_tooltip.lock() = tip.clone();
-                                    update_tray_tooltip(tray_hwnd, &tip);
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::StatusChanged,
-                                    );
-                                }
-                                DaemonUiEvent::PipelineError { message } => {
-                                    // Always shown: the "notification on replay save"
-                                    // setting is for success toasts. With the window closed
-                                    // to tray this balloon is the only place a failure
-                                    // ("nothing was saved") can reach the user. The window,
-                                    // when there is one, is told first.
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::PipelineError {
-                                            message: message.clone(),
-                                        },
-                                    );
-                                    show_tray_toast(
-                                        tray_hwnd,
-                                        "LumaClip — Capture Notice",
-                                        &message,
-                                    );
-                                }
-                            }
-                        }
-                    } else if wm_taskbar_created != 0 && msg.message == wm_taskbar_created {
-                        let tip = tray_tooltip(&recorder.telemetry_snapshot());
-                        *(*tray_ctx_ptr).last_tooltip.lock() = tip.clone();
-                        let _ = add_tray_icon(tray_hwnd, hicon, &tip);
-                    } else if wm_show_studio != 0 && msg.message == wm_show_studio {
-                        open_or_focus_main_window(&app_handle);
-                    }
-
-                    let _ = TranslateMessage(&msg);
+                while running && GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     DispatchMessageW(&msg);
                 }
 
-                // Clean exit from tray loop
-                let _ = KillTimer(tray_hwnd, IDT_TOOLTIP_REFRESH);
-                hotkeys::unregister_hotkeys();
-                remove_tray_icon(tray_hwnd);
+                WINDOW.store(0, Ordering::Release);
+                let _ = KillTimer(hwnd, TIMER_LOOK);
+                keys::stop();
+                remove_icon(hwnd);
                 // Stops capture and waits for the recording and running saves to be
                 // written. The window is still there meanwhile: see `TRAY_WINDOW_CLASS`.
-                (*tray_ctx_ptr).recorder.shutdown();
-                let _ = RemovePropW(tray_hwnd, ACCEPTS_QUIT_PROP);
-                let _ = DestroyWindow(tray_hwnd);
-                let ctx_box = Box::from_raw(tray_ctx_ptr);
-                let _ = DestroyIcon(ctx_box.hicon);
-                ctx_box.recorder.shutdown();
-                ctx_box.app_handle.exit(0);
+                wind_down(&*ctx);
+                let _ = RemovePropW(hwnd, ACCEPTS_QUIT_PROP);
+                let _ = DestroyWindow(hwnd);
+                let ctx = Box::from_raw(ctx);
+                if let Some((_, _, icon)) = ctx.icon.get() {
+                    let _ = DestroyIcon(icon);
+                }
+                if running {
+                    ctx.app.exit(0);
+                }
             }
         })
         .context("Failed to spawn tray thread")?;
@@ -559,28 +225,12 @@ pub fn spawn_tray_thread(
         .context("Tray thread exited before signaling ready")?
 }
 
-fn tray_tooltip(tel: &DaemonTelemetry) -> String {
-    if !tel.replay_enabled {
-        "LumaClip — Instant Replay OFF (0% GPU/CPU)".to_string()
-    } else if tel.active_game.is_none() && tel.width == 0 {
-        "LumaClip — STANDBY (Waiting for a game · 0% GPU/Disk)".to_string()
-    } else if let Some(ref game) = tel.active_game {
-        format!("LumaClip — Capturing: {game}")
-    } else {
-        "LumaClip — Instant Replay ON".to_string()
-    }
-}
-
-fn tray_menu_status_text(tel: &DaemonTelemetry) -> String {
-    if !tel.replay_enabled {
-        "Status: Instant Replay OFF (0% GPU/CPU)".to_string()
-    } else if tel.active_game.is_none() && tel.width == 0 {
-        "Status: STANDBY (Waiting for a game · 0% GPU/Disk)".to_string()
-    } else if let Some(ref game) = tel.active_game {
-        format!("Status: Capturing — {game}")
-    } else {
-        "Status: Instant Replay ON".to_string()
-    }
+/// Writes what must not be lost, the footage first. Safe to call twice.
+fn wind_down(ctx: &TrayContext) {
+    ctx.recorder.shutdown();
+    let state = ctx.app.state::<StudioState>();
+    main_window::remember(&state.paths.config_dir);
+    state.jobs.stop_all();
 }
 
 fn create_hidden_tray_window() -> Result<HWND> {
@@ -619,12 +269,7 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CREATE {
-        let _ = lparam.0 as *const CREATESTRUCTW;
-        return LRESULT(0);
-    }
-
-    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext;
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayContext;
     if ctx_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -632,81 +277,35 @@ unsafe extern "system" fn tray_wnd_proc(
 
     match msg {
         WM_TIMER => {
-            if wparam.0 == IDT_TOOLTIP_REFRESH {
-                let tip = tray_tooltip(&ctx.recorder.telemetry_snapshot());
-                let mut last = ctx.last_tooltip.lock();
-                if *last != tip {
-                    *last = tip.clone();
-                    update_tray_tooltip(hwnd, &tip);
-                }
+            if wparam.0 == TIMER_LOOK_SOON {
+                let _ = KillTimer(hwnd, TIMER_LOOK_SOON);
             }
-            LRESULT(0)
+            look_at_status(ctx, hwnd, false);
         }
-        WM_APP_TRAY_CALLBACK => {
-            let ev = lparam.0 as u32;
-            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
-                let tel = ctx.recorder.telemetry_snapshot();
-                let tip = tray_tooltip(&tel);
-                {
-                    let mut last = ctx.last_tooltip.lock();
-                    if *last != tip {
-                        *last = tip.clone();
-                        update_tray_tooltip(hwnd, &tip);
-                    }
-                }
-                show_tray_context_menu(hwnd, &ctx.recorder);
-            } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                open_or_focus_main_window(&ctx.app_handle);
+        WM_APP_LOOK => {
+            let since = ctx.looked_at.get().elapsed();
+            if since >= LOOK_AT_MOST_EVERY {
+                look_at_status(ctx, hwnd, false);
+            } else {
+                let rest = LOOK_AT_MOST_EVERY - since;
+                SetTimer(hwnd, TIMER_LOOK_SOON, rest.as_millis() as u32 + 1, None);
             }
-            LRESULT(0)
         }
+        WM_APP_BALLOON => show_waiting_balloons(ctx, hwnd),
+        WM_APP_FRONT => main_window::rest_behind_a_game(&ctx.app, ctx.playing.get()),
+        WM_APP_ICON => match lparam.0 as u32 {
+            // The tooltip is about to be read.
+            WM_MOUSEMOVE if ctx.looked_at.get().elapsed() >= LOOK_AT_MOST_EVERY => {
+                look_at_status(ctx, hwnd, true)
+            }
+            WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(ctx, hwnd),
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK => main_window::open_or_focus(&ctx.app),
+            _ => {}
+        },
         WM_COMMAND => {
-            let cmd_id = (wparam.0 & 0xFFFF) as usize;
-            match cmd_id {
-                IDM_OPEN_STUDIO => {
-                    open_or_focus_main_window(&ctx.app_handle);
-                }
-                IDM_TOGGLE_REPLAY => {
-                    let rec = Arc::clone(&ctx.recorder);
-                    let next = !rec.telemetry_snapshot().replay_enabled;
-                    let _ = std::thread::Builder::new()
-                        .name("lumaclip-tray-toggle".into())
-                        .spawn(move || {
-                            let _ = rec.set_replay_enabled(next);
-                        });
-                }
-                IDM_SAVE_REPLAY => {
-                    ctx.recorder.send_save_replay(None);
-                }
-                IDM_DROP_MARKER => {
-                    let _ = ctx.recorder.drop_marker(None);
-                }
-                IDM_TAKE_SCREENSHOT => {
-                    // Not at once: with the whole monitor being captured, the next frame
-                    // would still show this menu fading out.
-                    let rec = Arc::clone(&ctx.recorder);
-                    let _ = std::thread::Builder::new()
-                        .name("lumaclip-tray-screenshot".into())
-                        .spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(350));
-                            rec.send_take_screenshot();
-                        });
-                }
-                IDM_TOGGLE_MANUAL => {
-                    let _ = ctx.recorder.toggle_manual_record();
-                }
-                IDM_TOGGLE_PAUSE => {
-                    let currently_paused =
-                        matches!(ctx.recorder.telemetry_snapshot().state, RecorderState::Paused);
-                    let _ = ctx.recorder.set_paused(!currently_paused);
-                }
-                IDM_QUIT => {
-                    ctx.shutting_down.store(true, Ordering::Release);
-                    PostQuitMessage(0);
-                }
-                _ => {}
+            if let Some(choice) = Choice::from_id(wparam.0 & 0xFFFF) {
+                choose(ctx, choice);
             }
-            LRESULT(0)
         }
         // Shutdown, restart or sign-out. Windows ends the process shortly after these two
         // messages; without them a manual recording in progress existed only as a spill file
@@ -715,142 +314,194 @@ unsafe extern "system" fn tray_wnd_proc(
             // Shown on the "closing apps" screen if finishing takes more than a few seconds,
             // and tells Windows to wait rather than kill the process.
             let _ = ShutdownBlockReasonCreate(hwnd, w!("Saving your recording"));
-            LRESULT(1)
+            return LRESULT(1);
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 ctx.shutting_down.store(true, Ordering::Release);
                 // Stops capture and waits for the recording to be written and for running
                 // saves to finish. Safe to call again from the normal exit path.
-                ctx.recorder.shutdown();
+                wind_down(ctx);
                 // Normally Windows ends the process next. When it does not (an installer's
                 // Restart Manager asks apps to close this way), leave through the normal
                 // exit path instead of staying in the tray with the recorder stopped.
-                PostQuitMessage(0);
+                quit(ctx);
             }
             // Also reached with wparam 0 when the user cancelled the shutdown.
             let _ = ShutdownBlockReasonDestroy(hwnd);
-            LRESULT(0)
         }
-        WM_DESTROY => LRESULT(0),
-        // An installer or uninstaller asks LumaClip to quit: the same as "Quit" in the
-        // tray menu. Answered here and not in the thread's message loop, because while
-        // the tray menu is open its own loop delivers messages straight to this function.
-        _ if msg != 0 && msg == QUIT_MSG_ID.load(Ordering::Acquire) => {
-            ctx.shutting_down.store(true, Ordering::Release);
-            PostQuitMessage(0);
-            LRESULT(0)
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            // The taskbar follows in its own time, so it is asked again at the next looks.
+            ctx.taskbar_checks.set(2);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ if msg != 0 && msg == ctx.taskbar_created => {
+            // A new taskbar has no icon of ours.
+            ctx.on_taskbar.set(false);
+            ctx.taskbar_checks.set(2);
+            look_at_status(ctx, hwnd, true);
+        }
+        _ if msg != 0 && msg == ctx.open_window => main_window::open_or_focus(&ctx.app),
+        // An installer or uninstaller asks LumaClip to quit. There may be nobody to answer
+        // a question, so none is asked.
+        _ if msg != 0 && msg == ctx.quit => quit(ctx),
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+    LRESULT(0)
+}
+
+unsafe fn quit(ctx: &TrayContext) {
+    ctx.shutting_down.store(true, Ordering::Release);
+    // An open menu would take the message that ends this thread for itself.
+    let _ = EndMenu();
+    PostQuitMessage(0);
+}
+
+/// Looks at how the recorder is doing and changes on the taskbar what is no longer true.
+/// `exact`: the tooltip is being read, so its clocks have to be right as well.
+fn look_at_status(ctx: &TrayContext, hwnd: HWND, exact: bool) {
+    ctx.looked_at.set(Instant::now());
+    let status = ctx.recorder.telemetry_snapshot();
+
+    if ctx.taskbar_checks.get() > 0 {
+        ctx.taskbar_checks.set(ctx.taskbar_checks.get() - 1);
+        ctx.taskbar.set(light::taskbar());
+    }
+    show_light(ctx, hwnd, &status, exact);
+
+    ctx.playing.set(status.active_game.is_some());
+    main_window::rest_behind_a_game(&ctx.app, ctx.playing.get());
+
+    let notice = ctx.stopped.borrow_mut().due(&status, Instant::now());
+    if let Some((title, body)) = notice {
+        balloon(&title, &body);
     }
 }
 
-unsafe fn show_tray_context_menu(hwnd: HWND, recorder: &Arc<RecorderHandle>) {
-    let hk = recorder.config.read().hotkeys.clone();
-    let tel = recorder.telemetry_snapshot();
-    let is_paused = matches!(tel.state, RecorderState::Paused);
-    let is_manual = matches!(tel.state, RecorderState::ManualRecording);
-    let replay_flags = if tel.replay_enabled {
-        MF_STRING
-    } else {
-        MF_STRING | MF_GRAYED
+fn show_light(ctx: &TrayContext, hwnd: HWND, status: &DaemonTelemetry, exact: bool) {
+    let (picture, taskbar) = (light::picture_for(&status.health), ctx.taskbar.get());
+    let tip = tray_menu::tooltip(&status.health);
+    let before = ctx.icon.get();
+    let same_picture = before.is_some_and(|(p, t, _)| (p, t) == (picture, taskbar));
+    let same_tip = {
+        let shown = ctx.tip.borrow();
+        *shown == tip || (!exact && same_but_for_digits(&shown, &tip))
     };
+    if ctx.on_taskbar.get() && same_picture && same_tip {
+        return;
+    }
 
-    let Ok(hmenu) = CreatePopupMenu() else {
+    let icon = match before {
+        Some((_, _, icon)) if same_picture => icon,
+        _ => match light::icon(picture, taskbar) {
+            Ok(icon) => icon,
+            // Out of drawing resources. The program's own icon is better than none.
+            Err(e) => match load_app_icon(taskbar.icon_px) {
+                Some(icon) => icon,
+                None => return tracing::warn!("The light could not be drawn: {e:#}"),
+            },
+        },
+    };
+    ctx.icon.set(Some((picture, taskbar, icon)));
+    ctx.tip.replace(tip.clone());
+
+    let mut nid = icon_data(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP);
+    nid.uCallbackMessage = WM_APP_ICON;
+    nid.hIcon = icon;
+    write_wide_fixed(&mut nid.szTip, &tip);
+    // An icon that Windows does not know (yet, or any more) is added. When that fails too,
+    // the taskbar is not there or too busy: the next look tries again.
+    let was_there = ctx.on_taskbar.get();
+    let shown = if was_there {
+        notify(NIM_MODIFY, &nid) || notify(NIM_ADD, &nid)
+    } else {
+        notify(NIM_ADD, &nid) || notify(NIM_MODIFY, &nid)
+    };
+    ctx.on_taskbar.set(shown);
+    if let Some((_, _, old)) = before.filter(|(_, _, old)| *old != icon) {
+        unsafe {
+            let _ = DestroyIcon(old);
+        }
+    }
+    if shown && !was_there {
+        show_waiting_balloons(ctx, hwnd);
+    }
+}
+
+/// Two texts that differ in their clocks only. The taskbar is not bothered with every
+/// second of "recording 12:40": that text is made exact when the mouse gets there.
+fn same_but_for_digits(a: &str, b: &str) -> bool {
+    let words = |s: &'_ str| s.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+    words(a) == words(b)
+}
+
+/// Decides when a balloon says that nothing is being recorded: the light alone is not seen
+/// in a game.
+#[derive(Default)]
+struct StoppedNotice {
+    since: Option<Instant>,
+    /// The causes already told, and when.
+    told: Vec<(String, Instant)>,
+}
+
+/// It has to last until the next look. Changing the resolution stops it for a moment too.
+const STOPPED_FOR: Duration = Duration::from_millis(1500);
+const NOT_AGAIN_FOR: Duration = Duration::from_secs(10 * 60);
+
+impl StoppedNotice {
+    /// Title and text of the balloon that is due now.
+    fn due(&mut self, status: &DaemonTelemetry, now: Instant) -> Option<(String, String)> {
+        let health = &status.health;
+        let playing = status.active_game.is_some() || health.game.is_some();
+        if health.lamp != Lamp::Stopped || !playing {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now);
+        self.told.retain(|(_, at)| now.saturating_duration_since(*at) < NOT_AGAIN_FOR);
+        let worst = health.problems.first();
+        let cause = worst.map_or("", |p| p.code.as_str());
+        if now.saturating_duration_since(since) < STOPPED_FOR || self.told.iter().any(|(c, _)| c == cause) {
+            return None;
+        }
+        self.told.push((cause.to_string(), now));
+        let text = worst.map_or(&health.line, |p| &p.text);
+        Some((health.title.clone(), text.clone()))
+    }
+}
+
+unsafe fn show_menu(ctx: &TrayContext, hwnd: HWND) {
+    let status = ctx.recorder.telemetry_snapshot();
+    let keys = ctx.recorder.config.read().hotkeys.clone();
+    let newest = newest_clip(&ctx.app.state::<StudioState>());
+    let lines = tray_menu::lines(&status, &keys, newest.as_ref(), keys::recording());
+
+    let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-
-    let open_label = to_wide_z("Open LumaClip");
-    let status_label = to_wide_z(&tray_menu_status_text(&tel));
-    let replay_label = to_wide_z(if tel.replay_enabled {
-        "Instant Replay: ON (Click to Turn OFF)"
-    } else {
-        "Instant Replay: OFF (Click to Turn ON)"
-    });
-    let save_label = to_wide_z(&format!("Save Replay ({})", hk.save_replay));
-    let marker_label = to_wide_z(&format!("Drop Highlight Pin ({})", hk.drop_marker));
-    // A screenshot needs a frame: only while a game (or the desktop) is being captured.
-    let capturing = matches!(
-        tel.state,
-        RecorderState::Buffering | RecorderState::ManualRecording
-    );
-    let screenshot_flags = if capturing {
-        MF_STRING
-    } else {
-        MF_STRING | MF_GRAYED
-    };
-    let screenshot_label = to_wide_z(&match hk
-        .take_screenshot
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(combo) => format!("Take Screenshot ({combo})"),
-        None => "Take Screenshot".to_string(),
-    });
-    let manual_label = to_wide_z(&format!(
-        "{} ({})",
-        if is_manual {
-            "Stop Manual Recording"
-        } else {
-            "Manual Record"
-        },
-        hk.toggle_manual_record
-    ));
-    let pause_label = to_wide_z(if is_paused {
-        "Resume Capture"
-    } else {
-        "Pause Capture"
-    });
-    let quit_label = to_wide_z("Quit LumaClip");
-
-    let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN_STUDIO, PCWSTR(open_label.as_ptr()));
-    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_label.as_ptr()));
-    let _ = AppendMenuW(
-        hmenu,
-        MF_STRING,
-        IDM_TOGGLE_REPLAY,
-        PCWSTR(replay_label.as_ptr()),
-    );
-    let _ = AppendMenuW(
-        hmenu,
-        replay_flags,
-        IDM_SAVE_REPLAY,
-        PCWSTR(save_label.as_ptr()),
-    );
-    let _ = AppendMenuW(
-        hmenu,
-        replay_flags,
-        IDM_DROP_MARKER,
-        PCWSTR(marker_label.as_ptr()),
-    );
-    let _ = AppendMenuW(
-        hmenu,
-        screenshot_flags,
-        IDM_TAKE_SCREENSHOT,
-        PCWSTR(screenshot_label.as_ptr()),
-    );
-    let _ = AppendMenuW(
-        hmenu,
-        replay_flags,
-        IDM_TOGGLE_MANUAL,
-        PCWSTR(manual_label.as_ptr()),
-    );
-    let _ = AppendMenuW(
-        hmenu,
-        replay_flags,
-        IDM_TOGGLE_PAUSE,
-        PCWSTR(pause_label.as_ptr()),
-    );
-    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(hmenu, MF_STRING, IDM_QUIT, PCWSTR(quit_label.as_ptr()));
+    for line in &lines {
+        let (flags, id, text) = match line {
+            Line::Rule => (MF_SEPARATOR, 0, String::new()),
+            Line::Status(text) => (MF_STRING | MF_GRAYED, 0, tray_menu::as_menu_text(text, None)),
+            Line::Item { choice, text, key, enabled, ticked } => {
+                let mut flags = MF_STRING;
+                if !enabled {
+                    flags |= MF_GRAYED;
+                }
+                if *ticked {
+                    flags |= MF_CHECKED;
+                }
+                (flags, *choice as usize, tray_menu::as_menu_text(text, key.as_deref()))
+            }
+        };
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(to_wide_z(&text).as_ptr()));
+    }
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(
-        hmenu,
+        menu,
         TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
         pt.x,
         pt.y,
@@ -859,72 +510,114 @@ unsafe fn show_tray_context_menu(hwnd: HWND, recorder: &Arc<RecorderHandle>) {
         None,
     );
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-    let _ = DestroyMenu(hmenu);
+    let _ = DestroyMenu(menu);
 }
 
-fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ICON_UID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: WM_APP_TRAY_CALLBACK,
-        hIcon: hicon,
-        ..Default::default()
-    };
-    write_wide_fixed(&mut nid.szTip, tooltip);
-    unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+/// The menu does not wait for a Library that is busy: without an answer the line about the
+/// newest clip is grey.
+fn newest_clip(state: &StudioState) -> Option<NewestClip> {
+    let query = ClipQuery { limit: Some(1), ..Default::default() };
+    let clip = state.db.try_lock().ok()?.list_clips(&query).ok()?.into_iter().next()?;
+    Some(NewestClip {
+        title: clip.title,
+        secs: (clip.duration_ms / 1000) as u32,
+    })
 }
 
-fn update_tray_tooltip(hwnd: HWND, tooltip: &str) {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ICON_UID,
-        uFlags: NIF_TIP,
-        ..Default::default()
-    };
-    write_wide_fixed(&mut nid.szTip, tooltip);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+unsafe fn choose(ctx: &TrayContext, choice: Choice) {
+    let act = |action| keys::act(action, &ctx.recorder, &ctx.notices);
+    match choice {
+        Choice::Save => act(HK_SAVE_REPLAY),
+        Choice::SaveLast30 => act(HK_SAVE_LAST_30),
+        Choice::Mark => act(HK_DROP_MARKER),
+        Choice::Record => act(HK_MANUAL_REC),
+        Choice::InstantReplay => act(HK_TOGGLE_REPLAY),
+        Choice::Picture => {
+            // Not at once: with the whole monitor being captured, the next frame
+            // would still show this menu fading out.
+            let (recorder, notices) = (Arc::clone(&ctx.recorder), ctx.notices.clone());
+            let _ = std::thread::Builder::new()
+                .name("lumaclip-tray-screenshot".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(350));
+                    keys::act(HK_TAKE_SCREENSHOT, &recorder, &notices);
+                });
+        }
+        Choice::CopyForDiscord => {
+            let app = ctx.app.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumaclip-tray-copy".into())
+                .spawn(move || {
+                    if let Err(e) = crate::jobs::copy_end_of_newest_clip(&app, tray_menu::SHORT_SECS) {
+                        balloon("The copy was not made", &e);
+                    }
+                });
+        }
+        Choice::OffUntilNextGame => {
+            keys::in_background(&ctx.recorder, |recorder| recorder.pause_until_next_game())
+        }
+        Choice::RecordAgain => {
+            keys::in_background(&ctx.recorder, |recorder| recorder.set_paused(false))
+        }
+        Choice::Open => main_window::open_or_focus(&ctx.app),
+        Choice::Quit => {
+            // The question is open already.
+            if ctx.asking_to_quit.replace(true) {
+                return;
+            }
+            let unfinished = ctx.app.state::<StudioState>().jobs.unfinished();
+            let sure = tray_menu::quit_question(&unfinished).map_or(true, |question| {
+                MessageBoxW(
+                    None,
+                    PCWSTR(to_wide_z(&question).as_ptr()),
+                    w!("LumaClip"),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+                ) == IDYES
+            });
+            ctx.asking_to_quit.set(false);
+            if sure {
+                quit(ctx);
+            }
+        }
     }
 }
 
-fn show_tray_toast(hwnd: HWND, title: &str, body: &str) {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ICON_UID,
-        uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
-        ..Default::default()
-    };
-    write_wide_fixed(&mut nid.szInfoTitle, title);
-    write_wide_fixed(&mut nid.szInfo, body);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+fn show_waiting_balloons(ctx: &TrayContext, hwnd: HWND) {
+    while ctx.on_taskbar.get() {
+        let Some((title, body)) = BALLOONS.lock().pop_front() else {
+            return;
+        };
+        let mut nid = icon_data(hwnd, NIF_INFO);
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        write_wide_fixed(&mut nid.szInfoTitle, &title);
+        write_wide_fixed(&mut nid.szInfo, &body);
+        notify(NIM_MODIFY, &nid);
     }
 }
 
-fn remove_tray_icon(hwnd: HWND) {
-    let nid = NOTIFYICONDATAW {
+fn icon_data(hwnd: HWND, flags: NOTIFY_ICON_DATA_FLAGS) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_UID,
+        uFlags: flags,
         ..Default::default()
-    };
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 }
 
+fn notify(message: NOTIFY_ICON_MESSAGE, nid: &NOTIFYICONDATAW) -> bool {
+    unsafe { Shell_NotifyIconW(message, nid).as_bool() }
+}
+
+fn remove_icon(hwnd: HWND) {
+    notify(NIM_DELETE, &icon_data(hwnd, NOTIFY_ICON_DATA_FLAGS(0)));
+}
+
+/// Copies a text into a field of fixed size, shortened when it does not fit.
 fn write_wide_fixed(dest: &mut [u16], text: &str) {
     dest.fill(0);
-    if dest.is_empty() {
-        return;
-    }
-    let max_chars = dest.len() - 1;
-    for (dst, ch) in dest[..max_chars].iter_mut().zip(text.encode_utf16()) {
+    let text = tray_menu::shorten(text, dest.len().saturating_sub(1));
+    for (dst, ch) in dest.iter_mut().zip(text.encode_utf16()) {
         *dst = ch;
     }
 }
@@ -932,11 +625,6 @@ fn write_wide_fixed(dest: &mut [u16], text: &str) {
 fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
-
-use windows::Win32::Foundation::HINSTANCE;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON,
-};
 
 /// The number tauri-build gives the app icon (`icons/icon.ico`) inside the executable.
 const APP_ICON_RESOURCE_ID: usize = 32512;
@@ -959,78 +647,12 @@ fn load_app_icon(size_px: i32) -> Option<HICON> {
     }
 }
 
-/// The icon for the notification area: the app icon in the size Windows shows there at the
-/// current display scaling, or the drawn stand-in if the executable has none.
-fn tray_hicon() -> Result<HICON> {
-    let small = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-    match load_app_icon(small) {
-        Some(icon) => Ok(icon),
-        None => {
-            tracing::warn!("No app icon in the executable; drawing the notification icon");
-            build_tray_hicon()
-        }
-    }
-}
-
-fn build_tray_hicon() -> Result<HICON> {
-    const SIZE: i32 = 32;
-    let mut bgra = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let mut mask_bytes = vec![0xFFu8; ((SIZE * SIZE) / 8) as usize];
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let i = ((y * SIZE + x) * 4) as usize;
-            if dist <= 13.8 {
-                let bit_idx = (y * SIZE + x) as usize;
-                mask_bytes[bit_idx / 8] &= !(1u8 << (7 - (bit_idx % 8)));
-                if dist <= 6.2 {
-                    bgra[i] = 248;
-                    bgra[i + 1] = 189;
-                    bgra[i + 2] = 56;
-                    bgra[i + 3] = 255;
-                } else {
-                    bgra[i] = 26;
-                    bgra[i + 1] = 20;
-                    bgra[i + 2] = 18;
-                    bgra[i + 3] = 255;
-                }
-            }
-        }
-    }
-
-    unsafe {
-        let hbm_color = CreateBitmap(SIZE, SIZE, 1, 32, Some(bgra.as_ptr() as *const _));
-        if hbm_color.is_invalid() {
-            return Err(anyhow!("CreateBitmap(color) failed for tray icon"));
-        }
-        let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr() as *const _));
-        if hbm_mask.is_invalid() {
-            let _ = DeleteObject(hbm_color);
-            return Err(anyhow!("CreateBitmap(mask) failed for tray icon"));
-        }
-
-        let ii = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hbm_mask,
-            hbmColor: hbm_color,
-        };
-        let icon = CreateIconIndirect(&ii);
-        let _ = DeleteObject(hbm_color);
-        let _ = DeleteObject(hbm_mask);
-        icon.context("CreateIconIndirect failed for tray icon")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::{GetBitmapBits, HGDIOBJ};
-    use windows::Win32::UI::WindowsAndMessaging::GetIconInfo;
+    use lumaclip_core::{HealthProblem, RecorderHealth};
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetBitmapBits, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 
     /// Blue, green, red, opacity of every pixel of an icon, row by row from the top.
     fn pixels(icon: HICON, size: usize) -> Vec<[u8; 4]> {
@@ -1046,7 +668,7 @@ mod tests {
         }
     }
 
-    /// The notification area and the window take the app icon out of the executable. Each
+    /// The window and the taskbar button take the app icon out of the executable. Each
     /// size Windows asks for has to be there under the number this file uses, and has to be
     /// the disc: a bright cyan centre, dark around it, nothing in the corners.
     #[test]
@@ -1066,37 +688,82 @@ mod tests {
         }
     }
 
-    /// The window reads these by name (`RecorderUiEvent` in src/types.ts).
-    #[test]
-    fn the_save_events_reach_the_window_in_the_shape_it_reads() {
-        let started = RecorderEventPayload::SaveStarted {
-            save: SaveInProgress {
-                save_id: "s1".into(),
-                kind: lumaclip_core::SaveKind::Replay,
-                game_name: "Elden Ring".into(),
+    fn stopped(code: &str) -> DaemonTelemetry {
+        DaemonTelemetry {
+            active_game: Some("Hades II".into()),
+            health: RecorderHealth {
+                lamp: Lamp::Stopped,
+                title: "Not recording".into(),
+                line: "No pictures are arriving".into(),
+                problems: vec![HealthProblem {
+                    code: code.into(),
+                    short: String::new(),
+                    text: "No pictures are arriving.".into(),
+                    fix: None,
+                }],
+                ..Default::default()
             },
-        };
+            ..Default::default()
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_recorder_that_stops_in_a_game_is_told_once() {
+        let mut notice = StoppedNotice::default();
+        let start = Instant::now();
+        let status = stopped("no_frames");
+        assert_eq!(notice.due(&status, start), None, "it may be over in a moment");
         assert_eq!(
-            serde_json::to_value(&started).unwrap(),
-            serde_json::json!({
-                "kind": "save_started",
-                "save": { "save_id": "s1", "kind": "replay", "game_name": "Elden Ring" }
-            })
+            notice.due(&status, start + 2 * SECOND),
+            Some(("Not recording".into(), "No pictures are arriving.".into()))
         );
-        let ended = |clip_id: Option<&str>| {
-            serde_json::to_value(RecorderEventPayload::SaveEnded {
-                save_id: "s1".into(),
-                clip_id: clip_id.map(str::to_string),
-            })
-            .unwrap()
-        };
-        assert_eq!(
-            ended(Some("c1")),
-            serde_json::json!({ "kind": "save_ended", "save_id": "s1", "clip_id": "c1" })
-        );
-        assert_eq!(
-            ended(None),
-            serde_json::json!({ "kind": "save_ended", "save_id": "s1", "clip_id": null })
-        );
+        assert_eq!(notice.due(&status, start + 4 * SECOND), None);
+        assert_eq!(notice.due(&status, start + 599 * SECOND), None);
+        assert!(notice.due(&status, start + 603 * SECOND).is_some(), "it is still not recording");
+        assert!(notice.due(&stopped("clips_folder_away"), start + 605 * SECOND).is_some());
+    }
+
+    #[test]
+    fn a_short_stop_is_not_worth_a_balloon() {
+        let mut notice = StoppedNotice::default();
+        let start = Instant::now();
+        let mut fine = stopped("no_frames");
+        fine.health.lamp = Lamp::Recording;
+        for round in 0..5 {
+            let at = start + round * 4 * SECOND;
+            assert_eq!(notice.due(&stopped("no_frames"), at), None);
+            assert_eq!(notice.due(&fine, at + 2 * SECOND), None);
+        }
+    }
+
+    #[test]
+    fn without_a_game_the_light_says_enough() {
+        let mut notice = StoppedNotice::default();
+        let start = Instant::now();
+        let mut idle = stopped("clips_folder_away");
+        idle.active_game = None;
+        assert_eq!(notice.due(&idle, start), None);
+        assert_eq!(notice.due(&idle, start + 5 * SECOND), None);
+        let mut missing = stopped("no_microphone");
+        missing.health.lamp = Lamp::Missing;
+        assert_eq!(notice.due(&missing, start + 7 * SECOND), None);
+        assert_eq!(notice.due(&missing, start + 9 * SECOND), None);
+    }
+
+    #[test]
+    fn a_running_clock_does_not_bother_the_taskbar() {
+        assert!(same_but_for_digits("recording 12:40, last 2:00 ready", "recording 12:42, last 2:00 ready"));
+        assert!(!same_but_for_digits("last 2:00 ready", "last 2:00 ready, without your voice"));
+    }
+
+    #[test]
+    fn a_text_that_is_too_long_ends_in_dots_and_a_zero() {
+        let mut field = [7u16; 8];
+        write_wide_fixed(&mut field, "0123456789");
+        assert_eq!(String::from_utf16_lossy(&field), "012345…\0");
+        write_wide_fixed(&mut field, "abc");
+        assert_eq!(String::from_utf16_lossy(&field), "abc\0\0\0\0\0");
     }
 }

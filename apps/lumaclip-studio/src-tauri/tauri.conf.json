@@ -17,8 +17,8 @@
         "create": false,
         "width": 1440,
         "height": 900,
-        "minWidth": 1100,
-        "minHeight": 720,
+        "minWidth": 960,
+        "minHeight": 600,
         "backgroundColor": "#0B0C0F",
         "resizable": true
       }

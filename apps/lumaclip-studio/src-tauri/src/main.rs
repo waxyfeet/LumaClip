@@ -8,13 +8,21 @@ mod catalogue_copy;
 mod commands;
 mod diagnostics;
 mod drag_out;
+mod events;
 mod jobs;
+mod keys;
+mod light;
+mod log_file;
+mod main_window;
 mod media_server;
+mod redact;
 mod sessions;
 mod sounds;
 mod startup;
 mod state;
 mod tray;
+mod tray_menu;
+mod usage;
 
 use autostart::*;
 use startup::*;
@@ -66,8 +74,8 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_ANY,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
@@ -78,8 +86,8 @@ use windows::Win32::UI::Shell::{
     FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
-    HWND_BROADCAST, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_RESTORE, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, MessageBoxW, PostMessageW, RegisterWindowMessageW, ASFW_ANY,
+    HWND_BROADCAST, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL,
 };
 
 fn main() {
@@ -145,9 +153,13 @@ fn main() {
         }
     };
 
-    init_gui_file_logging(&paths);
-    install_panic_hook(paths.data_dir.join("lumaclip.log"));
-    tracing::info!("Starting LumaClip Studio GUI (log={})", paths.data_dir.join("lumaclip.log").display());
+    log_file::start(&paths.data_dir);
+    install_panic_hook(paths.data_dir.join(log_file::LOG));
+    tracing::info!(
+        "LumaClip {} starts (commit: {})",
+        env!("CARGO_PKG_VERSION"),
+        commands::shell::COMMIT.unwrap_or("not known")
+    );
 
     let config = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
     {
@@ -214,7 +226,7 @@ fn main() {
     spawn_codec_backfill(paths.db_file.clone(), config.ffmpeg_path.clone());
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<DaemonUiEvent>();
-    let recorder = match RecorderHandle::start(paths.clone(), config, Some(ui_tx)) {
+    let recorder = match RecorderHandle::start(paths.clone(), config, Some(ui_tx.clone())) {
         Ok(r) => Arc::new(r),
         Err(e) => {
             show_fatal_error(&format!("Failed to start LumaClip capture engine:\n{e:#}"));
@@ -228,7 +240,7 @@ fn main() {
     sessions::spawn(Arc::clone(&recorder), &paths, Arc::clone(&shutting_down));
     let tray_recorder = Arc::clone(&recorder);
     let tray_shutting_down = Arc::clone(&shutting_down);
-    let ui_rx_slot = Mutex::new(Some(ui_rx));
+    let ui_channel = Mutex::new(Some((ui_tx, ui_rx)));
 
     let app_builder = tauri::Builder::default()
         .manage(StudioState {
@@ -243,7 +255,7 @@ fn main() {
             open_clip: Mutex::new(None),
         })
         .setup(move |app| {
-            let ui_rx = ui_rx_slot
+            let (ui_tx, ui_rx) = ui_channel
                 .lock()
                 .ok()
                 .and_then(|mut s| s.take())
@@ -251,6 +263,7 @@ fn main() {
             tray::spawn_tray_thread(
                 app.handle().clone(),
                 Arc::clone(&tray_recorder),
+                ui_tx,
                 ui_rx,
                 Arc::clone(&tray_shutting_down),
             )?;
@@ -260,10 +273,11 @@ fn main() {
                 Arc::clone(&tray_shutting_down),
             );
             if !minimized {
-                tray::open_or_focus_main_window(app.handle());
+                main_window::open_or_focus(app.handle());
             }
             Ok(())
         })
+        .on_window_event(main_window::on_event)
         .invoke_handler(tauri::generate_handler![
             autostart::get_autostart_enabled,
             autostart::set_autostart_enabled,
@@ -271,6 +285,7 @@ fn main() {
             commands::recorder::get_daemon_telemetry,
             commands::recorder::daemon_save_replay,
             commands::recorder::daemon_set_paused,
+            commands::recorder::take_picture,
             commands::recorder::daemon_drop_marker,
             commands::recorder::daemon_toggle_manual_record,
             commands::recorder::daemon_set_replay_enabled,
