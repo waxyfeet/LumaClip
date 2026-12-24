@@ -3,7 +3,7 @@
 use super::*;
 
 /// Said when a screenshot is asked for while no game (or desktop) is being captured.
-pub(super) const SCREENSHOT_NOT_CAPTURING: &str = "nothing is being captured right now";
+pub(super) const SCREENSHOT_NOT_CAPTURING: &str = "nothing is being recorded right now";
 /// How long a screenshot waits for a frame, and then for the graphics card to copy it out.
 pub(super) const SCREENSHOT_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Each screenshot being saved holds a full frame in memory (66 MB for 4K HDR).
@@ -31,10 +31,10 @@ pub(super) fn fail_screenshot(reply: ScreenshotReply, ui_notifier: &UiNotifier, 
     tracing::info!("No screenshot taken: {why}");
     match reply {
         Some(tx) => {
-            let _ = tx.send(Err(anyhow!("No screenshot taken: {why}")));
+            let _ = tx.send(Err(anyhow!("{why}")));
         }
         None => ui_notifier.notify(DaemonUiEvent::PipelineError {
-            message: format!("No screenshot taken: {why}."),
+            message: format!("No picture was taken: {why}."),
         }),
     }
 }
@@ -69,13 +69,12 @@ pub(super) fn spawn_screenshot_worker(
                 Ok(record) => record,
                 Err(e) => {
                     tracing::error!("Screenshot failed: {e:#}");
+                    let message = about_a_failed("picture", &e, &cfg);
                     match reply {
                         Some(tx) => {
-                            let _ = tx.send(Err(e.context("Screenshot failed")));
+                            let _ = tx.send(Err(anyhow!(message)));
                         }
-                        None => ui_notifier.notify(DaemonUiEvent::PipelineError {
-                            message: format!("Screenshot failed: {e:#}"),
-                        }),
+                        None => ui_notifier.notify(DaemonUiEvent::PipelineError { message }),
                     }
                     return;
                 }
@@ -122,7 +121,7 @@ pub(super) fn spawn_screenshot_worker(
             tracing::error!("Could not start the screenshot thread: {e}");
             if from_hotkey {
                 spawn_failure_notifier.notify(DaemonUiEvent::PipelineError {
-                    message: "Screenshot failed: could not start saving it.".into(),
+                    message: format!("The picture was not saved: the save could not be started ({e})"),
                 });
             }
             None

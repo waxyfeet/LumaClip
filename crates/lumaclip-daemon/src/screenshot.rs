@@ -2,8 +2,8 @@
 //! thumbnail. Runs on a worker thread; the recording loop only copies the frame out (see
 //! `lumaclip_capture::frame_grab`) and hands it over.
 
-use crate::pipeline::sanitize_clip_stem;
-use anyhow::Result;
+use crate::pipeline::{sanitize_clip_stem, NotListed};
+use anyhow::{Context, Result};
 use chrono::Utc;
 use lumaclip_core::{AppConfig, ClipCatalog, LumaClipPaths, RawFrame, ScreenshotRecord};
 use lumaclip_export::{generate_image_thumbnail, write_still, ToneMapParams};
@@ -22,8 +22,8 @@ pub(crate) struct ScreenshotMeta {
 }
 
 /// Writes the screenshot's files into the `Screenshots` folder and adds it to the library.
-/// On an error nothing is left behind: no file without a library entry and no entry without
-/// its file.
+/// When only the library cannot take it, the error says where the picture is ([`NotListed`]).
+/// After any other error nothing is left behind.
 pub(crate) fn save_screenshot(
     mut frame: RawFrame,
     meta: &ScreenshotMeta,
@@ -82,13 +82,10 @@ pub(crate) fn save_screenshot(
     };
 
     let added = ClipCatalog::open(&paths.db_file).and_then(|catalog| catalog.insert_screenshot(&record));
-    if let Err(e) = added {
-        let _ = std::fs::remove_file(&record.file_path);
-        if let Some(original) = &record.hdr_original_path {
-            let _ = std::fs::remove_file(original);
-        }
-        return Err(e.context("the screenshot could not be added to the library"));
-    }
+    added.with_context(|| {
+        let file = record.file_path.display();
+        NotListed(format!("The picture is saved as {file}, but the Library could not take it in"))
+    })?;
     Ok(record)
 }
 
@@ -207,15 +204,19 @@ mod tests {
     }
 
     #[test]
-    fn a_screenshot_the_library_cannot_take_leaves_no_file() {
+    fn a_screenshot_the_library_cannot_take_keeps_its_files_and_says_where_they_are() {
         let (root, cfg, mut paths) = test_env("nodb");
         // A folder where the library file should be: opening it fails.
         paths.db_file = root.join("db_is_a_folder");
         std::fs::create_dir_all(&paths.db_file).unwrap();
         let err = save_screenshot(hdr_frame(), &meta(true), &cfg, &paths).unwrap_err();
-        assert!(format!("{err:#}").contains("could not be added to the library"), "{err:#}");
+        assert!(err.is::<NotListed>(), "{err:#}");
         let dir = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir).screenshots_dir;
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "PNG and original were removed");
+        let files: Vec<PathBuf> =
+            std::fs::read_dir(&dir).unwrap().map(|file| file.unwrap().path()).collect();
+        assert_eq!(files.len(), 2, "the PNG and the original: {files:?}");
+        let png = files.iter().find(|file| file.extension().unwrap() == "png").unwrap();
+        assert!(err.to_string().contains(&png.display().to_string()), "{err:#}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

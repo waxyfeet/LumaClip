@@ -208,18 +208,15 @@ impl std::fmt::Display for NothingRecorded {
     }
 }
 
-/// Marks the error of a replay whose clip is finished and only misses its entry in the
-/// library.
+/// Marks the error of a replay or a picture whose file is finished and only misses its entry
+/// in the library. The file stays: nobody can record that moment again. Holds the sentence
+/// that says where it is.
 #[derive(Debug)]
-struct NotListed(PathBuf);
+pub(crate) struct NotListed(pub(crate) String);
 
 impl std::fmt::Display for NotListed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "The clip is saved as {}, but the Library could not take it in. \"Look for lost clips\" in Settings adds it",
-            self.0.display()
-        )
+        f.write_str(&self.0)
     }
 }
 
@@ -227,12 +224,15 @@ fn about_a_failed_replay(e: &anyhow::Error, cfg: &AppConfig) -> DaemonUiEvent {
     if e.is::<NothingRecorded>() {
         return DaemonUiEvent::NothingToSave { message: e.to_string() };
     }
-    let message = if e.is::<NotListed>() {
-        format!("{e:#}")
-    } else {
-        format!("The clip was not saved: {}", why_not_saved(e, cfg))
-    };
-    DaemonUiEvent::PipelineError { message }
+    DaemonUiEvent::PipelineError { message: about_a_failed("clip", e, cfg) }
+}
+
+/// `what`: "clip" or "picture".
+pub(super) fn about_a_failed(what: &str, e: &anyhow::Error, cfg: &AppConfig) -> String {
+    if e.is::<NotListed>() {
+        return format!("{e} ({})", e.root_cause());
+    }
+    format!("The {what} was not saved: {}", why_not_saved(e, cfg))
 }
 
 /// Why a save failed, for the user. A full drive is not reported the way Windows does.
@@ -587,8 +587,12 @@ pub(super) fn save_replay(
     let new = NewClip::new(ClipOrigin::Replay, &about, about.wall, cfg)?;
     let path = new.path.clone();
     let mux = mux_replay_to_mp4(replay, cfg.audio.track_kbps(), &path)?;
-    // The file stays: soon the buffer does not hold this footage any more.
-    new.enter(mux, paths, ui).map_err(|e| e.context(NotListed(path)))
+    new.enter(mux, paths, ui).map_err(|e| {
+        e.context(NotListed(format!(
+            "The clip is saved as {}, but the Library could not take it in. \"Look for lost clips\" in Settings adds it",
+            path.display()
+        )))
+    })
 }
 
 /// Writes the footage of `order` as a short film for the window to play ([`proof`]). It does

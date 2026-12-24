@@ -18,7 +18,7 @@ pub use events::{DaemonUiEvent, SavedReplayInfo};
 pub use handle::{PipelineCommand, RecorderDetails, RecorderHandle};
 pub use recorder_loop::select_effective_codec;
 pub use recovery::{list_unsaved_recordings, UnsavedRecordings, UnsavedRetryOutcome};
-pub(crate) use saves::{ensure_output_folder, sanitize_clip_stem};
+pub(crate) use saves::{ensure_output_folder, sanitize_clip_stem, NotListed};
 
 use events::*;
 #[cfg(test)]
