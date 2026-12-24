@@ -1239,7 +1239,8 @@ impl GameQualifier {
     }
 }
 
-/// Accepts borderless, fullscreen, and windowed games `>= 800x600`.
+/// Accepts borderless, fullscreen, and windowed games `>= 800x600`. A program that the
+/// user lists as a game may be smaller, see [`classify_likely_game`].
 pub fn is_windowed_game_rect(width: i32, height: i32) -> bool {
     width >= 800 && height >= 600
 }
@@ -1331,9 +1332,14 @@ pub fn classify_likely_game(
         return Err(NotAGame::Ignored);
     }
     // The user's word beats everything below, which can be wrong about a game. Only its
-    // size still counts, so that the splash screen of such a program is not recorded.
+    // size still counts, so that the splash screen of such a program is not recorded. It
+    // may be as small as the window of an old game: 640 x 480.
     if is_user_forced_exe(exe_name, full_path, lists.forced) {
-        return if is_large_enough { Ok(Evidence::Strong) } else { Err(NotAGame::TooSmall) };
+        return if window.width >= 640 && window.height >= 480 {
+            Ok(Evidence::Strong)
+        } else {
+            Err(NotAGame::TooSmall)
+        };
     }
     if is_non_game_exe(exe_name) {
         return Err(NotAGame::KnownProgram);
@@ -1816,6 +1822,9 @@ mod tests {
         assert_eq!(decide(window, &ignored, &forced), Err(NotAGame::Ignored));
         let private = WindowFacts { is_private: true, ..window };
         assert_eq!(decide(private, &[], &forced), Err(NotAGame::Private));
+        // Many old games have a small window. A splash screen is smaller still.
+        let old_game = WindowFacts { width: 640, height: 480, ..window };
+        assert_eq!(decide(old_game, &[], &forced), Ok(Evidence::Strong));
         let splash = WindowFacts { width: 640, height: 360, ..window };
         assert_eq!(decide(splash, &[], &forced), Err(NotAGame::TooSmall));
         // The ignore list also beats a game library.
