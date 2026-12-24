@@ -88,12 +88,6 @@ pub(super) fn drop_editor_cache(paths: &LumaClipPaths, clip_id: &str) {
 }
 
 #[tauri::command]
-pub(crate) async fn get_clip(state: State<'_, StudioState>, clip_id: String) -> Result<Option<ClipRecord>, String> {
-    validate_safe_id(&clip_id, "clip_id")?;
-    with_catalogue(&state, move |db| db.get_clip(&clip_id)).await
-}
-
-#[tauri::command]
 pub(crate) async fn set_clips_starred(
     state: State<'_, StudioState>,
     clip_ids: Vec<String>,

@@ -1,0 +1,340 @@
+/* The strip: the part of the clip that is kept, at large. */
+.ed-strip {
+  --light-px: 0px;
+  --film-px: 66px;
+  --sound-px: 32px;
+  position: relative;
+  height: calc(var(--light-px) + var(--film-px) + var(--sound-px) + 2px);
+  margin: 8px 14px 0;
+  cursor: default;
+  touch-action: none;
+}
+.ed-strip.hdr {
+  --light-px: 48px;
+}
+
+/* The light: grey up to what a normal screen shows as white, amber above. */
+.ed-light {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--light-px);
+  overflow: hidden;
+}
+.ed-light span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  transform-origin: bottom;
+}
+.ed-light i,
+.ed-light b {
+  position: absolute;
+  left: 0;
+  right: 1px;
+  bottom: 0;
+}
+.ed-light i {
+  background: var(--strip);
+}
+.ed-light b {
+  background: var(--light);
+}
+.ed-light em {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-bottom: 1px solid var(--soft);
+  font-style: normal;
+}
+.ed-light em span {
+  position: absolute;
+  /* Above the shade over what is not kept. */
+  z-index: 1;
+  left: 0;
+  bottom: 1px;
+  top: auto;
+  padding: 0 6px 1px 0;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--soft);
+  background: var(--ground);
+}
+/* "What friends see": nothing gets above the white line. */
+.ed-light b {
+  transition: opacity 0.15s;
+}
+.ed-light.folded b {
+  opacity: 0;
+}
+
+.ed-filmlane {
+  position: absolute;
+  inset: var(--light-px) 0 auto;
+  height: var(--film-px);
+  display: flex;
+  overflow: hidden;
+  background: var(--raised);
+}
+.ed-filmlane i {
+  flex: 1 1 0;
+  overflow: hidden;
+}
+.ed-filmlane img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.ed-soundlane {
+  position: absolute;
+  inset: auto 0 0;
+  height: var(--sound-px);
+}
+.ed-soundlane svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.ed-soundlane path {
+  fill: none;
+  stroke: var(--soft);
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+}
+
+/* What is not kept is dark. */
+.ed-shade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--ground) 74%, transparent);
+  pointer-events: none;
+}
+.ed-kept {
+  position: absolute;
+  top: calc(var(--light-px) - 2px);
+  bottom: -2px;
+  border: 2px solid var(--act);
+  border-width: 2px 0;
+  pointer-events: none;
+}
+.ed-along {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -5px;
+  height: 12px;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+}
+.ed-handle {
+  position: absolute;
+  top: calc(var(--light-px) - 2px);
+  bottom: -2px;
+  width: 14px;
+  background: var(--act);
+  cursor: ew-resize;
+  touch-action: none;
+}
+/* Easier to hit than it looks. */
+.ed-handle::before {
+  content: "";
+  position: absolute;
+  inset: 0 -7px;
+}
+.ed-handle::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  width: 2px;
+  height: 24px;
+  margin-top: -12px;
+  border-radius: 1px;
+  background: var(--strip);
+}
+.ed-handle.start {
+  margin-left: -14px;
+  border-radius: 7px 0 0 7px;
+}
+.ed-handle.start::before {
+  right: 0;
+}
+.ed-handle.end {
+  border-radius: 0 7px 7px 0;
+}
+.ed-handle.end::before {
+  left: 0;
+}
+.ed-handle:focus-visible {
+  outline-offset: 1px;
+}
+
+/* A piece that was cut out: still there, and can be put back. */
+.ed-gone {
+  position: absolute;
+  top: var(--light-px);
+  bottom: 0;
+  background: repeating-linear-gradient(135deg, var(--ground) 0 6px, var(--lifted) 6px 12px);
+}
+.ed-gone > div {
+  position: absolute;
+  inset: 0 6px;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 4px;
+  overflow: hidden;
+  font-size: 13px;
+  text-align: center;
+}
+.ed-gone > div > span {
+  color: var(--soft);
+  text-shadow: 0 0 4px var(--ground);
+}
+.ed-gone button {
+  display: grid;
+  place-items: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: var(--hover);
+}
+.ed-gone button:hover {
+  background: var(--edge);
+}
+.ed-edge {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.ed-edge.start {
+  left: -3px;
+  border-left: 3px solid var(--soft);
+}
+.ed-edge.end {
+  right: -3px;
+  border-right: 3px solid var(--soft);
+}
+.ed-marked {
+  position: absolute;
+  top: var(--light-px);
+  bottom: 0;
+  min-width: 2px;
+  background: color-mix(in srgb, var(--live) 30%, transparent);
+  border: 1px solid var(--live);
+  pointer-events: none;
+}
+
+.ed-mark {
+  position: absolute;
+  top: calc(var(--light-px) + 4px);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 24px;
+  margin-left: -10px;
+  padding: 0 8px 0 6px;
+  border-radius: 6px;
+  background: rgba(8, 9, 11, 0.84);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ed-mark b {
+  width: 8px;
+  height: 8px;
+  background: var(--act);
+  transform: rotate(45deg);
+}
+/* Easier to hit than it looks. */
+.ed-mark::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+.ed-mark.bare {
+  padding: 0 6px;
+}
+.ed-mark.flipped {
+  flex-direction: row-reverse;
+  margin-left: 10px;
+  padding: 0 6px 0 8px;
+  transform: translateX(-100%);
+}
+.ed-playline {
+  position: absolute;
+  top: 0;
+  bottom: -4px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--live);
+  pointer-events: none;
+}
+.ed-playline::before {
+  content: "";
+  position: absolute;
+  top: -5px;
+  left: -5px;
+  border: 6px solid transparent;
+  border-top: 7px solid var(--live);
+  border-bottom: 0;
+}
+.ed-pointed {
+  position: absolute;
+  z-index: 2;
+  top: 2px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--hover);
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+/* The times under it, each at its place. */
+.ed-times {
+  position: relative;
+  height: 20px;
+  margin: 6px 14px 0;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.ed-times > * {
+  position: absolute;
+}
+.ed-times > b {
+  transform: translateX(-50%);
+  font-weight: 600;
+}
+.ed-times .start {
+  margin-left: -14px;
+  color: var(--soft);
+}
+.ed-times .end {
+  transform: translateX(-100%);
+  margin-left: 14px;
+  color: var(--soft);
+}
+
+@media (max-height: 760px) {
+  .ed-strip {
+    --film-px: 46px;
+    --sound-px: 20px;
+    margin-top: 6px;
+  }
+  .ed-strip.hdr {
+    --light-px: 30px;
+  }
+  .ed-times {
+    margin-top: 3px;
+  }
+}

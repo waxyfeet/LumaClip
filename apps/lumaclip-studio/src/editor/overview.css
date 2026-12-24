@@ -1,0 +1,64 @@
+/* The thin bar for the whole clip, above the strip. */
+.ed-whole {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 22px;
+  font-size: 13px;
+  color: var(--dim);
+}
+.ed-bar {
+  position: relative;
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+}
+.ed-bar > i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 2px;
+  border-radius: 2px;
+  background: var(--ink);
+}
+.ed-bar > b {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--live);
+}
+/* Higher than the bar, so that it can be hit. */
+.ed-window {
+  position: absolute;
+  inset: -11px 0;
+}
+.ed-window > u {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  min-width: 14px;
+  border: 1px solid var(--dim);
+  border-radius: 5px;
+  cursor: grab;
+  touch-action: none;
+}
+.ed-window > u:hover {
+  border-color: var(--ink);
+}
+.ed-dot {
+  position: absolute;
+  top: 50%;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  color: var(--act);
+}
+.ed-dot svg {
+  /* Stands apart from the bar below it. */
+  filter: drop-shadow(0 0 0 var(--ground)) drop-shadow(1px 0 0 var(--ground)) drop-shadow(-1px 0 0 var(--ground));
+}

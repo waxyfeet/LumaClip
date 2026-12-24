@@ -28,6 +28,7 @@ import type {
   RecorderReport,
   RecorderUiEvent,
   ResolvedProgramPath,
+  RunningProgram,
   SoundKind,
   StorageOutlook,
   StripPicture,
@@ -63,8 +64,6 @@ export const playLastSeconds = (secs: number) => invoke<string>("play_last_secon
 export const trialRecording = (on: boolean) => invoke<void>("trial_recording", { on });
 /** A picture of the frame that is being recorded, as with the key. */
 export const takePicture = () => invoke<void>("take_picture");
-/** Records the screen for four seconds and saves it: gives the clip's id. */
-export const captureTestClip = () => invoke<string>("capture_test_clip");
 /** Puts the running game on the list of programs that are never recorded. */
 export const ignoreProgram = (exe: string) => invoke<void>("ignore_game_exe", { exeName: exe });
 /** While a key is being chosen in Settings the program must not take it. */
@@ -82,7 +81,6 @@ export const getMediaBase = () => invoke<string>("get_media_base_url");
 export const setLibraryVisible = (visible: boolean) => invoke<void>("library_visible", { visible });
 export const listClips = () =>
   invoke<ClipRecord[]>("list_clips", { query: { hdr_only: false, starred_only: false } });
-export const getClip = (clipId: string) => invoke<ClipRecord | null>("get_clip", { clipId });
 /** Drops entries whose files were deleted elsewhere; says how many. */
 export const reconcileLibrary = (force: boolean) => invoke<number>("reconcile_library", { force });
 export const getOfflineState = () => invoke<OfflineState>("get_offline_state");
@@ -117,7 +115,6 @@ export const listCatalogueCopies = () => invoke<CatalogueCopy[]>("list_catalogue
 export const restoreCatalogueCopy = (name: string) =>
   invoke<number>("restore_catalogue_copy", { name });
 export const openClipsFolder = () => invoke<void>("open_clips_folder");
-export const openExportsFolder = () => invoke<void>("open_exports_folder");
 
 // --- The editor ---
 
@@ -159,6 +156,9 @@ export const canExportAv1 = () => invoke<boolean>("supports_av1_export");
 export const rememberExportChoices = (choices: OutputOptions) =>
   invoke<OutputOptions>("remember_export_choices", { choices });
 export const openYoutubeStudio = () => invoke<void>("open_youtube_studio");
+/** A finished file from the Exports folder on the clipboard, as a file. */
+export const copyExportedFile = (filePath: string) =>
+  invoke<void>("copy_exported_file_to_clipboard", { filePath });
 /** Shows a finished file in the Explorer. */
 export const showInFolder = (path: string) => invoke<void>("reveal_exported_file", { path });
 
@@ -185,6 +185,10 @@ export const checkFfmpeg = (overridePath: string | null) =>
   invoke<FfmpegStatus>("check_ffmpeg_status", { overridePath });
 export const resolveProgramPath = (path: string) =>
   invoke<ResolvedProgramPath>("resolve_program_path", { path });
+/** The programs that have a window right now, the one used last first; not LumaClip itself. */
+export const listRunningPrograms = () => invoke<RunningProgram[]>("list_running_programs");
+/** Windows' own dialog for a program file. */
+export const pickProgram = () => invoke<string | null>("pick_program");
 /** Keeps the address in Windows' own store; the settings only know its name. */
 export const addDiscordChannel = (name: string, webhookUrl: string) =>
   invoke<DiscordWebhookTarget>("save_discord_webhook", { name, webhookUrl });

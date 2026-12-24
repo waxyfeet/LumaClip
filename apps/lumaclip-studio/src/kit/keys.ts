@@ -52,6 +52,7 @@ const BROWSER_KEYS = new Set([
   "Ctrl+R",
   "Ctrl+S",
   "Ctrl+Shift+R",
+  "Shift+F5",
   "Ctrl+U",
   "Alt+ArrowLeft",
   "Alt+ArrowRight",

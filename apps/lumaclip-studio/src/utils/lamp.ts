@@ -39,3 +39,10 @@ export function lampPicture(
       return { shape: "wait", fill: 0 };
   }
 }
+
+/** Why there is nothing to save, in the words of the light where those say it. */
+export function whyNothing({ lamp, title, line }: Pick<RecorderHealth, "lamp" | "title" | "line">): string {
+  if (lamp === "waiting") return "There is nothing to save until a game runs";
+  if (lamp === "filling") return "Recording has only just started: there is nothing to save yet";
+  return `There is nothing to save. ${title}${line ? `: ${line}` : ""}`;
+}

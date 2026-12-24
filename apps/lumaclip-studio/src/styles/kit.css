@@ -101,25 +101,49 @@
   height: 42px;
   padding: 0 12px 0 9px;
   border-radius: 10px;
+  font-variant-numeric: tabular-nums;
 }
 .lampbtn:hover,
 .lampbtn[aria-expanded="true"] {
   background: var(--lifted);
 }
-.lampbtn b {
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  /* The name of a game may be long: the state after it stays whole for longer. */
-  flex: 0 1 auto;
-}
+/* Without room the line gives way first, then the name: both are whole in the title. */
+.lampbtn b,
 .lampbtn span {
-  color: var(--soft);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 0 4 auto;
+}
+.lampbtn b {
+  flex: 0 1 auto;
+  font-weight: 600;
+}
+/* So much more that not even a hair of it falls on the name, which would cut it, too. */
+.lampbtn span {
+  flex: 0 1000000 auto;
+  color: var(--soft);
+}
+.top .btn {
+  flex: none;
+}
+.top .jobsbtn {
+  flex: 0 1 auto;
+  font-variant-numeric: tabular-nums;
+}
+/* Whatever it says, it is as wide as with the length on it. */
+.btn.save > span {
+  display: grid;
+  place-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.btn.save > span > span {
+  grid-area: 1 / 1;
+}
+.btn.save.empty {
+  opacity: 0.45;
+}
+.btn[aria-disabled="true"]:hover:enabled {
+  background: var(--lifted);
 }
 
 .strip {
@@ -210,6 +234,12 @@
   background: #aab0b8;
   transition: left 0.12s;
 }
+/* Easier to hit than it is large. */
+.switch::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+}
 .switch[aria-checked="true"] {
   background: var(--live);
 }
@@ -248,6 +278,10 @@
 .menu button > span {
   flex: 1;
 }
+.menu button > i {
+  flex: none;
+  width: 18px;
+}
 .menu small {
   display: block;
   font-size: 13px;
@@ -256,10 +290,23 @@
 .menu hr {
   margin: 6px 0;
 }
-.menu p {
+.menu .foot {
   padding: 8px 10px 6px;
   font-size: 13px;
   color: var(--dim);
+}
+.menu .foot .link {
+  display: inline;
+  width: auto;
+  min-height: 0;
+  padding: 0;
+}
+.menu .foot .link:hover:enabled,
+.menu .foot .link:focus-visible {
+  background: none;
+}
+.menu .foot .link:focus-visible {
+  outline: 2px solid var(--live);
 }
 
 .cover {
@@ -267,9 +314,15 @@
   inset: 0;
   z-index: 60;
   display: grid;
+  /* A dialog is never larger than the window. */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   padding: 24px;
   background: rgba(5, 6, 8, 0.72);
+}
+/* What was opened from a dialog lies on it, what was open before it stays below. */
+.cover ~ .popover {
+  z-index: 60;
 }
 .dialog {
   display: flex;

@@ -2,14 +2,8 @@
 
 use super::library::{drop_editor_cache, in_background, with_catalogue};
 use crate::*;
-use lumaclip_core::{Reconciled, TidyRules, CLIP_IS_IN_USE};
-use lumaclip_daemon::{recycle, thumbnails::ThumbnailQueue};
-
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct StorageStats {
-    pub(crate) unstarred_bytes: u64,
-    pub(crate) cap_gb: u32,
-}
+use lumaclip_core::Reconciled;
+use lumaclip_daemon::thumbnails::ThumbnailQueue;
 
 /// Which clips cannot be reached right now, and whether new clips have somewhere to go.
 /// Asked for apart from the clip list: finding out means asking Windows about drives and
@@ -20,35 +14,6 @@ pub(crate) struct OfflineState {
     pub(crate) clips: std::collections::HashMap<String, UnreachablePlace>,
     /// The drive new clips are saved to, when it is not connected right now.
     pub(crate) clips_drive_offline: Option<String>,
-}
-
-/// What deleting a clip from the Library did. The interface says which of its two
-/// questions the user answered (`keep_file`), and the answer is carried out only as given.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub(crate) enum DeleteClipOutcome {
-    /// The entry and the video file are gone.
-    Deleted,
-    /// The entry is gone; the file was left in a place that cannot be reached.
-    EntryRemoved { place: UnreachablePlace },
-    /// Nothing was changed: the clip can be reached again.
-    PlaceIsBack,
-    /// Nothing was changed: the clip's place cannot be reached, so its file cannot be deleted.
-    PlaceIsAway { place: UnreachablePlace },
-    /// The clip was no longer in the Library.
-    NotFound,
-}
-
-impl From<ConfirmedDelete> for DeleteClipOutcome {
-    fn from(done: ConfirmedDelete) -> Self {
-        match done {
-            ConfirmedDelete::Deleted => Self::Deleted,
-            ConfirmedDelete::EntryRemoved(place) => Self::EntryRemoved { place },
-            ConfirmedDelete::PlaceIsBack => Self::PlaceIsBack,
-            ConfirmedDelete::PlaceIsAway(place) => Self::PlaceIsAway { place },
-            ConfirmedDelete::NotFound => Self::NotFound,
-        }
-    }
 }
 
 /// Compares the Library with the files, and asks for a picture of every clip that is back.
@@ -184,53 +149,11 @@ pub(crate) async fn reconcile_library(
     .await
 }
 
-#[tauri::command]
-pub(crate) async fn star_clip(state: State<'_, StudioState>, clip_id: String, starred: bool) -> Result<(), String> {
-    validate_safe_id(&clip_id, "clip_id")?;
-    with_catalogue(&state, move |db| db.set_starred(&[clip_id], starred)).await
-}
-
 /// An empty title takes the clip's own name back: it is called by its game and time again.
 #[tauri::command]
 pub(crate) async fn rename_clip(state: State<'_, StudioState>, clip_id: String, title: String) -> Result<(), String> {
     validate_safe_id(&clip_id, "clip_id")?;
     with_catalogue(&state, move |db| db.rename_clip(&clip_id, &title)).await
-}
-
-/// Deletes a clip as the user confirmed it, at once and without Undo
-/// ([`super::library::delete_clips`] has it). `keep_file` says which question they were
-/// asked: `true` for "remove from the Library; the file stays where it is" (a clip that
-/// could not be reached), absent or `false` for "delete the file". On that first path no
-/// video file is ever deleted, whatever has changed since the question was put.
-#[tauri::command]
-pub(crate) async fn delete_clip(
-    state: State<'_, StudioState>,
-    clip_id: String,
-    keep_file: Option<bool>,
-) -> Result<DeleteClipOutcome, String> {
-    validate_safe_id(&clip_id, "clip_id")?;
-    let keep_file = keep_file.unwrap_or(false);
-    if !keep_file && state.recorder.clips_in_use.contains(&clip_id) {
-        return Err(format!("It was not deleted: {CLIP_IS_IN_USE}."));
-    }
-    let paths = state.paths.clone();
-    in_background(move || {
-        let outcome: DeleteClipOutcome = ClipCatalog::open(&paths.db_file)?
-            // For good where there is no Recycle Bin: that is what they were asked.
-            .delete_clip_as_confirmed(&clip_id, keep_file, &mut |file| recycle::remove_as_told(file, true))?
-            .into();
-        // The editor's cache goes with the entry, and only with it.
-        if matches!(
-            outcome,
-            DeleteClipOutcome::Deleted
-                | DeleteClipOutcome::EntryRemoved { .. }
-                | DeleteClipOutcome::NotFound
-        ) {
-            drop_editor_cache(&paths, &clip_id);
-        }
-        Ok(outcome)
-    })
-    .await
 }
 
 /// Removes from the Library the clips in `clip_ids` that still cannot be reached, and says
@@ -256,42 +179,6 @@ pub(crate) async fn remove_offline_clips(
 }
 
 #[tauri::command]
-pub(crate) async fn get_storage_stats(state: State<'_, StudioState>) -> Result<StorageStats, String> {
-    let paths = state.paths.clone();
-    let db_arc = Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || -> Result<StorageStats, String> {
-        let cfg = load_config_for(&paths)?;
-        let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
-        let unstarred_bytes = db.unstarred_storage_bytes().map_err(|e| format!("{e:#}"))?;
-        Ok(StorageStats {
-            unstarred_bytes,
-            cap_gb: cfg.buffer.max_unstarred_storage_gb,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Applies the storage rule now instead of after the next save. Says how many clips went.
-#[tauri::command]
-pub(crate) async fn prune_unstarred(state: State<'_, StudioState>) -> Result<usize, String> {
-    let db_file = state.paths.db_file.clone();
-    let buffer = state.recorder.config.read().buffer.clone();
-    let in_use = state.recorder.clips_in_use.clone();
-    in_background(move || {
-        let rules = TidyRules {
-            max_gb: buffer.max_unstarred_storage_gb,
-            keep: &|id| in_use.contains(id),
-            clips_dir: &resolve_storage_layout(&buffer.clips_dir).clips_dir,
-            now: chrono::Utc::now(),
-        };
-        let receipt = ClipCatalog::open(&db_file)?.tidy(&rules, &mut recycle::remove_by_the_rule)?;
-        Ok(receipt.removed.len())
-    })
-    .await
-}
-
-#[tauri::command]
 pub(crate) async fn open_clips_folder(state: State<'_, StudioState>) -> Result<(), String> {
     let paths = state.paths.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -300,20 +187,6 @@ pub(crate) async fn open_clips_folder(state: State<'_, StudioState>) -> Result<(
         let _ = std::fs::create_dir_all(&layout.clips_dir);
         let _ = std::fs::create_dir_all(&layout.exports_dir);
         let url = layout.root.to_string_lossy().into_owned();
-        open_url_shell(&url).map_err(|e| format!("{e:#}"))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn open_exports_folder(state: State<'_, StudioState>) -> Result<(), String> {
-    let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let cfg = load_config_for(&paths)?;
-        let layout = resolve_storage_layout(&cfg.buffer.clips_dir);
-        let _ = std::fs::create_dir_all(&layout.exports_dir);
-        let url = layout.exports_dir.to_string_lossy().into_owned();
         open_url_shell(&url).map_err(|e| format!("{e:#}"))
     })
     .await

@@ -95,13 +95,18 @@ pub(super) struct UiNotifier {
     /// The saves under way, oldest first. Shared by every copy of this notifier, and
     /// read into the telemetry for a window that was not listening when one started.
     pub(super) saving: Arc<Mutex<Vec<SaveInProgress>>>,
+    /// What a save works with besides telling about itself. They come along here because
+    /// they go to the same places.
+    pub(super) clips_in_use: ClipsInUse,
+    pub(super) thumbnails: ThumbnailQueue,
+    pub(super) waiting: WaitingRecordings,
 }
 
 impl UiNotifier {
     pub(super) fn new(tx: Option<UiSender<DaemonUiEvent>>) -> Self {
         Self {
             tx,
-            saving: Arc::default(),
+            ..Default::default()
         }
     }
 

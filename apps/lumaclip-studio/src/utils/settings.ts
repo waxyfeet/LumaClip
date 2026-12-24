@@ -49,6 +49,26 @@ export function exeEntriesOverlap(a: string, b: string): boolean {
   return exeEntryFileName(na) === exeEntryFileName(nb);
 }
 
+/** Programs whose file has another name than people know them by. */
+const KNOWN_PROGRAMS: Record<string, string> = {
+  "discordptb.exe": "Discord PTB",
+  "discordcanary.exe": "Discord Canary",
+  "ts3client_win64.exe": "TeamSpeak 3",
+  "keepassxc.exe": "KeePassXC",
+};
+
+/** What a list entry is called: "TeamSpeak", "Launcher". */
+export const programName = (entry: string): string =>
+  KNOWN_PROGRAMS[exeEntryFileName(entry).toLowerCase()] ?? exeEntryFileName(entry).replace(/\.exe$/i, "");
+
+/** The list with this program in it, once. */
+export const withProgram = (list: readonly string[], entry: string): string[] =>
+  list.some((e) => normalizeExeEntry(e) === normalizeExeEntry(entry)) ? [...list] : [...list, entry];
+
+/** The list without this program, in every way it may be written: else Save would bring one back. */
+export const withoutProgram = (list: readonly string[], entry: string): string[] =>
+  list.filter((e) => normalizeExeEntry(e) !== normalizeExeEntry(entry));
+
 /**
  * `unknown.exe` as a bare name is what LumaClip calls every program Windows will not
  * identify (most games with anti-cheat among them). An entry for it, which older versions

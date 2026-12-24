@@ -9,6 +9,8 @@ const EDGE = 10;
 interface PopoverProps {
   /** What it belongs to: it opens under it (over it, when there is no room). */
   anchor: RefObject<HTMLElement | null>;
+  /** Where the right mouse button was pressed: it opens there instead. */
+  at?: { x: number; y: number };
   onClose: () => void;
   /** Which edges stand above each other. */
   align?: "left" | "right";
@@ -24,6 +26,7 @@ interface PopoverProps {
  */
 export function Popover({
   anchor,
+  at: mouse,
   onClose,
   align = "left",
   className = "",
@@ -37,7 +40,7 @@ export function Popover({
   useLayoutEffect(() => {
     const place = () => {
       if (!box.current || !anchor.current) return;
-      const a = anchor.current.getBoundingClientRect();
+      const a = mouse ? new DOMRect(mouse.x, mouse.y - GAP) : anchor.current.getBoundingClientRect();
       const { offsetWidth: w, scrollHeight: h } = box.current;
       const below = window.innerHeight - a.bottom - GAP - EDGE;
       const above = a.top - GAP - EDGE;
@@ -53,19 +56,26 @@ export function Popover({
     const size = new ResizeObserver(place);
     if (box.current) size.observe(box.current);
     window.addEventListener("resize", place);
+    // Its button moves away under it when the list around it is scrolled.
+    window.addEventListener("scroll", place, true);
     return () => {
       size.disconnect();
       window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
     };
-  }, [anchor, align]);
+  }, [anchor, align, mouse]);
 
   const close = useRef(onClose);
   close.current = onClose;
   useEffect(() => {
     const button = anchor.current;
     const elsewhere = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (!box.current?.contains(target) && !button?.contains(target)) close.current();
+      const target = e.target as Element;
+      if (box.current?.contains(target) || button?.contains(target)) return;
+      // A menu that was opened from in here lies on top of this one, and later in the page.
+      const above = target.closest(".popover");
+      if (above && box.current && box.current.compareDocumentPosition(above) & Node.DOCUMENT_POSITION_FOLLOWING) return;
+      close.current();
     };
     window.addEventListener("pointerdown", elsewhere, true);
     return () => {
@@ -88,7 +98,8 @@ export function Popover({
       className={`popover ${className}`}
       role={role}
       aria-label={label}
-      style={at ?? { visibility: "hidden", left: 0, top: 0 }}
+      // Unseen until it has its place. Not `visibility`: what is hidden cannot take the keyboard.
+      style={at ?? { opacity: 0, left: 0, top: 0 }}
     >
       {children}
     </div>,
@@ -110,6 +121,7 @@ export interface MenuItem {
 
 interface MenuProps {
   anchor: RefObject<HTMLElement | null>;
+  at?: { x: number; y: number };
   onClose: () => void;
   align?: "left" | "right";
   label: string;
@@ -120,7 +132,7 @@ interface MenuProps {
 }
 
 /** A menu: arrow keys, Home and End move in it, Enter chooses. */
-export function Menu({ anchor, onClose, align, label, items, foot }: MenuProps) {
+export function Menu({ anchor, at, onClose, align, label, items, foot }: MenuProps) {
   const list = useRef<HTMLDivElement>(null);
   const choices = () =>
     Array.from(list.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
@@ -128,7 +140,8 @@ export function Menu({ anchor, onClose, align, label, items, foot }: MenuProps) 
   useEffect(() => {
     if (ready.current) return;
     ready.current = true;
-    choices()[0]?.focus({ preventScroll: true });
+    const chosen = list.current?.querySelector<HTMLButtonElement>("[aria-checked=true]:not(:disabled)");
+    (chosen ?? choices()[0])?.focus({ preventScroll: true });
   });
 
   useKeys((key) => {
@@ -149,8 +162,10 @@ export function Menu({ anchor, onClose, align, label, items, foot }: MenuProps) 
     return true;
   });
 
+  // The names stand below each other, whether there is an icon before them or not.
+  const withIcons = items.some((item) => item?.icon || item?.checked);
   return (
-    <Popover anchor={anchor} onClose={onClose} align={align} className="menu" role="menu" label={label}>
+    <Popover anchor={anchor} at={at} onClose={onClose} align={align} className="menu" role="menu" label={label}>
       <div ref={list}>
         {items.map((item, i) =>
           item === null ? (
@@ -168,7 +183,7 @@ export function Menu({ anchor, onClose, align, label, items, foot }: MenuProps) 
                 item.run();
               }}
             >
-              {item.icon ? <Icon name={item.icon} /> : item.checked ? <Icon name="ok" /> : null}
+              {item.icon ? <Icon name={item.icon} /> : item.checked ? <Icon name="ok" /> : withIcons && <i />}
               <span>
                 {item.label}
                 {item.note && <small>{item.note}</small>}
@@ -177,8 +192,8 @@ export function Menu({ anchor, onClose, align, label, items, foot }: MenuProps) 
             </button>
           )
         )}
+        {foot && <div className="foot">{foot}</div>}
       </div>
-      {foot && <p>{foot}</p>}
     </Popover>
   );
 }

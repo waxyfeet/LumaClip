@@ -1,52 +1,100 @@
 //! Recordings that could not be saved at once: found again, tried again, or set aside.
+//!
+//! One that waits lies in the folder it was made in, which can be another one than the
+//! settings name by now. One that LumaClip has given up on lies in `unsaved-recordings` in
+//! that folder. So does a damaged one, as `manual_x.luma.damaged`, after everything that can
+//! be read from it was saved. Neither is ever deleted by LumaClip.
 
 use super::*;
+use crossbeam_channel::RecvTimeoutError;
+use windows::Win32::System::Threading::THREAD_MODE_BACKGROUND_END;
 
-/// Spill files a save worker in this process is muxing right now. A save worker can outlive
-/// the pipeline thread that started it; without this, recovery on the next pipeline start
-/// would mux the same spill a second time and produce a duplicate clip.
-pub(super) static SPILLS_BEING_SAVED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Folder (next to the recordings) for those that LumaClip has given up on.
+pub(super) const UNSAVED_RECORDINGS_DIR: &str = "unsaved-recordings";
 
-pub(super) struct SpillSaveClaim(PathBuf);
+/// In the cache folder: the other folders that recordings were made in and still lie in.
+pub(super) const RECORDING_FOLDERS_FILE: &str = "unsaved-recordings-folders.txt";
 
-impl SpillSaveClaim {
-    /// Returns `None` when another worker already owns this spill.
-    pub(super) fn try_claim(path: &Path) -> Option<Self> {
-        let mut claimed = SPILLS_BEING_SAVED.lock();
-        if claimed.iter().any(|p| p == path) {
-            return None;
+static FOLDERS_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// The folders of [`RECORDING_FOLDERS_FILE`].
+pub(super) fn remembered_folders(cache_dir: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(cache_dir.join(RECORDING_FOLDERS_FILE)).unwrap_or_default();
+    let folder = |line: &str| {
+        let folder = PathBuf::from(line);
+        // Earlier versions noted the folder for the ones that were set aside.
+        match folder.parent() {
+            Some(parent) if folder.ends_with(UNSAVED_RECORDINGS_DIR) => parent.to_path_buf(),
+            _ => folder,
         }
-        claimed.push(path.to_path_buf());
-        Some(Self(path.to_path_buf()))
+    };
+    text.lines().map(str::trim).filter(|line| !line.is_empty()).map(folder).collect()
+}
+
+fn write_remembered_folders(cache_dir: &Path, folders: &[PathBuf]) {
+    let text: String = folders.iter().map(|dir| format!("{}\r\n", dir.display())).collect();
+    if let Err(e) = std::fs::write(cache_dir.join(RECORDING_FOLDERS_FILE), text) {
+        tracing::warn!("Could not note the folders that recordings lie in: {e}");
     }
 }
 
-impl Drop for SpillSaveClaim {
-    fn drop(&mut self) {
-        SPILLS_BEING_SAVED.lock().retain(|p| p != &self.0);
+/// Notes that recordings are made in this folder, so that they are found there also after
+/// another one was chosen in Settings.
+pub(super) fn remember_folder(cache_dir: &Path, folder: &Path) {
+    let _lock = FOLDERS_FILE_LOCK.lock();
+    let mut folders = remembered_folders(cache_dir);
+    if same_folder(folder, cache_dir) || folders.iter().any(|known| same_folder(known, folder)) {
+        return;
+    }
+    folders.push(folder.to_path_buf());
+    write_remembered_folders(cache_dir, &folders);
+}
+
+/// Drops the folders that hold no recording any more. One on a drive that is away stays.
+pub(super) fn forget_empty_folders(cache_dir: &Path) {
+    let _lock = FOLDERS_FILE_LOCK.lock();
+    let mut folders = remembered_folders(cache_dir);
+    let before = folders.len();
+    folders.retain(|dir| {
+        let aside = dir.join(UNSAVED_RECORDINGS_DIR);
+        ClipCatalog::offline_drive(dir).is_some()
+            || !recordings_in(dir).is_empty()
+            || !recordings_in(&aside).is_empty()
+    });
+    if folders.len() != before {
+        write_remembered_folders(cache_dir, &folders);
     }
 }
 
-/// Spill files younger than this may still be written by a live recording and are left alone.
-pub(super) const ORPHAN_SPILL_MIN_AGE: Duration = Duration::from_secs(30);
+/// Everywhere that recordings may lie: LumaClip's own folder, the one in the settings, and
+/// those that were in the settings before.
+fn recording_folders(cfg: &AppConfig, paths: &LumaClipPaths) -> Vec<PathBuf> {
+    let mut folders = vec![paths.cache_dir.clone()];
+    let others = cfg.buffer.ring_dir.iter().cloned().chain(remembered_folders(&paths.cache_dir));
+    for folder in others {
+        if !folders.iter().any(|known| same_folder(known, &folder)) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
 
-pub(super) fn find_orphaned_manual_spills(cache_dir: &Path, min_age: Duration) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+/// The files of recordings in one folder; none when it cannot be looked into.
+pub(super) fn recordings_in(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
     let mut found: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("manual_") && name.ends_with(".luma")
-        })
-        .filter(|e| {
-            e.metadata()
-                .ok()
-                .filter(|m| m.is_file())
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age >= min_age)
+            name.starts_with("manual_")
+                && name.ends_with(".luma")
+                && e.metadata().is_ok_and(|m| m.is_file())
         })
         .map(|e| e.path())
         .collect();
@@ -54,251 +102,305 @@ pub(super) fn find_orphaned_manual_spills(cache_dir: &Path, min_age: Duration) -
     found
 }
 
-/// Saves manual recordings whose spill file was left behind by a crash, a power cut or a failed
-/// save (for example the clips drive was full or unplugged). Runs on a background worker.
-pub(super) fn recover_orphaned_manual_spills(
-    cfg: AppConfig,
-    paths: LumaClipPaths,
-    ui_notifier: UiNotifier,
-    min_age: Duration,
-) -> Option<JoinHandle<()>> {
-    let mut orphans = find_orphaned_manual_spills(&paths.cache_dir, min_age);
-    if let Some(ring_dir) = cfg.buffer.ring_dir.as_ref().filter(|d| **d != paths.cache_dir) {
-        orphans.extend(find_orphaned_manual_spills(ring_dir, min_age));
-    }
-    if orphans.is_empty() {
-        return None;
-    }
-    spawn_spill_recovery(orphans, cfg, paths, ui_notifier)
+/// The recordings that are neither being made nor being saved, and that LumaClip has not
+/// given up on: the PC or LumaClip went down, or something was in the way of the save.
+pub(super) fn waiting_recordings(cfg: &AppConfig, paths: &LumaClipPaths) -> Vec<PathBuf> {
+    let folders = recording_folders(cfg, paths).into_iter();
+    folders.flat_map(|dir| recordings_in(&dir)).filter(|spill| is_left_over(spill)).collect()
 }
 
-pub(super) fn spawn_spill_recovery(
-    spills: Vec<PathBuf>,
-    cfg: AppConfig,
-    paths: LumaClipPaths,
-    ui_notifier: UiNotifier,
-) -> Option<JoinHandle<()>> {
-    thread::Builder::new()
-        .name("lumaclip-spill-recovery".into())
-        .spawn(move || {
-            recover_spills_at_startup(&spills, &cfg, &paths, &ui_notifier, |spill| {
-                recover_one_spill(spill, &cfg, &paths, &ui_notifier, true)
-            });
-        })
-        .ok()
+fn set_aside_recordings(cfg: &AppConfig, paths: &LumaClipPaths) -> Vec<PathBuf> {
+    let folders = recording_folders(cfg, paths).into_iter();
+    folders.flat_map(|dir| recordings_in(&dir.join(UNSAVED_RECORDINGS_DIR))).collect()
+}
+
+/// Recordings that are not in the library: the ones that wait to be saved and the ones that
+/// LumaClip has given up on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsavedRecordings {
+    pub count: usize,
+    pub total_bytes: u64,
+    /// The folders that hold at least one of them.
+    pub folders: Vec<PathBuf>,
+}
+
+/// Counts the recordings that wait and the ones that were set aside, wherever they lie.
+pub fn list_unsaved_recordings(cfg: &AppConfig, paths: &LumaClipPaths) -> UnsavedRecordings {
+    let mut found = UnsavedRecordings::default();
+    for spill in waiting_recordings(cfg, paths).into_iter().chain(set_aside_recordings(cfg, paths)) {
+        found.count += 1;
+        found.total_bytes += spill_size(&spill);
+        let folder = spill.parent().unwrap_or(&spill).to_path_buf();
+        if !found.folders.contains(&folder) {
+            found.folders.push(folder);
+        }
+    }
+    found
+}
+
+/// Called when a manual recording begins. Notes beside it which game it is of and when it
+/// was, for the case that it cannot be saved at once, and that it lies in this folder. On a
+/// thread of its own: whoever records must not wait for a drive.
+pub(super) fn note_new_recording(spill_path: &Path, game_name: &str, game_exe: &str, paths: &LumaClipPaths) {
+    let about = AboutFootage::now(game_name, game_exe);
+    let (spill_path, cache_dir) = (spill_path.to_path_buf(), paths.cache_dir.clone());
+    let started = thread::Builder::new().name("lumaclip-recording-note".into()).spawn(move || {
+        if let Some(folder) = spill_path.parent() {
+            remember_folder(&cache_dir, folder);
+        }
+        about.write_beside(&spill_path);
+    });
+    if let Err(e) = started {
+        tracing::warn!("Could not note the game of a recording: {e}");
+    }
 }
 
 /// What became of one left-over recording.
 #[derive(Debug)]
 pub(super) enum SpillRecovery {
-    /// It is a clip in the library now and the spill file is gone.
+    /// Everything in it that can be read is in the library.
     Saved,
-    /// Nothing in it was left to save; the file was removed.
+    /// Nothing in it was left to save.
     Discarded,
     /// Saving it failed. `crashed`: the code saving it panicked, rather than returning an
     /// error.
     Failed { error: anyhow::Error, crashed: bool },
 }
 
-/// The caller holds the [`SpillSaveClaim`] for `spill_path`. `discard_unreadable`: remove
-/// a file with nothing (more) in it to save (right for a fresh left-over, which never held
-/// more; wrong for a recording that was set aside, which did when it was put there).
-/// A file that could not be read is never removed: that says nothing about what is in it.
+impl SpillRecovery {
+    fn failed(error: anyhow::Error) -> Self {
+        Self::Failed { crashed: error.is::<ClipSaveCrashed>(), error }
+    }
+}
+
+/// Saves what is not saved yet of a left-over recording. The caller holds the
+/// [`SpillSaveClaim`] for it. `was_set_aside`: it held footage when it was put there, and the
+/// user was told that it is kept. So it stays when nothing can be read from it; one that
+/// never held more is removed then.
 pub(super) fn recover_one_spill(
     spill_path: &Path,
     cfg: &AppConfig,
     paths: &LumaClipPaths,
-    ui_notifier: &UiNotifier,
-    discard_unreadable: bool,
+    ui: &UiNotifier,
+    was_set_aside: bool,
 ) -> SpillRecovery {
-    recover_scanned_spill(
-        spill_path,
-        scan_spill_gops(spill_path),
-        ui_notifier,
-        discard_unreadable,
-        |gop_count| {
-            execute_spill_save_job(
-                spill_path,
-                gop_count,
-                "Recovered Recording",
-                "unknown.exe",
-                cfg,
-                paths,
-                ui_notifier,
-            )
-        },
-    )
+    // Known before gigabytes are read.
+    if let Err(e) = clips_can_take(spill_path, cfg) {
+        return SpillRecovery::failed(e);
+    }
+    match look_into_spill(spill_path) {
+        Ok(found) => recover_contents(spill_path, found, ui, was_set_aside, |pieces, about| {
+            let ended_at = about.time_of(pieces.end_us);
+            save_recording(spill_path, &pieces.pieces, about, ended_at, cfg, paths, ui)
+        }),
+        // Locked, or trouble with the drive. That says nothing about what is in it.
+        Err(e) => SpillRecovery::failed(e.context(SpillReadFailure).context(SpillSaveStage::Read)),
+    }
 }
 
-/// `scan`: what [`scan_spill_gops`] found in the file. `save(n)`: saves what is not saved
-/// yet of its first `n` records ([`execute_spill_save_job`] outside tests).
-pub(super) fn recover_scanned_spill(
+/// `save`: saves what is not saved yet of the pieces found ([`save_recording`] outside tests).
+pub(super) fn recover_contents(
     spill_path: &Path,
-    scan: Result<SpillScan>,
-    ui_notifier: &UiNotifier,
-    discard_unreadable: bool,
-    mut save: impl FnMut(usize) -> Result<(String, PathBuf, u64)>,
+    found: SpillContents,
+    ui: &UiNotifier,
+    was_set_aside: bool,
+    save: impl FnOnce(&SpillContents, &AboutFootage) -> RecordingSave,
 ) -> SpillRecovery {
-    let saved_notice = |(id, path, dur_ms): (String, PathBuf, u64)| {
-        ui_notifier.notify(DaemonUiEvent::ReplaySaved {
-            clip_id: id,
-            file_path: path.to_string_lossy().into_owned(),
-            game_name: "Recovered Recording".into(),
-            duration_ms: dur_ms,
-            notes: Vec::new(),
-        });
-    };
-    let scan = match scan {
-        Ok(scan) => scan,
-        Err(e) => {
-            // Could not be opened (locked, drive trouble): kept, and reported, so a file
-            // that stays unreadable does not sit there unnoticed for ever.
-            return SpillRecovery::Failed {
-                error: e.context(SpillReadFailure).context(SpillSaveStage::Read),
-                crashed: false,
-            };
+    let readable = found.pieces.len();
+    let progress = SpillProgress::read_beside(spill_path);
+    let unreadable = found.read_failure.is_some();
+    if was_set_aside && !unreadable && (readable == 0 || readable < progress.pieces) {
+        // Something has happened to the file, or to how it is read.
+        let why = if readable == 0 {
+            "no readable footage was found in it"
+        } else {
+            "fewer parts of it can be read now than were saved before"
+        };
+        return SpillRecovery::failed(anyhow!(why).context(SpillSaveStage::Read));
+    }
+
+    let mut clips = Vec::new();
+    let mut game_name = String::new();
+    if readable > progress.among(&found.pieces) {
+        let about = AboutFootage::read_beside(spill_path)
+            .unwrap_or_else(|| AboutFootage::guess(spill_path, found.end_us));
+        let ticket = ui.begin_save(SaveKind::Recording, &about.game_name);
+        let saved = save(&found, &about);
+        if let Some(first) = saved.clips.first() {
+            tracing::info!("Recovered a recording: {} -> {}", first.id, first.path.display());
+            ticket.saved(&first.id);
+        } else {
+            drop(ticket);
         }
-    };
-    let readable = scan.readable;
-    if let Some(read_error) = scan.read_failure {
-        // A stretch of the file could not be read. Footage may follow it, so the file is
-        // kept whatever else happens. What comes before it is saved now rather than
-        // never: a stretch that stays unreadable (a failing disk) would otherwise hold
-        // back the whole recording. The progress note makes a later attempt, should the
-        // rest become readable, continue after this part instead of saving it twice.
-        let mut error = read_error.context(SpillSaveStage::Read);
-        if readable > read_spill_progress(spill_path) {
-            match save(readable) {
-                Ok(saved) => {
-                    write_spill_progress(spill_path, readable);
-                    tracing::warn!(
-                        "Saved the {readable} GOPs before an unreadable stretch of {} -> {}",
-                        spill_path.display(),
-                        saved.1.display()
-                    );
-                    saved_notice(saved);
-                    error = error.context("the part before the unreadable stretch was saved as a clip");
+        (clips, game_name) = (saved.clips, about.game_name);
+        if let Some(e) = saved.error {
+            // The clips that were made stay in the library, and the next try goes on after them.
+            announce(ui, &clips, &game_name, 0, None);
+            return SpillRecovery::failed(e);
+        }
+    }
+
+    if let Some(e) = found.read_failure {
+        // Footage may follow what the drive cannot read, so the file is kept. What comes
+        // before it is saved now rather than never.
+        let mut e = e.context(SpillSaveStage::Read);
+        if !clips.is_empty() {
+            announce(ui, &clips, &game_name, found.lost_ms, None);
+            e = e.context("the part before the unreadable stretch was saved as a clip");
+        }
+        return SpillRecovery::failed(e);
+    }
+    let mut kept_in = None;
+    if found.damaged {
+        let recording = which_recording(spill_path);
+        match keep_damaged(spill_path) {
+            Ok(kept) => {
+                if clips.is_empty() {
+                    ui.notify(DaemonUiEvent::PipelineError {
+                        message: format!(
+                            "{recording} is damaged. Everything that could be read from it is in your clips, and the recording itself is kept, not deleted: {}",
+                            kept.display()
+                        ),
+                    });
                 }
-                Err(save_error) => tracing::warn!(
-                    "Could not save the readable part of {}: {save_error:#}",
-                    spill_path.display()
-                ),
+                kept_in = kept.parent().map(Path::to_path_buf);
+            }
+            // It stays where it is until a later look; its note says that it is saved.
+            Err(e) => {
+                tracing::warn!("Could not set {} aside: {e:#}", spill_path.display());
+                kept_in = spill_path.parent().map(Path::to_path_buf);
             }
         }
-        return SpillRecovery::Failed {
-            error,
-            crashed: false,
-        };
-    }
-    if readable == 0 {
-        if !discard_unreadable {
-            return SpillRecovery::Failed {
-                error: anyhow!("no readable footage was found in it")
-                    .context(SpillSaveStage::Read),
-                crashed: false,
-            };
+    } else {
+        if readable == 0 {
+            tracing::warn!("There is no intact footage in {}: removed", spill_path.display());
         }
-        tracing::warn!(
-            "Discarding manual recording spill with no intact footage: {}",
-            spill_path.display()
-        );
-        remove_spill_and_progress(spill_path);
+        remove_spill_and_notes(spill_path);
+    }
+    if clips.is_empty() {
         return SpillRecovery::Discarded;
     }
-    let saved_before = read_spill_progress(spill_path);
-    if saved_before > readable && !discard_unreadable {
-        // Fewer parts can be read from it now than were saved from it once: something
-        // happened to the file or to how it is read. Same answer as above: kept.
-        return SpillRecovery::Failed {
-            error: anyhow!("fewer parts of it can be read now than were saved before")
-                .context(SpillSaveStage::Read),
-            crashed: false,
-        };
+    announce(ui, &clips, &game_name, found.lost_ms, kept_in.as_deref());
+    SpillRecovery::Saved
+}
+
+fn announce(ui: &UiNotifier, clips: &[SavedClip], game_name: &str, lost_ms: u64, kept_in: Option<&Path>) {
+    if let Some(first) = clips.first() {
+        ui.notify(first.announcement(game_name, notes::on_a_found_recording(clips, lost_ms, kept_in)));
     }
-    if saved_before >= readable {
-        // Every part that is in it was saved; only the clean-up was interrupted (the save
-        // job notes its progress after the last part too).
-        remove_spill_and_progress(spill_path);
-        return SpillRecovery::Discarded;
-    }
-    match save(readable) {
-        Ok(saved) => {
-            remove_spill_and_progress(spill_path);
-            tracing::info!(
-                "Recovered manual recording {} ({readable} GOPs) -> {}",
-                saved.0,
-                saved.1.display()
-            );
-            saved_notice(saved);
-            SpillRecovery::Saved
-        }
-        Err(error) => SpillRecovery::Failed {
-            // A crash while adding the clip to the library arrives as an error; it is
-            // still a crash (see `contain_recovery_panic`).
-            crashed: error.downcast_ref::<ClipSaveCrashed>().is_some(),
-            error,
-        },
-    }
+}
+
+/// Whether the clips drive is there and has room for what is left to save of a recording (a
+/// clip is about as large as the recording it is made from). The error is for the user.
+fn clips_can_take(spill_path: &Path, cfg: &AppConfig) -> Result<()> {
+    let clips_dir = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir).clips_dir;
+    ensure_output_folder(&clips_dir, "clips")?;
+    check_room(bytes_to_save(spill_path), cfg)
 }
 
 /// Runs the recovery of one recording so that a panic in it (the muxer on damaged data,
-/// say) comes back as a failure of that recording. Unguarded, it ended the worker: the
+/// say) comes back as a failure of that recording. Unguarded, it ended the thread: the
 /// recordings after it were never looked at, on this start or any later one, because the
-/// same file crashed the worker again each time.
+/// same file crashed it again each time.
 pub(super) fn contain_recovery_panic(recover: impl FnOnce() -> SpillRecovery) -> SpillRecovery {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(recover)) {
-        Ok(outcome) => outcome,
-        Err(payload) => {
-            let what = panic_text(payload.as_ref());
-            SpillRecovery::Failed {
-                error: anyhow!("saving it stopped unexpectedly ({what})"),
-                crashed: true,
-            }
-        }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(recover))
+        .unwrap_or_else(|payload| SpillRecovery::failed(crashed(payload)))
+}
+
+/// What is remembered of a recording that LumaClip has tried to save since it was started.
+pub(super) struct LastTry {
+    pub(super) spill: PathBuf,
+    pub(super) at: Instant,
+    /// Whether the clips drive was there and had room for it.
+    pub(super) had_room: bool,
+    /// The recording itself was at fault: it would only fail again.
+    pub(super) in_vain: bool,
+}
+
+static LAST_TRIES: Mutex<Vec<LastTry>> = Mutex::new(Vec::new());
+
+/// Notes that saving this recording has just failed.
+pub(super) fn note_failed_try(spill_path: &Path, error: &anyhow::Error, cfg: &AppConfig) {
+    let last = LastTry {
+        spill: spill_path.to_path_buf(),
+        at: Instant::now(),
+        had_room: clips_drive_has_room_for(spill_path, cfg),
+        in_vain: error.is::<ClipSaveCrashed>()
+            || error.is::<SpillReadFailure>()
+            || !save_failure_is_environmental(error, spill_path, cfg),
+    };
+    let mut tries = LAST_TRIES.lock();
+    tries.retain(|t| t.spill != spill_path);
+    tries.push(last);
+}
+
+impl LastTry {
+    /// Whether to try again without being asked to: what was in the way is gone, or it may
+    /// have gone by now.
+    pub(super) fn was_long_ago(&self, has_room: bool, now: Instant) -> bool {
+        let waited = now.duration_since(self.at) >= SPILL_FAILURE_SPACING;
+        !self.in_vain && has_room && (waited || !self.had_room)
     }
 }
 
-/// The recovery pass at recorder start: every recording gets its turn, and one that fails
-/// is counted towards being set aside. `recover` is [`recover_one_spill`] outside tests.
-pub(super) fn recover_spills_at_startup(
+fn is_worth_a_try(spill_path: &Path, cfg: &AppConfig) -> bool {
+    let has_room = clips_drive_has_room_for(spill_path, cfg);
+    let tries = LAST_TRIES.lock();
+    let last = tries.iter().find(|t| t.spill == spill_path);
+    last.is_none_or(|last| last.was_long_ago(has_room, Instant::now()))
+}
+
+/// Gives every recording its turn. One that fails is counted towards being set aside.
+/// `recover` is [`recover_one_spill`] outside tests.
+pub(super) fn recover_spills(
     spills: &[PathBuf],
     cfg: &AppConfig,
     paths: &LumaClipPaths,
-    ui_notifier: &UiNotifier,
+    ui: &UiNotifier,
     mut recover: impl FnMut(&Path) -> SpillRecovery,
 ) {
     for spill_path in spills {
         // Held until the failure is counted and the file possibly moved away.
         let Some(_claim) = SpillSaveClaim::try_claim(spill_path) else {
-            continue; // a save worker from an earlier pipeline run is still on it
+            continue; // somebody is at it
         };
         let SpillRecovery::Failed { error: e, crashed } =
             contain_recovery_panic(|| recover(spill_path))
         else {
+            if spill_path.exists() {
+                // Another program holds it. It goes at a later look, and not every minute.
+                note_failed_try(spill_path, &anyhow!("still open somewhere else"), cfg);
+            }
             continue;
         };
+        // Said once for as long as LumaClip runs, however often it tries.
+        let is_news = !LAST_TRIES.lock().iter().any(|t| &t.spill == spill_path);
+        note_failed_try(spill_path, &e, cfg);
         // A crash is never the disk's doing: it counts against the recording, so a file
         // that crashes the saver each time is set aside instead of retried for ever.
         // Nor is a file that cannot be read left to be reported at every start for ever:
         // after as many occasions it is set aside (kept, with Try Again) like the others.
-        let unreadable = e.downcast_ref::<SpillReadFailure>().is_some();
+        let unreadable = e.is::<SpillReadFailure>();
         let environmental =
             !crashed && !unreadable && save_failure_is_environmental(&e, spill_path, cfg);
+        let recording = which_recording(spill_path);
+        let part_is_saved = SpillProgress::read_beside(spill_path).pieces > 0;
+        let why = why_not_saved(&e, cfg);
         match note_failed_recovery(spill_path, environmental) {
             FailedRecovery::WillRetry => {
-                tracing::warn!(
-                    "Could not recover manual recording {} yet (will retry next start): {e:#}",
-                    spill_path.display()
-                );
-                ui_notifier.notify(DaemonUiEvent::PipelineError {
-                    message: format!(
-                        "An earlier recording is still waiting to be saved and could not be recovered yet: {e:#}. LumaClip will try again the next time recording starts."
-                    ),
-                });
+                tracing::warn!("Could not save the recording {} yet: {e:#}", spill_path.display());
+                if is_news {
+                    let what = if part_is_saved { "Only part of it is saved" } else { "It is kept" };
+                    ui.notify(DaemonUiEvent::PipelineError {
+                        message: format!(
+                            "{recording} is still waiting to be saved: {why}. {what}, and LumaClip tries again by itself."
+                        ),
+                    });
+                }
             }
             FailedRecovery::SetAside(kept) => {
-                if let Some(folder) = kept.parent() {
-                    remember_unsaved_folder(&paths.cache_dir, folder);
+                if let Some(folder) = spill_path.parent() {
+                    remember_folder(&paths.cache_dir, folder);
                 }
                 if unreadable {
                     // Nothing is wrong with the recording as far as anyone knows. Forget
@@ -307,28 +409,31 @@ pub(super) fn recover_spills_at_startup(
                     let _ = std::fs::remove_file(paths.cache_dir.join(UNSAVED_TRIED_BY_FILE));
                 }
                 tracing::error!(
-                    "Giving up on manual recording {} after {MAX_SPILL_RECOVERY_ATTEMPTS} failed recoveries; kept at {}: {e:#}",
+                    "Giving up on the recording {} after {MAX_SPILL_RECOVERY_ATTEMPTS} failed tries; kept at {}: {e:#}",
                     spill_path.display(),
                     kept.display()
                 );
-                ui_notifier.notify(DaemonUiEvent::PipelineError {
-                    // The path comes first: the tray balloon cuts long
-                    // messages, and this is the only place it is shown.
-                    message: if read_spill_progress(&kept) > 0 {
-                        format!(
-                            "Only part of an earlier recording could be saved and LumaClip has stopped retrying. The part is in your clips; the recording itself was kept, not deleted: {} (see README.txt there). Reason: {e:#}",
-                            kept.display()
-                        )
-                    } else {
-                        format!(
-                            "An earlier recording could not be saved and LumaClip has stopped retrying. It was kept, not deleted: {} (see README.txt there). Reason: {e:#}",
-                            kept.display()
-                        )
-                    },
+                let what = if part_is_saved {
+                    "could be saved only in part, and LumaClip has stopped trying. The part is in your clips; the recording itself is kept, not deleted"
+                } else {
+                    "could not be saved, and LumaClip has stopped trying. It is kept, not deleted"
+                };
+                // The path comes before the reason: the tray balloon cuts long messages.
+                ui.notify(DaemonUiEvent::PipelineError {
+                    message: format!("{recording} {what}: {}. The reason: {why}", kept.display()),
                 });
             }
         }
     }
+}
+
+/// "The recording of Hades II from Dec 24, 21:14", as far as that is known.
+fn which_recording(spill_path: &Path) -> String {
+    let Some(about) = AboutFootage::read_beside(spill_path) else {
+        return "An earlier recording".into();
+    };
+    let at = about.wall.with_timezone(&chrono::Local).format("%b %d, %H:%M");
+    format!("The recording of {} from {at}", about.game_name)
 }
 
 /// Result of [`retry_unsaved_recordings`].
@@ -347,69 +452,68 @@ pub struct UnsavedRetryOutcome {
     pub postponed: usize,
 }
 
-/// One more attempt at the recordings that were set aside, on request (Settings > Storage).
+/// One more try at every recording that waits or was set aside, because the user says so.
 /// Each is saved from where it lies: one that fails again simply stays there, uncounted.
 /// Blocks until all are done, which can take minutes for long recordings.
 pub(super) fn retry_unsaved_recordings(
     cfg: &AppConfig,
     paths: &LumaClipPaths,
-    ui_notifier: &UiNotifier,
+    ui: &UiNotifier,
 ) -> UnsavedRetryOutcome {
-    // `false`: a set-aside recording is never deleted for being unreadable. It held
-    // footage when it was set aside, so "nothing readable" now means a read error, damage
-    // or a reader that changed, and the user was told the data is kept.
-    retry_unsaved_recordings_with(cfg, paths, |spill| {
-        if !clips_drive_has_room_for(spill, cfg) {
-            // Known before writing gigabytes only to run out of room.
-            return SpillRecovery::Failed {
-                error: anyhow!(
-                    "the clips drive is missing or has less free space than the recording needs"
-                ),
-                crashed: false,
-            };
-        }
-        recover_one_spill(spill, cfg, paths, ui_notifier, false)
-    })
+    let waiting = waiting_recordings(cfg, paths);
+    let mut outcome = UnsavedRetryOutcome::default();
+    retry_each(&waiting, cfg, &mut outcome, |spill| recover_one_spill(spill, cfg, paths, ui, false));
+    let set_aside = set_aside_recordings(cfg, paths);
+    retry_each(&set_aside, cfg, &mut outcome, |spill| recover_one_spill(spill, cfg, paths, ui, true));
+    forget_empty_folders(&paths.cache_dir);
+    outcome
 }
 
 /// `recover` is [`recover_one_spill`] outside tests.
-pub(super) fn retry_unsaved_recordings_with(
+pub(super) fn retry_each(
+    spills: &[PathBuf],
     cfg: &AppConfig,
-    paths: &LumaClipPaths,
+    outcome: &mut UnsavedRetryOutcome,
     mut recover: impl FnMut(&Path) -> SpillRecovery,
-) -> UnsavedRetryOutcome {
-    let mut outcome = UnsavedRetryOutcome::default();
-    for folder in list_unsaved_recordings(cfg, paths).folders {
-        for spill_path in set_aside_spills_in(&folder) {
-            let Some(_claim) = SpillSaveClaim::try_claim(&spill_path) else {
+) {
+    for spill_path in spills {
+        let Some(_claim) = SpillSaveClaim::try_claim(spill_path) else {
+            outcome.failed += 1;
+            outcome.postponed += 1;
+            outcome.last_error = Some("it is in use right now".into());
+            continue;
+        };
+        match contain_recovery_panic(|| recover(spill_path)) {
+            SpillRecovery::Saved => outcome.saved += 1,
+            SpillRecovery::Discarded => outcome.discarded += 1,
+            SpillRecovery::Failed { error, crashed } => {
+                tracing::warn!(
+                    "The recording {} still cannot be saved: {error:#}",
+                    spill_path.display()
+                );
+                note_failed_try(spill_path, &error, cfg);
                 outcome.failed += 1;
-                outcome.postponed += 1;
-                outcome.last_error = Some("it is being saved right now".into());
-                continue;
-            };
-            match contain_recovery_panic(|| recover(&spill_path)) {
-                SpillRecovery::Saved => outcome.saved += 1,
-                SpillRecovery::Discarded => outcome.discarded += 1,
-                SpillRecovery::Failed { error, crashed } => {
-                    tracing::warn!(
-                        "Set-aside recording {} still cannot be saved: {error:#}",
-                        spill_path.display()
-                    );
-                    outcome.failed += 1;
-                    if !crashed && save_failure_is_environmental(&error, &spill_path, cfg) {
-                        outcome.postponed += 1;
-                    }
-                    outcome.last_error = Some(format!("{error:#}"));
+                if !crashed && save_failure_is_environmental(&error, spill_path, cfg) {
+                    outcome.postponed += 1;
                 }
+                outcome.last_error = Some(why_not_saved(&error, cfg));
             }
         }
-        // Nothing left in it: take the note and the folder away again.
-        if set_aside_spills_in(&folder).is_empty() {
-            let _ = std::fs::remove_file(folder.join("README.txt"));
-            let _ = std::fs::remove_dir(&folder); // only succeeds when it is empty
+        // Nothing left in the folder for the ones that were set aside: take the note and
+        // the folder away again.
+        if let Some(folder) = spill_path.parent().filter(|dir| dir.ends_with(UNSAVED_RECORDINGS_DIR)) {
+            if !holds_recordings(folder) {
+                let _ = std::fs::remove_file(folder.join("README.txt"));
+                let _ = std::fs::remove_dir(folder); // only succeeds when it is empty
+            }
         }
     }
-    outcome
+}
+
+/// Whether there is any recording in `folder`, also a damaged one.
+fn holds_recordings(folder: &Path) -> bool {
+    let names = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    names.into_iter().any(|e| e.file_name().to_string_lossy().starts_with("manual_"))
 }
 
 pub(super) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -470,9 +574,9 @@ pub(super) fn unsaved_postponed_tries(cache_dir: &Path, version: &str) -> Option
 }
 
 /// A newer LumaClip may be able to save what an older one could not (a fixed muxer, say).
-/// So when recording starts and there are set-aside recordings that this version has not
-/// tried yet, it tries them once, in the background. What still fails stays set aside and
-/// is left alone until the next version or a click on Try Again.
+/// So at the start, when there are set-aside recordings that this version has not tried yet,
+/// it tries them once. What still fails stays set aside and is left alone until the next
+/// version or until the user says so.
 ///
 /// "Tried" means a fair try: while any of them fails for a reason outside the recording
 /// (clips drive not there yet or full, file busy or unreadable) the version is not done
@@ -480,133 +584,223 @@ pub(super) fn unsaved_postponed_tries(cache_dir: &Path, version: &str) -> Option
 /// within [`SPILL_FAILURE_SPACING`] of the last one. A recording this version set aside
 /// itself gets one such extra try as well; that costs one attempt and keeps the note to a
 /// single writer.
+///
+/// Says whether it has tried.
 pub(super) fn retry_unsaved_after_update(
-    cfg: AppConfig,
-    paths: LumaClipPaths,
-    ui_notifier: UiNotifier,
-    version: &'static str,
-) -> Option<JoinHandle<()>> {
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    ui: &UiNotifier,
+    version: &str,
+) -> bool {
     if unsaved_tried_by(&paths.cache_dir).as_deref() == Some(version) {
-        return None;
+        return false;
     }
     let postponed = unsaved_postponed_tries(&paths.cache_dir, version);
     match postponed {
         // Tried a moment ago; whatever was in the way most likely still is.
-        Some((_, Some(age))) if age < SPILL_FAILURE_SPACING => return None,
+        Some((_, Some(age))) if age < SPILL_FAILURE_SPACING => return false,
         // The note is dated in the future (the clock was set back since), so it cannot
         // say how long ago that was. Date it again and wait from now.
         Some((tries, None)) => {
             note_unsaved_postponed(&paths.cache_dir, version, tries);
-            return None;
+            return false;
         }
         _ => {}
     }
-    if list_unsaved_recordings(&cfg, &paths).count == 0 {
-        return None; // nothing to try; the note is written when something is set aside
+    let set_aside = set_aside_recordings(cfg, paths);
+    if set_aside.is_empty() {
+        return false; // nothing to try; the note is written when something is set aside
     }
-    thread::Builder::new()
-        .name("lumaclip-unsaved-retry".into())
-        .spawn(move || {
-            let outcome = retry_unsaved_recordings(&cfg, &paths, &ui_notifier);
-            tracing::info!(
-                "LumaClip {version} tried the set-aside recordings: {} saved, {} still cannot be saved, {} of those for a reason outside the recording{}",
-                outcome.saved,
-                outcome.failed,
-                outcome.postponed,
-                outcome
-                    .last_error
-                    .as_deref()
-                    .map(|e| format!(" ({e})"))
-                    .unwrap_or_default()
-            );
-            let tries = postponed.map_or(0, |(tries, _)| tries) + 1;
-            if outcome.postponed == 0 || tries >= MAX_POSTPONED_UNSAVED_RETRIES {
-                note_unsaved_tried_by(&paths.cache_dir, version);
-            } else {
-                note_unsaved_postponed(&paths.cache_dir, version, tries);
+    let mut outcome = UnsavedRetryOutcome::default();
+    retry_each(&set_aside, cfg, &mut outcome, |spill| recover_one_spill(spill, cfg, paths, ui, true));
+    tracing::info!(
+        "LumaClip {version} tried the set-aside recordings: {} saved, {} still cannot be saved, {} of those for a reason outside the recording{}",
+        outcome.saved,
+        outcome.failed,
+        outcome.postponed,
+        outcome
+            .last_error
+            .as_deref()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default()
+    );
+    let tries = postponed.map_or(0, |(tries, _)| tries) + 1;
+    if outcome.postponed == 0 || tries >= MAX_POSTPONED_UNSAVED_RETRIES {
+        note_unsaved_tried_by(&paths.cache_dir, version);
+    } else {
+        note_unsaved_postponed(&paths.cache_dir, version, tries);
+    }
+    true
+}
+
+/// Looks after the recordings that wait: a thread that sleeps while there are none.
+/// Without one (in tests) nobody does.
+#[derive(Clone, Default)]
+pub(super) struct WaitingRecordings(Option<Arc<Lookout>>);
+
+struct Lookout {
+    /// Every message means "look again".
+    orders: Sender<()>,
+    closing: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// How often it is checked whether a drive is back or has room again while something waits.
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(60);
+
+impl WaitingRecordings {
+    /// `playing`: whether a game is on. Its drives are left to it then, and what waits goes
+    /// on waiting; only when LumaClip has just been started it does not.
+    pub(super) fn start(
+        cfg: Arc<RwLock<AppConfig>>,
+        paths: LumaClipPaths,
+        ui: UiNotifier,
+        playing: impl Fn() -> bool + Send + 'static,
+    ) -> Self {
+        let (orders, heard) = crossbeam_channel::unbounded();
+        let closing = Arc::new(AtomicBool::new(false));
+        let is_closing = Arc::clone(&closing);
+        let thread = thread::Builder::new()
+            .name("lumaclip-recovery".into())
+            .spawn(move || look_after_waiting(&cfg, &paths, &ui, playing, &heard, &is_closing));
+        match thread {
+            Ok(thread) => Self(Some(Arc::new(Lookout {
+                orders,
+                closing,
+                thread: Mutex::new(Some(thread)),
+            }))),
+            Err(e) => {
+                tracing::error!("Nobody looks after recordings that wait to be saved: {e}");
+                Self(None)
             }
-        })
-        .ok()
-}
-
-/// The recordings in one set-aside folder, by the same rule [`list_unsaved_recordings`]
-/// counts them (no age filter: a file dated in the future is one too).
-pub(super) fn set_aside_spills_in(folder: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut found: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("manual_")
-                && name.ends_with(".luma")
-                && e.metadata().is_ok_and(|m| m.is_file())
-        })
-        .map(|e| e.path())
-        .collect();
-    found.sort();
-    found
-}
-
-/// Next to a spill file: how many of its GOPs are already saved as clips. A recording that
-/// changes format is saved as several clips; if a later one fails, the retry must not save
-/// the earlier ones again (on every start, for a part that can never be muxed).
-pub(super) fn spill_progress_path(spill_path: &Path) -> PathBuf {
-    let mut name = spill_path.as_os_str().to_owned();
-    name.push(".saved");
-    PathBuf::from(name)
-}
-
-pub(super) fn read_spill_progress(spill_path: &Path) -> usize {
-    std::fs::read_to_string(spill_progress_path(spill_path))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
-}
-
-pub(super) fn write_spill_progress(spill_path: &Path, saved_gops: usize) {
-    if let Err(e) = std::fs::write(spill_progress_path(spill_path), saved_gops.to_string()) {
-        tracing::warn!(
-            "Could not note save progress for {}: {e}",
-            spill_path.display()
-        );
-    }
-}
-
-/// Removes a spill file whose footage is safely saved (or has none), with its notes.
-pub(super) fn remove_spill_and_progress(spill_path: &Path) {
-    match std::fs::remove_file(spill_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            // Still there (held open by another program): its notes stay with it, so the
-            // next start sees what was saved and removes it instead of saving it again.
-            tracing::warn!(
-                "Could not remove the recording file {} yet: {e}",
-                spill_path.display()
-            );
-            return;
         }
     }
-    let _ = std::fs::remove_file(spill_progress_path(spill_path));
-    let _ = std::fs::remove_file(spill_failures_path(spill_path));
+
+    /// Something has changed: a recording could not be saved, or another save has worked.
+    pub(super) fn look(&self) {
+        if let Some(lookout) = &self.0 {
+            let _ = lookout.orders.send(());
+        }
+    }
+
+    /// Ends the thread. The recording that is being saved is finished first.
+    pub(super) fn finish(&self) {
+        let Some(lookout) = &self.0 else { return };
+        lookout.closing.store(true, Ordering::Relaxed);
+        self.look();
+        let thread = lookout.thread.lock().take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn look_after_waiting(
+    cfg: &RwLock<AppConfig>,
+    paths: &LumaClipPaths,
+    ui: &UiNotifier,
+    playing: impl Fn() -> bool,
+    heard: &Receiver<()>,
+    closing: &AtomicBool,
+) {
+    behind_everything_else(true);
+    let first = cfg.read().clone();
+    remove_unfinished_clips(&first);
+    save_waiting(&first, paths, ui, closing);
+    if !closing.load(Ordering::Relaxed) {
+        retry_unsaved_after_update(&first, paths, ui, APP_VERSION);
+    }
+    while !closing.load(Ordering::Relaxed) {
+        let now = cfg.read().clone();
+        let next = if something_waits(&now, paths) {
+            heard.recv_timeout(LOOK_AGAIN_AFTER)
+        } else {
+            heard.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        if next == Err(RecvTimeoutError::Disconnected) {
+            return;
+        }
+        // Several saves may have ended at once.
+        heard.try_iter().for_each(drop);
+        if !playing() {
+            save_waiting(&cfg.read().clone(), paths, ui, closing);
+        }
+    }
+}
+
+/// Also when it cannot be saved right now because its drive is away, or because another
+/// program has it open.
+fn something_waits(cfg: &AppConfig, paths: &LumaClipPaths) -> bool {
+    let folders = recording_folders(cfg, paths);
+    let is_away = |dir: &PathBuf| ClipCatalog::offline_drive(dir).is_some();
+    let in_vain = |spill: &Path| LAST_TRIES.lock().iter().any(|t| t.in_vain && t.spill == spill);
+    folders.iter().any(is_away)
+        || folders.iter().flat_map(|dir| recordings_in(dir)).any(|spill| !in_vain(&spill))
+}
+
+/// Saves the recordings that wait and that are worth a try now, one after the other.
+pub(super) fn save_waiting(
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    ui: &UiNotifier,
+    closing: &AtomicBool,
+) {
+    // One that was away with its drive gets a new try.
+    LAST_TRIES.lock().retain(|t| t.spill.exists());
+    for spill in waiting_recordings(cfg, paths) {
+        if closing.load(Ordering::Relaxed) {
+            return;
+        }
+        if is_worth_a_try(&spill, cfg) {
+            recover_spills(&[spill], cfg, paths, ui, |spill| {
+                recover_one_spill(spill, cfg, paths, ui, false)
+            });
+        }
+    }
+    forget_empty_folders(&paths.cache_dir);
+}
+
+/// Puts this thread behind everything else on the computer, on the drives too. Reading and
+/// writing a long recording must not be felt in a game.
+fn behind_everything_else(on: bool) -> bool {
+    let mode = if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END };
+    // SAFETY: changes nothing but the calling thread, through its own pseudo handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), mode) }.is_ok()
+}
+
+/// Runs `work` like any other thread would, also on one that is [`behind_everything_else`]:
+/// for what others have to wait for.
+pub(super) fn without_delay<T>(work: impl FnOnce() -> T) -> T {
+    let was_behind = behind_everything_else(false);
+    let result = work();
+    if was_behind {
+        behind_everything_else(true);
+    }
+    result
+}
+
+/// Removes what is left of clips that were being written when LumaClip or the PC went down.
+/// The recording that such a clip was made from is still there, and needs the room. Windows
+/// does not let go of a file that is being written now.
+pub(super) fn remove_unfinished_clips(cfg: &AppConfig) {
+    let clips_dir = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir).clips_dir;
+    for entry in std::fs::read_dir(&clips_dir).into_iter().flatten().flatten() {
+        let is_one = lumaclip_buffer::is_unfinished_output(&entry.file_name().to_string_lossy());
+        if !is_one || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => tracing::info!("Removed an unfinished clip: {}", entry.path().display()),
+            Err(e) => tracing::info!("Kept the unfinished clip {}: {e}", entry.path().display()),
+        }
+    }
 }
 
 /// A recording whose recovery failed on this many separate occasions is set aside.
 pub(super) const MAX_SPILL_RECOVERY_ATTEMPTS: u32 = 3;
-/// Failures closer together than this are one occasion: the recorder can restart several
+/// Failures closer together than this are one occasion: LumaClip can be started several
 /// times a minute while the same problem lasts.
 pub(super) const SPILL_FAILURE_SPACING: Duration = Duration::from_secs(10 * 60);
-/// Folder (next to the spill files) for recordings LumaClip has given up on.
-pub(super) const UNSAVED_RECORDINGS_DIR: &str = "unsaved-recordings";
-
-/// Next to a spill file: on how many occasions saving it has failed.
-pub(super) fn spill_failures_path(spill_path: &Path) -> PathBuf {
-    let mut name = spill_path.as_os_str().to_owned();
-    name.push(".failures");
-    PathBuf::from(name)
-}
 
 pub(super) fn next_failure_count(previous: u32, since_last: Option<Duration>) -> u32 {
     match since_last {
@@ -675,144 +869,61 @@ pub(super) fn save_failure_is_environmental(err: &anyhow::Error, spill_path: &Pa
     !failure_is_the_recordings_fault(err) || !clips_drive_has_room_for(spill_path, cfg)
 }
 
-/// Whether the clips drive is there and has at least the recording's size free (a clip is
-/// about as large as the recording it is made from).
+/// Whether the clips drive is there and has room for what is left to save of a recording.
 pub(super) fn clips_drive_has_room_for(spill_path: &Path, cfg: &AppConfig) -> bool {
-    let clips_dir = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir).clips_dir;
-    // The clips folder is created on the first save; until then its drive is what counts.
-    let mut on_drive = clips_dir.as_path();
-    while !on_drive.exists() {
-        match on_drive.parent() {
-            Some(parent) => on_drive = parent,
-            None => break,
-        }
-    }
-    let needed = std::fs::metadata(spill_path).map(|m| m.len()).unwrap_or(0);
-    free_space_bytes(on_drive).is_some_and(|free| free >= needed)
+    clips_drive(cfg).1.is_some_and(|free| free >= bytes_to_save(spill_path))
 }
 
 /// Left in the folder for set-aside recordings, so whoever finds multi-gigabyte files
 /// there knows what they are.
-pub(super) const UNSAVED_RECORDINGS_README: &str = "LumaClip could not turn the recordings in this folder into clips and has stopped trying.\r\n\r\nLumaClip tries them once more by itself after an update. To have it try at any other time: open LumaClip's Settings, go to the Buffer & Privacy tab and click Try Again.\r\nTo free the disk space: delete the files.\r\n";
+pub(super) const UNSAVED_RECORDINGS_README: &str = "These are recordings that LumaClip could not turn into clips, or not all of them.\r\n\r\nmanual_....luma: LumaClip has stopped trying to save it. It tries once more by itself after an update. To have it try at any other time, open LumaClip's Library and click \"Try again\" in the line about recordings that wait to be saved.\r\n\r\nmanual_....luma.damaged: LumaClip has saved everything that it could read from it, and does not touch it again.\r\n\r\nTo free the disk space, delete the files.\r\n";
 
-/// Moves a spill (and its progress note) into the folder for recordings that are no longer
-/// retried. Nothing is deleted: the footage stays on disk for the user to deal with.
+/// Moves a recording into the folder for the ones that are no longer tried. Nothing is
+/// deleted: the footage stays on disk for the user to deal with.
 pub(super) fn set_spill_aside(spill_path: &Path) -> Result<PathBuf> {
-    let dir = spill_path
-        .parent()
-        .ok_or_else(|| anyhow!("spill file has no folder"))?
-        .join(UNSAVED_RECORDINGS_DIR);
-    std::fs::create_dir_all(&dir)?;
-    let name = spill_path
-        .file_name()
-        .ok_or_else(|| anyhow!("spill file has no name"))?;
-    let dest = dir.join(name);
-    let saved_gops = read_spill_progress(spill_path);
-    std::fs::rename(spill_path, &dest)?;
-    // The progress note is written afresh next to the moved file rather than moved: a
-    // failed second rename would leave the recording without it and a stray note behind.
-    if saved_gops > 0 {
-        write_spill_progress(&dest, saved_gops);
+    let name = spill_path.file_name().context("the recording's file has no name")?;
+    let progress = SpillProgress::read_beside(spill_path);
+    let about = AboutFootage::read_beside(spill_path);
+    let kept = move_aside(spill_path, Path::new(name))?;
+    // The notes are written afresh next to the moved file rather than moved: a failed second
+    // rename would leave the recording without them and stray notes behind.
+    progress.write_beside(&kept);
+    if let Some(about) = about {
+        about.write_beside(&kept);
     }
-    let _ = std::fs::remove_file(spill_progress_path(spill_path));
-    let _ = std::fs::remove_file(spill_failures_path(spill_path));
+    Ok(kept)
+}
+
+/// Keeps a damaged recording, from which everything readable is saved, under a name that
+/// nobody tries again. Says where it is now.
+fn keep_damaged(spill_path: &Path) -> Result<PathBuf> {
+    let mut name = spill_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".damaged");
+    move_aside(spill_path, Path::new(&name))
+}
+
+fn move_aside(spill_path: &Path, name: &Path) -> Result<PathBuf> {
+    let folder = spill_path.parent().context("the recording's file has no folder")?;
+    let dir = if folder.ends_with(UNSAVED_RECORDINGS_DIR) {
+        folder.to_path_buf()
+    } else {
+        folder.join(UNSAVED_RECORDINGS_DIR)
+    };
+    std::fs::create_dir_all(&dir)?;
+    let kept = dir.join(name);
+    std::fs::rename(spill_path, &kept)?;
+    remove_notes(spill_path);
     let readme = dir.join("README.txt");
-    if !readme.exists() {
+    if std::fs::read(&readme).ok().as_deref() != Some(UNSAVED_RECORDINGS_README.as_bytes()) {
         let _ = std::fs::write(&readme, UNSAVED_RECORDINGS_README);
     }
-    Ok(dest)
-}
-
-/// Recordings LumaClip gave up saving and set aside, for display in Settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UnsavedRecordings {
-    pub count: usize,
-    pub total_bytes: u64,
-    /// The folders that hold at least one of them.
-    pub folders: Vec<PathBuf>,
-}
-
-/// In the cache folder: every other folder a recording was set aside in. The buffer folder
-/// can be changed in Settings afterwards, and the files must stay findable.
-pub(super) const UNSAVED_FOLDERS_INDEX: &str = "unsaved-recordings-folders.txt";
-
-pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-}
-
-pub(super) fn remembered_unsaved_folders(cache_dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_to_string(cache_dir.join(UNSAVED_FOLDERS_INDEX))
-        .map(|text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(super) fn remember_unsaved_folder(cache_dir: &Path, folder: &Path) {
-    if same_folder(folder, &cache_dir.join(UNSAVED_RECORDINGS_DIR))
-        || remembered_unsaved_folders(cache_dir)
-            .iter()
-            .any(|known| same_folder(known, folder))
-    {
-        return;
-    }
-    use std::io::Write;
-    let written = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(cache_dir.join(UNSAVED_FOLDERS_INDEX))
-        .and_then(|mut f| writeln!(f, "{}", folder.display()));
-    if let Err(e) = written {
-        tracing::warn!("Could not note where a recording was set aside: {e}");
-    }
-}
-
-/// Finds the set-aside recordings: next to the cache, next to the current buffer folder,
-/// and in every folder one was set aside in earlier (a recording is set aside inside the
-/// folder its spill file was in).
-pub fn list_unsaved_recordings(cfg: &AppConfig, paths: &LumaClipPaths) -> UnsavedRecordings {
-    let mut candidates = vec![paths.cache_dir.join(UNSAVED_RECORDINGS_DIR)];
-    if let Some(ring_dir) = cfg.buffer.ring_dir.as_ref() {
-        candidates.push(ring_dir.join(UNSAVED_RECORDINGS_DIR));
-    }
-    candidates.extend(remembered_unsaved_folders(&paths.cache_dir));
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in candidates {
-        if !dirs.iter().any(|known| same_folder(known, &dir)) {
-            dirs.push(dir);
-        }
-    }
-
-    let mut found = UnsavedRecordings::default();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut any = false;
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_file() && name.starts_with("manual_") && name.ends_with(".luma") {
-                found.count += 1;
-                found.total_bytes += meta.len();
-                any = true;
-            }
-        }
-        if any {
-            found.folders.push(dir);
-        }
-    }
-    found
+    Ok(kept)
 }
 
 /// What became of a recording whose recovery just failed.
 #[derive(Debug, PartialEq)]
 pub(super) enum FailedRecovery {
-    /// Left in place; tried again the next time the recorder starts.
+    /// Left in place; tried again later.
     WillRetry,
     /// Moved to [`UNSAVED_RECORDINGS_DIR`] after too many failures; not tried again.
     SetAside(PathBuf),

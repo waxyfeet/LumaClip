@@ -1,0 +1,298 @@
+/* The right column: what it is about scrolls, the button for it stays. */
+.ed-send {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--raised);
+  border-left: 1px solid var(--line);
+}
+.ed-send > h2 {
+  padding: 16px 18px 6px;
+  font: 600 14px/1.45 var(--sans);
+}
+.ed-places {
+  display: grid;
+  gap: 2px;
+  padding: 0 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.ed-places button {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 40px;
+  padding: 0 10px;
+  border-radius: 8px;
+}
+.ed-places button:hover {
+  background: var(--lifted);
+}
+.ed-places button[aria-pressed="true"] {
+  background: var(--hover);
+  font-weight: 600;
+}
+.ed-places small {
+  margin-left: auto;
+  padding-left: 6px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--soft);
+  white-space: nowrap;
+}
+.ed-scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 16px 18px;
+}
+.ed-foot {
+  display: grid;
+  gap: 8px;
+  padding: 12px 18px 10px;
+}
+.ed-foot .btn.big {
+  width: 100%;
+}
+.ed-foot > .bad {
+  overflow-wrap: anywhere;
+  max-height: 80px;
+  overflow: auto;
+}
+.ed-foot > p:last-child {
+  text-align: center;
+}
+.ed-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+/* What comes out. */
+.ed-result {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+}
+.ed-result > * {
+  width: 100%;
+}
+.ed-result > .btn {
+  width: auto;
+}
+.ed-big {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+.ed-big small {
+  margin-left: 6px;
+  font: 14px/1.4 var(--sans);
+  color: var(--soft);
+}
+.ed-facts {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ed-facts > .soft {
+  white-space: nowrap;
+}
+.ed-ladder {
+  position: relative;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 24px;
+}
+.ed-ladder ol {
+  display: flex;
+  gap: 2px;
+}
+.ed-ladder li {
+  position: relative;
+  flex: 1 1 0;
+  height: 24px;
+  margin-bottom: 18px;
+  background: var(--lifted);
+  color: var(--soft);
+  text-align: center;
+  white-space: nowrap;
+}
+.ed-ladder li:first-child {
+  border-radius: 5px 0 0 5px;
+}
+.ed-ladder li:last-child {
+  border-radius: 0 5px 5px 0;
+}
+.ed-ladder li.on {
+  background: var(--soft);
+  color: var(--act-ink);
+  font-weight: 600;
+}
+.ed-ladder li span {
+  position: absolute;
+  right: -1px;
+  top: 24px;
+  transform: translateX(50%);
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--soft);
+}
+.ed-ladder u {
+  position: absolute;
+  z-index: 1;
+  top: -8px;
+  margin-left: -6px;
+  border: 6px solid transparent;
+  border-top: 7px solid var(--act);
+  border-bottom: 0;
+}
+.ed-choice {
+  display: grid;
+  gap: 5px;
+}
+
+/* "Look on normal screens" */
+.ed-looks {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.ed-looks .btn {
+  height: 32px;
+  padding: 0 8px;
+  margin-right: -8px;
+}
+.ed-looklist {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 9px;
+  margin-top: 8px;
+}
+.ed-looklist button {
+  min-height: 32px;
+  font-size: 13px;
+  color: var(--soft);
+}
+.ed-looklist button:hover {
+  color: var(--ink);
+}
+.ed-looklist button > span {
+  display: block;
+  height: 52px;
+  margin-bottom: 5px;
+  border-radius: 6px;
+  background: var(--lifted);
+}
+.ed-looklist img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 6px;
+}
+.ed-looklist button[aria-pressed="true"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+.ed-looklist button[aria-pressed="true"] > span {
+  outline: 2px solid var(--live);
+  outline-offset: 2px;
+}
+.ed-looklist.names button {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  text-align: center;
+}
+.ed-looklist.names button[aria-pressed="true"] {
+  border-color: var(--live);
+}
+.ed-sliders {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.ed-finished {
+  display: grid;
+  gap: 8px;
+  padding-bottom: 6px;
+}
+.ed-finished small {
+  display: block;
+  font-size: 13px;
+}
+.ed-finished .btn {
+  flex: 1;
+  padding: 0 8px;
+}
+.ed-post textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--edge);
+  background: var(--ground);
+  resize: none;
+}
+.dialog.ed-smaller {
+  width: 480px;
+}
+.ed-smaller > div {
+  display: grid;
+  gap: 10px;
+  padding: 0 24px 20px;
+}
+.ed-smaller > div > .btn {
+  height: auto;
+  justify-content: space-between;
+  padding: 10px 14px;
+  text-align: left;
+}
+.ed-smaller > div > .btn small {
+  display: block;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+@media (max-width: 1180px) {
+  .ed-send > h2 {
+    padding: 10px 14px 4px;
+  }
+  .ed-places {
+    padding: 0 6px 8px;
+  }
+  .ed-places button {
+    height: 34px;
+    gap: 9px;
+  }
+  .ed-scroll {
+    padding: 12px 14px;
+  }
+  .ed-foot {
+    padding: 8px 14px;
+  }
+  .ed-foot .btn.big {
+    gap: 6px;
+    padding: 0 6px;
+    font-size: 15px;
+  }
+  .ed-foot .btn.big.done {
+    font-size: 14px;
+  }
+  .ed-facts {
+    flex-wrap: wrap;
+    gap: 2px 10px;
+  }
+}
+@media (max-height: 760px) {
+  .ed-foot .btn.big {
+    height: 44px;
+  }
+  .ed-foot > p:last-child {
+    display: none;
+  }
+  .ed-big {
+    font-size: 24px;
+  }
+}

@@ -53,6 +53,12 @@ export function dismissToast(id: number) {
   toasts.set((now) => (now.some((t) => t.id === id) ? now.filter((t) => t.id !== id) : now));
 }
 
+/** Takes the message with this key away, on a page that says the same itself. */
+export function dismissKey(key: string) {
+  const id = keys.get(key);
+  if (id !== undefined) dismissToast(id);
+}
+
 /** What was thrown, as text: the program throws sentences, the page throws errors. */
 export function sentence(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);

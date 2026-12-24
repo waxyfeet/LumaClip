@@ -26,8 +26,9 @@ pub const DISCORD_FIT_MIN_VIDEO_KBPS: u32 = 250;
 const DISCORD_FIT_MIN_AUDIO_KBPS: u32 = 64;
 /// NVENC H.264 cannot encode frames wider than this.
 pub const H264_NVENC_MAX_DIMENSION: u32 = 4096;
-/// The smallest height a clip is scaled down to. A smaller picture would hold up better at
-/// very low bitrates, but nobody wants to share one (decided 2026-12-18).
+/// The smallest a clip is scaled down to, by its short side: 1280 x 720, or 720 x 1280 for
+/// an upright picture. A smaller one would hold up better at very low bitrates, but nobody
+/// wants to share it (decided 2026-12-18).
 pub const MIN_OUTPUT_HEIGHT: u32 = 720;
 /// Share of the size limit the first encode aims at. The file is measured afterwards and
 /// encoded again if it is over, so this only has to make a second encode rare.
@@ -58,7 +59,8 @@ pub fn reduced_fps(src_fps: u32, cap: u32) -> u32 {
 /// acceptable quality, it steps down resolution (`4K -> 1440p -> 1080p -> 720p`, never below
 /// [`MIN_OUTPUT_HEIGHT`]) and then the frame rate (see [`reduced_fps`]). A clip that is still
 /// short of bits at 720p is exported at 720p and flagged
-/// ([`DiscordFitPlan::below_sharpness_floor`]).
+/// ([`DiscordFitPlan::below_sharpness_floor`]). The steps go by the short side: an upright
+/// 1080 x 1920 picture is a 1080p picture.
 pub fn compute_discord_fit_plan(
     limit_mb: u32,
     duration_secs: f64,
@@ -93,64 +95,46 @@ pub fn compute_discord_fit_plan(
 
     // AV1 achieves comparable perceptual sharpness at ~0.65x the BPP of H.264
     let min_bpp = if use_av1 { 0.042_f64 } else { 0.068_f64 };
-    let aspect = (src_width.max(2) as f64) / (src_height.max(2) as f64);
-
-    let mut out_h = src_height.min(2160);
-    let mut out_fps = reduced_fps(src_fps, 60).max(24);
-
-    // Try the native height first, then step down the tiers until BPP is healthy. (Starting
-    // from the tiers alone always downscaled 16:10 sources such as 1600p/1200p/800p.)
-    let native_h = src_height.min(2160);
-    let height_tiers = [2160u32, 1440, 1080, MIN_OUTPUT_HEIGHT];
-    let candidates: Vec<u32> = std::iter::once(native_h)
-        .chain(height_tiers.into_iter().filter(|&h| h < native_h))
-        .collect();
-    for &h in &candidates {
-        let w = align_even((h as f64 * aspect).round() as u32);
-        let bpp = (video_bitrate_kbps as f64 * 1000.0) / (w as f64 * h as f64 * out_fps as f64);
-        out_h = h;
-        if bpp >= min_bpp {
-            break;
-        }
-    }
-
-    // If even at 720p60 BPP is tight, drop to 30fps and re-evaluate 1080p/720p
-    let bpp_at = |h: u32, fps: u32| {
-        let w = align_even((h as f64 * aspect).round() as u32);
-        (video_bitrate_kbps as f64 * 1000.0) / (w as f64 * h as f64 * fps as f64)
+    let (short, long) = (src_width.min(src_height).max(2), src_width.max(src_height).max(2));
+    let size = |lines: u32| (align_even(lines), long_side(lines, short, long));
+    let bpp_at = |lines: u32, fps: u32| {
+        let (short, long) = size(lines);
+        (video_bitrate_kbps as f64 * 1000.0) / (short as f64 * long as f64 * fps as f64)
     };
-    if bpp_at(out_h, out_fps) < min_bpp && out_fps > 30 {
-        out_fps = reduced_fps(src_fps, 30).max(24);
-        // With 30fps we might now afford a crisper resolution
-        let top_30 = src_height.min(1080);
-        let candidates_30: Vec<u32> = std::iter::once(top_30)
-            .chain(std::iter::once(MIN_OUTPUT_HEIGHT).filter(|&h| h < top_30))
-            .collect();
-        for &h in &candidates_30 {
-            let w = align_even((h as f64 * aspect).round() as u32);
-            let bpp = (video_bitrate_kbps as f64 * 1000.0) / (w as f64 * h as f64 * out_fps as f64);
-            out_h = h;
-            if bpp >= min_bpp {
-                break;
-            }
-        }
-    }
+    // The picture's own size first, then down the steps until there are enough bits for it.
+    // (Starting from the steps alone always downscaled 16:10 sources such as 1600p/1200p/800p.)
+    let largest_with = |fps: u32, top: u32| {
+        std::iter::once(top)
+            .chain([2160, 1440, 1080, MIN_OUTPUT_HEIGHT].into_iter().filter(|&lines| lines < top))
+            .find(|&lines| bpp_at(lines, fps) >= min_bpp)
+    };
+    let smallest = short.min(MIN_OUTPUT_HEIGHT);
+    let fps = reduced_fps(src_fps, 60).max(24);
+    let low_fps = reduced_fps(src_fps, 30).max(24);
+    let (lines, out_fps) = match largest_with(fps, short.min(2160)) {
+        Some(lines) => (lines, fps),
+        None if fps <= 30 => (smallest, fps),
+        // At half the frame rate a sharper picture may be possible again.
+        None => (largest_with(low_fps, short.min(1080)).unwrap_or(smallest), low_fps),
+    };
+    let below_sharpness_floor = bpp_at(lines, out_fps) < min_bpp;
 
-    let below_sharpness_floor = bpp_at(out_h, out_fps) < min_bpp;
-
-    let mut out_w = align_even((out_h as f64 * aspect).round() as u32);
-    let mut out_h = align_even(out_h);
-    if !use_av1 && out_w > H264_NVENC_MAX_DIMENSION {
+    let (mut out_short, mut out_long) = size(lines);
+    if !use_av1 && out_long > H264_NVENC_MAX_DIMENSION {
         // Super-ultrawide sources (5120x1440): H.264 NVENC cannot open above 4096 wide.
-        out_w = H264_NVENC_MAX_DIMENSION;
-        out_h = align_even((H264_NVENC_MAX_DIMENSION as f64 / aspect).round() as u32);
+        out_short = align_even(
+            (H264_NVENC_MAX_DIMENSION as f64 * short as f64 / long as f64).round() as u32,
+        );
+        out_long = H264_NVENC_MAX_DIMENSION;
     }
+    let (out_width, out_height) =
+        if src_height > src_width { (out_short, out_long) } else { (out_long, out_short) };
     let estimated_size_bytes =
         (((video_bitrate_kbps + audio_bitrate_kbps) as f64 * 1000.0 / 8.0) * dur) as u64;
 
     DiscordFitPlan {
-        out_width: out_w,
-        out_height: out_h,
+        out_width,
+        out_height,
         out_fps,
         video_bitrate_kbps,
         audio_bitrate_kbps,
@@ -179,6 +163,16 @@ pub(crate) fn discord_retry_video_kbps(
     scaled.min(current_video_kbps as f64 * 0.92).round().max(80.0) as u32
 }
 
+/// The long side of a `short` x `long` picture that is scaled to `lines` on its short one.
+fn long_side(lines: u32, short: u32, long: u32) -> u32 {
+    let exact = lines as f64 * long as f64 / short as f64;
+    // A crop is cut to even numbers, which makes a 9:16 one of a 4K picture 1214 x 2160.
+    // Scaled down by that it would miss a phone's 1080 x 1920 by two lines.
+    let sixteen_by_nine = lines as f64 * 16.0 / 9.0;
+    let meant = if lines != short && (exact - sixteen_by_nine).abs() < 3.0 { sixteen_by_nine } else { exact };
+    align_even(meant.round() as u32)
+}
+
 fn align_even(v: u32) -> u32 {
     (v & !1).max(2)
 }
@@ -193,6 +187,51 @@ mod tests {
             let p = compute_discord_fit_plan(500, 20.0, w, h, 60, false);
             assert_eq!((p.out_width, p.out_height), (w, h), "{w}x{h} should not be resampled");
             assert!(p.fits_limit);
+        }
+    }
+
+    #[test]
+    fn upright_and_square_clips_keep_720_lines_on_their_short_side() {
+        // 9:16 and 1:1 cut out of 1440p and 4K, 30 s, at the free limit and at twice that.
+        for (w, h, limit_mb, wanted) in [
+            (810, 1440, 10, (810, 1440, 30)),
+            (810, 1440, 20, (810, 1440, 60)),
+            (1214, 2160, 10, (720, 1280, 30)),
+            (1214, 2160, 20, (720, 1280, 60)),
+            (1440, 1440, 10, (720, 720, 60)),
+            (1440, 1440, 20, (1080, 1080, 60)),
+        ] {
+            let p = compute_discord_fit_plan(limit_mb, 30.0, w, h, 60, false);
+            assert_eq!((p.out_width, p.out_height, p.out_fps), wanted, "{w}x{h} at {limit_mb} MB");
+            assert!(p.fits_limit && !p.below_sharpness_floor);
+        }
+        // However long they are.
+        for (w, h) in [(810, 1440), (1214, 2160), (1080, 1080), (1440, 2560)] {
+            for secs in [60.0, 120.0, 240.0] {
+                let p = compute_discord_fit_plan(10, secs, w, h, 60, false);
+                assert!(p.out_width.min(p.out_height) >= 720, "{w}x{h}, {secs} s: {p:?}");
+            }
+        }
+        // A picture that is smaller to begin with is not blown up.
+        let p = compute_discord_fit_plan(10, 60.0, 540, 960, 60, false);
+        assert_eq!((p.out_width, p.out_height), (540, 960));
+    }
+
+    #[test]
+    fn an_upright_clip_gets_the_plan_of_the_same_clip_on_its_side() {
+        for secs in 1..240 {
+            for (w, h) in [(2560, 1440), (3840, 2160), (1920, 1200), (5120, 1440), (1280, 720)] {
+                for av1 in [false, true] {
+                    let wide = compute_discord_fit_plan(10, secs as f64, w, h, 60, av1);
+                    let tall = compute_discord_fit_plan(10, secs as f64, h, w, 60, av1);
+                    let turned = DiscordFitPlan {
+                        out_width: tall.out_height,
+                        out_height: tall.out_width,
+                        ..tall
+                    };
+                    assert_eq!(wide, turned, "{w}x{h}, {secs} s");
+                }
+            }
         }
     }
 
