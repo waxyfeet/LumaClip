@@ -53,7 +53,7 @@ export function exeEntriesOverlap(a: string, b: string): boolean {
 const KNOWN_PROGRAMS: Record<string, string> = {
   "discordptb.exe": "Discord PTB",
   "discordcanary.exe": "Discord Canary",
-  "ts3client_win64.exe": "TeamSpeak",
+  "ts3client_win64.exe": "TeamSpeak 3",
   "keepassxc.exe": "KeePassXC",
 };
 

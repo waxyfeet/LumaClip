@@ -34,7 +34,7 @@ export const NORMAL = {
     capture_voice_track: true,
     capture_mic_track: true,
     capture_other_desktop_track: false,
-    voice_app_executables: ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "ts3client_win64.exe"],
+    voice_app_executables: ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "ts3client_win64.exe", "TeamSpeak.exe"],
     mic_device_id: null,
     aac_bitrate_kbps: 192,
     auto_highlight_audio_spikes: true,

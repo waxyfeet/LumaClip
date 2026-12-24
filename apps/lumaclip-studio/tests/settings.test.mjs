@@ -166,7 +166,7 @@ test("a row knows when it is not normal, and the way back", () => {
 
   // Written differently and still the same.
   const written = settings((c) => {
-    c.audio.voice_app_executables = ["ts3client_win64.exe", "discord.exe", "DiscordCanary.exe", "DiscordPTB.EXE"];
+    c.audio.voice_app_executables = ["TEAMSPEAK.exe", "ts3client_win64.exe", "discord.exe", "DiscordCanary.exe", "DiscordPTB.EXE"];
     c.audio.aac_bitrate_kbps = 320;
     c.hotkeys.save_replay = "alt+f10";
     c.hotkeys.toggle_replay = "";

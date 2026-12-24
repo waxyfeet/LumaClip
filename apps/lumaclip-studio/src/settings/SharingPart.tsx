@@ -5,7 +5,7 @@ import { readConfig } from "../state/config";
 import { ask } from "../state/question";
 import { sentence, toastError } from "../state/toasts";
 import type { DiscordWebhookTarget } from "../types";
-import { CUSTOM_SIZE_MAX_MB, CUSTOM_SIZE_MIN_MB, SIZE_CHOICES_MB } from "../utils/exports";
+import { SIZE_CHOICES_MB } from "../utils/exports";
 import { useForm } from "./form";
 import { OwnNumber } from "./OwnNumber";
 import { Part, Row } from "./Row";
@@ -27,7 +27,7 @@ export function SharingPart() {
           value={draft.upload.default_discord_limit_mb}
           onChange={(mb) => change((d) => (d.upload.default_discord_limit_mb = mb))}
           options={SIZE_CHOICES_MB.map((mb) => ({ value: mb, name: `${mb} MB`, note: WHOSE[mb] }))}
-          another={{ name: "Another size", min: CUSTOM_SIZE_MIN_MB, max: CUSTOM_SIZE_MAX_MB, unit: "MB" }}
+          another={{ name: "Another size", min: 5, max: 500, unit: "MB" }}
           format={(mb) => `${mb} MB`}
         />
       </Row>
