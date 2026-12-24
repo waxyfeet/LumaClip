@@ -392,6 +392,7 @@ fn main() {
         }
         tauri::RunEvent::Exit => {
             exit_recorder.shutdown();
+            sessions::finish();
         }
         _ => {}
     });

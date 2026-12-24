@@ -228,6 +228,7 @@ pub fn spawn_tray_thread(
 /// Writes what must not be lost, the footage first. Safe to call twice.
 fn wind_down(ctx: &TrayContext) {
     ctx.recorder.shutdown();
+    crate::sessions::finish();
     let state = ctx.app.state::<StudioState>();
     main_window::remember(&state.paths.config_dir);
     state.jobs.stop_all();
