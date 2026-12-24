@@ -3,6 +3,7 @@
 
 use crate::jobs::NOT_BUILT;
 use crate::*;
+use lumaclip_core::copies::{copies_in, is_damaged};
 use lumaclip_core::lost::{OwnFileName, UnlistedVideo};
 use lumaclip_core::HdrLightStats;
 use std::collections::{HashMap, HashSet};
@@ -317,15 +318,56 @@ fn clip_from_file(
     }
 }
 
+/// The daily copies of the catalogue that can be read, newest first.
 #[tauri::command]
-pub(crate) async fn list_catalogue_copies(_state: State<'_, StudioState>) -> Result<Vec<CatalogueCopy>, String> {
-    Ok(Vec::new())
+pub(crate) async fn list_catalogue_copies(state: State<'_, StudioState>) -> Result<Vec<CatalogueCopy>, String> {
+    let dir = state.paths.catalogue_copies_dir();
+    tokio::task::spawn_blocking(move || {
+        copies_in(&dir)
+            .iter()
+            .filter_map(|copy| match copy.clips() {
+                Ok(clips) => Some(CatalogueCopy { name: copy.name(), made_ms: copy.made_ms(), clips }),
+                Err(e) => {
+                    tracing::warn!("The copy {} of the catalogue cannot be read: {e:#}", copy.name());
+                    None
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
+/// Goes back to a copy, while LumaClip runs; says how many clips the Library has then. How
+/// it is now is kept as a copy too.
 #[tauri::command]
-pub(crate) async fn restore_catalogue_copy(_state: State<'_, StudioState>, name: String) -> Result<u32, String> {
-    let _ = name;
-    Err(NOT_BUILT.into())
+pub(crate) async fn restore_catalogue_copy(state: State<'_, StudioState>, name: String) -> Result<u32, String> {
+    let dir = state.paths.catalogue_copies_dir();
+    let db = Arc::clone(&state.db);
+    let recorder = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || -> Result<u32, String> {
+        let copy = copies_in(&dir)
+            .into_iter()
+            .find(|copy| copy.name() == name)
+            .ok_or("This copy is not there any more. Choose another one.")?;
+        let mut cat = db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+        cat.go_back_to(&copy, chrono::Local::now().naive_local()).map_err(|e| {
+            tracing::error!("Could not go back to the copy {name} of the catalogue: {e:#}");
+            if is_damaged(&e) {
+                "This copy is damaged. Nothing was changed. Choose another one.".to_string()
+            } else {
+                format!("Could not go back to this copy. Nothing was changed. ({e:#})")
+            }
+        })?;
+        let clips = cat.clip_count().map_err(|e| format!("{e:#}"))?;
+        drop(cat);
+        tracing::info!("Went back to the copy {name} of the catalogue: {clips} clips");
+        // Pictures of clips that were deleted since then are gone.
+        recorder.thumbnails.request_missing();
+        Ok(clips)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
