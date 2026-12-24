@@ -12,6 +12,7 @@ const ICONS = {
   up: <path d="m5 11 4-4 4 4" />,
   arrowUp: <path d="M9 14V4M5 8l4-4 4 4" />,
   arrowDown: <path d="M9 4v10M5 10l4 4 4-4" />,
+  enter: <path d="M14 4.5V8a2 2 0 0 1-2 2H4m3-3-3 3 3 3" />,
   close: <path d="m4.5 4.5 9 9m0-9-9 9" />,
   back: <path d="m11 4-5 5 5 5" />,
   forward: <path d="m7 4 5 5-5 5" />,

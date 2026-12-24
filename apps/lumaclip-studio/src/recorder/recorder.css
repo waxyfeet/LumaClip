@@ -1,0 +1,221 @@
+/* The panel behind the status light. */
+.rec {
+  width: min(820px, calc(100vw - 20px));
+}
+.rec header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 16px 16px 26px;
+  background: var(--raised);
+}
+.rec header > div {
+  flex: 1;
+}
+.rec h2 {
+  font-size: 22px;
+}
+/* These lines follow the title in the bar; here they stand alone. */
+.rec header p::first-letter {
+  text-transform: uppercase;
+}
+.rec section,
+.rec-problems {
+  padding: 16px 26px;
+  border-top: 1px solid var(--line);
+}
+
+.rec-problems li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 38px;
+}
+.rec-problems li + li {
+  margin-top: 8px;
+}
+.rec-problems li > span {
+  display: flex;
+}
+.rec-problems li > span:nth-child(2) {
+  flex: 1;
+}
+
+.rec-picture {
+  display: grid;
+  grid-template-columns: 116px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  margin-top: 12px;
+}
+.rec-bar {
+  height: 14px;
+  border-radius: 4px;
+  background: var(--unlit);
+  overflow: hidden;
+}
+.rec-bar i {
+  display: block;
+  height: 100%;
+  background: var(--live);
+}
+.rec-holds {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 290px;
+  gap: 26px;
+  margin-top: 14px;
+}
+.rec-holds .btn {
+  margin-top: 12px;
+}
+.rec-proof .btn {
+  margin: 0;
+}
+.rec-lanes li {
+  display: grid;
+  grid-template-columns: 116px minmax(0, 1fr) 112px;
+  align-items: center;
+  gap: 14px;
+  height: 36px;
+}
+.rec-level {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--unlit);
+  overflow: hidden;
+}
+.rec-level i {
+  display: block;
+  height: 100%;
+  background: var(--soft);
+}
+.rec-not {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.rec-proof {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--ground);
+  overflow: hidden;
+}
+.rec-proof video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.rec-proof > div {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 20px;
+  text-align: center;
+}
+.rec-again {
+  background: rgba(8, 9, 11, 0.6);
+}
+.rec-why {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.rec-since {
+  position: relative;
+  height: 12px;
+  margin: 12px 0 8px;
+  border-radius: 4px;
+  background: var(--strip);
+}
+.rec-since span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 4px;
+  background: repeating-linear-gradient(115deg, var(--raised) 0 4px, var(--strip) 4px 6px);
+}
+.rec-since em {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 3px;
+  margin-left: -1.5px;
+  border-radius: 2px;
+  background: var(--ink);
+  box-shadow: 0 0 0 2px var(--raised);
+}
+.rec-ends {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+}
+.rec-ends span:first-child {
+  flex: none;
+}
+
+.rec dl div {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr);
+  gap: 14px;
+}
+.rec dl div + div {
+  margin-top: 7px;
+}
+.rec dt {
+  color: var(--soft);
+}
+.rec-idle {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+.rec-idle p {
+  flex: 1;
+}
+
+.rec-acts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+/* A long key goes under the label. */
+.rec-acts .btn {
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  height: auto;
+  min-height: 46px;
+  padding: 6px 8px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.rec .rec-quiet {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-block: 10px;
+}
+
+/* The smallest window: four buttons with their keys side by side need less around them. */
+@media (max-height: 760px) {
+  .rec header {
+    padding-block: 12px;
+  }
+  .rec section,
+  .rec-problems {
+    padding-block: 12px;
+  }
+}

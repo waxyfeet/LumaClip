@@ -88,7 +88,8 @@ export function Popover({
       className={`popover ${className}`}
       role={role}
       aria-label={label}
-      style={at ?? { visibility: "hidden", left: 0, top: 0 }}
+      // Until it has its place it is unseen, but what is in it can have the keyboard already.
+      style={at ?? { opacity: 0, left: 0, top: 0 }}
     >
       {children}
     </div>,
