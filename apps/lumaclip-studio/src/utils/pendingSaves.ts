@@ -142,7 +142,8 @@ export const kindOfSavedClip = (
 ): SaveKind | null => pending.find((p) => p.clipId === clipId)?.kind ?? null;
 
 /** The notice for a clip that was saved: "Replay saved: Elden Ring, 2:00". */
-export function savedMessage(kind: SaveKind, gameName: string, durationMs: number): string {
+export function savedMessage(kind: SaveKind, gameName: string, durationMs: number, notes: string[]): string {
   const what = kind === "recording" ? "Recording saved" : "Replay saved";
-  return `${what}: ${gameName}, ${clock(durationMs)}`;
+  // The recorder's notes are short pieces without a full stop, the most important first.
+  return [`${what}: ${gameName}`, clock(durationMs), ...notes].join(", ");
 }
