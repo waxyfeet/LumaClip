@@ -191,4 +191,29 @@ test("several saves of one moment lie on one pile", () => {
   same(ids([replay("b", at(10, 8)), replay("a", at(10, 0), 120, { title: "Last boss" })]), ["a+b"], "else the named one");
   same(ids([replay("b", at(10, 8)), replay("a", at(10, 0), 120, { game_exe: "b.exe" })]), ["b", "a"], "another game");
   same(ids([replay("b", at(10, 8)), replay("a", at(10, 0), 120, { origin: "edit" })]), ["b", "a"], "an edit is not a save");
+  // The recorder never puts two formats into one file: these have no picture in common.
+  const format = { width: 2560, height: 1440, fps: 60, codec: "av1", is_hdr: false };
+  for (const other of [{ width: 1920 }, { height: 1600 }, { fps: 120 }, { codec: "hevc" }, { is_hdr: true }]) {
+    const list = [replay("b", at(10, 8), 120, { ...format, ...other }), replay("a", at(10, 0), 120, format)];
+    same(ids(list), ["b", "a"], `another ${Object.keys(other)}`);
+  }
+});
+
+test("of the clips of version 1, which all read as replays, only replays lie on one pile", () => {
+  const clip = (id, second, secs, name = "2026-10-02_22-10-00_000") => ({
+    id, recorded_at: null, created_at: new Date(2026, 9, 2, 22, 10, second).toISOString(), duration_ms: secs * 1000,
+    origin: "replay", game_exe: "a.exe", game_name: "Hades II", title: "Hades II", starred: false,
+    width: 2560, height: 1440, fps: 60, codec: "av1", is_hdr: false, file_path: `D:\\Clips\\Hades_II_${name}_0a1b2c3d.mp4`,
+  });
+  const piles = (...list) => m.pilesOf(list).map((pile) => pile.map((c) => c.id).join("+"));
+  // A replay was as long as the setting said, and up to one piece of footage (3 seconds) longer.
+  same(piles(clip("b", 8, 120.4), clip("a", 0, 122.9)), ["a+b"], "pressed twice");
+  same(piles(clip("b", 8, 122.9), clip("a", 0, 120.4)), ["b+a"], "pressed twice, the other way round");
+  same(piles(clip("b", 20, 65), clip("a", 0, 45)), ["b+a"], "pressed twice soon after the start");
+  same(piles(clip("b", 25, 121), clip("a", 0, 110)), ["b+a"], "the full length was reached in between");
+  // A recording became several clips when the format of the picture changed on the way.
+  same(piles(clip("b", 4, 300), clip("a", 0, 480)), ["b", "a"], "two parts of a recording");
+  same(piles(clip("b", 4, 480), clip("a", 0, 300)), ["b", "a"], "two parts, the short one first");
+  same(piles(clip("b", 4, 120), clip("a", 0, 1800)), ["b", "a"], "a recording, and a replay at its end");
+  same(piles(clip("b", 25, 30, "trim"), clip("a", 0, 30, "trim")), ["b", "a"], "two pieces that the editor cut out");
 });
