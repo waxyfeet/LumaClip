@@ -237,12 +237,12 @@ fn count_clips(conn: &Connection) -> rusqlite::Result<u32> {
 /// Whether every page of the file is what it should be.
 fn check(conn: &Connection) -> rusqlite::Result<()> {
     let answer: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-    // It names damage to the file first. When there is none it goes on to values that do
-    // not belong in their column: those keep nobody from reading the rest.
-    if answer == "ok" || answer.contains(" value in ") || answer.starts_with("CHECK constraint") {
-        return Ok(());
+    // Damage to the file comes first and has this heading. The other answers are about values
+    // that do not belong in their column: those keep nobody from reading the rest.
+    if answer.starts_with("*** in database") {
+        return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_CORRUPT), Some(answer)));
     }
-    Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_CORRUPT), Some(answer)))
+    Ok(())
 }
 
 /// Reads the file once from front to back. The check reads small pieces from all over the
