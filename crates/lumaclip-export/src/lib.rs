@@ -1,6 +1,8 @@
 pub mod clipboard;
 pub mod discord_fit;
 pub mod ffmpeg;
+mod mp4_index;
+mod process;
 pub mod shrink;
 pub mod still;
 pub mod tonemap;
