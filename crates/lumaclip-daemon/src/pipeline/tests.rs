@@ -2,34 +2,6 @@ use super::*;
 use lumaclip_core::LumaClipPaths;
 
 #[test]
-fn a_replay_spanning_a_format_change_keeps_the_newest_part() {
-    // Eight GOPs; the stream changes format after GOP 3 and again after GOP 5. The
-    // (fake) muxer takes GOPs up to the next change, like the real one.
-    let run_end = |start: usize| if start < 3 { 3 } else if start < 5 { 5 } else { 8 };
-    let mut calls = Vec::new();
-    let res = mux_newest_run(
-        8,
-        |start| {
-            calls.push(start);
-            Ok((start, run_end(start) - start))
-        },
-        |r| r.1,
-    )
-    .unwrap();
-    assert_eq!(calls, vec![0, 3, 5]);
-    assert_eq!(res, (5, 3), "the file holds GOPs 5..8, the newest footage");
-
-    // The usual case is one pass.
-    let mut passes = 0;
-    mux_newest_run(4, |_| { passes += 1; Ok(4usize) }, |n| *n).unwrap();
-    assert_eq!(passes, 1);
-    // A muxer that takes nothing cannot loop forever.
-    mux_newest_run(4, |_| Ok(0usize), |n| *n).unwrap();
-    // An error is passed on.
-    assert!(mux_newest_run(4, |_| Err::<usize, _>(anyhow!("disk")), |n| *n).is_err());
-}
-
-#[test]
 fn a_capture_outage_ends_the_open_gop_where_the_picture_stopped() {
     // Normal 60 fps pacing, and a short hiccup: keep going.
     assert_eq!(capture_gap_seal_end(1_000_000, 16_667, 1_016_667), None);

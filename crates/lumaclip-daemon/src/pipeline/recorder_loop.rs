@@ -1354,7 +1354,7 @@ pub(super) fn run_pipeline_thread(
                 tel.nvenc_encode_ms = 0.0;
                 tel.active_audio_tracks = Vec::new();
                 tel.audio_peak_db = -96.0;
-                tel.buffered_secs = ring_snapshotter.buffered_secs();
+                tel.buffered_secs = ring_snapshotter.saveable_secs();
                 tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
                 tel.daemon_ram_mb = current_process_ram_mb();
                 tel.dropped_frames = dropped_frames;
@@ -1615,7 +1615,7 @@ pub(super) fn run_pipeline_thread(
                 tel.active_game = Some(active_game_name.clone());
                 tel.active_game_exe = Some(active_game_exe.clone());
                 tel.active_game_path = active_game_path.clone();
-                tel.buffered_secs = ring_snapshotter.buffered_secs();
+                tel.buffered_secs = ring_snapshotter.saveable_secs();
                 tel.daemon_ram_mb = current_process_ram_mb();
                 tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
                 tel.dropped_gops = dropped_gops.load(Ordering::Relaxed);
@@ -2002,7 +2002,7 @@ pub(super) fn run_pipeline_thread(
             tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
             tel.dropped_frames = dropped_frames;
             tel.dropped_gops = dropped_gops.load(Ordering::Relaxed);
-            tel.buffered_secs = ring_snapshotter.buffered_secs();
+            tel.buffered_secs = ring_snapshotter.saveable_secs();
             tel.daemon_ram_mb = current_process_ram_mb();
             tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
             tel.active_audio_tracks = ap.audio_mgr.track_names().to_vec();
@@ -2044,7 +2044,7 @@ pub(super) fn run_pipeline_thread(
                     )));
                 } else {
                     let wait_until = Instant::now() + Duration::from_millis(500);
-                    while (!gop_tx.is_empty() || ring_snapshotter.buffered_secs() == 0)
+                    while (!gop_tx.is_empty() || ring_snapshotter.saveable_secs() == 0)
                         && Instant::now() < wait_until
                     {
                         std::thread::sleep(Duration::from_millis(10));
