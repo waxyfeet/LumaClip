@@ -1,15 +1,20 @@
+mod names;
+mod private_windows;
+
+pub use names::{prettify_game_name, resolve_game_name, steam_title_for_path};
+pub use private_windows::{is_privacy_blocked_window, private_name, private_window_in};
+
 use lumaclip_core::PrivacyGuardConfig;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use windows::core::PCWSTR;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_BAD_LENGTH, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLongPathNameW, VerQueryValueW,
-};
+use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
     TH32CS_SNAPMODULE32,
@@ -20,9 +25,10 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE,
+    GWL_STYLE, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 const NON_GAME_EXES: &[&str] = &[
@@ -49,6 +55,16 @@ const NON_GAME_EXES: &[&str] = &[
     "opera.exe",
     "vivaldi.exe",
     "zen.exe",
+    "librewolf.exe",
+    "waterfox.exe",
+    "floorp.exe",
+    "palemoon.exe",
+    "seamonkey.exe",
+    "chromium.exe",
+    "thorium.exe",
+    "arc.exe",
+    "duckduckgo.exe",
+    "iexplore.exe",
     // Game Launchers & Storefronts
     "steam.exe",
     "steamwebhelper.exe",
@@ -61,6 +77,15 @@ const NON_GAME_EXES: &[&str] = &[
     "upc.exe",
     "galaxyclient.exe",
     "xboxpcapp.exe",
+    "uplaywebcore.exe",
+    "riot client.exe",
+    "leagueclient.exe",
+    "leagueclientux.exe",
+    "leagueclientuxrender.exe",
+    "amazon games.exe",
+    "amazon games ui.exe",
+    "hyp.exe",
+    "crashreportclient.exe",
     // Chat / Collaboration / Productivity / IDEs / Terminals
     "discord.exe",
     "discordptb.exe",
@@ -78,11 +103,60 @@ const NON_GAME_EXES: &[&str] = &[
     "pwsh.exe",
     "powershell.exe",
     "cmd.exe",
+    "thunderbird.exe",
+    "outlook.exe",
+    "olk.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "onenote.exe",
+    "soffice.bin",
+    "acrobat.exe",
+    "acrord32.exe",
+    "sumatrapdf.exe",
+    // Other computers in a window
+    "mstsc.exe",
+    "msrdc.exe",
+    "anydesk.exe",
+    "teamviewer.exe",
+    "rustdesk.exe",
+    "vncviewer.exe",
+    "tvnviewer.exe",
+    "wfica32.exe",
+    "vmware.exe",
+    "vmplayer.exe",
+    "vmware-view.exe",
+    "virtualbox.exe",
+    "virtualboxvm.exe",
+    "vmconnect.exe",
     // Media / Recording / Overlays / Utilities / IDEs / Terminals / LumaClip
     "spotify.exe",
     "applemusic.exe",
     "vlc.exe",
     "mpv.exe",
+    "mpvnet.exe",
+    "mpc-hc.exe",
+    "mpc-hc64.exe",
+    "mpc-be.exe",
+    "mpc-be64.exe",
+    "potplayer.exe",
+    "potplayer64.exe",
+    "potplayermini.exe",
+    "potplayermini64.exe",
+    "kmplayer.exe",
+    "kmplayer64.exe",
+    "smplayer.exe",
+    "wmplayer.exe",
+    "microsoft.media.player.exe",
+    "kodi.exe",
+    "plex.exe",
+    "stremio.exe",
+    "jellyfinmediaplayer.exe",
+    "photos.exe",
+    "microsoft.photos.exe",
+    "i_view32.exe",
+    "i_view64.exe",
+    "fsviewer.exe",
     "obs64.exe",
     "obs32.exe",
     "nvidia overlay.exe",
@@ -105,10 +179,18 @@ const NON_GAME_EXES: &[&str] = &[
     "clion64.exe",
     "idea64.exe",
     "pycharm64.exe",
+    "webstorm64.exe",
+    "phpstorm64.exe",
+    "goland64.exe",
+    "rubymine64.exe",
+    "datagrip64.exe",
+    "studio64.exe",
     "sublimetext.exe",
     "sublime_text.exe",
     // Lives under "\\Epic Games\\UE_5.x\\", which the game-path markers match.
     "unrealeditor.exe",
+    "ue4editor.exe",
+    "unrealeditorfortnite-win64-shipping.exe",
     "wezterm-gui.exe",
     "alacritty.exe",
     "kitty.exe",
@@ -183,6 +265,7 @@ const NON_GAME_EXES: &[&str] = &[
     "streamlabs obs.exe",
 ];
 
+/// Folders in which game libraries put games.
 const KNOWN_GAME_PATH_MARKERS: &[&str] = &[
     "\\steamapps\\common\\",
     "\\epic games\\",
@@ -195,9 +278,70 @@ const KNOWN_GAME_PATH_MARKERS: &[&str] = &[
     "\\origin games\\",
     "\\ubisoft\\",
     "\\battle.net\\",
+    // Battle.net's games: `World of Warcraft\_retail_\`, `...\_classic_era_\`.
+    "\\_retail_\\",
+    "\\_classic_",
     "\\rockstar games\\",
     "\\amazon games\\",
     "\\hoyoplay\\",
+    "\\itch\\apps\\",
+    // The Java that the Minecraft launchers bring along for Minecraft alone.
+    "\\.minecraft\\runtime\\",
+    "\\minecraft launcher\\runtime\\",
+    "\\packages\\microsoft.4297127d64ec6_8wekyb3d8bbwe\\localcache\\local\\runtime\\",
+];
+
+/// Folders inside those libraries that hold programs which are not games.
+const LIBRARY_TOOL_MARKERS: &[&str] = &[
+    "\\steamapps\\common\\wallpaper_engine\\",
+    "\\steamapps\\common\\steamvr\\",
+    "\\steamapps\\common\\lossless scaling\\",
+    "\\steamapps\\common\\soundpad\\",
+    "\\steamapps\\common\\aseprite\\",
+    "\\steamapps\\common\\krita\\",
+    "\\steamapps\\common\\godot engine\\",
+    "\\steamapps\\common\\rpg maker m",
+    "\\epic games\\launcher\\",
+    "\\epic games\\ue_",
+    "\\riot games\\riot client\\",
+    "\\rockstar games\\launcher\\",
+    "\\rockstar games\\social club\\",
+];
+
+/// Games that are installed outside every library and are often played in a window.
+const KNOWN_GAME_EXES: &[&str] = &["robloxplayerbeta.exe", "minecraft.windows.exe"];
+
+/// How the program files of emulators begin. Many are built with Qt, which speaks against
+/// a game elsewhere; an emulator that fills the screen is playing one.
+const EMULATOR_EXE_STARTS: &[&str] = &[
+    "azahar",
+    "cemu",
+    "citra",
+    "citron",
+    "dolphin",
+    "duckstation",
+    "eden",
+    "flycast",
+    "lime3ds",
+    "mame",
+    "melonds",
+    "mgba",
+    "pcsx2",
+    "ppsspp",
+    "project64",
+    "retroarch",
+    "rpcs3",
+    "ryujinx",
+    "scummvm",
+    "shadps4",
+    "snes9x",
+    "vita3k",
+    "xemu",
+    "xenia",
+    "yuzu",
+    // For phone games: BlueStacks, LDPlayer.
+    "hd-player",
+    "dnplayer",
 ];
 
 const DESKTOP_UI_FRAMEWORK_NAMES: &[&str] = &[
@@ -220,6 +364,14 @@ const DESKTOP_UI_FRAMEWORK_NAMES: &[&str] = &[
     "presentationcore.ni.dll",
     "wpfgfx_v0400.dll",
     "wpfgfx_cor3.dll",
+    // Firefox and its relatives, Chromium's, WinUI, GTK, Flutter.
+    "xul.dll",
+    "chrome.dll",
+    "chrome_elf.dll",
+    "microsoft.ui.xaml.dll",
+    "libgtk-3-0.dll",
+    "libgtk-4-1.dll",
+    "flutter_windows.dll",
 ];
 
 #[derive(Debug, Clone)]
@@ -230,12 +382,13 @@ pub struct ForegroundWindowInfo {
     pub full_path: Option<String>,
     pub window_title: String,
     pub is_likely_game: bool,
+    /// More than a guess from the looks of the window: the user listed the program as a
+    /// game, or a game library installed it. Such a game should not lose its place to a
+    /// window that only fills the screen.
+    pub is_known_game: bool,
     pub is_privacy_blocked: bool,
 }
 
-/// Inspects the current foreground window and, if the foreground is LumaClip itself or a
-/// non-game application, falls back to top-to-bottom `EnumWindows` Z-order scanning so
-/// launching LumaClip mid-game immediately detects already-running games.
 /// The user's per-executable overrides for automatic game detection.
 #[derive(Debug, Clone, Copy)]
 pub struct GameLists<'a> {
@@ -245,153 +398,250 @@ pub struct GameLists<'a> {
     pub forced: &'a [String],
 }
 
+/// Inspects the current foreground window and, if the foreground is LumaClip itself or a
+/// non-game application, falls back to the other windows from top to bottom, so launching
+/// LumaClip mid-game immediately detects already-running games. Among those, a known game
+/// comes before a window that only fills the screen.
+///
+/// Meant to be asked every 250 ms. Costs a few microseconds per open window; the program
+/// of a window that was not there before is looked up once.
 pub fn find_active_game_window(
     privacy: &PrivacyGuardConfig,
     lists: GameLists<'_>,
 ) -> Option<ForegroundWindowInfo> {
-    let fg = inspect_foreground_window(privacy, lists);
-    if let Some(ref info) = fg {
-        if info.is_privacy_blocked || info.is_likely_game {
-            return fg;
+    let in_front = look_at(unsafe { GetForegroundWindow() }, privacy, lists).map(|look| look.info);
+    if in_front.as_ref().is_some_and(|w| w.is_privacy_blocked || w.is_likely_game) {
+        return in_front;
+    }
+    let mut fills_the_screen = None;
+    for hwnd in open_windows() {
+        if ex_style(hwnd) & WS_EX_TOOLWINDOW.0 != 0 {
+            continue;
         }
+        let Some(Look { info, verdict: Ok(evidence), .. }) = look_at(hwnd, privacy, lists) else {
+            continue;
+        };
+        if info.window_title.trim().is_empty() || is_cloaked(hwnd) {
+            continue;
+        }
+        if evidence == Evidence::Strong {
+            return Some(info);
+        }
+        fills_the_screen.get_or_insert(info);
     }
-
-    if let Some(z_game) = find_top_z_order_game_window(privacy, lists) {
-        return Some(z_game);
-    }
-
-    fg
+    fills_the_screen.or(in_front)
 }
 
-pub fn inspect_foreground_window(
-    privacy: &PrivacyGuardConfig,
-    lists: GameLists<'_>,
-) -> Option<ForegroundWindowInfo> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        inspect_window_hwnd(hwnd, privacy, lists, false)
-    }
+/// A program that fills the screen and is still not taken for a game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassedOver {
+    /// "Notepad++"
+    pub name: String,
+    pub exe_name: String,
+    /// What "Always treat as a game" should store when the user knows better.
+    pub full_path: Option<String>,
+    /// "Notepad++ is maximised, not full screen."
+    pub reason: String,
 }
 
-unsafe fn inspect_window_hwnd(
-    hwnd: HWND,
-    privacy: &PrivacyGuardConfig,
-    lists: GameLists<'_>,
-    require_title_and_non_toolwindow: bool,
-) -> Option<ForegroundWindowInfo> {
-    if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+/// Why LumaClip goes on waiting although a program fills the screen: about the topmost
+/// window that does so, LumaClip's own aside. `None` when there is no such window, or when
+/// it is a game.
+///
+/// For the "Waiting for a game" panel, asked while someone looks at it. Reads the
+/// program's name from its file, so not for the thread that captures.
+pub fn why_not_a_game(privacy: &PrivacyGuardConfig, lists: GameLists<'_>) -> Option<PassedOver> {
+    let desktop = unsafe { GetShellWindow() };
+    for hwnd in open_windows() {
+        if hwnd == desktop || is_overlay_window_style(ex_style(hwnd), true) || is_cloaked(hwnd) {
+            continue;
+        }
+        let Some(look) = look_at(hwnd, privacy, lists) else {
+            continue;
+        };
+        if look.placement == Placement::InAWindow || look.info.window_title.trim().is_empty() {
+            continue;
+        }
+        let reason = look.verdict.err()?;
+        let ForegroundWindowInfo { exe_name, full_path, .. } = look.info;
+        let name = names::program_display_name(&exe_name, full_path.as_deref());
+        let reason = reason.sentence(&name);
+        return Some(PassedOver { name, exe_name, full_path, reason });
+    }
+    None
+}
+
+/// A window, and what was decided about it.
+struct Look {
+    info: ForegroundWindowInfo,
+    placement: Placement,
+    verdict: Result<Evidence, NotAGame>,
+}
+
+fn look_at(hwnd: HWND, privacy: &PrivacyGuardConfig, lists: GameLists<'_>) -> Option<Look> {
+    if hwnd.0.is_null() || !is_open(hwnd) {
         return None;
     }
-
-    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    if require_title_and_non_toolwindow && (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-        return None;
-    }
-
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 || pid == std::process::id() {
-        return None;
-    }
-
-    let full_path = query_process_image_path(pid);
-    let exe_name = full_path
-        .as_deref()
-        .and_then(|p| Path::new(p).file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| UNKNOWN_EXE_NAME.into());
-
-    let (w, h, is_fullscreen_coverage) = query_window_geometry_and_coverage(hwnd);
-    let known_game_path = full_path.as_deref().is_some_and(is_known_game_path);
-    let is_overlay_style = is_overlay_window_style(ex_style, known_game_path);
-    let is_ignored = is_user_ignored_exe(&exe_name, full_path.as_deref(), lists.ignored);
-    // "Always treat as a game" beats every automatic heuristic, but never the ignore list.
-    let is_forced =
-        !is_ignored && is_user_forced_exe(&exe_name, full_path.as_deref(), lists.forced);
-    let non_game_candidate = !is_forced
-        && (is_non_game_exe(&exe_name)
-            || is_ignored
-            || full_path.as_deref().is_some_and(is_system_app_path)
-            || is_overlay_style
-            || (!is_fullscreen_coverage && !known_game_path));
-
-    // In background EnumWindows Z-order scans, skip non-candidates before SendMessage(WM_GETTEXT) or toolhelp snapshots.
-    if require_title_and_non_toolwindow && non_game_candidate {
-        return None;
-    }
-
-    let mut title_buf = [0u16; 512];
-    let tlen = GetWindowTextW(hwnd, &mut title_buf) as usize;
-    let window_title = String::from_utf16_lossy(&title_buf[..tlen]);
-
-    if require_title_and_non_toolwindow && window_title.trim().is_empty() {
-        return None;
-    }
-
-    let is_privacy_blocked = is_privacy_blocked_window(privacy, &exe_name, &window_title);
-    let is_ui_framework = !is_privacy_blocked
-        && !non_game_candidate
-        && !is_forced
-        && cached_desktop_ui_framework(pid, full_path.as_deref());
-
-    let is_likely_game = classify_likely_game(
-        &exe_name,
-        full_path.as_deref(),
-        &window_title,
-        w,
-        h,
-        is_fullscreen_coverage,
-        is_ui_framework,
-        is_overlay_style,
-        is_privacy_blocked,
-        lists.ignored,
-        lists.forced,
+    let program = program_of(hwnd)?;
+    let (exe_name, full_path) = (program.exe_name.as_str(), program.full_path.as_deref());
+    let window_title = window_title(hwnd);
+    let (width, height, placement) = size_and_placement(hwnd);
+    let is_privacy_blocked = is_privacy_blocked_window(privacy, exe_name, &window_title);
+    let verdict = classify_likely_game(
+        &WindowFacts {
+            exe_name,
+            full_path,
+            title: &window_title,
+            width,
+            height,
+            placement,
+            is_overlay: is_overlay_window_style(
+                ex_style(hwnd),
+                is_from_a_game_library(exe_name, full_path),
+            ),
+            is_private: is_privacy_blocked,
+        },
+        lists,
+        || cached_desktop_ui_framework(program.pid, full_path),
     );
-
-    Some(ForegroundWindowInfo {
-        hwnd_raw: hwnd.0 as isize,
-        pid,
-        exe_name,
-        full_path,
-        window_title,
-        is_likely_game,
-        is_privacy_blocked,
+    Some(Look {
+        info: ForegroundWindowInfo {
+            hwnd_raw: hwnd.0 as isize,
+            pid: program.pid,
+            exe_name: program.exe_name.clone(),
+            full_path: program.full_path.clone(),
+            window_title,
+            is_likely_game: verdict.is_ok(),
+            is_known_game: verdict == Ok(Evidence::Strong),
+            is_privacy_blocked,
+        },
+        placement,
+        verdict,
     })
 }
 
-struct EnumGameSearch<'a> {
-    privacy: &'a PrivacyGuardConfig,
-    lists: GameLists<'a>,
-    found: Option<ForegroundWindowInfo>,
-}
-
-unsafe extern "system" fn enum_game_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let state = &mut *(lparam.0 as *mut EnumGameSearch<'_>);
-    if let Some(info) = inspect_window_hwnd(hwnd, state.privacy, state.lists, true) {
-        if info.is_likely_game && !info.is_privacy_blocked {
-            state.found = Some(info);
-            return BOOL(0);
+/// Every window that is open and not minimised, the one on top first.
+fn open_windows() -> Vec<HWND> {
+    unsafe extern "system" fn collect(hwnd: HWND, windows: LPARAM) -> BOOL {
+        if is_open(hwnd) {
+            (*(windows.0 as *mut Vec<HWND>)).push(hwnd);
         }
+        BOOL(1)
     }
-    BOOL(1)
+    let mut windows: Vec<HWND> = Vec::with_capacity(64);
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut windows as *mut Vec<HWND> as isize));
+    }
+    windows
 }
 
-fn find_top_z_order_game_window(
-    privacy: &PrivacyGuardConfig,
-    lists: GameLists<'_>,
-) -> Option<ForegroundWindowInfo> {
-    let mut state = EnumGameSearch {
-        privacy,
-        lists,
-        found: None,
+fn is_open(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+/// Windows keeps some windows "visible" that nobody can see: a sleeping Store app, a
+/// window on another virtual desktop.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let asked = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
     };
-    unsafe {
-        let _ = EnumWindows(
-            Some(enum_game_window_proc),
-            LPARAM(&mut state as *mut EnumGameSearch<'_> as isize),
-        );
+    asked.is_ok() && cloaked != 0
+}
+
+fn ex_style(hwnd: HWND) -> u32 {
+    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
+}
+
+/// Windows answers this from its own memory for windows of other programs, so a program
+/// that hangs does not hold anything up.
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..len.min(buf.len())])
+}
+
+#[derive(Debug)]
+struct Program {
+    pid: u32,
+    exe_name: String,
+    full_path: Option<String>,
+}
+
+/// How soon a program whose path could not be read is asked again: it may only just have
+/// been starting. Games with an anti-cheat never answer.
+const PROGRAM_RETRY: Duration = Duration::from_secs(5);
+
+struct KnownProgram {
+    program: Arc<Program>,
+    read: Instant,
+    seen: Instant,
+}
+
+/// Which program every window belongs to.
+///
+/// To read a program's path its process has to be opened. For every window on the desktop,
+/// four times a second and all day, that adds up. A window with the same handle, thread
+/// and process is still the same window, so its program is read once, when it appears.
+#[derive(Default)]
+struct ProgramCache {
+    windows: HashMap<(isize, u32, u32), KnownProgram>,
+}
+
+impl ProgramCache {
+    fn lookup(
+        &mut self,
+        window: (isize, u32, u32),
+        now: Instant,
+        read: impl FnOnce() -> Program,
+    ) -> Arc<Program> {
+        if let Some(known) = self.windows.get_mut(&window) {
+            if known.program.full_path.is_some()
+                || now.saturating_duration_since(known.read) < PROGRAM_RETRY
+            {
+                known.seen = now;
+                return known.program.clone();
+            }
+        }
+        if self.windows.len() >= 256 {
+            let is_open = |known: &KnownProgram| {
+                now.saturating_duration_since(known.seen) < Duration::from_secs(10)
+            };
+            self.windows.retain(|_, known| is_open(known));
+        }
+        let program = Arc::new(read());
+        self.windows
+            .insert(window, KnownProgram { program: program.clone(), read: now, seen: now });
+        program
     }
-    state.found
+}
+
+/// The program a window belongs to; `None` for LumaClip's own windows.
+fn program_of(hwnd: HWND) -> Option<Arc<Program>> {
+    static CACHE: OnceLock<Mutex<ProgramCache>> = OnceLock::new();
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let mut cache = match CACHE.get_or_init(Mutex::default).lock() {
+        Ok(cache) => cache,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    Some(cache.lookup((hwnd.0 as isize, thread, pid), Instant::now(), || {
+        let full_path = unsafe { query_process_image_path(pid) };
+        let exe_name = full_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| UNKNOWN_EXE_NAME.into());
+        Program { pid, exe_name, full_path }
+    }))
 }
 
 pub fn is_window_still_alive(hwnd_raw: isize) -> bool {
@@ -408,404 +658,6 @@ pub fn is_overlay_window_style(ex_style: u32, known_game_path: bool) -> bool {
     }
     // Real flip-model D3D games rarely run with WS_EX_LAYERED; allow only if explicitly inside a game library path.
     !known_game_path && (ex_style & WS_EX_LAYERED.0) != 0
-}
-
-fn is_generic_exe_base(base_lower: &str) -> bool {
-    matches!(
-        base_lower,
-        "ue4game"
-            | "ue5game"
-            | "game"
-            | "client"
-            | "server"
-            | "launcher"
-            | "shipping"
-            | "gamelaunchhelper"
-    )
-}
-
-fn has_build_or_telemetry_junk(candidate: &str) -> bool {
-    let lower = candidate.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        " fps",
-        "fps ",
-        "fps)",
-        "fps]",
-        "ms/frame",
-        "ms_frame",
-        "draws/frame",
-        "draws_frame",
-        "frametime",
-        "frame time",
-        "draw calls",
-        "win64",
-        "win32",
-        "wingdk",
-        "shipping",
-        "development",
-        "debuggame",
-        "ue4game",
-        "ue5game",
-        "bootstrap",
-    ];
-    PATTERNS.iter().any(|pat| lower.contains(pat))
-}
-
-fn is_usable_window_title(window_title: &str, exe_name: &str) -> bool {
-    let trimmed = window_title.trim();
-    if trimmed.len() < 2 || trimmed.len() > 64 {
-        return false;
-    }
-    if !trimmed.bytes().any(|b| b.is_ascii_alphabetic()) {
-        return false;
-    }
-    if has_build_or_telemetry_junk(trimmed) {
-        return false;
-    }
-    let exe_stem = Path::new(exe_name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !exe_stem.is_empty()
-        && trimmed.eq_ignore_ascii_case(&exe_stem)
-        && (is_generic_exe_base(&exe_stem.to_ascii_lowercase())
-            || has_build_or_telemetry_junk(&exe_stem))
-    {
-        return false;
-    }
-    true
-}
-
-fn is_plausible_metadata_title(candidate: &str, exe_name: &str) -> bool {
-    let trimmed = candidate.trim();
-    if trimmed.len() < 2 || trimmed.len() > 64 {
-        return false;
-    }
-    if !trimmed.bytes().any(|b| b.is_ascii_alphabetic()) {
-        return false;
-    }
-    if has_build_or_telemetry_junk(trimmed) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "unreal engine" | "unrealengine" | "unity" | "unity player" | "game"
-    ) {
-        return false;
-    }
-    let exe_stem = Path::new(exe_name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !exe_stem.is_empty() && trimmed.eq_ignore_ascii_case(&exe_stem) {
-        return false;
-    }
-    true
-}
-
-fn strip_build_suffixes(mut name: String) -> String {
-    const SUFFIXES: &[&str] = &[
-        "win64",
-        "win32",
-        "wingdk",
-        "x64",
-        "x86",
-        "shipping",
-        "development",
-        "debuggame",
-        "debug",
-        "test",
-    ];
-    loop {
-        let lower = name.to_ascii_lowercase();
-        let mut stripped = false;
-        for suf in SUFFIXES {
-            if lower.ends_with(suf) && lower.len() > suf.len() {
-                let prefix_end = lower.len() - suf.len();
-                let sep = name.as_bytes()[prefix_end - 1];
-                if matches!(sep, b'-' | b'_' | b'.' | b' ') {
-                    name.truncate(prefix_end - 1);
-                    stripped = true;
-                    break;
-                }
-            }
-        }
-        if !stripped || name.is_empty() {
-            break;
-        }
-    }
-    name
-}
-
-fn split_camel_and_digits(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len() + 4);
-    for (i, &c) in chars.iter().enumerate() {
-        if i > 0 {
-            let prev = chars[i - 1];
-            let next = chars.get(i + 1).copied();
-            let boundary = (prev.is_ascii_lowercase() && c.is_ascii_uppercase())
-                || (prev.is_ascii_digit() && c.is_ascii_uppercase())
-                || (prev.is_ascii_uppercase()
-                    && c.is_ascii_uppercase()
-                    && next.is_some_and(|n| n.is_ascii_lowercase()))
-                || (prev.is_ascii_alphabetic() && c.is_ascii_digit());
-            if boundary && !out.ends_with(' ') {
-                out.push(' ');
-            }
-        }
-        out.push(c);
-    }
-    out
-}
-
-pub fn prettify_game_name(exe_name: &str, full_path: Option<&str>) -> String {
-    let mut base = Path::new(exe_name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if base.is_empty() {
-        if let Some(p) = full_path {
-            base = Path::new(p)
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-        }
-    }
-    if base.is_empty() {
-        return "Desktop".into();
-    }
-
-    base = strip_build_suffixes(base);
-
-    if let Some(path) = full_path {
-        if is_generic_exe_base(&base.to_ascii_lowercase()) {
-            let normalized = path.replace('\\', "/");
-            let segs: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-            for i in (1..segs.len()).rev() {
-                if segs[i].eq_ignore_ascii_case("binaries") {
-                    base = segs[i - 1].to_string();
-                    break;
-                }
-            }
-            if is_generic_exe_base(&base.to_ascii_lowercase()) && segs.len() >= 2 {
-                base = segs[segs.len() - 2].to_string();
-            }
-        }
-    }
-
-    let spaced: String = base
-        .chars()
-        .map(|c| if matches!(c, '-' | '_' | '.') { ' ' } else { c })
-        .collect();
-    let split = split_camel_and_digits(&spaced);
-    let cleaned = split.split_whitespace().collect::<Vec<_>>().join(" ");
-    if cleaned.is_empty() {
-        "Desktop".into()
-    } else {
-        cleaned
-    }
-}
-
-fn extract_acf_field(acf: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key.to_ascii_lowercase());
-    for line in acf.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if !lower.starts_with(&needle) {
-            continue;
-        }
-        let rest = trimmed[needle.len()..].trim_start();
-        if let Some(after_open) = rest.strip_prefix('"') {
-            if let Some(end_quote) = after_open.find('"') {
-                return Some(after_open[..end_quote].trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-pub fn steam_title_for_path(full_path: &str) -> Option<String> {
-    let normalized = full_path.replace('\\', "/");
-    let lower = normalized.to_ascii_lowercase();
-    let marker = "/steamapps/common/";
-    let idx = lower.find(marker)?;
-    let steamapps_dir = Path::new(&normalized[..idx]).join("steamapps");
-    let after_common = &normalized[idx + marker.len()..];
-    let install_dir = after_common
-        .split('/')
-        .find(|s| !s.is_empty())?;
-
-    let entries = std::fs::read_dir(&steamapps_dir).ok()?;
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let fname_str = fname.to_string_lossy();
-        let fname_lower = fname_str.to_ascii_lowercase();
-        if !(fname_lower.starts_with("appmanifest_") && fname_lower.ends_with(".acf")) {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Some(acf_install) = extract_acf_field(&contents, "installdir") else {
-            continue;
-        };
-        if acf_install.eq_ignore_ascii_case(install_dir) {
-            if let Some(name) = extract_acf_field(&contents, "name") {
-                if !name.is_empty() {
-                    return Some(name);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn read_pe_version_string(full_path: &str, field: &str) -> Option<String> {
-    if full_path.is_empty() || !Path::new(full_path).is_file() {
-        return None;
-    }
-    let path_w: Vec<u16> = full_path.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let mut handle = 0u32;
-        let size = GetFileVersionInfoSizeW(PCWSTR(path_w.as_ptr()), Some(&mut handle));
-        if size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize];
-        if GetFileVersionInfoW(PCWSTR(path_w.as_ptr()), 0, size, buf.as_mut_ptr() as *mut _)
-            .is_err()
-        {
-            return None;
-        }
-
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct LangCp {
-            lang: u16,
-            cp: u16,
-        }
-
-        let tr_key: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
-        let mut xlate_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        let mut xlate_bytes = 0u32;
-        if !VerQueryValueW(
-            buf.as_ptr() as *const _,
-            PCWSTR(tr_key.as_ptr()),
-            &mut xlate_ptr,
-            &mut xlate_bytes,
-        )
-        .as_bool()
-            || xlate_ptr.is_null()
-            || (xlate_bytes as usize) < std::mem::size_of::<LangCp>()
-        {
-            return None;
-        }
-
-        let count = (xlate_bytes as usize) / std::mem::size_of::<LangCp>();
-        let entries = std::slice::from_raw_parts(xlate_ptr as *const LangCp, count);
-        for entry in entries {
-            let sub = format!("\\StringFileInfo\\{:04x}{:04x}\\{field}", entry.lang, entry.cp);
-            let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut val_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-            let mut val_len = 0u32;
-            if VerQueryValueW(
-                buf.as_ptr() as *const _,
-                PCWSTR(sub_w.as_ptr()),
-                &mut val_ptr,
-                &mut val_len,
-            )
-            .as_bool()
-                && !val_ptr.is_null()
-                && val_len > 1
-            {
-                let slice =
-                    std::slice::from_raw_parts(val_ptr as *const u16, (val_len - 1) as usize);
-                let text = String::from_utf16_lossy(slice)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !text.is_empty() {
-                    return Some(text);
-                }
-            }
-        }
-        None
-    }
-}
-
-#[derive(Clone)]
-struct CachedTitleMeta {
-    steam_name: Option<String>,
-    product_name: Option<String>,
-    file_desc: Option<String>,
-    from_exe: String,
-}
-
-fn cached_title_meta(pid: u32, exe_name: &str, full_path: Option<&str>) -> CachedTitleMeta {
-    static CACHE: OnceLock<Mutex<HashMap<(u32, String), CachedTitleMeta>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let path_key = full_path.unwrap_or("").to_string();
-    let key = (pid, path_key);
-
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return hit.clone();
-        }
-    }
-
-    let meta = CachedTitleMeta {
-        steam_name: full_path.and_then(steam_title_for_path),
-        product_name: full_path.and_then(|p| read_pe_version_string(p, "ProductName")),
-        file_desc: full_path.and_then(|p| read_pe_version_string(p, "FileDescription")),
-        from_exe: prettify_game_name(exe_name, full_path),
-    };
-
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 64 {
-            guard.clear();
-        }
-        guard.insert(key, meta.clone());
-    }
-    meta
-}
-
-pub fn resolve_game_name(
-    pid: u32,
-    exe_name: &str,
-    full_path: Option<&str>,
-    window_title: &str,
-) -> String {
-    if is_usable_window_title(window_title, exe_name) {
-        return window_title.trim().to_string();
-    }
-
-    let meta = cached_title_meta(pid, exe_name, full_path);
-    for cand in [meta.steam_name, meta.product_name, meta.file_desc]
-        .into_iter()
-        .flatten()
-    {
-        if is_plausible_metadata_title(&cand, exe_name) {
-            return cand;
-        }
-    }
-    meta.from_exe
-}
-
-pub fn clean_game_name(exe_name: &str, window_title: &str) -> String {
-    if is_usable_window_title(window_title, exe_name) {
-        return window_title.trim().to_string();
-    }
-    let trimmed = window_title.trim();
-    if !trimmed.is_empty() && trimmed.len() <= 64 && !has_build_or_telemetry_junk(trimmed) {
-        return trimmed.to_string();
-    }
-    Path::new(exe_name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Desktop".into())
 }
 
 pub fn is_non_game_exe(exe_name: &str) -> bool {
@@ -964,9 +816,18 @@ pub fn is_path_under_dir(full_path: &str, dir: &str) -> bool {
 
 pub fn is_known_game_path(full_path: &str) -> bool {
     let lower = full_path.replace('/', "\\").to_ascii_lowercase();
-    KNOWN_GAME_PATH_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
+    let lies_in = |folders: &[&str]| folders.iter().any(|folder| lower.contains(folder));
+    lies_in(KNOWN_GAME_PATH_MARKERS) && !lies_in(LIBRARY_TOOL_MARKERS)
+}
+
+fn is_from_a_game_library(exe_name: &str, full_path: Option<&str>) -> bool {
+    full_path.is_some_and(is_known_game_path)
+        || KNOWN_GAME_EXES.iter().any(|game| game.eq_ignore_ascii_case(exe_name))
+}
+
+fn is_emulator(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    EMULATOR_EXE_STARTS.iter().any(|start| lower.starts_with(start))
 }
 
 pub fn is_desktop_ui_framework_name(name: &str) -> bool {
@@ -980,10 +841,9 @@ pub fn is_desktop_ui_framework_name(name: &str) -> bool {
 }
 
 /// A "no" for a process first seen less than this long ago is checked again after
-/// [`UI_FRAMEWORK_RECHECK_NEW`], an older one after [`UI_FRAMEWORK_RECHECK_SETTLED`].
+/// [`UI_FRAMEWORK_RECHECK_NEW`], an older one stands.
 const UI_FRAMEWORK_SETTLED_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 const UI_FRAMEWORK_RECHECK_NEW: std::time::Duration = std::time::Duration::from_secs(1);
-const UI_FRAMEWORK_RECHECK_SETTLED: std::time::Duration = std::time::Duration::from_secs(10);
 const UI_FRAMEWORK_RECHECK_YES: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct UiFrameworkAnswer {
@@ -999,8 +859,9 @@ struct UiFrameworkAnswer {
 ///
 /// A remembered answer can be out of date: a program may load its UI libraries after it
 /// was looked at. So a window is never made the game on a remembered answer alone: the
-/// recorder asks afresh at that moment ([`desktop_ui_framework_now`], through
-/// [`GameQualifier::admit_confirmed`]).
+/// recorder asks afresh at that moment ([`still_looks_like_a_game`], through
+/// [`GameQualifier::admit_confirmed`]). Once it is the game, the answer decides nothing
+/// any more, so the game is not looked at again and again.
 #[derive(Default)]
 struct UiFrameworkCache {
     answers: HashMap<(u32, String), UiFrameworkAnswer>,
@@ -1020,15 +881,15 @@ impl UiFrameworkCache {
         check: impl FnOnce() -> bool,
     ) -> bool {
         if let Some(known) = self.answers.get(&Self::key(pid, full_path)) {
-            let recheck_after = if known.is_ui_framework {
-                UI_FRAMEWORK_RECHECK_YES
-            } else if now.saturating_duration_since(known.first_seen) < UI_FRAMEWORK_SETTLED_AFTER
-            {
-                UI_FRAMEWORK_RECHECK_NEW
+            let age = now.saturating_duration_since(known.checked);
+            let stands = if known.is_ui_framework {
+                age < UI_FRAMEWORK_RECHECK_YES
             } else {
-                UI_FRAMEWORK_RECHECK_SETTLED
+                age < UI_FRAMEWORK_RECHECK_NEW
+                    || known.checked.saturating_duration_since(known.first_seen)
+                        >= UI_FRAMEWORK_SETTLED_AFTER
             };
-            if now.saturating_duration_since(known.checked) < recheck_after {
+            if stands {
                 return known.is_ui_framework;
             }
         }
@@ -1082,9 +943,16 @@ fn cached_desktop_ui_framework(pid: u32, full_path: Option<&str>) -> bool {
     }
 }
 
-/// [`has_desktop_ui_framework`], asked now and not answered from memory. For the moment a
-/// window is about to become the game.
-pub fn desktop_ui_framework_now(pid: u32, full_path: Option<&str>) -> bool {
+/// For the moment a window is about to become the game: a window that only looks like one
+/// is asked once more, and not answered from memory, whether it is a desktop program.
+pub fn still_looks_like_a_game(window: &ForegroundWindowInfo) -> bool {
+    window.is_known_game
+        || is_emulator(&window.exe_name)
+        || !desktop_ui_framework_now(window.pid, window.full_path.as_deref())
+}
+
+/// [`has_desktop_ui_framework`], asked now and not answered from memory.
+fn desktop_ui_framework_now(pid: u32, full_path: Option<&str>) -> bool {
     let is_ui_framework = has_desktop_ui_framework(pid, full_path);
     if let Ok(mut cache) = ui_framework_cache().lock() {
         cache.remember(pid, full_path, std::time::Instant::now(), is_ui_framework);
@@ -1165,49 +1033,52 @@ pub fn has_desktop_ui_framework(pid: u32, full_path: Option<&str>) -> bool {
     }
 }
 
-pub fn is_fullscreen_or_borderless_coverage(win_rect: RECT, mon_rect: RECT, style: u32) -> bool {
-    let mon_w = (mon_rect.right - mon_rect.left).max(0) as i64;
-    let mon_h = (mon_rect.bottom - mon_rect.top).max(0) as i64;
-    let mon_area = mon_w.saturating_mul(mon_h);
-    if mon_area <= 0 {
-        return false;
-    }
-
-    let ix_left = win_rect.left.max(mon_rect.left);
-    let ix_top = win_rect.top.max(mon_rect.top);
-    let ix_right = win_rect.right.min(mon_rect.right);
-    let ix_bottom = win_rect.bottom.min(mon_rect.bottom);
-    let ix_w = (ix_right - ix_left).max(0) as i64;
-    let ix_h = (ix_bottom - ix_top).max(0) as i64;
-    let coverage = (ix_w.saturating_mul(ix_h) as f64) / (mon_area as f64);
-
-    if coverage < 0.95 {
-        return false;
-    }
-    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-    !has_caption || coverage >= 0.985
+/// How a window sits on its monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// All of the monitor, without a title bar: a game, or a film.
+    FullScreen,
+    /// The way any program fills the screen: with a title bar, through Windows' maximise
+    /// button, or only as far as the taskbar.
+    Maximised,
+    InAWindow,
 }
 
-pub fn is_privacy_blocked_window(
-    privacy: &PrivacyGuardConfig,
-    exe_name: &str,
-    window_title: &str,
-) -> bool {
-    if !privacy.enabled {
-        return false;
+/// `work_area` is the monitor without the taskbar. It is the whole monitor where there is
+/// no taskbar, or one that hides itself: there a maximised window is as large as a game's,
+/// and only its frame tells them apart.
+pub fn placement_of(window: RECT, monitor: RECT, work_area: RECT, style: u32) -> Placement {
+    let area = |r: RECT| {
+        (r.right - r.left).max(0) as f64 * (r.bottom - r.top).max(0) as f64
+    };
+    let covered = |r: RECT| area(intersection(window, r));
+    let taskbar = area(monitor) - area(work_area);
+    let taskbar_covered = covered(monitor) - covered(work_area);
+    let reaches_only_the_taskbar = taskbar > 0.0 && taskbar_covered < taskbar / 2.0;
+
+    let fills_the_monitor = area(monitor) > 0.0 && covered(monitor) >= 0.95 * area(monitor);
+    let fills_the_work_area = area(work_area) > 0.0 && covered(work_area) >= 0.99 * area(work_area);
+    if !fills_the_monitor && !fills_the_work_area {
+        return Placement::InAWindow;
     }
-    if privacy
-        .blocked_executables
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(exe_name))
-    {
-        return true;
+    let has = |bits: u32| style & bits == bits;
+    // A game's window can carry a leftover "maximised" mark: some programs (Minecraft)
+    // keep it when a maximised window goes full screen. They lose the frame, though.
+    let is_ordinary = has(WS_CAPTION.0) || has(WS_MAXIMIZE.0 | WS_THICKFRAME.0);
+    if is_ordinary || reaches_only_the_taskbar {
+        Placement::Maximised
+    } else {
+        Placement::FullScreen
     }
-    let lower_title = window_title.to_ascii_lowercase();
-    privacy.blocked_title_substrings.iter().any(|sub| {
-        let sub = sub.trim();
-        !sub.is_empty() && lower_title.contains(&sub.to_ascii_lowercase())
-    })
+}
+
+fn intersection(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
 }
 
 /// How long a window has to look like a game, poll after poll, before it is treated as one.
@@ -1299,52 +1170,129 @@ pub fn is_windowed_game_rect(width: i32, height: i32) -> bool {
     width >= 800 && height >= 600
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn classify_likely_game(
-    exe_name: &str,
-    full_path: Option<&str>,
-    window_title: &str,
-    width: i32,
-    height: i32,
-    is_fullscreen_coverage: bool,
-    is_ui_framework: bool,
-    is_overlay_style: bool,
-    is_privacy_blocked: bool,
-    ignored_exes: &[String],
-    forced_exes: &[String],
-) -> bool {
-    // Privacy Guard and the user's ignore list always win.
-    if is_privacy_blocked || is_user_ignored_exe(exe_name, full_path, ignored_exes) {
-        return false;
+/// What the decision has to know about a window and its program. Plain values, so that
+/// every case can be tried in a test.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowFacts<'a> {
+    pub exe_name: &'a str,
+    pub full_path: Option<&'a str>,
+    pub title: &'a str,
+    pub width: i32,
+    pub height: i32,
+    pub placement: Placement,
+    pub is_overlay: bool,
+    /// Privacy Guard hides this window.
+    pub is_private: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// The user listed the program as a game, or a game library installed it.
+    Strong,
+    /// It fills the screen without a title bar, and nothing speaks against it.
+    Weak,
+}
+
+/// Why a window is not taken for a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotAGame {
+    Private,
+    Ignored,
+    /// A browser, a launcher, a video player: on the built-in list.
+    KnownProgram,
+    PartOfWindows,
+    /// Windows does not say which program it is, and it has no title either.
+    Nameless,
+    TooSmall,
+    Overlay,
+    /// It starts a game, but is not the game.
+    Launcher,
+    /// It is built like a desktop program: a web view, Qt and the like.
+    DesktopProgram,
+    Maximised,
+    InAWindow,
+}
+
+impl NotAGame {
+    /// For the user, about a program that fills the screen.
+    fn sentence(self, name: &str) -> String {
+        match self {
+            NotAGame::Private => format!("Privacy Guard hides {name}."),
+            NotAGame::Ignored => format!("{name} is on your list of apps that are not games."),
+            NotAGame::PartOfWindows => format!("{name} is a part of Windows."),
+            NotAGame::Nameless => "Windows does not say which program this is.".into(),
+            NotAGame::Launcher => format!("{name} starts a game. The game itself is not open yet."),
+            NotAGame::DesktopProgram => format!("{name} looks like a desktop app, not like a game."),
+            NotAGame::Maximised => format!("{name} is maximised, not full screen."),
+            NotAGame::KnownProgram
+            | NotAGame::TooSmall
+            | NotAGame::Overlay
+            | NotAGame::InAWindow => format!("{name} is not a game."),
+        }
     }
-    // The user's "always treat as a game" list is checked BEFORE every automatic veto
-    // (built-in non-game list, system folder, UI-framework and overlay heuristics, missing
-    // fullscreen/library-path signal). Those heuristics have false negatives - e.g. games built
-    // on Qt/CEF/Electron or running windowed outside a known library - and there was no way
-    // to override them. Only the minimum window size still applies, so launcher splash screens
-    // of a forced executable are not recorded.
-    if is_user_forced_exe(exe_name, full_path, forced_exes) {
-        return is_windowed_game_rect(width, height);
+}
+
+/// Decides whether a window is a game. Everything that takes a window for a game asks here.
+///
+/// Privacy Guard and the user's own lists come first. A program that a game library
+/// installed is a game, in a window and full screen, however it is built. For any other
+/// program the only sign is a window that fills the screen without a title bar. A film
+/// looks like that too, so there whatever speaks for a desktop program decides against it.
+/// A maximised window is no sign at all: every program can be maximised.
+///
+/// `has_ui_framework` is asked last, and only when its answer decides: it is costly.
+pub fn classify_likely_game(
+    window: &WindowFacts<'_>,
+    lists: GameLists<'_>,
+    has_ui_framework: impl FnOnce() -> bool,
+) -> Result<Evidence, NotAGame> {
+    let WindowFacts { exe_name, full_path, .. } = *window;
+    let is_large_enough = is_windowed_game_rect(window.width, window.height);
+    let is_full_screen = window.placement == Placement::FullScreen;
+
+    if window.is_private {
+        return Err(NotAGame::Private);
+    }
+    if is_user_ignored_exe(exe_name, full_path, lists.ignored) {
+        return Err(NotAGame::Ignored);
+    }
+    // The user's word beats everything below, which can be wrong about a game. Only its
+    // size still counts, so that the splash screen of such a program is not recorded.
+    if is_user_forced_exe(exe_name, full_path, lists.forced) {
+        return if is_large_enough { Ok(Evidence::Strong) } else { Err(NotAGame::TooSmall) };
     }
     if is_non_game_exe(exe_name) {
-        return false;
+        return Err(NotAGame::KnownProgram);
     }
-    if let Some(path) = full_path {
-        if is_system_app_path(path) {
-            return false;
+    if full_path.is_some_and(is_system_app_path) {
+        return Err(NotAGame::PartOfWindows);
+    }
+    if full_path.is_none() && window.title.trim().is_empty() {
+        return Err(NotAGame::Nameless);
+    }
+    if !is_large_enough {
+        return Err(NotAGame::TooSmall);
+    }
+    if window.is_overlay {
+        return Err(NotAGame::Overlay);
+    }
+    if is_from_a_game_library(exe_name, full_path) {
+        // Many games bring a launcher of their own, in the same folder.
+        let is_launcher = exe_name.to_ascii_lowercase().contains("launcher");
+        return if is_launcher && !is_full_screen {
+            Err(NotAGame::Launcher)
+        } else {
+            Ok(Evidence::Strong)
+        };
+    }
+    match window.placement {
+        Placement::InAWindow => Err(NotAGame::InAWindow),
+        Placement::Maximised => Err(NotAGame::Maximised),
+        Placement::FullScreen if !is_emulator(exe_name) && has_ui_framework() => {
+            Err(NotAGame::DesktopProgram)
         }
-    } else if exe_name.eq_ignore_ascii_case(UNKNOWN_EXE_NAME) && window_title.trim().is_empty() {
-        // Avoid locking onto unnamed protected system overlays when OpenProcess fails
-        return false;
+        Placement::FullScreen => Ok(Evidence::Weak),
     }
-    if !is_windowed_game_rect(width, height) {
-        return false;
-    }
-    if is_ui_framework || is_overlay_style {
-        return false;
-    }
-    // Positive game signal: fullscreen/borderless >=95% coverage OR known game install library path
-    is_fullscreen_coverage || full_path.is_some_and(is_known_game_path)
 }
 
 /// Returns current daemon working set memory usage in MiB.
@@ -1398,26 +1346,25 @@ fn expand_short_path(path: String) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-unsafe fn query_window_geometry_and_coverage(hwnd: HWND) -> (i32, i32, bool) {
-    let mut wrect = RECT::default();
-    if GetWindowRect(hwnd, &mut wrect).is_err() {
-        return (0, 0, false);
-    }
-    let w = (wrect.right - wrect.left).max(0);
-    let h = (wrect.bottom - wrect.top).max(0);
-
-    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO {
+fn size_and_placement(hwnd: HWND) -> (i32, i32, Placement) {
+    let mut window = RECT::default();
+    let mut monitor = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let coverage = if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+    unsafe {
+        if GetWindowRect(hwnd, &mut window).is_err() {
+            return (0, 0, Placement::InAWindow);
+        }
+        let (width, height) =
+            ((window.right - window.left).max(0), (window.bottom - window.top).max(0));
+        let nearest = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if nearest.is_invalid() || !GetMonitorInfoW(nearest, &mut monitor).as_bool() {
+            return (width, height, Placement::InAWindow);
+        }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        is_fullscreen_or_borderless_coverage(wrect, mi.rcMonitor, style)
-    } else {
-        false
-    };
-    (w, h, coverage)
+        (width, height, placement_of(window, monitor.rcMonitor, monitor.rcWork, style))
+    }
 }
 
 #[cfg(test)]
@@ -1445,11 +1392,11 @@ mod tests {
             assert!(!poll(&mut cache, 7, GAME, ms));
         }
         assert_eq!(checks.get(), 10, "40 polls");
-        // After that: once every ten seconds.
+        // One more look, and then never again: it is a game, and stays one.
         for ms in (10_000..130_000).step_by(250) {
             assert!(!poll(&mut cache, 7, GAME, ms));
         }
-        assert_eq!(checks.get(), 10 + 12, "480 polls in those two minutes");
+        assert_eq!(checks.get(), 10 + 1, "480 polls in those two minutes");
 
         // Another process, or the same id running another program, is looked at afresh;
         // the same program's path written in another case is not.
@@ -1628,43 +1575,261 @@ mod tests {
         assert!(!gate.admit(Some((8, 0)), false, at(250)));
     }
 
+    const NO_LISTS: GameLists<'static> = GameLists { ignored: &[], forced: &[] };
+
+    /// A program that fills a 1920x1080 monitor the way a game does.
+    fn full_screen<'a>(exe_name: &'a str, full_path: Option<&'a str>) -> WindowFacts<'a> {
+        WindowFacts {
+            exe_name,
+            full_path,
+            title: "Some Title",
+            width: 1920,
+            height: 1080,
+            placement: Placement::FullScreen,
+            is_overlay: false,
+            is_private: false,
+        }
+    }
+
+    fn decide(window: WindowFacts<'_>, has_ui_framework: bool) -> Result<Evidence, NotAGame> {
+        classify_likely_game(&window, NO_LISTS, || has_ui_framework)
+    }
+
     #[test]
-    fn forced_game_list_overrides_every_automatic_veto_but_not_ignore_or_privacy() {
-        let forced = vec!["  MyQtGame.exe ".to_string()];
-        let path = Some("E:\\Stuff\\MyQtGame\\myqtgame.exe");
+    fn the_right_window_is_the_game_and_nothing_else_is() {
+        use NotAGame::*;
+        use Placement::{FullScreen, InAWindow as Windowed, Maximised as Max};
+        const NATIVE: bool = false;
+        const WEB_OR_QT: bool = true;
+        const GAME: Result<Evidence, NotAGame> = Ok(Evidence::Strong);
+        const LOOKS_LIKE_ONE: Result<Evidence, NotAGame> = Ok(Evidence::Weak);
+        for (what, path, placement, built_with, expected) in [
+            // Browsers in full screen: F11, a video.
+            ("Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe", FullScreen, NATIVE, Err(KnownProgram)),
+            ("LibreWolf", r"C:\Program Files\LibreWolf\librewolf.exe", FullScreen, WEB_OR_QT, Err(KnownProgram)),
+            ("a browser nobody listed", r"C:\Program Files\Browser\browser.exe", FullScreen, WEB_OR_QT, Err(DesktopProgram)),
+            // Maximised, with or without a taskbar on that screen.
+            ("a mail program", r"C:\Program Files\Mail\mail.exe", Max, NATIVE, Err(Maximised)),
+            ("an editor", r"C:\Program Files\Editor\editor.exe", Max, WEB_OR_QT, Err(Maximised)),
+            ("an editor in a window", r"C:\Program Files\Editor\editor.exe", Windowed, NATIVE, Err(InAWindow)),
+            // Another computer's screen.
+            ("Remote Desktop", r"C:\Program Files\Remote Desktop\msrdc.exe", FullScreen, NATIVE, Err(KnownProgram)),
+            ("AnyDesk", r"C:\Program Files (x86)\AnyDesk\AnyDesk.exe", FullScreen, NATIVE, Err(KnownProgram)),
+            // Films and slides.
+            ("VLC", r"C:\Program Files\VideoLAN\VLC\vlc.exe", FullScreen, WEB_OR_QT, Err(KnownProgram)),
+            ("Media Player Classic", r"C:\Program Files\MPC-HC\mpc-hc64.exe", FullScreen, NATIVE, Err(KnownProgram)),
+            ("a Qt player nobody listed", r"C:\Program Files\Player\player.exe", FullScreen, WEB_OR_QT, Err(DesktopProgram)),
+            ("a slide show", r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE", FullScreen, NATIVE, Err(KnownProgram)),
+            // What a game library installed is a game, however it is built and shown.
+            ("a Chromium game from Steam", r"D:\SteamLibrary\steamapps\common\Omori\OMORI.exe", FullScreen, WEB_OR_QT, GAME),
+            ("the same in a window", r"D:\SteamLibrary\steamapps\common\Omori\OMORI.exe", Windowed, WEB_OR_QT, GAME),
+            ("a Qt game from Steam", r"D:\SteamLibrary\steamapps\common\Qtgame\qtgame.exe", Max, WEB_OR_QT, GAME),
+            ("a game with a title bar", r"C:\Program Files\Epic Games\Fortnite\FortniteGame.exe", Windowed, NATIVE, GAME),
+            ("Overwatch", r"C:\Program Files (x86)\Overwatch\_retail_\Overwatch.exe", Windowed, NATIVE, GAME),
+            ("a game from itch", r"C:\Users\me\AppData\Roaming\itch\apps\celeste\Celeste.exe", Windowed, NATIVE, GAME),
+            ("Roblox", r"C:\Users\me\AppData\Local\Roblox\Versions\version-1\RobloxPlayerBeta.exe", Max, WEB_OR_QT, GAME),
+            ("Minecraft", r"C:\Users\me\AppData\Roaming\.minecraft\runtime\jre\bin\javaw.exe", Max, NATIVE, GAME),
+            // From anywhere else, only what fills the screen like a game does.
+            ("a borderless game", r"C:\Games\Foo\foo.exe", FullScreen, NATIVE, LOOKS_LIKE_ONE),
+            ("a game with a title bar from no library", r"C:\Games\Foo\foo.exe", Windowed, NATIVE, Err(InAWindow)),
+            ("Java from somewhere", r"C:\Program Files\Java\bin\javaw.exe", FullScreen, NATIVE, LOOKS_LIKE_ONE),
+            // An emulator is playing when it fills the screen, not while it shows its list.
+            ("Dolphin", r"C:\Emulators\Dolphin\Dolphin.exe", FullScreen, WEB_OR_QT, LOOKS_LIKE_ONE),
+            ("PCSX2", r"C:\Emulators\PCSX2\pcsx2-qt.exe", FullScreen, WEB_OR_QT, LOOKS_LIKE_ONE),
+            ("Dolphin's list of games", r"C:\Emulators\Dolphin\Dolphin.exe", Max, WEB_OR_QT, Err(Maximised)),
+            // Other things that game libraries install.
+            ("a game's own launcher", r"D:\SteamLibrary\steamapps\common\Warframe\Tools\Launcher.exe", Windowed, WEB_OR_QT, Err(Launcher)),
+            ("the League client", r"C:\Riot Games\League of Legends\LeagueClientUx.exe", Windowed, WEB_OR_QT, Err(KnownProgram)),
+            ("League itself", r"C:\Riot Games\League of Legends\Game\League of Legends.exe", Windowed, NATIVE, GAME),
+            ("the Rockstar launcher", r"C:\Program Files\Rockstar Games\Launcher\Launcher.exe", Max, WEB_OR_QT, Err(Maximised)),
+            ("Wallpaper Engine", r"C:\Steam\steamapps\common\wallpaper_engine\bin\ui32.exe", Windowed, WEB_OR_QT, Err(InAWindow)),
+            ("Unreal's editor", r"C:\Program Files\Epic Games\UE_5.6\Engine\Binaries\Win64\UnrealEditor.exe", Max, NATIVE, Err(KnownProgram)),
+            ("a part of Windows", r"C:\Windows\SystemApps\Some.App\SomeApp.exe", FullScreen, NATIVE, Err(PartOfWindows)),
+        ] {
+            let exe_name = path.rsplit('\\').next().unwrap();
+            let window = WindowFacts { placement, ..full_screen(exe_name, Some(path)) };
+            assert_eq!(decide(window, built_with), expected, "{what}");
+        }
+    }
 
-        // Windowed, unknown install folder, UI framework detected, overlay-style window.
-        let auto = classify_likely_game(
-            "myqtgame.exe", path, "My Qt Game", 1280, 720, false, true, true, false, &[], &[],
+    #[test]
+    fn what_a_program_is_built_with_is_looked_up_only_when_it_decides() {
+        for (path, placement) in [
+            (r"D:\SteamLibrary\steamapps\common\EldenRing\eldenring.exe", Placement::FullScreen),
+            (r"C:\Program Files\Editor\editor.exe", Placement::Maximised),
+            (r"C:\Program Files\Editor\editor.exe", Placement::InAWindow),
+            (r"C:\Program Files\VideoLAN\VLC\vlc.exe", Placement::FullScreen),
+        ] {
+            let exe_name = path.rsplit('\\').next().unwrap();
+            let window = WindowFacts { placement, ..full_screen(exe_name, Some(path)) };
+            let _ = classify_likely_game(&window, NO_LISTS, || panic!("{path} was looked at"));
+        }
+    }
+
+    #[test]
+    fn a_window_that_windows_does_not_name_needs_a_title() {
+        // Games with an anti-cheat do not let themselves be asked.
+        let protected = WindowFacts { title: "VALORANT  ", ..full_screen(UNKNOWN_EXE_NAME, None) };
+        assert_eq!(decide(protected, false), Ok(Evidence::Weak));
+        let nameless = WindowFacts { title: "  ", ..protected };
+        assert_eq!(decide(nameless, false), Err(NotAGame::Nameless));
+    }
+
+    #[test]
+    fn a_splash_screen_and_an_overlay_are_not_the_game() {
+        let game = full_screen(
+            "game.exe",
+            Some(r"D:\SteamLibrary\steamapps\common\MyGame\game.exe"),
         );
-        assert!(!auto, "sanity: automatic detection rejects this window");
-        assert!(classify_likely_game(
-            "myqtgame.exe", path, "My Qt Game", 1280, 720, false, true, true, false, &[], &forced,
-        ));
+        let splash = WindowFacts { width: 640, height: 480, placement: Placement::InAWindow, ..game };
+        assert_eq!(decide(splash, false), Err(NotAGame::TooSmall));
+        assert_eq!(decide(WindowFacts { is_overlay: true, ..game }, false), Err(NotAGame::Overlay));
 
-        // Also beats the built-in non-game list and the system-folder veto.
-        let forced_builtin = vec![NON_GAME_EXES[0].to_string()];
-        assert!(!classify_likely_game(
-            NON_GAME_EXES[0], None, "App", 1920, 1080, true, false, false, false, &[], &[],
-        ));
-        assert!(classify_likely_game(
-            NON_GAME_EXES[0], None, "App", 1920, 1080, true, false, false, false, &[], &forced_builtin,
-        ));
+        // See-through is a sign of an overlay, except for a game from a library.
+        assert!(is_overlay_window_style(WS_EX_LAYERED.0, false));
+        assert!(!is_overlay_window_style(WS_EX_LAYERED.0, true));
+        assert!(is_overlay_window_style(WS_EX_NOACTIVATE.0, true));
+        assert!(is_overlay_window_style(WS_EX_TRANSPARENT.0, true));
+        assert!(is_overlay_window_style(WS_EX_TOOLWINDOW.0, true));
+    }
 
-        // The ignore list and Privacy Guard always win; tiny splash windows are still skipped.
+    #[test]
+    fn the_users_own_list_beats_everything_but_the_ignore_list_and_privacy() {
+        let forced = vec!["  MyQtGame.exe ".to_string(), "chrome.exe".to_string()];
         let ignored = vec!["MYQTGAME.EXE".to_string()];
-        assert!(!classify_likely_game(
-            "myqtgame.exe", path, "My Qt Game", 1280, 720, true, false, false, false, &ignored, &forced,
-        ));
-        assert!(!classify_likely_game(
-            "myqtgame.exe", path, "My Qt Game", 1280, 720, true, false, false, true, &[], &forced,
-        ));
-        assert!(!classify_likely_game(
-            "myqtgame.exe", path, "Splash", 640, 360, false, false, false, false, &[], &forced,
-        ));
+        let decide = |window: WindowFacts<'_>, ignored: &[String], forced: &[String]| {
+            classify_likely_game(&window, GameLists { ignored, forced }, || true)
+        };
+        // In a window, from no library, built with Qt, drawn like an overlay.
+        let window = WindowFacts {
+            width: 1280,
+            height: 720,
+            placement: Placement::InAWindow,
+            is_overlay: true,
+            ..full_screen("myqtgame.exe", Some(r"E:\Stuff\MyQtGame\myqtgame.exe"))
+        };
+        assert!(decide(window, &[], &[]).is_err());
+        assert_eq!(decide(window, &[], &forced), Ok(Evidence::Strong));
+        // Also a program that is on the built-in list.
+        assert_eq!(decide(full_screen("chrome.exe", None), &[], &forced), Ok(Evidence::Strong));
+
+        assert_eq!(decide(window, &ignored, &forced), Err(NotAGame::Ignored));
+        let private = WindowFacts { is_private: true, ..window };
+        assert_eq!(decide(private, &[], &forced), Err(NotAGame::Private));
+        let splash = WindowFacts { width: 640, height: 360, ..window };
+        assert_eq!(decide(splash, &[], &forced), Err(NotAGame::TooSmall));
+        // The ignore list also beats a game library.
+        let steam = r"D:\SteamLibrary\steamapps\common\App\wallpaper_app.exe";
+        let app = full_screen("wallpaper_app.exe", Some(steam));
+        assert_eq!(decide(app, &["Wallpaper_App.exe".into()], &[]), Err(NotAGame::Ignored));
 
         assert!(is_user_forced_exe("MyQtGame.exe", None, &forced));
         assert!(!is_user_forced_exe("other.exe", None, &forced));
+    }
+
+    #[test]
+    fn a_maximised_window_is_told_from_a_full_screen_one() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let monitor = rect(0, 0, 2560, 1440);
+        let with_taskbar = rect(0, 0, 2560, 1392);
+        let no_taskbar = monitor;
+        const POPUP: u32 = 0x8000_0000;
+        let ordinary = WS_CAPTION.0 | WS_THICKFRAME.0;
+        // A maximised window reaches over the edges by the width of its frame.
+        let maximised = rect(-8, -8, 2568, 1400);
+        let maximised_no_taskbar = rect(-8, -8, 2568, 1448);
+
+        for (what, window, work_area, style, expected) in [
+            ("a borderless game", monitor, with_taskbar, POPUP, Placement::FullScreen),
+            ("the same, no taskbar", monitor, no_taskbar, POPUP, Placement::FullScreen),
+            ("a game one row short", rect(0, 0, 2560, 1439), with_taskbar, POPUP, Placement::FullScreen),
+            ("a game across three screens", rect(-2560, 0, 5120, 1440), with_taskbar, POPUP, Placement::FullScreen),
+            ("a game that was maximised before (Minecraft)", monitor, no_taskbar, POPUP | WS_MAXIMIZE.0, Placement::FullScreen),
+            ("maximised", maximised, with_taskbar, ordinary | WS_MAXIMIZE.0, Placement::Maximised),
+            ("maximised, no taskbar", maximised_no_taskbar, no_taskbar, ordinary | WS_MAXIMIZE.0, Placement::Maximised),
+            ("maximised, draws its own title bar", maximised_no_taskbar, no_taskbar, WS_THICKFRAME.0 | WS_MAXIMIZE.0, Placement::Maximised),
+            ("a title bar at full size", monitor, no_taskbar, ordinary, Placement::Maximised),
+            ("no title bar, but the taskbar stays free", with_taskbar, with_taskbar, POPUP, Placement::Maximised),
+            ("a window", rect(200, 200, 2000, 1300), with_taskbar, ordinary, Placement::InAWindow),
+            ("half of the screen", rect(0, 0, 1280, 1392), with_taskbar, ordinary, Placement::InAWindow),
+            ("a borderless window", rect(320, 180, 2240, 1260), with_taskbar, POPUP, Placement::InAWindow),
+        ] {
+            assert_eq!(placement_of(window, monitor, work_area, style), expected, "{what}");
+        }
+        // A taskbar that takes more than a twentieth of a small screen.
+        let small = rect(0, 0, 1366, 768);
+        let small_work_area = rect(0, 0, 1366, 720);
+        let window = rect(-8, -8, 1374, 728);
+        assert_eq!(
+            placement_of(window, small, small_work_area, ordinary | WS_MAXIMIZE.0),
+            Placement::Maximised
+        );
+        // Windows could not say how large the monitor is.
+        let nothing = RECT::default();
+        assert_eq!(placement_of(monitor, nothing, nothing, POPUP), Placement::InAWindow);
+    }
+
+    #[test]
+    fn the_user_is_told_why_a_program_is_not_a_game() {
+        assert_eq!(
+            NotAGame::Maximised.sentence("Notepad++"),
+            "Notepad++ is maximised, not full screen."
+        );
+        assert_eq!(NotAGame::KnownProgram.sentence("Google Chrome"), "Google Chrome is not a game.");
+    }
+
+    /// Prints what is decided about the windows that are open at this moment, and how long
+    /// one look takes: `cargo test -p lumaclip-daemon what_is_open -- --ignored --nocapture`
+    #[test]
+    #[ignore = "looks at the windows that are open on this computer"]
+    fn what_is_open_right_now() {
+        let privacy = PrivacyGuardConfig::default();
+        let everywhere = RECT { left: -30_000, top: -30_000, right: 30_000, bottom: 30_000 };
+        println!("The game: {:#?}", find_active_game_window(&privacy, NO_LISTS));
+        println!("Passed over: {:#?}", why_not_a_game(&privacy, NO_LISTS));
+        println!("Private and on screen: {:?}", private_window_in(everywhere, &privacy));
+        let start = Instant::now();
+        for _ in 0..100 {
+            find_active_game_window(&privacy, NO_LISTS);
+        }
+        println!("One look at all {} windows: {:?}", open_windows().len(), start.elapsed() / 100);
+    }
+
+    #[test]
+    fn a_windows_program_is_read_once() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let read = std::cell::Cell::new(0u32);
+        let mut cache = ProgramCache::default();
+        let look = |cache: &mut ProgramCache, window, ms, path: Option<&str>| {
+            cache.lookup(window, at(ms), || {
+                read.set(read.get() + 1);
+                Program { pid: 7, exe_name: "a.exe".into(), full_path: path.map(Into::into) }
+            })
+        };
+        // Four times a second for an hour.
+        for ms in (0..3_600_000).step_by(250) {
+            let program = look(&mut cache, (100, 1, 7), ms, Some(r"C:\a.exe"));
+            assert_eq!(program.full_path.as_deref(), Some(r"C:\a.exe"));
+        }
+        assert_eq!(read.get(), 1);
+        // A new window, and one whose number came back in another process.
+        look(&mut cache, (101, 1, 7), 3_600_000, Some(r"C:\a.exe"));
+        look(&mut cache, (100, 9, 8), 3_600_000, Some(r"C:\b.exe"));
+        assert_eq!(read.get(), 3);
+
+        // A program that could not be read is asked again now and then.
+        read.set(0);
+        for ms in (0..20_000).step_by(250) {
+            look(&mut cache, (200, 1, 9), ms, None);
+        }
+        assert_eq!(read.get(), 4, "80 polls in 20 seconds");
+
+        // Windows that are gone are forgotten.
+        for n in 0..1_000 {
+            look(&mut cache, (1_000 + n, 1, 7), 4_000_000 + n as u64 * 1_000, Some("x"));
+        }
+        assert!(cache.windows.len() <= 256);
     }
 
     #[test]
@@ -1707,7 +1872,8 @@ mod tests {
 
         // The whole decision: ignoring one javaw.exe leaves the other one detectable.
         let detect = |path: &str, ignored: &[String]| {
-            classify_likely_game("javaw.exe", Some(path), "Game", 1920, 1080, true, false, false, false, ignored, &[])
+            let lists = GameLists { ignored, forced: &[] };
+            classify_likely_game(&full_screen("javaw.exe", Some(path)), lists, || false).is_ok()
         };
         assert!(detect(other_tool, &[]), "sanity: detected without an ignore list");
         assert!(!detect(minecraft, &by_path));
@@ -1792,9 +1958,11 @@ mod tests {
         // still holds for the other launchers (the ignore list wins for this one), and
         // another program's path entry is untouched.
         assert_eq!(forced, vec!["Launcher.exe".to_string(), r"E:\Other\launcher.exe".to_string()]);
-        assert!(!classify_likely_game(
-            "launcher.exe", Some(path), "Foo", 1920, 1080, true, false, false, false, &ignored, &forced,
-        ));
+        let lists = GameLists { ignored: &ignored, forced: &forced };
+        assert_eq!(
+            classify_likely_game(&full_screen("launcher.exe", Some(path)), lists, || false),
+            Err(NotAGame::Ignored)
+        );
 
         // Ignored by name (path unknown): the bare-name force contradicts it and is removed.
         let mut forced_by_name = vec!["Tool.EXE".to_string()];
@@ -1846,50 +2014,6 @@ mod tests {
         assert!(is_system_app_path(&format!("{sysroot}\\System32\\cmd.exe")));
         assert!(!is_system_app_path(
             "D:\\SteamLibrary\\steamapps\\common\\Game\\Binaries\\Windows\\Game.exe"
-        ));
-    }
-
-    #[test]
-    fn clean_game_name_prefers_short_title_and_falls_back_to_exe_stem() {
-        assert_eq!(
-            clean_game_name("eldenring.exe", "  ELDEN RING™  "),
-            "ELDEN RING™"
-        );
-        assert_eq!(clean_game_name("valorant.exe", ""), "valorant");
-        let long_title = "A".repeat(80);
-        assert_eq!(clean_game_name("Cyberpunk2077.exe", &long_title), "Cyberpunk2077");
-        assert_eq!(clean_game_name("", ""), "Desktop");
-    }
-
-    #[test]
-    fn privacy_guard_blocks_matching_exes_and_titles_case_insensitively() {
-        let mut privacy = PrivacyGuardConfig::default();
-        assert!(is_privacy_blocked_window(
-            &privacy,
-            "1password.exe",
-            "Vault"
-        ));
-        assert!(is_privacy_blocked_window(
-            &privacy,
-            "chrome.exe",
-            "New Tab - InPrivate"
-        ));
-        assert!(is_privacy_blocked_window(
-            &privacy,
-            "firefox.exe",
-            "My Bitwarden Vault"
-        ));
-        assert!(!is_privacy_blocked_window(
-            &privacy,
-            "eldenring.exe",
-            "ELDEN RING"
-        ));
-
-        privacy.enabled = false;
-        assert!(!is_privacy_blocked_window(
-            &privacy,
-            "1password.exe",
-            "InPrivate"
         ));
     }
 
@@ -1965,264 +2089,42 @@ mod tests {
             "VoiceMeeter.exe",
             "Overwolf.exe",
         ] {
-            assert!(is_non_game_exe(exe), "expected {exe} to be non-game");
-            assert!(!classify_likely_game(
-                exe,
-                Some(&format!("C:\\Program Files\\Vendor\\{exe}")),
-                "App",
-                2176,
-                1410,
-                true,
-                false,
-                false,
-                false,
-                &[],
-                &[],
-            ));
+            let path = format!("C:\\Program Files\\Vendor\\{exe}");
+            assert_eq!(
+                decide(full_screen(exe, Some(&path)), false),
+                Err(NotAGame::KnownProgram),
+                "{exe}"
+            );
         }
     }
 
     #[test]
-    fn positive_game_signals_exclude_windowed_utilities_and_ui_frameworks() {
-        // Windowed peripheral/desktop utility (2176x1410 on 4K) is rejected even if not on denylist
-        assert!(!classify_likely_game(
-            "SomeUtility.exe",
-            Some("C:\\Program Files\\Vendor\\SomeUtility.exe"),
-            "Mixer Window",
-            2176,
-            1410,
-            false,
-            false,
-            false,
-            false,
-            &[],
-            &[],
-        ));
-
-        // UI framework (Qt6/Electron/CEF/WebView2/WPF) is rejected even if fullscreen
-        assert!(!classify_likely_game(
-            "QtApp.exe",
-            Some("C:\\Program Files\\Vendor\\QtApp.exe"),
-            "Qt6 App",
-            3840,
-            2160,
-            true,
-            true,
-            false,
-            false,
-            &[],
-            &[],
-        ));
-        assert!(is_desktop_ui_framework_name("Qt6Core.dll"));
-        assert!(is_desktop_ui_framework_name("C:\\app\\WebView2Loader.dll"));
-        assert!(is_desktop_ui_framework_name("libcef.dll"));
-
-        // Overlay window styles rejected cleanly (and Privacy Guard still runs independently)
-        assert!(is_overlay_window_style(WS_EX_LAYERED.0, false));
-        assert!(!is_overlay_window_style(WS_EX_LAYERED.0, true));
-        assert!(is_overlay_window_style(WS_EX_NOACTIVATE.0, true));
-        assert!(is_overlay_window_style(WS_EX_TRANSPARENT.0, true));
-        assert!(is_overlay_window_style(WS_EX_TOOLWINDOW.0, true));
-        assert!(!classify_likely_game(
-            "OverlayHud.exe",
-            Some("C:\\Program Files\\Vendor\\OverlayHud.exe"),
-            "HUD",
-            3840,
-            2160,
-            true,
-            false,
-            true,
-            false,
-            &[],
-            &[],
-        ));
-        // Layered privacy-blocked app still reports is_privacy_blocked_window = true
-        assert!(is_privacy_blocked_window(
-            &PrivacyGuardConfig::default(),
-            "1password.exe",
-            "1Password Vault"
-        ));
-
-        // User-ignored exe is rejected even if fullscreen in a Steam library folder
-        assert!(!classify_likely_game(
-            "wallpaper_app.exe",
-            Some("D:\\SteamLibrary\\steamapps\\common\\App\\wallpaper_app.exe"),
-            "Wallpaper",
-            3840,
-            2160,
-            true,
-            false,
-            false,
-            false,
-            &["Wallpaper_App.exe".into()],
-            &[],
-        ));
-
-        // Known game install paths are accepted even when windowed (>= 800x600)
+    fn a_games_folder_tells_that_a_library_installed_it() {
         for path in [
-            "D:\\SteamLibrary\\steamapps\\common\\EldenRing\\eldenring.exe",
-            "C:\\Program Files\\Epic Games\\Fortnite\\FortniteGame.exe",
-            "C:\\XboxGames\\Halo Infinite\\Content\\HaloInfinite.exe",
-            "C:\\Riot Games\\VALORANT\\live\\VALORANT.exe",
-            "D:\\GOG Games\\Cyberpunk 2077\\Cyberpunk2077.exe",
-            "D:\\EA Games\\Apex\\r5apex.exe",
-            "C:\\Ubisoft\\Ubisoft Game Launcher\\games\\Siege\\RainbowSix.exe",
-            "C:\\Program Files (x86)\\Battle.net\\Overwatch\\Overwatch.exe",
+            r"D:\SteamLibrary\steamapps\common\EldenRing\eldenring.exe",
+            r"C:\Program Files\Epic Games\Fortnite\FortniteGame.exe",
+            r"C:\XboxGames\Halo Infinite\Content\HaloInfinite.exe",
+            r"C:\Riot Games\VALORANT\live\VALORANT.exe",
+            r"D:\GOG Games\Cyberpunk 2077\Cyberpunk2077.exe",
+            r"D:\EA Games\Apex\r5apex.exe",
+            r"C:\Ubisoft\Ubisoft Game Launcher\games\Siege\RainbowSix.exe",
+            r"C:\Program Files (x86)\Battle.net\Overwatch\Overwatch.exe",
+            r"C:\Program Files (x86)\World of Warcraft\_classic_era_\WowClassic.exe",
+            "D:/SteamLibrary/steamapps/common/Game/game.exe",
         ] {
-            assert!(is_known_game_path(path), "expected known game path: {path}");
-            assert!(classify_likely_game(
-                "game.exe",
-                Some(path),
-                "My Game",
-                1280,
-                720,
-                false,
-                false,
-                false,
-                false,
-                &[],
-                &[],
-            ));
+            assert!(is_known_game_path(path), "{path}");
         }
-
-        // Tiny dialogs < 800x600 rejected even in Steam folder
-        assert!(!classify_likely_game(
-            "game.exe",
-            Some("D:\\SteamLibrary\\steamapps\\common\\MyGame\\game.exe"),
-            "Splash",
-            640,
-            480,
-            false,
-            false,
-            false,
-            false,
-            &[],
-            &[],
-        ));
-
-        // Windows\ and SystemApps\ processes rejected even if fullscreen
-        assert!(!classify_likely_game(
-            "SomeUtility.exe",
-            Some("C:\\Windows\\SystemApps\\Microsoft.Windows.App\\SomeUtility.exe"),
-            "Settings",
-            3840,
-            2160,
-            true,
-            false,
-            false,
-            false,
-            &[],
-            &[],
-        ));
-
-        // Fullscreen / borderless >=95% coverage helper checks
-        let mon = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
-        // Borderless fullscreen (no WS_CAPTION)
-        assert!(is_fullscreen_or_borderless_coverage(
-            RECT { left: 0, top: 0, right: 3840, bottom: 2160 },
-            mon,
-            0
-        ));
-        // Windowed Wave Link (2176x1410) with caption -> ~37% coverage -> false
-        assert!(!is_fullscreen_or_borderless_coverage(
-            RECT { left: 200, top: 200, right: 2376, bottom: 1610 },
-            mon,
-            WS_CAPTION.0
-        ));
-        // Normal maximized desktop window with title bar & taskbar (~96% height) -> false
-        assert!(!is_fullscreen_or_borderless_coverage(
-            RECT { left: 0, top: 0, right: 3840, bottom: 2100 },
-            mon,
-            WS_CAPTION.0
-        ));
-
-        // Elevated/protected fullscreen game where OpenProcess fails still works via fullscreen coverage
-        assert!(classify_likely_game(
-            "unknown.exe",
-            None,
-            "VALORANT  ",
-            3840,
-            2160,
-            true,
-            false,
-            false,
-            false,
-            &[],
-            &[],
-        ));
-        // Unnamed protected overlay rejected
-        assert!(!classify_likely_game(
-            "unknown.exe",
-            None,
-            "",
-            3840,
-            2160,
-            true,
-            false,
-            false,
-            false,
-            &[],
-            &[],
-        ));
-    }
-
-    #[test]
-    fn resolve_game_name_rejects_telemetry_titles_and_uses_steam_or_prettified_exe() {
-        let root = std::env::temp_dir().join(format!(
-            "lumaclip_steam_lookup_{}",
-            std::process::id()
-        ));
-        let steamapps = root.join("steamapps");
-        let game_bin = steamapps
-            .join("common")
-            .join("CodenameLarp")
-            .join("Project")
-            .join("Binaries")
-            .join("Win64");
-        std::fs::create_dir_all(&game_bin).unwrap();
-        std::fs::write(
-            steamapps.join("appmanifest_999999.acf"),
-            "\"AppState\"\n{\n\t\"appid\"\t\"999999\"\n\t\"name\"\t\"ARC Raiders Playtest\"\n\t\"installdir\"\t\"CodenameLarp\"\n}\n",
-        )
-        .unwrap();
-
-        let exe_path = game_bin.join("PioneerGame-Win64-Shipping.exe");
-        let exe_str = exe_path.to_string_lossy().into_owned();
-
-        // Dynamic FPS/frame-time title is rejected -> resolves clean Steam title
-        assert_eq!(
-            resolve_game_name(
-                4242,
-                "PioneerGame-Win64-Shipping.exe",
-                Some(&exe_str),
-                "Americas | larp 29 fps 34.8 ms/frame 6591 draws/frame",
-            ),
-            "ARC Raiders Playtest"
-        );
-
-        // Clean existing window titles remain untouched (never splits existing Libraries)
-        assert_eq!(
-            resolve_game_name(4242, "PathOfExileSteam.exe", Some(&exe_str), "Path of Exile 2"),
-            "Path of Exile 2"
-        );
-        assert_eq!(
-            resolve_game_name(4242, "eldenring.exe", Some(&exe_str), "ELDEN RING™"),
-            "ELDEN RING™"
-        );
-
-        // Prettified exe / Unreal folder fallback when no Steam manifest exists
-        assert_eq!(
-            prettify_game_name(
-                "Client-Win64-Shipping.exe",
-                Some(r"D:\Games\WutheringWaves\Binaries\Win64\Client-Win64-Shipping.exe")
-            ),
-            "Wuthering Waves"
-        );
-        assert_eq!(
-            prettify_game_name("Cyberpunk2077.exe", None),
-            "Cyberpunk 2077"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
+        for path in [
+            r"C:\Program Files\Vendor\SomeUtility.exe",
+            r"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrmonitor.exe",
+            r"C:\Program Files\Epic Games\UE_5.6\Engine\Binaries\Win64\UnrealFrontend.exe",
+            r"C:\Riot Games\Riot Client\RiotClientElectron\Riot Client.exe",
+        ] {
+            assert!(!is_known_game_path(path), "{path}");
+        }
+        assert!(is_desktop_ui_framework_name("Qt6Core.dll"));
+        assert!(is_desktop_ui_framework_name(r"C:\app\WebView2Loader.dll"));
+        assert!(is_desktop_ui_framework_name("libcef.dll"));
+        assert!(is_desktop_ui_framework_name("XUL.dll"));
     }
 }

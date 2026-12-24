@@ -84,6 +84,9 @@ pub struct MfAacEncoder {
     pcm_read_pos: usize,
     next_pts_100ns: i64,
     eos_sent: bool,
+    /// Lets a test see what happens when Windows' encoder fails.
+    #[cfg(test)]
+    pub(crate) fail_next: bool,
     // Drop order: COM/MF objects above are released BEFORE MFShutdown and CoUninitialize below.
     _mf_guard: MfSessionGuard,
     _com_guard: ComInitGuard,
@@ -93,13 +96,7 @@ impl MfAacEncoder {
     pub fn new(bitrate_kbps: u32) -> Result<Self> {
         let sample_rate = 48_000u32;
         let channels = 2u32;
-        // MF AAC supports 96, 128, 160, 192 kbps
-        let bytes_per_sec = match bitrate_kbps {
-            0..=112 => 12_000,
-            113..=144 => 16_000,
-            145..=176 => 20_000,
-            _ => 24_000, // 192 kbps
-        };
+        let bytes_per_sec = lumaclip_core::nearest_aac_kbps(bitrate_kbps) * 1000 / 8;
 
         let com_guard = ComInitGuard::init_multithreaded();
         let mf_guard = MfSessionGuard::startup()?;
@@ -150,6 +147,8 @@ impl MfAacEncoder {
                 pcm_read_pos: 0,
                 next_pts_100ns: 0,
                 eos_sent: false,
+                #[cfg(test)]
+                fail_next: false,
                 _mf_guard: mf_guard,
                 _com_guard: com_guard,
             })
@@ -176,6 +175,10 @@ impl MfAacEncoder {
     /// AAC-LC frames into `out_packets`.
     pub fn encode_into(&mut self, pcm_i16: &[i16], out_packets: &mut Vec<Vec<u8>>) -> Result<()> {
         out_packets.clear();
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next) {
+            return Err(anyhow::anyhow!("asked to fail"));
+        }
         self.pcm_queue.extend_from_slice(pcm_i16);
         // 1024 stereo frames = 2048 i16 samples = 4096 bytes
         const CHUNK_SAMPLES: usize = 1024 * 2;

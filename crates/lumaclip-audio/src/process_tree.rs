@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use lumaclip_core::names_program;
 use std::collections::{HashMap, HashSet, VecDeque};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -12,41 +13,46 @@ pub struct ProcessInfo {
     pub exe_name: String,
 }
 
-/// Takes a fast snapshot of running Windows processes `(pid -> ProcessInfo)`.
-pub fn snapshot_processes() -> Result<HashMap<u32, ProcessInfo>> {
+/// Calls `each` with the ID, the parent's ID and the file name of every running process.
+fn for_each_process(mut each: impl FnMut(u32, u32, &str)) -> Result<()> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
             .context("CreateToolhelp32Snapshot failed")?;
-        let mut map = HashMap::with_capacity(256);
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let end = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                map.insert(
-                    entry.th32ProcessID,
-                    ProcessInfo {
-                        pid: entry.th32ProcessID,
-                        parent_pid: entry.th32ParentProcessID,
-                        exe_name,
-                    },
-                );
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
+        // One string for all the names: there are hundreds of processes.
+        let mut exe_name = String::with_capacity(64);
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            let units = entry.szExeFile.iter().copied().take_while(|&c| c != 0);
+            exe_name.clear();
+            exe_name.extend(
+                char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+            );
+            each(entry.th32ProcessID, entry.th32ParentProcessID, &exe_name);
+            more = Process32NextW(snap, &mut entry).is_ok();
         }
         let _ = CloseHandle(snap);
-        Ok(map)
     }
+    Ok(())
+}
+
+/// Takes a fast snapshot of running Windows processes `(pid -> ProcessInfo)`.
+pub fn snapshot_processes() -> Result<HashMap<u32, ProcessInfo>> {
+    let mut map = HashMap::with_capacity(256);
+    for_each_process(|pid, parent_pid, exe_name| {
+        map.insert(
+            pid,
+            ProcessInfo {
+                pid,
+                parent_pid,
+                exe_name: exe_name.to_string(),
+            },
+        );
+    })?;
+    Ok(map)
 }
 
 /// Walks upward from `pid` in `map` while the parent shares the exact same executable name,
@@ -89,30 +95,46 @@ pub fn resolve_root_pid(pid: u32) -> u32 {
     resolve_root_pid_in_map(&map, pid)
 }
 
-/// Deterministically finds the root PID for any of the given executable names
-/// (e.g., `["Discord.exe", "DiscordPTB.exe"]`) inside `map`.
-/// When multiple instances match the same executable name, selects the lowest root PID.
-pub fn find_root_pid_for_executable_in_map(
+/// The programs of `listed` that are in `map`: the root process and the file name of each, in
+/// the order of the list. A program that was started twice is there twice.
+pub fn running_programs_in_map(
     map: &HashMap<u32, ProcessInfo>,
-    exe_names: &[String],
-) -> Option<(u32, String)> {
-    for exe in exe_names {
-        let best = map
+    listed: &[String],
+) -> Vec<(u32, String)> {
+    let mut programs: Vec<(u32, String)> = Vec::new();
+    for entry in listed {
+        let mut roots: Vec<(u32, &str)> = map
             .values()
-            .filter(|p| p.exe_name.eq_ignore_ascii_case(exe))
-            .map(|p| (resolve_root_pid_in_map(map, p.pid), p.exe_name.clone()))
-            .min_by_key(|(root_pid, _)| *root_pid);
-        if best.is_some() {
-            return best;
+            .filter(|p| names_program(entry, &p.exe_name))
+            .map(|p| (resolve_root_pid_in_map(map, p.pid), p.exe_name.as_str()))
+            .collect();
+        roots.sort_unstable();
+        for (root, exe_name) in roots {
+            if !programs.iter().any(|(pid, _)| *pid == root) {
+                programs.push((root, exe_name.to_string()));
+            }
         }
     }
-    None
+    programs
 }
 
-/// Finds the root PID for any of the given executable names (e.g., `["Discord.exe", "DiscordPTB.exe"]`).
-pub fn find_root_pid_for_executable(exe_names: &[String]) -> Option<(u32, String)> {
-    let map = snapshot_processes().ok()?;
-    find_root_pid_for_executable_in_map(&map, exe_names)
+/// The programs of `listed` that are running now, as in [`running_programs_in_map`]. Goes
+/// through all processes, which takes a few milliseconds: ask every few seconds, not more.
+pub fn running_programs(listed: &[String]) -> Result<Vec<(u32, String)>> {
+    let mut found = HashMap::new();
+    for_each_process(|pid, parent_pid, exe_name| {
+        if listed.iter().any(|entry| names_program(entry, exe_name)) {
+            found.insert(
+                pid,
+                ProcessInfo {
+                    pid,
+                    parent_pid,
+                    exe_name: exe_name.to_string(),
+                },
+            );
+        }
+    })?;
+    Ok(running_programs_in_map(&found, listed))
 }
 
 /// Collects `root_pid` and all descendant PIDs in `map` deterministically (sorted ascending),
@@ -187,10 +209,10 @@ mod tests {
         assert_eq!(resolve_root_pid_in_map(&map, 202), 200);
         assert_eq!(resolve_root_pid_in_map(&map, 501), 500);
         let exes = vec!["Discord.exe".to_string()];
-        // Always picks the lowest root PID deterministically
+        // Always lists the roots in the same order, lowest first.
         for _ in 0..20 {
-            let found = find_root_pid_for_executable_in_map(&map, &exes).unwrap();
-            assert_eq!(found.0, 200);
+            let found = running_programs_in_map(&map, &exes);
+            assert_eq!(found.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(), [200, 500]);
         }
 
         // Introduce a parent cycle 200 -> 202 -> 201 -> 200
@@ -199,6 +221,50 @@ mod tests {
         assert!(root == 200 || root == 201 || root == 202);
         // Must be deterministic for the same starting PID
         assert_eq!(resolve_root_pid_in_map(&map, 201), root);
+    }
+
+    #[test]
+    fn every_listed_program_that_runs_is_found_however_it_is_written() {
+        let map = HashMap::from([
+            proc_info(100, 4, "explorer.exe"),
+            proc_info(200, 100, "Discord.exe"),
+            proc_info(201, 200, "Discord.exe"),
+            proc_info(300, 100, "ts3client_win64.exe"),
+            proc_info(400, 100, "Spotify.exe"),
+            // Its helper has another name and belongs to it, not to the list.
+            proc_info(301, 300, "package_inst.exe"),
+        ]);
+        let found = |listed: &[&str]| -> Vec<(u32, String)> {
+            let listed: Vec<String> = listed.iter().map(|s| s.to_string()).collect();
+            running_programs_in_map(&map, &listed)
+        };
+        let discord = (200, "Discord.exe".to_string());
+        let teamspeak = (300, "ts3client_win64.exe".to_string());
+
+        // Discord sits in the tray, the talk is on TeamSpeak: both are found.
+        assert_eq!(
+            found(&["Discord.exe", "DiscordPTB.exe", "ts3client_win64.exe"]),
+            [discord.clone(), teamspeak.clone()]
+        );
+        // The list decides the order, not when a program was started.
+        assert_eq!(found(&["TS3Client_win64", "discord"]), [teamspeak.clone(), discord.clone()]);
+        // Without .exe, as a whole path, in quotes, and written twice.
+        assert_eq!(
+            found(&[r#""C:\Users\A\AppData\Local\Discord\Discord.exe""#, "Discord"]),
+            [discord]
+        );
+        assert!(found(&["Mumble.exe", ""]).is_empty());
+        assert!(found(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_running_program_is_found_by_its_file_name() {
+        let own = std::env::current_exe().unwrap();
+        let own_name = own.file_name().unwrap().to_string_lossy().into_owned();
+        let listed = vec!["No such program.exe".to_string(), own_name.clone()];
+        let found = running_programs(&listed).unwrap();
+        // Another copy of these tests may run at the same time.
+        assert!(found.iter().any(|(_, name)| *name == own_name), "{found:?}");
     }
 
     #[test]

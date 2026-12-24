@@ -422,6 +422,44 @@ impl Default for AudioConfig {
     }
 }
 
+impl AudioConfig {
+    /// The bitrate a sound track really has: the encoder and the file both go by this.
+    pub fn track_kbps(&self) -> u32 {
+        nearest_aac_kbps(self.aac_bitrate_kbps)
+    }
+}
+
+/// The bitrate Windows' AAC encoder uses when it is asked for this one. It knows four; more
+/// than that (256 and 320 used to be offered) means the best of them.
+pub fn nearest_aac_kbps(asked_kbps: u32) -> u32 {
+    match asked_kbps {
+        0..=112 => 96,
+        113..=144 => 128,
+        145..=176 => 160,
+        _ => 192,
+    }
+}
+
+/// Whether an entry in a list of programs means the program with this file name, whatever
+/// way it was written: `1password`, `1Password.exe`, `"C:\Program Files\1Password\1Password.exe"`.
+/// Of a whole path only the file name counts.
+pub fn names_program(entry: &str, exe_name: &str) -> bool {
+    fn bare_name(text: &str) -> &str {
+        let text = text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\u{201C}' | '\u{201D}'));
+        let file = text.rsplit(['\\', '/']).next().unwrap_or(text);
+        match file.len().checked_sub(4).and_then(|at| file.split_at_checked(at)) {
+            Some((name, ending)) if ending.eq_ignore_ascii_case(".exe") => name,
+            _ => file,
+        }
+    }
+    let (entry, exe_name) = (bare_name(entry), bare_name(exe_name));
+    !entry.is_empty()
+        && entry
+            .chars()
+            .flat_map(char::to_lowercase)
+            .eq(exe_name.chars().flat_map(char::to_lowercase))
+}
+
 pub const MIN_REPLAY_DURATION_SECS: u32 = 15;
 pub const MAX_REPLAY_DURATION_SECS: u32 = 1200; // 20 minutes
 
@@ -982,6 +1020,36 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_recognised_however_it_was_written_down() {
+        for entry in [
+            "1password",
+            "1Password.exe",
+            "  1PASSWORD.EXE  ",
+            "\"1Password\"",
+            r"C:\Program Files\1Password\app\8\1Password.exe",
+            r#""C:\Program Files\1Password\app\8\1Password.exe" "#,
+            "C:/Program Files/1Password/1password",
+        ] {
+            assert!(names_program(entry, "1Password.exe"), "{entry}");
+        }
+        for entry in ["", "  ", "\"\"", ".exe", "password", "1Password Helper.exe", r"C:\1Password\"] {
+            assert!(!names_program(entry, "1Password.exe"), "{entry}");
+        }
+        assert!(names_program("M\u{FC}sli", "M\u{DC}SLI.exe"));
+        assert!(!names_program("", ""));
+    }
+
+    #[test]
+    fn a_sound_bitrate_is_one_the_encoder_can_do() {
+        for (stored, real) in
+            [(0, 96), (96, 96), (128, 128), (160, 160), (192, 192), (256, 192), (320, 192)]
+        {
+            let audio = AudioConfig { aac_bitrate_kbps: stored, ..Default::default() };
+            assert_eq!(audio.track_kbps(), real, "{stored}");
+        }
+    }
 
     /// The way the recorder uses the two kinds of save: a change to one setting goes to
     /// memory first and then onto what is on disk, while a whole-settings save is made from
