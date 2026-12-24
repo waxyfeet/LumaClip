@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { deleteClips, getTelemetry, onRecorderEvent, trialRecording } from "../api";
 import { refreshLibrary } from "../state/library";
-import { sentence } from "../state/toasts";
+import { dismissKey, sentence } from "../state/toasts";
 
 /** Ends by itself after 90 seconds, so it is asked for again and again. */
 const ASK_AGAIN_MS = 30_000;
@@ -53,8 +53,10 @@ export function useProof(isActive: boolean) {
     let isGone = false;
     let stop: (() => void) | undefined;
     void onRecorderEvent(async (event) => {
+      if (event.kind !== "nothing_to_save" && event.kind !== "replay_saved") return;
+      // What the usual notice says stands on this page itself, and larger.
+      dismissKey("save");
       if (event.kind === "nothing_to_save") return setNothing(event.message);
-      if (event.kind !== "replay_saved") return;
       const isTest = await getTelemetry().then(
         (now) => now.health.game === null,
         () => false

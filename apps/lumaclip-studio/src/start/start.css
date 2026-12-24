@@ -196,8 +196,9 @@ div.fs-line {
   caret-color: transparent;
 }
 
-/* A notice does not lie on the proof. */
+/* A notice lies neither on the proof nor on the sentences. */
 body:has(.fs) .toasts {
   top: 70px;
   bottom: auto;
+  align-items: flex-end;
 }
