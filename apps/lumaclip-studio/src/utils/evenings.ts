@@ -7,8 +7,8 @@ const STARTS_AT_HOUR = 6;
 /** From this hour on it is "Tonight", before it "Today". */
 const TONIGHT_FROM_HOUR = 17;
 
-const DAYS = "Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday".split("|");
-const MONTHS =
+export const DAYS = "Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday".split("|");
+export const MONTHS =
   "January|February|March|April|May|June|July|August|September|October|November|December".split("|");
 
 const two = (n: number) => String(n).padStart(2, "0");
@@ -21,7 +21,7 @@ export function eveningOf(when: Date): string {
 }
 
 /** Noon of that day: safe to count days with, also when the clocks change. */
-const noonOf = (evening: string) => new Date(`${evening}T12:00:00`);
+export const noonOf = (evening: string) => new Date(`${evening}T12:00:00`);
 
 /** The evening `days` before (or after, with a negative number) another one. */
 export function eveningBefore(evening: string, days: number): string {
@@ -53,6 +53,13 @@ export function eveningName(evening: string, now: Date): string {
   }
   if (ago === 1) return "Last night";
   return ago > 1 && ago < 7 ? day : `${day} ${dateOf(evening, now)}`;
+}
+
+/** What stands beside that name: "Friday 25 December", "23 December"; empty when the name has the date. */
+export function besideName(evening: string, now: Date): string {
+  const ago = daysBetween(evening, eveningOf(now));
+  if (ago === 0 || ago === 1) return `${DAYS[noonOf(evening).getDay()]} ${dateOf(evening, now)}`;
+  return ago > 1 && ago < 7 ? dateOf(evening, now) : "";
 }
 
 export interface Evening {
