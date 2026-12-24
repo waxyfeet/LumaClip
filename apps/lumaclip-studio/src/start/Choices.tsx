@@ -155,7 +155,7 @@ export function Choices({ part, screenHeight, microphones }: ChoicesProps) {
           />
           <Toggle name="My microphone" on={audio.capture_mic_track} onChange={(on) => change((d) => (d.audio.capture_mic_track = on))} />
           <Toggle
-            name="Music and browser"
+            name="All other sound, like music and the browser"
             on={audio.capture_other_desktop_track}
             onChange={(on) => change((d) => (d.audio.capture_other_desktop_track = on))}
           />

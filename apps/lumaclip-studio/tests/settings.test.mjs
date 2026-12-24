@@ -234,7 +234,7 @@ test("the sentence at the top is true for every combination", () => {
       Object.assign(c.audio, { capture_game_track: game, capture_voice_track: voice, capture_mic_track: mic, capture_other_desktop_track: other });
     }).match(/of your game, (.*), and puts/)[1];
   eq(sound(true, false, false, false), "with the sound of the game");
-  eq(sound(true, true, true, true), "with voice chat, your microphone and music and browser on tracks of their own");
+  eq(sound(true, true, true, true), "with voice chat, your microphone and all other sound on tracks of their own");
   eq(sound(false, false, true, false), "with your microphone but without the sound of the game");
   eq(sound(false, true, true, false), "with voice chat and your microphone on tracks of their own but without the sound of the game");
   eq(sound(false, false, false, false), "without sound");

@@ -40,9 +40,9 @@
   color: var(--soft);
   overflow-wrap: anywhere;
 }
-/* A part that can be changed. It breaks between its words like the rest of the sentence. */
-.fs section > p button {
-  display: inline;
+/* A part that can be changed. */
+.fs section > p [role="button"] {
+  cursor: pointer;
   color: var(--ink);
   font-weight: 600;
   text-decoration: underline;
@@ -51,13 +51,14 @@
   text-underline-offset: 5px;
   user-select: none;
 }
-.fs section > p button:hover {
+.fs section > p [role="button"]:hover {
   text-decoration-color: var(--ink);
 }
-.fs section > p button[aria-expanded="true"] {
-  padding: 1px 7px;
-  margin: 0 -7px;
+.fs section > p [role="button"][aria-expanded="true"] {
+  padding: 2px 5px;
+  margin: 0 -5px;
   border-radius: 6px;
+  -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
   background: var(--hover);
   text-decoration: none;

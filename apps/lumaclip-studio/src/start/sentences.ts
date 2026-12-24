@@ -35,7 +35,7 @@ function soundText({ audio }: AppConfig): string {
     audio.capture_game_track && "the game",
     audio.capture_voice_track && "voice chat",
     audio.capture_mic_track && "my microphone",
-    audio.capture_other_desktop_track && "music and browser",
+    audio.capture_other_desktop_track && "all other sound",
   ].filter((track) => track !== false);
   return tracks.length > 1 ? `${listed(tracks)}, each on its own track` : `${tracks[0]} only`;
 }

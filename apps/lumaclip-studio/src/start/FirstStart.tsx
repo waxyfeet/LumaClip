@@ -140,14 +140,12 @@ export function FirstStart() {
                       typeof piece === "string" ? (
                         piece
                       ) : (
-                        <button
+                        <Part
                           key={`${piece.id}${at}`}
-                          type="button"
-                          aria-expanded={piece.id === open}
-                          onClick={() => setOpen(piece.id === open ? null : piece.id)}
-                        >
-                          {piece.text}
-                        </button>
+                          text={piece.text}
+                          isOpen={piece.id === open}
+                          onPress={() => setOpen(piece.id === open ? null : piece.id)}
+                        />
                       )
                     )}
                   </p>
@@ -164,6 +162,28 @@ export function FirstStart() {
         <Proof proof={proof} refused={refused} onDone={() => void leave()} />
       </div>
     </FormProvider>
+  );
+}
+
+/**
+ * A part of a sentence that can be changed. Not a <button>: that would be a block of its own
+ * as soon as it is too long for its line, and this breaks like the words around it.
+ */
+function Part({ text, isOpen, onPress }: { text: string; isOpen: boolean; onPress: () => void }) {
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      aria-expanded={isOpen}
+      onClick={onPress}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        onPress();
+      }}
+    >
+      {text}
+    </span>
   );
 }
 
