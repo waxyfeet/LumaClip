@@ -27,6 +27,8 @@ interface CardProps {
   part?: "head" | "inside";
 }
 
+const UNNAMED = "No name yet";
+
 /** A clip: its moment as a picture, its name, when it was. All it can do is on it. */
 export const Card = memo(function Card({ clip, below, part }: CardProps) {
   const key = part === "head" ? headKey(clip.id) : clip.id;
@@ -50,7 +52,7 @@ export const Card = memo(function Card({ clip, below, part }: CardProps) {
   const edit = editOf(clip);
   const length = edit ? `${clock(keptMs(edit))} of ${clock(clip.duration_ms)}` : clock(clip.duration_ms);
   const pileText = isPile ? `${saves} saves of this moment` : null;
-  const under = away ? awayText(away) : isHead ? "Close" : [name && clip.game_name, pileText].filter(Boolean).join(", ") || "No name yet";
+  const under = away ? awayText(away) : isHead ? "Close" : [name && clip.game_name, pileText].filter(Boolean).join(", ") || UNNAMED;
   const label = [name ?? clip.game_name, name && clip.game_name, whenPlayed(clip, new Date()), length, isNew && "new", pileText, away && awayText(away)]
     .filter(Boolean)
     .join(", ");
@@ -158,7 +160,7 @@ export const Card = memo(function Card({ clip, below, part }: CardProps) {
       <p className="lib-under cut" title={under}>
         {isNew && <b>New</b>}
         {isNew && ", "}
-        {under}
+        {isNew && under === UNNAMED ? "no name yet" : under}
       </p>
       {part === "inside" && (
         <button type="button" className="btn lib-keep" onClick={() => void keepOnly(clip)}>

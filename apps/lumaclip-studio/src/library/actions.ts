@@ -8,7 +8,7 @@ import { openClip } from "../state/view";
 import type { ClipRecord, JobRequest, ShrinkStrength } from "../types";
 import { count } from "../utils/format";
 import { summarizeOfflineClips, takeOutQuestion } from "../utils/offline";
-import { giveKeyboard, move, place } from "./place";
+import { giveKeyboard, move, nothingHasKeyboard, place } from "./place";
 
 /** Discord takes this many files in one message. */
 export const AT_ONCE = 10;
@@ -48,7 +48,7 @@ async function askHere(q: Question): Promise<boolean> {
   const yes = await ask(q);
   window.setTimeout(() => {
     const { current } = place.get();
-    if (current && document.activeElement === document.body) giveKeyboard(current);
+    if (current && nothingHasKeyboard()) giveKeyboard(current);
   });
   return yes;
 }

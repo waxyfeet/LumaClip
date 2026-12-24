@@ -95,7 +95,8 @@ export function Popover({
       className={`popover ${className}`}
       role={role}
       aria-label={label}
-      style={at ?? { visibility: "hidden", left: 0, top: 0 }}
+      // Not hidden until it has its place: what is hidden cannot get the keyboard.
+      style={at ?? { opacity: 0, left: 0, top: 0 }}
     >
       {children}
     </div>,
@@ -157,6 +158,8 @@ export function Menu({ anchor, at, onClose, align, label, items, foot }: MenuPro
     return true;
   });
 
+  // The names stand below each other, whether there is an icon before them or not.
+  const withIcons = items.some((item) => item?.icon || item?.checked);
   return (
     <Popover anchor={anchor} at={at} onClose={onClose} align={align} className="menu" role="menu" label={label}>
       <div ref={list}>
@@ -176,7 +179,7 @@ export function Menu({ anchor, at, onClose, align, label, items, foot }: MenuPro
                 item.run();
               }}
             >
-              {item.icon ? <Icon name={item.icon} /> : item.checked ? <Icon name="ok" /> : null}
+              {item.icon ? <Icon name={item.icon} /> : item.checked ? <Icon name="ok" /> : withIcons && <i />}
               <span>
                 {item.label}
                 {item.note && <small>{item.note}</small>}

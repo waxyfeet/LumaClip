@@ -77,6 +77,11 @@ export const isFiltered = ({ query, game, starred }: Pick<Place, "query" | "game
 export const showAll = () => move({ query: "", game: null, starred: false });
 
 export const cardOf = (key: string) => document.querySelector<HTMLElement>(`[data-card="${CSS.escape(key)}"]`);
+/** Nothing has the keyboard: what had it left the page, or the user clicked beside the cards. */
+export const nothingHasKeyboard = () => {
+  const at = document.activeElement;
+  return !at || at === document.body || at.matches(".lib-list");
+};
 /** The card the keyboard is in, or one of its buttons. */
 export const focusedCard = (): string | null =>
   document.activeElement?.closest<HTMLElement>("[data-card]")?.dataset.card ?? null;
@@ -104,8 +109,7 @@ export function goTo(key: string | null, scroll: ScrollLogicalPosition = "neares
 
 /** Brings a card into sight. It gets the keyboard only when that is at the cards or nowhere. */
 export function showCard(key: string) {
-  const at = document.activeElement;
-  if (!at || at === document.body || at.closest(".lib-list")) goTo(key, "center");
+  if (nothingHasKeyboard() || focusedCard()) goTo(key, "center");
   else fetchCard(key)?.scrollIntoView({ block: "center" });
 }
 
@@ -127,7 +131,7 @@ export const closePile = () => {
   const back = head?.slice("head-".length) ?? null;
   const inIt = [head, ...pile].includes(focusedCard() ?? "");
   flushSync(() => move({ pile: null, current: back }));
-  if (inIt || document.activeElement === document.body) goTo(back);
+  if (inIt || nothingHasKeyboard()) goTo(back);
 };
 
 export function openPile(cell: ClipCell) {
@@ -144,7 +148,7 @@ export const pickNone = () => {
   flushSync(() => move({ picked: NONE }));
   // The bar has gone, and the button that had the keyboard with it.
   const { current } = place.get();
-  if (current && document.activeElement === document.body) giveKeyboard(current);
+  if (current && nothingHasKeyboard()) giveKeyboard(current);
 };
 
 const behind = (key: string) => memory.clips.get(key) ?? [];
@@ -195,6 +199,8 @@ export function settle(shelves: readonly Shelf[], columns: number) {
       }
     });
   }
+  // Of its saves only one is left, or none is shown: there is nothing open any more.
+  if (pile && !shelves.some((s) => s.cells.some((c) => !c.save && isOpen(c, pile)))) move({ pile: null });
   const shown = new Set(shelves.flatMap((s) => s.clips.map((c) => c.id)));
   const still = [...picked].filter((id) => shown.has(id));
   if (still.length < picked.size) pick(still);
@@ -205,5 +211,5 @@ export function settle(shelves: readonly Shelf[], columns: number) {
   const next = pileOf ?? neighbourOf(before, current, (key) => memory.blocks.has(key));
   move({ current: next });
   // Its card had the keyboard. (React is still at work here, so that comes right after.)
-  if (next && document.activeElement === document.body) queueMicrotask(() => goTo(next));
+  if (next && nothingHasKeyboard()) queueMicrotask(() => goTo(next));
 }

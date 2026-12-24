@@ -82,7 +82,7 @@ const Block = memo(function Block({ id, cells, columns, open }: BlockProps) {
   const rowEnd = pileAt < 0 ? -1 : Math.min(cells.length, (Math.floor(pileAt / columns) + 1) * columns) - 1;
   return (
     <ul
-      className={isThere ? "lib-grid" : "lib-grid is-far"}
+      className={["lib-grid", !isThere && "is-far", pileAt >= 0 && "is-open"].filter(Boolean).join(" ")}
       data-block={id}
       style={{ "--rows": Math.ceil(cells.length / columns) } as React.CSSProperties}
     >

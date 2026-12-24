@@ -11,6 +11,7 @@ import {
   isFiltered,
   memory,
   move,
+  nothingHasKeyboard,
   openPile,
   pickAll,
   pickNone,
@@ -43,10 +44,7 @@ function here(): { key: string; clips: ClipRecord[] } | null {
 }
 
 /** The arrows belong to the cards unless the keyboard is in another part of the screen. */
-const isAtCards = () => {
-  const at = document.activeElement;
-  return !at || at === document.body || at.closest(".lib-list") !== null;
-};
+const isAtCards = () => nothingHasKeyboard() || document.activeElement?.closest(".lib-list") !== null;
 
 /** The keys of the Library. What lies on top (menus, dialogs, fields) hears them first. */
 export function useLibraryKeys(showKeys: () => void) {
@@ -89,7 +87,8 @@ export function useLibraryKeys(showKeys: () => void) {
     if (key === "Delete" && clips.length > 0) return void remove(clips), true;
     if (key === "S" && clips.length > 0) return toggleStar(picked.size > 0 ? clips : clips.slice(0, 1)), true;
 
-    if (!card) return false;
+    // It would scroll the page.
+    if (!card) return key === "Space" && focused !== null;
     const [clip, ...below] = card.clips;
     switch (key) {
       case "Enter":

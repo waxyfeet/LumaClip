@@ -10,6 +10,12 @@ const FAR = 4;
 
 let list: HTMLElement | null = null;
 
+/** The card with the keyboard and an open pile stay on the page, wherever they are. */
+function kept(): Set<string> {
+  const { current, pile } = place.get();
+  return new Set([current, pile?.[0]].flatMap((key) => (key && memory.blocks.get(key)) || []));
+}
+
 /** After everything that moves the list: scrolling, a jump, other clips, another size. */
 export function look() {
   if (!list) return;
@@ -21,12 +27,10 @@ export function look() {
   const before = blocks.get();
   const now = new Set(before);
   const seen = new Set<string>();
-  // The card with the keyboard and an open pile stay, wherever they are.
-  const { current, pile } = place.get();
-  const kept = [current, pile?.[0]].map((key) => key && memory.blocks.get(key));
+  const stay = kept();
   for (const block of list.querySelectorAll<HTMLElement>(".lib-grid:not(.is-far)")) {
     const id = block.dataset.block!;
-    if (!isWithin(block, FAR) && !kept.includes(id)) now.delete(id);
+    if (!isWithin(block, FAR) && !stay.has(id)) now.delete(id);
   }
   for (const section of list.querySelectorAll<HTMLElement>("[data-evening]")) {
     if (!isWithin(section, NEAR)) continue;
@@ -82,8 +86,8 @@ export function useGrid(ref: RefObject<HTMLElement | null>): Grid | null {
       cancelAnimationFrame(waiting);
       element.removeEventListener("scroll", scrolled);
       list = null;
-      // Coming back begins with what is near.
-      blocks.set(new Set());
+      // Coming back begins with these, and everything is as tall as it was.
+      blocks.set(kept());
     };
   }, [ref]);
   return grid;

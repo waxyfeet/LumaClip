@@ -248,6 +248,10 @@
 .menu button > span {
   flex: 1;
 }
+.menu button > i {
+  flex: none;
+  width: 18px;
+}
 .menu small {
   display: block;
   font-size: 13px;
@@ -280,6 +284,8 @@
   inset: 0;
   z-index: 60;
   display: grid;
+  /* As tall as the window and no taller: a long dialog scrolls inside. */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   padding: 24px;
   background: rgba(5, 6, 8, 0.72);

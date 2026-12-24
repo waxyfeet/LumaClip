@@ -9,7 +9,7 @@ import { Evening } from "./Evening";
 import { Find } from "./Find";
 import { KeysDialog } from "./KeysDialog";
 import { Lines } from "./Lines";
-import { giveKeyboard, isFiltered, memory, move, place, settle, showCard, usePlace } from "./place";
+import { giveKeyboard, isFiltered, memory, move, nothingHasKeyboard, place, settle, showCard, usePlace } from "./place";
 import { watchPreview } from "./preview";
 import { CARD_GAP, look, useGrid } from "./sight";
 import { Side } from "./Side";
@@ -158,7 +158,7 @@ function useComeBack(list: React.RefObject<HTMLElement | null>, isMeasured: bool
     // After the cards near it are on the page, and only when nothing else has it.
     queueMicrotask(() => {
       const { current } = place.get();
-      if (current && document.activeElement === document.body) giveKeyboard(current);
+      if (current && nothingHasKeyboard()) giveKeyboard(current);
     });
   }, [isMeasured, list]);
 }
