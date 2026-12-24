@@ -19,6 +19,24 @@ fn default_silent_db() -> f32 {
     -96.0
 }
 
+/// What a save in progress is saving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveKind {
+    /// The last minutes of the buffer: Save Replay (hotkey, tray menu, button, test clip).
+    Replay,
+    /// A manual recording that was stopped.
+    Recording,
+}
+
+/// A save that has been accepted and has not ended yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveInProgress {
+    pub save_id: String,
+    pub kind: SaveKind,
+    pub game_name: String,
+}
+
 /// Real-time telemetry displayed in Clip Studio's broadcast status bar and tray tooltip.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonTelemetry {
@@ -62,6 +80,10 @@ pub struct DaemonTelemetry {
     /// started; with a game at 30 FPS and a 60 FPS recording it grows by about 30 a second.
     #[serde(default)]
     pub repeated_frames: u64,
+    /// Saves that are under way right now, oldest first. The interface is told about each
+    /// one as it starts and ends; this is for a window that was not listening then.
+    #[serde(default)]
+    pub saves_in_progress: Vec<SaveInProgress>,
 }
 
 impl Default for DaemonTelemetry {
@@ -92,6 +114,7 @@ impl Default for DaemonTelemetry {
             audio_peak_db: default_silent_db(),
             gpu_vram_mb: 0.0,
             repeated_frames: 0,
+            saves_in_progress: Vec::new(),
         }
     }
 }
@@ -211,5 +234,25 @@ mod tests {
         assert_eq!(parsed.audio_peak_db, -96.0);
         assert_eq!(parsed.gpu_vram_mb, 0.0);
         assert_eq!(parsed.repeated_frames, 0);
+        assert!(parsed.saves_in_progress.is_empty());
+    }
+
+    #[test]
+    fn a_save_in_progress_is_written_the_way_the_interface_reads_it() {
+        let tel = DaemonTelemetry {
+            saves_in_progress: vec![SaveInProgress {
+                save_id: "s1".into(),
+                kind: SaveKind::Recording,
+                game_name: "Elden Ring".into(),
+            }],
+            ..Default::default()
+        };
+        let json: serde_json::Value = serde_json::to_value(&tel).unwrap();
+        assert_eq!(
+            json["saves_in_progress"],
+            serde_json::json!([{ "save_id": "s1", "kind": "recording", "game_name": "Elden Ring" }])
+        );
+        let back: DaemonTelemetry = serde_json::from_value(json).unwrap();
+        assert_eq!(back.saves_in_progress, tel.saves_in_progress);
     }
 }

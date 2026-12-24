@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use lumaclip_core::{DaemonTelemetry, RecorderState};
+use lumaclip_core::{DaemonTelemetry, RecorderState, SaveInProgress};
 use lumaclip_daemon::{hotkeys, DaemonUiEvent, RecorderHandle};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -95,6 +95,16 @@ pub enum RecorderEventPayload {
     StatusChanged,
     PipelineError {
         message: String,
+    },
+    /// A save is under way: the same record the telemetry lists it with. One `SaveEnded`
+    /// with its id follows.
+    SaveStarted {
+        save: SaveInProgress,
+    },
+    /// That save is over; `clip_id` is the clip it made, null when it made none.
+    SaveEnded {
+        save_id: String,
+        clip_id: Option<String>,
     },
 }
 
@@ -285,20 +295,18 @@ pub fn spawn_tray_thread(
                                     game_name,
                                     duration_ms,
                                 } => {
-                                    if show_toast {
+                                    let balloon = show_toast.then(|| {
                                         let fname = std::path::Path::new(&file_path)
                                             .file_name()
                                             .map(|s| s.to_string_lossy().into_owned())
                                             .unwrap_or_else(|| file_path.clone());
-                                        show_tray_toast(
-                                            tray_hwnd,
-                                            "LumaClip — Replay Saved",
-                                            &format!(
-                                                "{game_name} ({:.1}s) -> {fname}",
-                                                (duration_ms as f64) / 1000.0
-                                            ),
-                                        );
-                                    }
+                                        format!(
+                                            "{game_name} ({:.1}s) -> {fname}",
+                                            (duration_ms as f64) / 1000.0
+                                        )
+                                    });
+                                    // The window first: the balloon is a call into the
+                                    // Windows shell, which answers when it gets to it.
                                     let _ = app_handle.emit(
                                         "recorder-event",
                                         RecorderEventPayload::ReplaySaved {
@@ -308,6 +316,43 @@ pub fn spawn_tray_thread(
                                             duration_ms,
                                         },
                                     );
+                                    if let Some(body) = balloon {
+                                        show_tray_toast(
+                                            tray_hwnd,
+                                            "LumaClip — Replay Saved",
+                                            &body,
+                                        );
+                                    }
+                                }
+                                // No balloon for these two: the window shows a save
+                                // that is under way, and the balloon that counts is the
+                                // one that says how it ended.
+                                DaemonUiEvent::SaveStarted {
+                                    save_id,
+                                    kind,
+                                    game_name,
+                                } => {
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::SaveStarted {
+                                            save: SaveInProgress {
+                                                save_id,
+                                                kind,
+                                                game_name,
+                                            },
+                                        },
+                                    );
+                                }
+                                DaemonUiEvent::SaveEnded { save_id, clip_id } => {
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::SaveEnded { save_id, clip_id },
+                                    );
+                                }
+                                // The signal the library's own check against the files
+                                // sends when entries went: the Library reads its list again.
+                                DaemonUiEvent::LibraryChanged { removed } => {
+                                    let _ = app_handle.emit("library-reconciled", removed);
                                 }
                                 DaemonUiEvent::ScreenshotSaved {
                                     screenshot_id,
@@ -375,6 +420,13 @@ pub fn spawn_tray_thread(
                                     );
                                 }
                                 DaemonUiEvent::ManualRecordToggled { recording } => {
+                                    // The window first here too: "stopped" is followed
+                                    // in the queue by the start of the recording's save,
+                                    // which should not wait for the Windows shell.
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::ManualRecordToggled { recording },
+                                    );
                                     if show_toast {
                                         let body = if recording {
                                             "Manual recording started"
@@ -387,10 +439,6 @@ pub fn spawn_tray_thread(
                                             body,
                                         );
                                     }
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::ManualRecordToggled { recording },
-                                    );
                                 }
                                 DaemonUiEvent::ReplayToggled { enabled } => {
                                     let tel = recorder.telemetry_snapshot();
@@ -432,15 +480,18 @@ pub fn spawn_tray_thread(
                                     // Always shown: the "notification on replay save"
                                     // setting is for success toasts. With the window closed
                                     // to tray this balloon is the only place a failure
-                                    // ("nothing was saved") can reach the user.
+                                    // ("nothing was saved") can reach the user. The window,
+                                    // when there is one, is told first.
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::PipelineError {
+                                            message: message.clone(),
+                                        },
+                                    );
                                     show_tray_toast(
                                         tray_hwnd,
                                         "LumaClip — Capture Notice",
                                         &message,
-                                    );
-                                    let _ = app_handle.emit(
-                                        "recorder-event",
-                                        RecorderEventPayload::PipelineError { message },
                                     );
                                 }
                             }
@@ -984,5 +1035,39 @@ mod tests {
             assert!(b < 70 && g < 70 && r < 70 && a == 255, "{size} px disc: {:?}", [b, g, r, a]);
             assert_eq!(at(0, 0)[3], 0, "{size} px: the corner is not transparent");
         }
+    }
+
+    /// The window reads these by name (`RecorderUiEvent` in src/types.ts).
+    #[test]
+    fn the_save_events_reach_the_window_in_the_shape_it_reads() {
+        let started = RecorderEventPayload::SaveStarted {
+            save: SaveInProgress {
+                save_id: "s1".into(),
+                kind: lumaclip_core::SaveKind::Replay,
+                game_name: "Elden Ring".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&started).unwrap(),
+            serde_json::json!({
+                "kind": "save_started",
+                "save": { "save_id": "s1", "kind": "replay", "game_name": "Elden Ring" }
+            })
+        );
+        let ended = |clip_id: Option<&str>| {
+            serde_json::to_value(RecorderEventPayload::SaveEnded {
+                save_id: "s1".into(),
+                clip_id: clip_id.map(str::to_string),
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            ended(Some("c1")),
+            serde_json::json!({ "kind": "save_ended", "save_id": "s1", "clip_id": "c1" })
+        );
+        assert_eq!(
+            ended(None),
+            serde_json::json!({ "kind": "save_ended", "save_id": "s1", "clip_id": null })
+        );
     }
 }

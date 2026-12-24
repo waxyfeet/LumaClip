@@ -243,6 +243,22 @@ pub enum ConfirmedDelete {
     NotFound,
 }
 
+/// What [`ClipCatalog::tidy_to_cap_keeping`] took out of the library.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibraryTidied {
+    /// Entries dropped because their file had been deleted outside LumaClip.
+    pub missing: usize,
+    /// Unstarred clips deleted, file and entry, to get back under the storage cap.
+    pub pruned: usize,
+}
+
+impl LibraryTidied {
+    /// Whether the library has fewer entries than before.
+    pub fn changed_the_library(&self) -> bool {
+        self.missing + self.pruned > 0
+    }
+}
+
 /// Answers [`ClipCatalog::unreachable_location`] once per folder: asking Windows about a
 /// share that is offline can take seconds, and a library has many clips per folder.
 #[derive(Default)]
@@ -849,6 +865,15 @@ impl ClipCatalog {
 
     /// Removes stale DB rows whose backing `file_path` no longer exists on disk (plus orphaned thumbnails).
     pub fn reconcile_missing_files(&self) -> Result<usize> {
+        self.reconcile_missing_files_asking(&mut Self::is_clip_folder_available)
+    }
+
+    /// [`Self::reconcile_missing_files`] with the question "can this clip's folder be
+    /// reached?" passed in, so that a test can see how often it is asked.
+    fn reconcile_missing_files_asking(
+        &self,
+        folder_is_there: &mut dyn FnMut(&Path) -> bool,
+    ) -> Result<usize> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, file_path, thumbnail_path FROM clips")?;
@@ -857,17 +882,25 @@ impl ClipCatalog {
             .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
 
+        // One answer per folder for this pass. Every question goes to Windows, and about a
+        // card reader with no card in it an answer is slow (about 50 ms each where it was
+        // measured): asked per clip, forty clips on a card that is out cost two seconds
+        // after every save and on every refresh.
+        let mut folders: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
         let missing: Vec<(String, Option<String>)> = rows
             .into_iter()
             .filter_map(|(id, path_str, thumb_str)| {
                 let path = Path::new(&path_str);
-                if !Self::is_clip_folder_available(path) {
+                let folder = path.parent().unwrap_or(path).to_path_buf();
+                let there = *folders.entry(folder).or_insert_with(|| folder_is_there(path));
+                if !there {
                     return None;
                 }
                 match path.try_exists() {
-                    // The folder is asked once more after the miss: a drive that goes away
-                    // between the two questions makes every file on it look deleted.
-                    Ok(false) => Self::is_clip_folder_available(path).then_some((id, thumb_str)),
+                    // The folder is asked once more after the miss, and Windows is asked,
+                    // not the answer from above: a drive that goes away between the two
+                    // questions makes every file on it look deleted.
+                    Ok(false) => folder_is_there(path).then_some((id, thumb_str)),
                     Ok(true) => None,
                     Err(err) => {
                         tracing::warn!("Skipping reconcile check for '{}': {err}", path_str);
@@ -1091,10 +1124,17 @@ impl ClipCatalog {
         max_gb: u32,
         keep_id: Option<&str>,
     ) -> Result<usize> {
+        Ok(self.tidy_to_cap_keeping(max_gb, keep_id)?.pruned)
+    }
+
+    /// [`Self::prune_unstarred_to_cap_keeping`], also saying how many entries it dropped
+    /// because their file was gone: with either number above zero the library has fewer
+    /// entries than before.
+    pub fn tidy_to_cap_keeping(&self, max_gb: u32, keep_id: Option<&str>) -> Result<LibraryTidied> {
         if max_gb == 0 {
-            return Ok(0);
+            return Ok(LibraryTidied::default());
         }
-        let _ = self.reconcile_missing_files()?;
+        let missing = self.reconcile_missing_files()?;
 
         // Clips whose folder cannot be reached right now (card pulled, share offline) are
         // left out altogether. Deleting their entries would free nothing - the files
@@ -1138,7 +1178,7 @@ impl ClipCatalog {
         let mut current = candidates.iter().fold(0u64, |sum, c| sum.saturating_add(c.1));
         if current <= cap_bytes {
             tx.commit()?;
-            return Ok(0);
+            return Ok(LibraryTidied { missing, pruned: 0 });
         }
 
         // A protected clip that is larger than the cap on its own can never be brought under
@@ -1177,7 +1217,7 @@ impl ClipCatalog {
         for path in files_to_remove {
             let _ = remove_file_if_exists(&path);
         }
-        Ok(deleted)
+        Ok(LibraryTidied { missing, pruned: deleted })
     }
 
     fn parse_json_vec_or_legacy_empty<T: for<'de> Deserialize<'de>>(
@@ -2337,6 +2377,120 @@ mod tests {
         assert!(db.get_clip("unmounted1").unwrap().is_some());
         assert!(existing_thumb.exists());
         assert!(!orphaned_thumb.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_is_asked_about_once_however_many_clips_it_holds() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_reconcile_once_{}", Uuid::new_v4()));
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+        for i in 0..30 {
+            let folder = if i < 20 { &a } else { &b };
+            let mp4 = folder.join(format!("clip{i}.mp4"));
+            std::fs::write(&mp4, b"video").unwrap();
+            db.insert_clip(&make_test_clip(&format!("c{i}"), "Clip", "Game", mp4)).unwrap();
+        }
+
+        let mut asked = 0usize;
+        let mut ask = |p: &Path| {
+            asked += 1;
+            ClipCatalog::is_clip_folder_available(p)
+        };
+        assert_eq!(db.reconcile_missing_files_asking(&mut ask).unwrap(), 0);
+        assert_eq!(asked, 2, "thirty clips in two folders: two questions");
+
+        // A file that is gone gets its folder asked once more (the drive may have gone
+        // with it), and only that file's entry is dropped.
+        std::fs::remove_file(a.join("clip3.mp4")).unwrap();
+        let mut asked = 0usize;
+        let mut ask = |p: &Path| {
+            asked += 1;
+            ClipCatalog::is_clip_folder_available(p)
+        };
+        assert_eq!(db.reconcile_missing_files_asking(&mut ask).unwrap(), 1);
+        assert_eq!(asked, 3);
+        assert!(db.get_clip("c3").unwrap().is_none());
+        assert!(db.get_clip("c4").unwrap().is_some());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_reached_keeps_its_entries_and_is_asked_about_once() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_reconcile_away_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+        // The files are not there, and the folder is said to be out of reach.
+        for i in 0..12 {
+            let mp4 = dir.join("card").join(format!("clip{i}.mp4"));
+            db.insert_clip(&make_test_clip(&format!("c{i}"), "Clip", "Game", mp4)).unwrap();
+        }
+        let mut asked = 0usize;
+        let mut away = |_: &Path| {
+            asked += 1;
+            false
+        };
+        assert_eq!(db.reconcile_missing_files_asking(&mut away).unwrap(), 0);
+        assert_eq!(asked, 1);
+        assert_eq!(db.list_clips(&ClipQuery::default()).unwrap().len(), 12);
+
+        // A drive that goes away between the two questions: reachable at first, gone when
+        // asked again after the file was missed. Nothing may be dropped.
+        let mut asked = 0usize;
+        let mut going = |_: &Path| {
+            asked += 1;
+            asked == 1
+        };
+        assert_eq!(db.reconcile_missing_files_asking(&mut going).unwrap(), 0);
+        assert_eq!(asked, 13, "once for the folder, then once more per missed file");
+        assert_eq!(db.list_clips(&ClipQuery::default()).unwrap().len(), 12);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tidying_says_what_it_took_out_of_the_library() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_tidy_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+        let gb = 1024u64 * 1024 * 1024;
+        for (i, id) in ["old", "mid", "new"].into_iter().enumerate() {
+            let mp4 = dir.join(format!("{id}.mp4"));
+            std::fs::write(&mp4, b"video").unwrap();
+            let mut clip = make_test_clip(id, id, "Game", mp4);
+            clip.file_size_bytes = gb * 45 / 100;
+            clip.created_at = Utc::now() - chrono::Duration::seconds(100 - i as i64);
+            db.insert_clip(&clip).unwrap();
+        }
+        let gone = dir.join("gone.mp4");
+        db.insert_clip(&make_test_clip("gone", "Gone", "Game", gone)).unwrap();
+
+        // No cap: nothing is looked at.
+        assert_eq!(db.tidy_to_cap_keeping(0, Some("new")).unwrap(), LibraryTidied::default());
+        assert!(db.get_clip("gone").unwrap().is_some());
+
+        // 1 GB cap, 1.35 GB of clips: the entry without a file goes, then the oldest clip.
+        let tidied = db.tidy_to_cap_keeping(1, Some("new")).unwrap();
+        assert_eq!(tidied, LibraryTidied { missing: 1, pruned: 1 });
+        assert!(tidied.changed_the_library());
+        assert!(db.get_clip("old").unwrap().is_none());
+        assert!(db.get_clip("mid").unwrap().is_some());
+        assert!(db.get_clip("new").unwrap().is_some());
+
+        // Again: nothing left to do, and it says so.
+        let again = db.tidy_to_cap_keeping(1, Some("new")).unwrap();
+        assert_eq!(again, LibraryTidied::default());
+        assert!(!again.changed_the_library());
+        // The older name still gives the number of clips deleted for the cap.
+        assert_eq!(db.prune_unstarred_to_cap_keeping(1, Some("new")).unwrap(), 0);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

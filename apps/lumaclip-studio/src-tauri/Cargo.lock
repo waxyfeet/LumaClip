@@ -1840,6 +1840,7 @@ name = "lumaclip-buffer"
 version = "1.2.0"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "lumaclip-core",
  "parking_lot",
  "serde",

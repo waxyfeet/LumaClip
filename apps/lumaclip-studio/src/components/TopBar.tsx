@@ -3,6 +3,7 @@ import {
   BookmarkPlus,
   CircleDot,
   FolderOpen,
+  Loader2,
   Pause,
   Play,
   Power,
@@ -248,13 +249,24 @@ export function TopBar({
         <button
           type="button"
           className="btn btn-primary"
-          disabled={!replayEnabled || savingReplay}
+          disabled={!replayEnabled}
+          // Busy while a replay is being saved, whoever asked for it: this button, the
+          // hotkey or the tray menu. Not `disabled` for that: a save started by hotkey
+          // would take the keyboard focus away from a button that had it.
+          aria-busy={savingReplay}
+          aria-disabled={savingReplay}
           // The text label is hidden in a narrow window: without these the button had no name.
           title={savingReplay ? "Saving Replay..." : "Save Replay"}
           aria-label={savingReplay ? "Saving Replay..." : "Save Replay"}
-          onClick={onSaveReplay}
+          onClick={() => {
+            if (!savingReplay) onSaveReplay();
+          }}
         >
-          <Save size={13} />
+          {savingReplay ? (
+            <Loader2 size={13} className="icon-spin" aria-hidden="true" />
+          ) : (
+            <Save size={13} />
+          )}
           <span className="btn-compact-label">
             {savingReplay ? "Saving..." : "Save Replay"}
           </span>
