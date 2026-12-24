@@ -424,15 +424,19 @@ impl Default for AudioConfig {
 
 impl AudioConfig {
     /// The bitrate a sound track really has: the encoder and the file both go by this.
-    /// Windows' AAC encoder knows four. More than that (256 and 320 used to be offered)
-    /// means the best of them.
     pub fn track_kbps(&self) -> u32 {
-        match self.aac_bitrate_kbps {
-            0..=112 => 96,
-            113..=144 => 128,
-            145..=176 => 160,
-            _ => 192,
-        }
+        nearest_aac_kbps(self.aac_bitrate_kbps)
+    }
+}
+
+/// The bitrate Windows' AAC encoder uses when it is asked for this one. It knows four; more
+/// than that (256 and 320 used to be offered) means the best of them.
+pub fn nearest_aac_kbps(asked_kbps: u32) -> u32 {
+    match asked_kbps {
+        0..=112 => 96,
+        113..=144 => 128,
+        145..=176 => 160,
+        _ => 192,
     }
 }
 

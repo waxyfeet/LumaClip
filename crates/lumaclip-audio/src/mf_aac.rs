@@ -93,13 +93,7 @@ impl MfAacEncoder {
     pub fn new(bitrate_kbps: u32) -> Result<Self> {
         let sample_rate = 48_000u32;
         let channels = 2u32;
-        // MF AAC supports 96, 128, 160, 192 kbps
-        let bytes_per_sec = match bitrate_kbps {
-            0..=112 => 12_000,
-            113..=144 => 16_000,
-            145..=176 => 20_000,
-            _ => 24_000, // 192 kbps
-        };
+        let bytes_per_sec = lumaclip_core::nearest_aac_kbps(bitrate_kbps) * 1000 / 8;
 
         let com_guard = ComInitGuard::init_multithreaded();
         let mf_guard = MfSessionGuard::startup()?;
