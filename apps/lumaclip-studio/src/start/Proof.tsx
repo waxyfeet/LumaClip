@@ -7,6 +7,7 @@ import { keyCap } from "../kit/keys";
 import { useSaidAboutKeys } from "../settings/devices";
 import { useForm } from "../settings/form";
 import { KeyField } from "../settings/KeyField";
+import { lastName } from "../settings/words";
 import { pictureOf, useLibrary } from "../state/library";
 import { isRecording, telemetry } from "../state/recorder";
 import { useStore } from "../state/store";
@@ -78,7 +79,9 @@ export function Proof({ proof, refused, onDone }: ProofProps) {
         {trouble && <p className="bad">{trouble}</p>}
         <p className="soft">
           {!clip
-            ? hint
+            ? isChoosing
+              ? `It saves ${lastName(draft.buffer.replay_duration_secs)}, in every game.`
+              : hint
             : (clip.notes[0] ??
               (voice === "silent"
                 ? "Your microphone was silent. Say something and press the key again, or choose another microphone above."

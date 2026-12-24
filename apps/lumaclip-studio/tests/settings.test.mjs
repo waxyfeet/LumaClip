@@ -11,6 +11,7 @@ const { PARTS, ROWS, WITHOUT_ROW, isRow } = await loadTs("src/settings/rows.ts")
 const { findRows, findSettings } = await loadTs("src/settings/find.ts");
 const normal = await loadTs("src/settings/normal.ts");
 const words = await loadTs("src/settings/words.ts");
+const start = await loadTs("src/start/sentences.ts");
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
@@ -295,4 +296,45 @@ test("only a lower limit can cost clips", () => {
   eq(words.isLowerLimit(at(50), at(0)), false);
   eq(words.isLowerLimit(at(50), at(50)), false);
   eq(words.isLowerLimit(at(25), at(50)), false);
+});
+
+test("the first start says what is set, and nothing else", () => {
+  const said = (change, around = { microphone: null, startsWithWindows: true }) => {
+    const config = structuredClone(normal.NORMAL);
+    config.buffer.clips_dir = "D:\\Videos";
+    change?.(config);
+    return start.sentences(config, around).map((s) => s.map((p) => (typeof p === "string" ? p : p.text)).join(""));
+  };
+  same(said(), [
+    "While I play, always keep the last 2 minutes, at the game's own size, 60 fps and balanced quality.",
+    "Record the sound of the game, voice chat and my microphone, each on its own track. My microphone is the one Windows uses.",
+    "Put clips in D:\\Videos\\LumaClip. Above 50 GB, move the oldest ones without a star to the Recycle Bin.",
+    "Record games only, and leave the picture out while a private window is in front.",
+    "Start with Windows, and play a sound and show a notice when a clip is safe.",
+  ]);
+  const off = said(
+    (c) => {
+      Object.assign(c.audio, { capture_game_track: false, capture_voice_track: false, capture_mic_track: false });
+      Object.assign(c, { show_save_toast: false });
+      c.sounds.enabled = false;
+      c.buffer.max_unstarred_storage_gb = 0;
+      c.buffer.replay_duration_secs = 60;
+    },
+    { microphone: null, startsWithWindows: false }
+  );
+  assert.match(off[0], /keep the last minute,/);
+  eq(off[1], "Record no sound.");
+  assert.match(off[2], /Let them take as much room as they need\.$/);
+  eq(off[4], "Start only when I open it, and say nothing when a clip is safe.");
+});
+
+test("a voice is only named when the microphone's own track holds one", () => {
+  const lane = (name, peak) => ({ track_index: 0, name, audio_url: "", peaks: [0, peak, 0] });
+  eq(start.voiceIn([lane("Game", 0.9), lane("Microphone", 0.3)]), "heard");
+  eq(start.voiceIn([lane("Game", 0.9), lane("Microphone", 0.004)]), "silent", "a quiet room");
+  eq(start.voiceIn([lane("Game", 0.9)]), null);
+  eq(start.voiceIn([{ ...lane("Mic", 0), peaks: [] }]), null, "not worked out");
+  eq(start.provenText(24_300, "heard"), "It works. 24 seconds, with your voice");
+  eq(start.provenText(24_300, "silent"), "It works. 24 seconds");
+  eq(start.provenText(120_000, null), "It works. 2 minutes");
 });

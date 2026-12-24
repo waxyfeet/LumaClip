@@ -187,10 +187,13 @@ div.fs-line {
   flex: 0 1 300px;
 }
 .fs-proof .set-choosing input {
+  width: 190px;
   height: 38px;
+  text-align: center;
   border: 1px solid var(--live);
   border-radius: 8px;
   background: var(--ground);
+  caret-color: transparent;
 }
 
 /* A notice does not lie on the proof. */
