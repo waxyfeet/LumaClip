@@ -26,7 +26,7 @@ pub fn qpc_now_us() -> i64 {
 
 /// [`qpc_now_us`] less a clock that stands still while the computer sleeps: it grows by the
 /// time slept and by nothing else.
-fn slept_us() -> i64 {
+pub fn slept_us() -> i64 {
     qpc_now_us() - (unsafe { QueryUnbiasedInterruptTimePrecise() } / 10) as i64
 }
 

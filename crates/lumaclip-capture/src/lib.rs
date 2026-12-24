@@ -15,7 +15,7 @@ pub use dxgi_capture::{DxgiOutputCapturer, NoPicture};
 pub use frame_grab::PendingFrameGrab;
 pub use gpu_pipeline::{ColorConvertPipeline, ConvertedSurface, GpuDeviceContext};
 pub use light_meter::LightSample;
-pub use pacer::{qpc_now_us, CfrFramePacer};
+pub use pacer::{qpc_now_us, slept_us, CfrFramePacer};
 pub use wgc_capture::WgcWindowCapturer;
 
 /// A number for a newly captured image, different from every number handed out before in

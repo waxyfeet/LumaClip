@@ -4,6 +4,8 @@
 //!
 //! Every module here starts with `use super::*`, so the imports below are shared by all.
 
+#[allow(dead_code)] // the loop still has all of it itself
+mod camera;
 mod events;
 #[allow(dead_code)] // the loop still writes the replay by itself
 mod footage;
@@ -13,16 +15,21 @@ mod lookout;
 mod recorder_loop;
 mod recovery;
 mod saves;
+#[allow(dead_code)] // the loop still has all of it itself
+mod session;
 mod shots;
 #[allow(dead_code)] // the loop still opens the tracks by itself
 mod sound;
+#[allow(dead_code)] // the loop still has all of it itself
+mod trouble;
 
 pub use events::{DaemonUiEvent, SavedReplayInfo};
 pub use handle::{PipelineCommand, RecorderDetails, RecorderHandle};
-pub use recorder_loop::select_effective_codec;
+pub use camera::select_effective_codec;
 pub use recovery::{list_unsaved_recordings, UnsavedRecordings, UnsavedRetryOutcome};
 pub(crate) use saves::{ensure_output_folder, sanitize_clip_stem};
 
+use camera::*;
 use events::*;
 use footage::*;
 #[cfg(test)]

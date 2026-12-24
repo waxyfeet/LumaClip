@@ -320,25 +320,6 @@ pub(super) fn ring_bitrate_hint_kbps(cfg: &AppConfig) -> u32 {
     cfg.video.resolve_encode_params(hint_h * 16 / 9, hint_h).max_bitrate_kbps
 }
 
-/// Chooses the effective hardware 10-bit codec for the active GPU, automatically falling back
-/// from AV1 10-bit to HEVC 10-bit on RTX 20/30-series GPUs.
-pub fn select_effective_codec(
-    requested: lumaclip_core::VideoCodec,
-    supports_av1_10bit: bool,
-    supports_hevc_10bit: bool,
-) -> Result<lumaclip_core::VideoCodec> {
-    use lumaclip_core::VideoCodec;
-    match (requested, supports_av1_10bit, supports_hevc_10bit) {
-        (VideoCodec::Av110Bit, true, _) => Ok(VideoCodec::Av110Bit),
-        (VideoCodec::Av110Bit, false, true) => Ok(VideoCodec::Hevc10Bit),
-        (VideoCodec::Hevc10Bit, _, true) => Ok(VideoCodec::Hevc10Bit),
-        (VideoCodec::Hevc10Bit, true, false) => Ok(VideoCodec::Av110Bit),
-        (_, false, false) => Err(anyhow!(
-            "No hardware 10-bit AV1 or HEVC NVENC encoder detected on this GPU. LumaClip requires an NVIDIA RTX GPU (RTX 40+ for AV1 10-bit, or RTX 20/30 for HEVC 10-bit)."
-        )),
-    }
-}
-
 pub(super) fn run_pipeline_thread(
     paths: LumaClipPaths,
     config_arc: Arc<RwLock<AppConfig>>,
@@ -2313,25 +2294,6 @@ pub(super) fn finalize_manual_recording(
             ui_notifier.clone(),
         ));
     }
-}
-
-/// The pool slot to hand to the encoder again on this tick, or `None` when the captured
-/// picture has to be converted first.
-///
-/// A slot is encoded again only when all of this holds: the tick is not the first frame of
-/// a GOP (`first_frame_of_gop`), the capturer reports the very picture that was converted
-/// last (`frame_serial` equals `converted_serial`), and the pool still holds that
-/// conversion (`last_converted_slot`, which a rebuilt pool no longer does).
-pub(super) fn slot_to_encode_again(
-    first_frame_of_gop: bool,
-    converted_serial: Option<u64>,
-    frame_serial: u64,
-    last_converted_slot: Option<usize>,
-) -> Option<usize> {
-    if first_frame_of_gop || converted_serial != Some(frame_serial) {
-        return None;
-    }
-    last_converted_slot
 }
 
 #[allow(clippy::too_many_arguments)]
