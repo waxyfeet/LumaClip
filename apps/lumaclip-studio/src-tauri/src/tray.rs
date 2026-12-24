@@ -475,7 +475,7 @@ unsafe fn show_menu(ctx: &TrayContext, hwnd: HWND) {
     let status = ctx.recorder.telemetry_snapshot();
     let keys = ctx.recorder.config.read().hotkeys.clone();
     let newest = newest_clip(&ctx.app.state::<StudioState>());
-    let lines = tray_menu::lines(&status, &keys, newest.as_ref(), keys::recording());
+    let lines = tray_menu::lines(&status, &keys, newest.as_ref(), keys::recording(&status));
 
     let Ok(menu) = CreatePopupMenu() else {
         return;
