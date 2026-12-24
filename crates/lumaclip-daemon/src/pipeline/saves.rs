@@ -14,13 +14,16 @@ pub(super) fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
     }
 }
 
+/// How long a save waits for the newest footage, which is still on its way to the drive when
+/// the key is pressed. After that it saves what is there.
+const WAIT_FOR_NEWEST: Duration = Duration::from_millis(1_500);
+
+/// Saves the footage that was ordered for a replay of `asked_secs` seconds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_replay_save_job(
-    snapshotter: RingSnapshotter,
-    wait_for_gop: Option<(u64, Duration)>,
-    duration_secs: u32,
-    game_name: String,
-    game_exe: String,
+    order: ReplayOrder,
+    asked_secs: u32,
+    footage: Footage,
     cfg: AppConfig,
     paths: LumaClipPaths,
     notify_event: bool,
@@ -30,10 +33,6 @@ pub(super) fn spawn_replay_save_job(
 ) -> Option<JoinHandle<()>> {
     let reply_on_spawn_err = reply.clone();
     let ui_on_spawn_err = ui_notifier.clone();
-    // Ordered here, on the thread that sends the footage off: from now on neither another
-    // game nor the end of the recorder can take it away from this save.
-    let (last_gop, timeout) = wait_for_gop.unzip();
-    let order = snapshotter.order_replay(duration_secs, last_gop);
     match thread::Builder::new()
         .name("lumaclip-save-muxer".into())
         .spawn(move || {
@@ -44,18 +43,9 @@ pub(super) fn spawn_replay_save_job(
             // A crash in here has to end like any failed save: said out loud, with the
             // "saving" sign taken down (the ticket does that when it goes).
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // The partial GOP flushed by the SaveReplay handler travels through the ring
-                // I/O thread; give it a moment to be committed so the snapshot includes it.
-                let replay = order.wait(timeout.unwrap_or_default());
+                let replay = order.wait(WAIT_FOR_NEWEST);
                 waited = requested.elapsed();
-                execute_replay_save_job(
-                    &replay,
-                    &game_name,
-                    &game_exe,
-                    &cfg,
-                    &paths,
-                    &ui_notifier,
-                )
+                execute_replay_save_job(&replay, &footage, &cfg, &paths, &ui_notifier)
             }));
             let res = attempt.unwrap_or_else(|payload| {
                 Err(anyhow!(
@@ -68,7 +58,7 @@ pub(super) fn spawn_replay_save_job(
                     // The times before the arrow: the diagnostics export cuts such a line
                     // off at the path (a clip's file name is a window title).
                     tracing::info!(
-                        "Saved replay {id} in {} ms ({} ms of it until the newest frames were in the buffer) -> {}",
+                        "Saved replay {id} ({asked_secs} s asked for) in {} ms ({} ms of it until the newest frames were in the buffer) -> {}",
                         requested.elapsed().as_millis(),
                         waited.as_millis(),
                         path.display()
@@ -80,7 +70,7 @@ pub(super) fn spawn_replay_save_job(
                         ui_notifier.notify(DaemonUiEvent::ReplaySaved {
                             clip_id: id.clone(),
                             file_path: path.to_string_lossy().into_owned(),
-                            game_name: game_name.clone(),
+                            game_name: footage.game_name.clone(),
                             duration_ms: *dur_ms,
                             notes: Vec::new(),
                         });
@@ -123,30 +113,53 @@ pub(super) fn spawn_replay_save_job(
     }
 }
 
+/// Saves a manual recording that has ended.
 pub(super) fn spawn_manual_save_job(
-    spill_path: PathBuf,
-    gop_count: usize,
-    game_name: String,
-    game_exe: String,
+    recording: SpillWriter,
+    footage: Footage,
     cfg: AppConfig,
     paths: LumaClipPaths,
     ui_notifier: UiNotifier,
 ) -> Option<JoinHandle<()>> {
     // Said here, on the thread that stopped the recording: its save is on the way.
-    let ticket = ui_notifier.begin_save(SaveKind::Recording, &game_name);
+    let ticket = ui_notifier.begin_save(SaveKind::Recording, &footage.game_name);
     let ui_on_spawn_err = ui_notifier.clone();
-    let spill_on_spawn_err = spill_path.clone();
+    let spill_on_spawn_err = recording.path().to_path_buf();
     let spawned = thread::Builder::new()
         .name("lumaclip-save-muxer".into())
         .spawn(move || {
+            let FinishedSpill { file, failure } = match recording.finish() {
+                Ok(finished) => finished,
+                Err(e) => {
+                    drop(ticket);
+                    tracing::error!("There is no recording to save: {e:#}");
+                    ui_notifier.notify(DaemonUiEvent::PipelineError {
+                        message: format!("Failed to save manual recording: {e}"),
+                    });
+                    return;
+                }
+            };
+            let (spill_path, gop_count) = (file.path().to_path_buf(), file.len());
+            // Before the file is let go: from then on a recovery could take it.
             let _claim = SpillSaveClaim::try_claim(&spill_path);
+            drop(file);
+            if gop_count == 0 {
+                drop(ticket);
+                let _ = std::fs::remove_file(&spill_path);
+                if let Some(why) = failure {
+                    ui_notifier.notify(DaemonUiEvent::PipelineError {
+                        message: format!("Nothing was recorded: {why}"),
+                    });
+                }
+                return;
+            }
             // A crash in here ends like a failed save: said out loud, the footage kept.
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_spill_save_job(
                     &spill_path,
                     gop_count,
-                    &game_name,
-                    &game_exe,
+                    &footage.game_name,
+                    &footage.game_exe,
                     &cfg,
                     &paths,
                     &ui_notifier,
@@ -167,9 +180,9 @@ pub(super) fn spawn_manual_save_job(
                     ui_notifier.notify(DaemonUiEvent::ReplaySaved {
                         clip_id: id,
                         file_path: path.to_string_lossy().into_owned(),
-                        game_name,
+                        game_name: footage.game_name,
                         duration_ms: dur_ms,
-                        notes: Vec::new(),
+                        notes: failure.into_iter().collect(),
                     });
                 }
                 Err(e) => {
@@ -288,31 +301,38 @@ pub(super) fn build_unique_clip_dest(
     Ok((now, layout.clips_dir.join(filename)))
 }
 
+/// Writes the footage of `order` as one video into [`LumaClipPaths::proof_dir`], for the
+/// window to play. It does not go in the Library, and nobody is told.
+#[expect(dead_code, reason = "the recorder's loop is going to call it")]
+pub(super) fn write_proof(order: ReplayOrder, _paths: &LumaClipPaths, _cfg: &AppConfig) -> Result<PathBuf> {
+    drop(order);
+    Err(anyhow!("This is not available yet"))
+}
+
 pub(super) fn execute_replay_save_job(
     replay: &ReplaySnapshot,
-    game_name: &str,
-    game_exe: &str,
+    footage: &Footage,
     cfg: &AppConfig,
     paths: &LumaClipPaths,
     ui_notifier: &UiNotifier,
 ) -> Result<(String, PathBuf, u64)> {
     let clip_id = Uuid::new_v4().to_string();
-    let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
+    let (now, mp4_path) = build_unique_clip_dest(&clip_id, &footage.game_name, cfg)?;
 
     if replay.is_empty() {
         return Err(anyhow!(
             "Replay buffer is still filling — try again in 2 seconds"
         ));
     }
-    let mux = mux_replay_to_mp4(replay, cfg.audio.aac_bitrate_kbps, &mp4_path)?;
+    let mux = mux_replay_to_mp4(replay, cfg.audio.track_kbps(), &mp4_path)?;
 
     finalize_saved_clip(
         clip_id,
         now,
         mp4_path,
         mux,
-        game_name,
-        game_exe,
+        &footage.game_name,
+        &footage.game_exe,
         cfg,
         paths,
         ui_notifier,
@@ -367,7 +387,7 @@ pub(super) fn execute_spill_save_job(
                 mux_gop_reader_to_mp4(
                     gop_count - skip,
                     gops.take(gop_count - skip),
-                    cfg.audio.aac_bitrate_kbps,
+                    cfg.audio.track_kbps(),
                     &mp4_path,
                 )
             })

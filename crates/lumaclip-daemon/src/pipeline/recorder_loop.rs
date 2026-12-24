@@ -140,7 +140,7 @@ pub(super) fn resolve_ring_path(cfg: &AppConfig, paths: &LumaClipPaths) -> PathB
 
 pub(super) fn spawn_ring_io_thread(
     mut writer: RingWriter,
-    gop_rx: Receiver<GopChunk>,
+    gop_rx: Receiver<Arc<GopChunk>>,
     dropped_gops: Arc<AtomicU64>,
 ) -> Result<JoinHandle<()>> {
     thread::Builder::new()
@@ -411,7 +411,7 @@ pub(super) fn run_pipeline_thread(
     )?;
 
     let dropped_gops = Arc::new(AtomicU64::new(0));
-    let (mut gop_tx, gop_rx) = bounded::<GopChunk>(8);
+    let (mut gop_tx, gop_rx) = bounded::<Arc<GopChunk>>(8);
     let mut io_thread = Some(spawn_ring_io_thread(
         ring_writer,
         gop_rx,
@@ -425,7 +425,7 @@ pub(super) fn run_pipeline_thread(
     let mut paused = false;
     let mut was_halted = false;
     let mut manual_recording = false;
-    let mut manual_spill: Option<GopSpillFile> = None;
+    let mut manual_spill: Option<SpillWriter> = None;
     let mut dropped_frames = 0u64;
     // Recorded frames that were the frame before, encoded again (see step 9 of the loop).
     let mut repeated_frames = 0u64;
@@ -584,7 +584,7 @@ pub(super) fn run_pipeline_thread(
                                 });
                                 continue;
                             }
-                            match GopSpillFile::create(&spill_path) {
+                            match SpillWriter::create(&spill_path) {
                                 Ok(spill) => {
                                     manual_spill = Some(spill);
                                     manual_recording = true;
@@ -661,16 +661,9 @@ pub(super) fn run_pipeline_thread(
                     // Flush the in-progress GOP first: without this the clip would end at the
                     // last 3-second GOP boundary and miss the 0-3 s right before the hotkey.
                     // The next encoded frame is forced to IDR because `cur_video` is now empty.
-                    // If nothing needs flushing, still wait briefly for the newest GOP already
-                    // handed to the ring I/O thread (a second save in the same instant, or a
-                    // save right after the standby teardown flush).
-                    let mut wait_for_gop: Option<(u64, Duration)> = gop_counter
-                        .checked_sub(1)
-                        .map(|last_id| (last_id, Duration::from_millis(300)));
                     if let Some(ap) = active_pipe.as_mut() {
                         if !ap.cur_video.is_empty() {
                             let flush_end_us = qpc_now_us().max(ap.cur_gop_start_us + 1);
-                            wait_for_gop = Some((gop_counter, Duration::from_millis(1500)));
                             flush_current_gop(
                                 &mut gop_counter,
                                 ap.cur_gop_start_us,
@@ -693,12 +686,17 @@ pub(super) fn run_pipeline_thread(
                             ap.cur_gop_start_us = flush_end_us;
                         }
                     }
+                    let footage = Footage {
+                        game_name: save_game,
+                        game_exe: save_exe,
+                        ..Default::default()
+                    };
+                    // Ordered here, on the thread that sends the footage off: from now on
+                    // neither another game nor the end of the recorder can take it away.
                     let handle = spawn_replay_save_job(
-                        ring_snapshotter.clone(),
-                        wait_for_gop,
+                        ring_snapshotter.order_replay(dur, gop_counter.checked_sub(1)),
                         dur,
-                        save_game,
-                        save_exe,
+                        footage,
                         cfg.clone(),
                         paths.clone(),
                         notify_event,
@@ -1001,7 +999,7 @@ pub(super) fn run_pipeline_thread(
                         || new_ring_path != old_ring_path
                         || target_ring_bitrate_kbps != ring_max_bitrate_kbps;
                     if ring_changed {
-                        let (new_gop_tx, new_gop_rx) = bounded::<GopChunk>(8);
+                        let (new_gop_tx, new_gop_rx) = bounded::<Arc<GopChunk>>(8);
                         drop(std::mem::replace(&mut gop_tx, new_gop_tx));
                         if let Some(h) = io_thread.take() {
                             let _ = h.join();
@@ -1044,7 +1042,7 @@ pub(super) fn run_pipeline_thread(
                                         new_ring_path.display()
                                     ),
                                 });
-                                let (fallback_tx, fallback_rx) = bounded::<GopChunk>(8);
+                                let (fallback_tx, fallback_rx) = bounded::<Arc<GopChunk>>(8);
                                 gop_tx = fallback_tx;
                                 if let Ok((w, s)) = open_split(
                                     RingStorageMode::RamOnly,
@@ -2058,12 +2056,15 @@ pub(super) fn run_pipeline_thread(
                         ("Desktop".to_string(), "explorer.exe".to_string())
                     };
                     let ticket = ui_notifier.begin_save(SaveKind::Replay, &save_game);
+                    let footage = Footage {
+                        game_name: save_game,
+                        game_exe: save_exe,
+                        ..Default::default()
+                    };
                     let handle = spawn_replay_save_job(
-                        ring_snapshotter.clone(),
-                        None,
+                        ring_snapshotter.order_replay(tc.target_secs, None),
                         tc.target_secs,
-                        save_game,
-                        save_exe,
+                        footage,
                         cfg.clone(),
                         paths.clone(),
                         false,
@@ -2250,12 +2251,12 @@ pub(super) fn can_start_manual_recording(has_sticky_game: bool, allow_desktop_re
 pub(super) fn finalize_manual_recording(
     active_pipe: Option<&mut ActivePipeline>,
     gop_counter: &mut u64,
-    gop_tx: &Sender<GopChunk>,
+    gop_tx: &Sender<Arc<GopChunk>>,
     dropped_gops: &Arc<AtomicU64>,
     cfg: &AppConfig,
     paths: &LumaClipPaths,
     manual_recording: &mut bool,
-    manual_spill: &mut Option<GopSpillFile>,
+    manual_spill: &mut Option<SpillWriter>,
     save_game_name: String,
     save_game_exe: String,
     ui_notifier: &UiNotifier,
@@ -2278,7 +2279,7 @@ pub(super) fn finalize_manual_recording(
                 HdrLightStats::default()
             };
             let partial_end_us = qpc_now_us().max(ap.cur_gop_start_us + 1);
-            let partial_gop = GopChunk {
+            let partial_gop = Arc::new(GopChunk {
                 gop_id: *gop_counter,
                 start_pts_us: ap.cur_gop_start_us,
                 end_pts_us: partial_end_us,
@@ -2292,13 +2293,11 @@ pub(super) fn finalize_manual_recording(
                 video_packets: std::mem::take(&mut ap.cur_video),
                 audio_packets: std::mem::take(&mut ap.cur_audio),
                 markers: std::mem::take(&mut ap.cur_markers),
-            };
+            });
             *gop_counter += 1;
             ap.cur_gop_start_us = partial_end_us;
-            if let Some(ref mut spill) = manual_spill {
-                if let Err(e) = spill.push_gop(&partial_gop) {
-                    tracing::warn!("Failed to push partial GOP to manual spill: {e:#}");
-                }
+            if let Some(spill) = manual_spill {
+                spill.push(Arc::clone(&partial_gop));
             }
             // The replay ring needs this GOP too: without it the ring has a gap here and
             // Save Replay can no longer reach anything buffered before the recording stopped.
@@ -2308,26 +2307,19 @@ pub(super) fn finalize_manual_recording(
         }
     }
 
-    if let Some(mut spill) = manual_spill.take() {
-        let _ = spill.flush();
-        let gop_count = spill.len();
-        let spill_path = spill.path().to_path_buf();
-        drop(spill);
-        if gop_count > 0 {
-            if let Some(h) = spawn_manual_save_job(
-                spill_path,
-                gop_count,
-                save_game_name,
-                save_game_exe,
-                cfg.clone(),
-                paths.clone(),
-                ui_notifier.clone(),
-            ) {
-                save_workers.push(h);
-            }
-        } else {
-            let _ = std::fs::remove_file(&spill_path);
-        }
+    if let Some(recording) = manual_spill.take() {
+        let footage = Footage {
+            game_name: save_game_name,
+            game_exe: save_game_exe,
+            ..Default::default()
+        };
+        save_workers.extend(spawn_manual_save_job(
+            recording,
+            footage,
+            cfg.clone(),
+            paths.clone(),
+            ui_notifier.clone(),
+        ));
     }
 }
 
@@ -2366,8 +2358,8 @@ pub(super) fn flush_current_gop(
     cur_audio: &mut Vec<StoredAudioPacket>,
     cur_markers: &mut Vec<HighlightMarker>,
     manual_recording: bool,
-    manual_spill: &mut Option<GopSpillFile>,
-    gop_tx: &Sender<GopChunk>,
+    manual_spill: &mut Option<SpillWriter>,
+    gop_tx: &Sender<Arc<GopChunk>>,
     dropped_gops: &Arc<AtomicU64>,
 ) -> HdrLightStats {
     let hdr_stats = if color_epoch.is_hdr() {
@@ -2379,7 +2371,7 @@ pub(super) fn flush_current_gop(
         HdrLightStats::default()
     };
 
-    let gop = GopChunk {
+    let gop = Arc::new(GopChunk {
         gop_id: *gop_counter,
         start_pts_us,
         end_pts_us: end_pts_us.max(start_pts_us + 1),
@@ -2393,14 +2385,12 @@ pub(super) fn flush_current_gop(
         video_packets: std::mem::take(cur_video),
         audio_packets: std::mem::take(cur_audio),
         markers: std::mem::take(cur_markers),
-    };
+    });
     *gop_counter += 1;
 
     if manual_recording {
-        if let Some(ref mut spill) = manual_spill {
-            if let Err(e) = spill.push_gop(&gop) {
-                tracing::error!("Failed to spill manual GOP to disk: {e:#}");
-            }
+        if let Some(spill) = manual_spill {
+            spill.push(Arc::clone(&gop));
         }
     }
 

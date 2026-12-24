@@ -31,13 +31,13 @@ use crate::game_detect::{
     resolve_game_name, GameLists, UNKNOWN_EXE_NAME,
 };
 use anyhow::{anyhow, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket, LaneStatus};
 use lumaclip_buffer::{
     free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split, scan_spill_gops,
-    GopChunk, GopSpillFile, GopSpillIter, ReplaySnapshot, RingSnapshotter, RingWriter,
-    SpillReadFailure, SpillScan, StoredAudioPacket, StoredVideoPacket,
+    FinishedSpill, GopChunk, GopSpillIter, ReplayOrder, ReplaySnapshot, RingWriter,
+    SpillReadFailure, SpillScan, SpillWriter, StoredAudioPacket, StoredVideoPacket,
 };
 use crate::game_detect::{still_looks_like_a_game, GameQualifier};
 use lumaclip_capture::{
@@ -48,7 +48,7 @@ use lumaclip_core::{
     AppConfig, CaptureMode, ClipCatalog, ClipRecord, ColorSpaceEpoch, DaemonTelemetry,
     HdrLightStats, HighlightMarker, LumaClipPaths, MarkerKind, RecorderHealth, RecorderState,
     ResolutionPreset,
-    RingStorageMode, SaveInProgress, SaveKind, TidyReceipt,
+    RingStorageMode, SaveInProgress, SaveKind, SessionGap, TidyReceipt,
 };
 use crate::health::{judge, Vitals};
 use crate::thumbnails::ThumbnailQueue;
@@ -69,5 +69,24 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
 };
+
+/// What the recorder knows about the footage that it hands over for a save.
+#[derive(Clone, Debug, Default)]
+#[expect(dead_code, reason = "the recorder's loop and the saves are being written against it")]
+struct Footage {
+    game_name: String,
+    game_exe: String,
+    /// What was not recorded in this time, and why, in the user's words.
+    gaps: Vec<SessionGap>,
+    /// Sound tracks that had no source, as they can stand after "without": "your voice".
+    silent: Vec<String>,
+    /// Since when it was being recorded.
+    began: Option<DateTime<Utc>>,
+    /// Taken on the page of the first start, to see that it works.
+    trial: bool,
+}
+
+#[cfg(test)]
+mod save_tests;
 #[cfg(test)]
 mod tests;

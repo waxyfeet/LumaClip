@@ -108,6 +108,11 @@ impl SpillWriter {
         taken
     }
 
+    /// Where the recording is written.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Why the recording has ended by itself, in words for the user. Never waits.
     pub fn failed(&self) -> Option<&str> {
         self.state.failure.get().map(String::as_str)

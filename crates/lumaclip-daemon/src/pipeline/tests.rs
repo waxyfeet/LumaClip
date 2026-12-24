@@ -874,11 +874,11 @@ fn manual_record_blocked_in_game_only_standby_and_finalize_cleans_up() {
     // Verify finalize_manual_recording resets flag, emits ManualRecordToggled(false),
     // and removes an empty spill file cleanly.
     let spill_path = root.join("manual_test.luma");
-    let spill = GopSpillFile::create(&spill_path).unwrap();
+    let spill = SpillWriter::create(&spill_path).unwrap();
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
     let ui_notifier = UiNotifier::new(Some(ui_tx));
     let mut gop_counter = 0u64;
-    let (gop_tx, _gop_rx) = bounded::<GopChunk>(8);
+    let (gop_tx, _gop_rx) = bounded::<Arc<GopChunk>>(8);
     let dropped_gops = Arc::new(AtomicU64::new(0));
     let mut manual_recording = true;
     let mut manual_spill = Some(spill);
@@ -900,6 +900,9 @@ fn manual_record_blocked_in_game_only_standby_and_finalize_cleans_up() {
     );
     assert!(!manual_recording);
     assert!(manual_spill.is_none());
+    for worker in save_workers {
+        worker.join().unwrap();
+    }
     assert!(!spill_path.exists());
     assert!(matches!(
         ui_rx.try_recv().unwrap(),
@@ -941,6 +944,15 @@ fn manual_record_blocked_in_game_only_standby_and_finalize_cleans_up() {
 
     rec.shutdown();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What the recorder says about footage of this game.
+pub(super) fn elden_ring() -> Footage {
+    Footage {
+        game_name: "Elden Ring".into(),
+        game_exe: "eldenring.exe".into(),
+        ..Default::default()
+    }
 }
 
 fn temp_paths(tag: &str) -> (PathBuf, LumaClipPaths, AppConfig) {
@@ -1172,16 +1184,18 @@ fn mark_pipeline_dead_reports_an_unarmed_recorder() {
 /// before the mux result was even looked at.
 #[test]
 fn failed_manual_save_keeps_the_spill_file() {
-    let (root, paths, cfg) = temp_paths("spill_keep");
+    let (root, paths, mut cfg) = temp_paths("spill_keep");
     let spill_path = root.join("manual_failed.luma");
-    std::fs::write(&spill_path, b"LGOP but definitely not a valid record").unwrap();
+    let recording = SpillWriter::create(&spill_path).unwrap();
+    assert!(recording.push(Arc::new(tiny_gop(0))));
+    // A file is where the clips folder should be.
+    cfg.buffer.clips_dir = root.join("not a folder");
+    std::fs::write(&cfg.buffer.clips_dir, b"").unwrap();
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
     let handle = spawn_manual_save_job(
-        spill_path.clone(),
-        2,
-        "Elden Ring".into(),
-        "eldenring.exe".into(),
+        recording,
+        elden_ring(),
         cfg,
         paths,
         UiNotifier::new(Some(ui_tx)),
@@ -1393,11 +1407,9 @@ fn a_replay_save_in_order(tag: &str, mode: RingStorageMode) {
     let save_with = |ui: &UiNotifier, reply: Option<Sender<Result<(String, PathBuf)>>>| {
         let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
         spawn_replay_save_job(
-            snapshotter.clone(),
-            None,
+            snapshotter.order_replay(30, None),
             30,
-            "Elden Ring".into(),
-            "eldenring.exe".into(),
+            elden_ring(),
             cfg.clone(),
             paths.clone(),
             reply.is_none(),
@@ -1471,20 +1483,16 @@ fn a_manual_recording_that_saves_names_its_clip_and_lets_the_spill_go() {
     let (root, paths, cfg) = temp_paths("manual_saved");
     let _cleanup = RemoveFolder(root.clone());
     let spill_path = root.join("manual_ok.luma");
-    let mut spill = GopSpillFile::create(&spill_path).unwrap();
+    let recording = SpillWriter::create(&spill_path).unwrap();
     for id in 0..3 {
-        spill.push_gop(&tiny_gop(id)).unwrap();
+        assert!(recording.push(Arc::new(tiny_gop(id))));
     }
-    spill.flush().unwrap();
-    drop(spill);
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
     let ui = UiNotifier::new(Some(ui_tx));
     spawn_manual_save_job(
-        spill_path.clone(),
-        3,
-        "Elden Ring".into(),
-        "eldenring.exe".into(),
+        recording,
+        elden_ring(),
         cfg,
         paths.clone(),
         ui.clone(),
@@ -1522,11 +1530,9 @@ fn a_replay_save_that_fails_takes_its_sign_down_and_says_why() {
     // By hotkey: the reason comes as a notice.
     let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
     spawn_replay_save_job(
-        snapshotter.clone(),
-        None,
+        snapshotter.order_replay(30, None),
         30,
-        "Elden Ring".into(),
-        "eldenring.exe".into(),
+        elden_ring(),
         cfg.clone(),
         paths.clone(),
         true,
@@ -1552,11 +1558,9 @@ fn a_replay_save_that_fails_takes_its_sign_down_and_says_why() {
     let (reply_tx, reply_rx) = bounded(1);
     let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
     spawn_replay_save_job(
-        snapshotter,
-        None,
+        snapshotter.order_replay(30, None),
         30,
-        "Elden Ring".into(),
-        "eldenring.exe".into(),
+        elden_ring(),
         cfg,
         paths,
         false,
