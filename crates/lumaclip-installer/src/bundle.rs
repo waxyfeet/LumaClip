@@ -1,0 +1,314 @@
+//! The files LumaClipSetup.exe carries: a ZIP appended to the program itself, with a trailer
+//! that says where it begins.
+
+use crate::folders::{paths_refer_same_file, remove_file_if_exists};
+use anyhow::{anyhow, bail, Context, Result};
+use flate2::read::DeflateDecoder;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::Duration;
+
+pub(crate) const BUNDLE_TRAILER_MAGIC: &[u8; 8] = b"LUMAPKG1";
+pub(crate) const BUNDLE_TRAILER_LEN: u64 = 24;
+pub(crate) const BUNDLE_REQUIRED_FILES: [&str; 1] = ["LumaClip.exe"];
+
+#[derive(Debug, Clone)]
+pub(crate) struct BundleEntry {
+    pub(crate) name: String,
+    pub(crate) method: u16,
+    pub(crate) crc32: u32,
+    pub(crate) comp_size: u64,
+    pub(crate) uncomp_size: u64,
+    pub(crate) local_header_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AppendedBundle {
+    pub(crate) zip_offset: u64,
+    pub(crate) entries: Vec<BundleEntry>,
+}
+
+pub(crate) fn read_u16_le(buf: &[u8]) -> u16 {
+    u16::from_le_bytes([buf[0], buf[1]])
+}
+
+pub(crate) fn read_u32_le(buf: &[u8]) -> u32 {
+    u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
+}
+
+pub(crate) fn read_u64_le(buf: &[u8]) -> u64 {
+    u64::from_le_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ])
+}
+
+pub(crate) fn parse_appended_bundle(exe_path: &Path) -> Result<AppendedBundle> {
+    let mut f = fs::File::open(exe_path)
+        .with_context(|| format!("Failed to open installer executable {}", exe_path.display()))?;
+    let total_len = f.metadata()?.len();
+    if total_len < BUNDLE_TRAILER_LEN + 22 {
+        bail!("Installer binary is missing embedded release bundle trailer");
+    }
+
+    f.seek(SeekFrom::Start(total_len - BUNDLE_TRAILER_LEN))?;
+    let mut trailer = [0u8; 24];
+    f.read_exact(&mut trailer)?;
+    if &trailer[16..24] != BUNDLE_TRAILER_MAGIC {
+        bail!(
+            "Installer payload bundle is missing. Build via scripts/build-release.ps1 to package LumaClip.exe, ffmpeg.exe, and ffprobe.exe."
+        );
+    }
+
+    let zip_offset = read_u64_le(&trailer[0..8]);
+    let zip_len = read_u64_le(&trailer[8..16]);
+    if zip_len < 22 || zip_offset + zip_len + BUNDLE_TRAILER_LEN != total_len {
+        bail!("Corrupt embedded bundle trailer offsets");
+    }
+
+    // Locate PKZIP EOCD (0x06054b50) near end of embedded ZIP slice
+    let tail_scan = zip_len.min(65_557) as usize;
+    f.seek(SeekFrom::Start(zip_offset + zip_len - tail_scan as u64))?;
+    let mut tail = vec![0u8; tail_scan];
+    f.read_exact(&mut tail)?;
+
+    let eocd_pos = (0..=tail_scan.saturating_sub(22))
+        .rev()
+        .find(|&i| &tail[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| anyhow!("Missing ZIP End of Central Directory record"))?;
+
+    let entry_count = read_u16_le(&tail[eocd_pos + 10..eocd_pos + 12]) as usize;
+    let cd_size = read_u32_le(&tail[eocd_pos + 12..eocd_pos + 16]) as u64;
+    let cd_offset = read_u32_le(&tail[eocd_pos + 16..eocd_pos + 20]) as u64;
+    if cd_offset + cd_size > zip_len {
+        bail!("Invalid ZIP Central Directory bounds");
+    }
+
+    f.seek(SeekFrom::Start(zip_offset + cd_offset))?;
+    let mut cd_buf = vec![0u8; cd_size as usize];
+    f.read_exact(&mut cd_buf)?;
+
+    let mut cursor = 0usize;
+    let mut entries = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        if cursor + 46 > cd_buf.len() || &cd_buf[cursor..cursor + 4] != b"PK\x01\x02" {
+            bail!("Invalid ZIP Central Directory header");
+        }
+        let method = read_u16_le(&cd_buf[cursor + 10..cursor + 12]);
+        let crc32 = read_u32_le(&cd_buf[cursor + 16..cursor + 20]);
+        let mut comp_size = read_u32_le(&cd_buf[cursor + 20..cursor + 24]) as u64;
+        let mut uncomp_size = read_u32_le(&cd_buf[cursor + 24..cursor + 28]) as u64;
+        let name_len = read_u16_le(&cd_buf[cursor + 28..cursor + 30]) as usize;
+        let extra_len = read_u16_le(&cd_buf[cursor + 30..cursor + 32]) as usize;
+        let comment_len = read_u16_le(&cd_buf[cursor + 32..cursor + 34]) as usize;
+        let mut local_off = read_u32_le(&cd_buf[cursor + 42..cursor + 46]) as u64;
+
+        let name_start = cursor + 46;
+        let extra_start = name_start + name_len;
+        let next = extra_start + extra_len + comment_len;
+        if next > cd_buf.len() {
+            bail!("Truncated ZIP Central Directory entry");
+        }
+        let name = String::from_utf8_lossy(&cd_buf[name_start..extra_start]).into_owned();
+
+        // Parse optional Zip64 extra field (tag 0x0001)
+        let extra = &cd_buf[extra_start..extra_start + extra_len];
+        let mut ex_pos = 0usize;
+        while ex_pos + 4 <= extra.len() {
+            let tag = read_u16_le(&extra[ex_pos..ex_pos + 2]);
+            let sz = read_u16_le(&extra[ex_pos + 2..ex_pos + 4]) as usize;
+            let data = &extra[ex_pos + 4..(ex_pos + 4 + sz).min(extra.len())];
+            if tag == 0x0001 {
+                let mut d_pos = 0usize;
+                if uncomp_size == 0xFFFF_FFFF && d_pos + 8 <= data.len() {
+                    uncomp_size = read_u64_le(&data[d_pos..d_pos + 8]);
+                    d_pos += 8;
+                }
+                if comp_size == 0xFFFF_FFFF && d_pos + 8 <= data.len() {
+                    comp_size = read_u64_le(&data[d_pos..d_pos + 8]);
+                    d_pos += 8;
+                }
+                if local_off == 0xFFFF_FFFF && d_pos + 8 <= data.len() {
+                    local_off = read_u64_le(&data[d_pos..d_pos + 8]);
+                }
+                break;
+            }
+            ex_pos += 4 + sz;
+        }
+
+        entries.push(BundleEntry {
+            name,
+            method,
+            crc32,
+            comp_size,
+            uncomp_size,
+            local_header_offset: local_off,
+        });
+        cursor = next;
+    }
+
+    for req in BUNDLE_REQUIRED_FILES {
+        if !entries
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(req) && e.uncomp_size >= 1024)
+        {
+            bail!("Embedded release bundle is missing required binary: {req}");
+        }
+    }
+
+    for entry in &entries {
+        if !is_safe_bundle_entry_name(&entry.name) {
+            bail!("Unsafe or unsupported entry in embedded bundle: {}", entry.name);
+        }
+    }
+
+    Ok(AppendedBundle {
+        zip_offset,
+        entries,
+    })
+}
+
+/// Licence and build notices of the bundled FFmpeg. Its GPL/LGPL terms require the licence
+/// text to accompany the binaries, so these travel in the payload and are installed next to
+/// `ffmpeg.exe`. They are the only payload entries that are not PE files.
+pub(crate) const BUNDLE_NOTICE_FILES: &[&str] = &["FFMPEG-LICENSE.txt", "FFMPEG-README.txt"];
+
+pub(crate) fn is_bundle_notice_file(name: &str) -> bool {
+    BUNDLE_NOTICE_FILES.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn is_safe_bundle_entry_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".exe") || lower.ends_with(".dll") || is_bundle_notice_file(name)
+}
+
+pub(crate) fn extract_bundle_entry(
+    exe_path: &Path,
+    zip_offset: u64,
+    entry: &BundleEntry,
+    dest_path: &Path,
+) -> Result<()> {
+    let mut src = fs::File::open(exe_path)?;
+    src.seek(SeekFrom::Start(zip_offset + entry.local_header_offset))?;
+    let mut lfh = [0u8; 30];
+    src.read_exact(&mut lfh)?;
+    if &lfh[0..4] != b"PK\x03\x04" {
+        bail!("Invalid ZIP local file header for {}", entry.name);
+    }
+    let name_len = read_u16_le(&lfh[26..28]) as u64;
+    let extra_len = read_u16_le(&lfh[28..30]) as u64;
+    src.seek(SeekFrom::Current((name_len + extra_len) as i64))?;
+
+    let tmp_path = dest_path.with_extension("tmp");
+    let limited = src.take(entry.comp_size);
+    let mut decoder: Box<dyn Read> = match entry.method {
+        0 => Box::new(limited),
+        8 => Box::new(DeflateDecoder::new(limited)),
+        other => bail!("Unsupported ZIP compression method {other} for {}", entry.name),
+    };
+
+    let res = (|| -> Result<()> {
+        let mut out = fs::File::create(&tmp_path)
+            .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
+        let mut hasher = crc32fast::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total_written = 0u64;
+        let mut first_two = [0u8; 2];
+
+        loop {
+            let n = decoder.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if total_written == 0 && n >= 2 {
+                first_two.copy_from_slice(&buf[..2]);
+            } else if total_written < 2 {
+                for (i, &b) in buf[..n].iter().enumerate() {
+                    let idx = total_written as usize + i;
+                    if idx < 2 {
+                        first_two[idx] = b;
+                    }
+                }
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            total_written += n as u64;
+        }
+        out.flush()?;
+        drop(out);
+
+        if total_written != entry.uncomp_size {
+            bail!(
+                "Extracted size mismatch for {}: expected {} bytes, got {}",
+                entry.name,
+                entry.uncomp_size,
+                total_written
+            );
+        }
+        let actual_crc = hasher.finalize();
+        if actual_crc != entry.crc32 {
+            bail!(
+                "CRC32 checksum mismatch for {} (expected {:08x}, got {:08x})",
+                entry.name,
+                entry.crc32,
+                actual_crc
+            );
+        }
+        if &first_two != b"MZ" && !is_bundle_notice_file(&entry.name) {
+            bail!("Extracted binary {} is not a valid PE executable", entry.name);
+        }
+
+        let mut last_err = None;
+        for attempt in 0..8 {
+            let _ = remove_file_if_exists(dest_path);
+            match fs::rename(&tmp_path, dest_path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 7 {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap()).with_context(|| format!("Failed to finalize {}", dest_path.display()))
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+pub(crate) fn write_uninstaller_stub(installer_exe: &Path, stub_len: u64, dest_path: &Path) -> Result<()> {
+    if paths_refer_same_file(installer_exe, dest_path) {
+        return Ok(());
+    }
+    let tmp_path = dest_path.with_extension("tmp");
+    let mut src = fs::File::open(installer_exe)?;
+    let mut out = fs::File::create(&tmp_path)
+        .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
+    let mut reader = Read::by_ref(&mut src).take(stub_len);
+    io::copy(&mut reader, &mut out)?;
+    out.flush()?;
+    drop(out);
+
+    for attempt in 0..8 {
+        let _ = remove_file_if_exists(dest_path);
+        match fs::rename(&tmp_path, dest_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if attempt == 7 {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e)
+                        .with_context(|| format!("Failed to install uninstaller {}", dest_path.display()));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+    Ok(())
+}
