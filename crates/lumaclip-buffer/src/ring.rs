@@ -1046,7 +1046,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 }
 
 /// "Drive D:", or the name of the share for a folder on another computer.
-fn drive_name(path: &Path) -> String {
+pub(crate) fn drive_name(path: &Path) -> String {
     use std::path::{Component, Prefix};
     match path.components().next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -1076,7 +1076,7 @@ pub(crate) fn why_not_written(error: &anyhow::Error, path: &Path) -> String {
         }
         Some(ErrorKind::FileTooLarge) => format!("{drive} cannot hold a file this large."),
         Some(ErrorKind::StorageFull) => format!("{drive} is full."),
-        _ => format!("{drive} does not take any more footage ({}).", error.root_cause()),
+        _ => format!("{drive} could not be written to ({}).", error.root_cause()),
     }
 }
 
@@ -1373,7 +1373,7 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::replay::{ClipGap, LeftOut, LeftOutWhy};
     use lumaclip_core::{BufferConfig, MasteringDisplayMetadata};
@@ -1382,17 +1382,17 @@ mod tests {
     const SEC: i64 = 1_000_000;
 
     /// A folder of its own for a test, removed when the test is over.
-    struct Folder(PathBuf);
+    pub(crate) struct Folder(PathBuf);
 
     impl Folder {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("lumaclip_{name}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
 
-        fn file(&self, name: &str) -> PathBuf {
+        pub(crate) fn file(&self, name: &str) -> PathBuf {
             self.0.join(name)
         }
 
@@ -1412,7 +1412,7 @@ mod tests {
         }
     }
 
-    fn make_gop(id: u64, hdr: bool) -> GopChunk {
+    pub(crate) fn make_gop(id: u64, hdr: bool) -> GopChunk {
         make_gop_with(id, 3840, 2160, 60, VideoCodec::Av110Bit, hdr, 4096)
     }
 
@@ -2029,7 +2029,7 @@ mod tests {
     /// Makes a stretch of a file fail for everybody else, as a dying drive would: a Windows
     /// byte-range lock, which holds until the returned handle is dropped.
     #[cfg(windows)]
-    fn break_file(path: &Path, from: u64, bytes: u32) -> File {
+    pub(crate) fn break_file(path: &Path, from: u64, bytes: u32) -> File {
         use std::os::windows::io::AsRawHandle;
         let holder = OpenOptions::new().read(true).write(true).open(path).unwrap();
         let locked = unsafe {
@@ -2094,7 +2094,7 @@ mod tests {
         let full = why_not_written(&failed(ErrorKind::StorageFull), &here);
         assert!(full == format!("{drive} is full.") || full == too_large, "{full}");
         let other = why_not_written(&failed(ErrorKind::PermissionDenied), &here);
-        assert!(other.starts_with(&format!("{drive} does not take any more footage (")), "{other}");
+        assert!(other.starts_with(&format!("{drive} could not be written to (")), "{other}");
 
         let gone = ('F'..='Z').rev().find(|d| !Path::new(&format!("{d}:\\")).exists());
         if let Some(letter) = gone {

@@ -1,6 +1,7 @@
 pub mod mp4_muxer;
 mod replay;
 pub mod ring;
+mod spill_writer;
 
 pub use mp4_muxer::{
     is_unfinished_output, mux_gop_reader_to_mp4, mux_gops_to_mp4, mux_replay_to_mp4, MuxResult,
@@ -13,3 +14,4 @@ pub use ring::{
     ReplaySnapshot, RingSnapshotter, RingWriter, SpillPart, SpillReadFailure, SpillScan,
     StoredAudioPacket, StoredVideoPacket,
 };
+pub use spill_writer::{FinishedSpill, SpillWriter};
