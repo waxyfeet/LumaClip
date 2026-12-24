@@ -79,17 +79,6 @@ pub(super) struct StickyGame {
     pub(super) name: String,
 }
 
-/// A break between two captured frames longer than this ends the open GOP (same length as
-/// the muxer's splice threshold, so the break is then cut out of saved clips).
-pub(super) const CAPTURE_GAP_SEAL_US: i64 = 2_000_000;
-
-/// Where to end the open GOP when the next frame arrives long after the last one; `None`
-/// for normal frame pacing.
-pub(super) fn capture_gap_seal_end(last_pts_us: i64, last_duration_us: i64, next_pts_us: i64) -> Option<i64> {
-    let end_us = last_pts_us + last_duration_us.max(0);
-    (next_pts_us - end_us > CAPTURE_GAP_SEAL_US).then_some(end_us)
-}
-
 /// A manual recording is refused when its spill folder has less free space than this.
 pub(super) const MANUAL_RECORD_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 

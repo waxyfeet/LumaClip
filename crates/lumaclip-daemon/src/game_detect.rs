@@ -1416,6 +1416,19 @@ fn expand_short_path(path: String) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
+/// Whether nothing beside this window can be seen on its monitor.
+pub(crate) fn fills_its_screen(hwnd: HWND) -> bool {
+    size_and_placement(hwnd).2 == Placement::FullScreen
+}
+
+/// Whether the window in front is one that Privacy Guard hides.
+pub(crate) fn a_private_window_is_in_front(privacy: &PrivacyGuardConfig) -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    program_of(hwnd).is_some_and(|program| {
+        private_name(privacy, &program.exe_name, &window_title(hwnd)).is_some()
+    })
+}
+
 fn size_and_placement(hwnd: HWND) -> (i32, i32, Placement) {
     let mut window = RECT::default();
     let mut monitor = MONITORINFO {

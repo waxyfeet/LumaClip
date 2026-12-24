@@ -3,7 +3,10 @@
 //! so this is done on threads of their own and never on the one that captures.
 
 use super::*;
-use crate::game_detect::{private_name, private_window_in, window_title, ForegroundWindowInfo};
+use crate::game_detect::{
+    a_private_window_is_in_front, fills_its_screen, private_name, private_window_in, window_title,
+    ForegroundWindowInfo,
+};
 use lumaclip_core::PrivacyGuardConfig;
 use parking_lot::Condvar;
 use windows::Win32::Foundation::RECT;
@@ -147,10 +150,13 @@ pub(super) struct Game {
 pub(super) struct Look {
     pub(super) game: Option<Arc<Game>>,
     pub(super) game_is_in_front: bool,
+    pub(super) game_fills_its_screen: bool,
     pub(super) game_is_minimised: bool,
     /// The private window that can be seen in the recording. The game's own can be one, by
     /// its title.
     pub(super) private_window: Option<String>,
+    /// One is in front, also when it cannot be seen in the recording. It may be heard.
+    pub(super) private_window_is_in_front: bool,
     /// The part of the desktop this is about: see [`Wishes::area`].
     pub(super) area: Option<RECT>,
     /// When the last look without a private window began, on the clock of the pictures. What
@@ -210,9 +216,11 @@ impl Finder {
         let in_front = process_of(unsafe { GetForegroundWindow() });
         let seen = Look {
             game_is_in_front: game.as_ref().is_some_and(|game| game.pid == in_front),
+            game_fills_its_screen: shows.is_some_and(fills_its_screen),
             game_is_minimised: shows.is_some_and(|hwnd| unsafe { IsIconic(hwnd) }.as_bool()),
             game,
             private_window,
+            private_window_is_in_front: a_private_window_is_in_front(&wishes.privacy),
             area: wishes.area,
             clean_at_us: 0,
         };
