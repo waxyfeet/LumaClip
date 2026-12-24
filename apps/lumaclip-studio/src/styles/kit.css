@@ -234,6 +234,12 @@
   background: #aab0b8;
   transition: left 0.12s;
 }
+/* Easier to hit than it is large. */
+.switch::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+}
 .switch[aria-checked="true"] {
   background: var(--live);
 }
@@ -272,6 +278,10 @@
 .menu button > span {
   flex: 1;
 }
+/* The choices stand below each other, with the tick or without it. */
+.menu button[aria-checked="false"]:not(:has(svg)) {
+  padding-left: 38px;
+}
 .menu small {
   display: block;
   font-size: 13px;
@@ -291,9 +301,15 @@
   inset: 0;
   z-index: 60;
   display: grid;
+  /* A dialog is never larger than the window. */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   padding: 24px;
   background: rgba(5, 6, 8, 0.72);
+}
+/* What was opened from a dialog lies on it, what was open before it stays below. */
+.cover ~ .popover {
+  z-index: 60;
 }
 .dialog {
   display: flex;

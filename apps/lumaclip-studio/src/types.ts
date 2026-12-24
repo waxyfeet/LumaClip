@@ -545,6 +545,14 @@ export interface ResolvedProgramPath {
   verified: boolean;
 }
 
+/** A program with a window, to pick from. */
+export interface RunningProgram {
+  /** What its file says it is ("Cloud Hopper"), else the name of the file. */
+  name: string;
+  /** The whole path; only the file name where Windows does not tell more. */
+  path: string;
+}
+
 /** Answer of the host's `retry_unsaved_recordings`. */
 export interface UnsavedRetryInfo {
   saved: number;

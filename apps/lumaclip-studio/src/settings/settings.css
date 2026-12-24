@@ -1,0 +1,411 @@
+/* Settings: a list of plain facts, one control in each row. */
+.dialog.settings {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) auto / 204px minmax(0, 1fr);
+  width: 960px;
+  height: 100%;
+  overflow: hidden;
+}
+.settings > .set-head,
+.settings > footer {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+}
+.set-head {
+  height: 62px;
+  padding: 0 12px 0 28px;
+  border-bottom: 1px solid var(--line);
+}
+.set-head strong {
+  flex: 0 0 204px;
+  font: 600 20px/1.2 var(--display);
+}
+.set-head .search {
+  width: 400px;
+  margin-right: auto;
+  background: var(--ground);
+}
+.settings > footer {
+  gap: 10px;
+  min-height: 68px;
+  padding: 12px 20px 12px 28px;
+  border-top: 1px solid var(--line);
+}
+.settings > footer p {
+  text-wrap: pretty;
+}
+
+/* At the left: the parts, and which LumaClip this is. */
+.set-nav {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 16px 12px 18px 16px;
+  overflow: auto;
+}
+.set-nav nav button {
+  display: block;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 8px;
+  color: var(--soft);
+}
+.set-nav nav button:hover {
+  background: var(--lifted);
+  color: var(--ink);
+}
+.set-nav nav button[aria-current="true"] {
+  background: var(--hover);
+  color: var(--ink);
+  font-weight: 600;
+}
+.set-nav p {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  padding-left: 12px;
+}
+/* Easier to hit than its line is high. */
+.set-nav p .link {
+  display: block;
+  padding: 5px 0;
+  margin: -5px 0;
+}
+
+/* The column. Everything in it keeps the same distance from its edges, so that the row
+   that was asked for can be marked over its whole width. */
+.set-column {
+  position: relative;
+  overflow-y: scroll;
+  overscroll-behavior: contain;
+  padding: 0 14px 28px 20px;
+  border-left: 1px solid var(--line);
+}
+.set-column h2,
+.set-summary,
+.set-none,
+.set-foot {
+  padding-inline: 12px;
+}
+.set-column h2 {
+  justify-content: space-between;
+  padding-block: 26px 8px;
+}
+.set-summary {
+  padding-top: 20px;
+  font: 350 19px/1.5 var(--display);
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.set-summary b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.set-none {
+  padding-top: 26px;
+}
+.set-foot {
+  padding-top: 8px;
+}
+
+.set-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 14px;
+  min-height: 56px;
+  padding: 8px 12px;
+}
+.set-row::before {
+  content: "";
+  position: absolute;
+  inset: 0 12px auto;
+  border-top: 1px solid var(--line);
+}
+.set-row h3 {
+  font-size: 15px;
+  font-weight: 500;
+}
+.set-text p {
+  font-size: 13px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.set-text .set-warning {
+  display: flex;
+  gap: 6px;
+  color: var(--bad);
+}
+.set-warning svg {
+  margin-top: 2px;
+}
+.set-column mark {
+  padding: 0 1px;
+  border-radius: 3px;
+  background: var(--edge);
+  color: var(--ink);
+}
+.set-row[data-marked] {
+  border-radius: 8px;
+  background: var(--lifted);
+  box-shadow: inset 3px 0 0 var(--live);
+}
+.set-row[data-failed] {
+  border-radius: 8px;
+  box-shadow: inset 3px 0 0 var(--bad);
+}
+.set-row[data-marked] .set-value,
+.set-row[data-marked] .set-number {
+  background: var(--edge);
+}
+.set-control {
+  grid-column: 3;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.set-below {
+  grid-column: 1 / -1;
+  padding: 8px 0 6px;
+}
+.set-below h4 {
+  margin: 12px 0 6px;
+  font: 600 13px/1.4 var(--sans);
+  color: var(--soft);
+}
+.set-below h4:first-child {
+  margin-top: 0;
+}
+
+/* The way back to what is normal, only at a row that is set to something else. */
+.set-back {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  color: var(--dim);
+}
+.set-back:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* A value that can be changed, and buttons that stand in a row like one. */
+.set-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 36px;
+  max-width: 320px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--lifted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.set-value:hover:enabled {
+  background: var(--hover);
+}
+.set-value.plain {
+  background: none;
+  color: var(--soft);
+}
+.set-value svg {
+  color: var(--soft);
+}
+.set-column :is(input[type="text"], input[type="password"]) {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--ground);
+}
+.set-column :is(input[type="text"], input[type="password"]):focus {
+  border-color: var(--dim);
+  outline: 0;
+}
+.set-column input::placeholder {
+  color: var(--dim);
+}
+.set-number {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding-right: 12px;
+  border-radius: 8px;
+  background: var(--lifted);
+  color: var(--soft);
+}
+.set-column .set-number input {
+  text-align: right;
+  color: var(--ink);
+  padding: 0 0 0 12px;
+  width: auto;
+  border-color: transparent;
+  background: none;
+}
+.set-number:focus-within {
+  box-shadow: inset 0 0 0 1px var(--dim);
+}
+.set-number[data-outside] {
+  box-shadow: inset 0 0 0 1px var(--bad);
+}
+.set-path {
+  display: flex;
+  flex: 1;
+  gap: 8px;
+  width: 400px;
+}
+.set-path input {
+  flex: 1;
+  text-overflow: ellipsis;
+}
+.set-below .set-path {
+  width: auto;
+}
+.set-lines {
+  display: grid;
+  gap: 8px;
+}
+
+/* The volume. */
+.set-range {
+  appearance: none;
+  width: 130px;
+  height: 28px;
+  background: none;
+}
+.set-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--soft) var(--at), var(--edge) var(--at));
+}
+.set-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+/* Choosing a key. */
+.set-key {
+  min-width: 92px;
+  font-family: var(--num);
+}
+.set-choosing {
+  display: grid;
+  justify-items: end;
+  gap: 4px;
+  max-width: 340px;
+  text-align: right;
+}
+.set-column .set-choosing input {
+  width: 176px;
+  text-align: center;
+  border-color: var(--live);
+  caret-color: transparent;
+  cursor: default;
+}
+
+/* Lists: of programs, words, channels, videos and copies. */
+.set-entries {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.set-entries li {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  height: 32px;
+  padding-left: 11px;
+  border-radius: 8px;
+  background: var(--lifted);
+}
+.set-entries li[data-warning] {
+  color: var(--bad);
+}
+.set-entries small {
+  color: var(--dim);
+}
+.set-entries button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--dim);
+}
+.set-entries button:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.set-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.set-add input {
+  flex: 1;
+}
+.set-add + p {
+  margin-top: 8px;
+}
+.set-channel {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: 10px 12px;
+  margin-top: 10px;
+}
+.set-channel label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--soft);
+}
+.set-channel input {
+  font-size: 14px;
+  color: var(--ink);
+}
+.set-channel > :not(label) {
+  grid-column: 1 / -1;
+}
+.set-found ul {
+  max-height: 220px;
+  margin-bottom: 10px;
+  overflow: auto;
+}
+.set-found label,
+.set-copies li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+}
+.set-copies li {
+  min-height: 44px;
+}
+.set-copies li + li {
+  border-top: 1px solid var(--line);
+}
+.set-found input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--soft);
+}
+
+/* A notice stands above the foot with its buttons, not on it. */
+body:has(.settings) .toasts {
+  bottom: 106px;
+}
