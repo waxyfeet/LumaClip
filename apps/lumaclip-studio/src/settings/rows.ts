@@ -237,7 +237,7 @@ export const ROWS = [
     id: "discord-size",
     part: "sharing",
     name: "My Discord takes",
-    note: "Copies for Discord are made to fit this",
+    note: "Copies for Discord are made to fit this, and kept for 14 days",
     words: "limit mb megabytes file size upload nitro boost free",
     fields: ["upload.default_discord_limit_mb"],
     normal: "20 MB",
@@ -276,9 +276,10 @@ export const ROWS = [
   {
     id: "lost",
     part: "storage",
-    name: "Videos in the folder that the Library does not know",
-    note: "Looks through the clips folder, then you choose",
-    words: "lost clips missing import add find scan recover",
+    // A note that LumaClip leaves after a damaged list of clips calls it this.
+    name: "Look for lost clips",
+    note: "Videos in the clips folder that the Library does not know. You choose which ones to add",
+    words: "missing import find scan recover",
   },
   {
     id: "earlier",

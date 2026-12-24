@@ -25,7 +25,7 @@ export function PrivacyPart() {
         id="private"
         note={
           privacy.enabled
-            ? `Nothing is recorded meanwhile, no picture and no sound. On the list: ${listedNow.join("; ") || "nothing"}`
+            ? `Nothing is recorded meanwhile, no picture and no sound.${open === "private" || entries === 0 ? "" : ` On the list: ${listedNow.join("; ")}`}`
             : "Off: password managers and private browser windows are recorded like everything else"
         }
         warning={privacy.enabled && entries === 0 ? "The list is empty, so nothing is left out" : undefined}
@@ -69,7 +69,11 @@ export function PrivacyPart() {
       </Row>
       <Row
         id="never"
-        note={never.length > 0 ? namesOf(never) : "None. Good for a program that LumaClip takes for a game"}
+        note={
+          never.length > 0 && open !== "never"
+            ? namesOf(never)
+            : "For a program that LumaClip takes for a game, or a game you do not want in your clips"
+        }
         below={
           open === "never" && (
             <ProgramList

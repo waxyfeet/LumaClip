@@ -1,7 +1,7 @@
 // Tests of what Settings is made from: the table of rows, the search, the normal values
 // and the sentences. Run with `npm test`.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { loadTs } from "./load-ts.mjs";
@@ -48,10 +48,17 @@ test("every setting has one row, or a reason why it has none", () => {
   same(Object.keys(WITHOUT_ROW).filter((path) => !all.includes(path)), [], "the reasons are about real settings");
 });
 
-test("every row stands in a part", () => {
+test("every row stands in a part and is drawn once", () => {
   const ids = ROWS.map((r) => r.id);
   eq(new Set(ids).size, ids.length, "ids are used once");
   same([...new Set(ROWS.map((r) => r.part))], PARTS.map((p) => p.id), "parts in their order, none empty");
+  const screen = readdirSync(new URL("../src/settings", import.meta.url))
+    .filter((name) => name.endsWith(".tsx"))
+    .map((name) => read(`../src/settings/${name}`))
+    .join("\n");
+  // The six rows with a key are drawn from the list of actions.
+  const drawn = (id) => screen.split(`id="${id}"`).length - 1;
+  same(ids.filter((id) => !id.startsWith("key-") && drawn(id) !== 1), [], "rows of the table on the screen");
   eq(isRow("limit") && !isRow("limits") && !isRow(null), true);
 });
 
@@ -260,4 +267,32 @@ test("what waits for the next game is said before saving", () => {
   );
   eq(said((c) => (c.audio.capture_mic_track = false)), null, "counts at once");
   eq(said((c) => (c.video.fps = 120), { ready_secs: 0.4, recording_secs: null }), null, "nothing to lose");
+});
+
+test("an error of the program is shown at the row it is about", () => {
+  for (const [text, row] of [
+    ['The clips folder "Videos" must be a full path such as D:\\Clips.', "clips-folder"],
+    ['The buffer folder "x" must be a full path such as E:\\Buffer.', "replay-place"],
+    ['The FFmpeg location "x" must be a full path such as C:\\Tools\\ffmpeg.exe.', "ffmpeg"],
+    ['Everything is saved, but Windows did not take the change to "Start with Windows": access denied', "autostart"],
+    ["The disk is full.", null],
+  ]) {
+    eq(words.rowOfError(text), row, text);
+  }
+});
+
+test("the foot names up to three changes and counts the rest", () => {
+  eq(words.changesText([]), "");
+  eq(words.changesText(["Quality"]), "1 change: Quality");
+  eq(words.changesText(["Keep ready", "Quality", "Sounds"]), "3 changes: Keep ready, Quality and Sounds");
+  eq(words.changesText(["Keep ready", "Quality", "Sounds", "Capture"]), "4 changes: Keep ready, Quality and 2 more");
+});
+
+test("only a lower limit can cost clips", () => {
+  const at = (gb) => ({ buffer: { max_unstarred_storage_gb: gb } });
+  eq(words.isLowerLimit(at(50), at(25)), true);
+  eq(words.isLowerLimit(at(0), at(500)), true, "from no limit to one");
+  eq(words.isLowerLimit(at(50), at(0)), false);
+  eq(words.isLowerLimit(at(50), at(50)), false);
+  eq(words.isLowerLimit(at(25), at(50)), false);
 });

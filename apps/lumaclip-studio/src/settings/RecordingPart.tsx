@@ -154,7 +154,7 @@ export function RecordingPart() {
       </Row>
       <Row
         id="always-games"
-        note={always.length > 0 ? namesOf(always) : undefined}
+        note={always.length > 0 && !isListOpen ? namesOf(always) : undefined}
         below={
           isListOpen && (
             <ProgramList

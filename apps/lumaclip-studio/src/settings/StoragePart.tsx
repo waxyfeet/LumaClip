@@ -45,7 +45,7 @@ export function limitText(outlook: StorageOutlook): string {
   }`;
   if (outlook.cap_bytes === 0) return `${used}. Nothing is deleted by itself`;
   if (outlook.over_count > 0) {
-    return `${used}. ${count(outlook.over_count, "clip")} (${roughSize(outlook.over_bytes)}) would go to the Recycle Bin`;
+    return `${count(outlook.over_count, "clip")} (${roughSize(outlook.over_bytes)}) would go to the Recycle Bin with the next clip you save. ${roughSize(outlook.used_bytes)} used now`;
   }
   if (outlook.room_for === null) return used;
   return outlook.room_for > 0

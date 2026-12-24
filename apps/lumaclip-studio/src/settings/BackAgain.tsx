@@ -165,7 +165,7 @@ export function LostRow() {
       }
     >
       <button type="button" className="set-value" disabled={busy} onClick={() => void look()}>
-        Look for lost clips
+        Look now
       </button>
     </Row>
   );

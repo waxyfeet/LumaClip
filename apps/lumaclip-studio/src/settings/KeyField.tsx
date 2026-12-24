@@ -129,6 +129,7 @@ export function KeyField({
       {/* A field and not a button: Space and Enter would press that. */}
       <input
         ref={place}
+        type="text"
         readOnly
         value="Press the keys now"
         aria-label={`Press the new keys for "${name}"`}
