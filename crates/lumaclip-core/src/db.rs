@@ -322,6 +322,13 @@ pub struct TidyReceipt {
     pub came_back: Vec<String>,
 }
 
+impl TidyReceipt {
+    /// Whether the list of clips is another one than before.
+    pub fn changed_the_library(&self) -> bool {
+        self.missing + self.removed.len() + self.came_back.len() > 0
+    }
+}
+
 /// The storage rule: what [`ClipCatalog::tidy`] may take, and what it leaves alone.
 pub struct TidyRules<'a> {
     /// The most that clips without a star may take; 0: no limit, nothing is removed.
