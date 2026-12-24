@@ -1,21 +1,15 @@
-use crate::clipboard::copy_png_and_dib_to_clipboard;
-use crate::process;
+use crate::mp4_index::Mp4Index;
 use crate::tonemap::ToneMapParams;
+use crate::{process, Route};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-const BACKGROUND_SPAWN_FLAGS: u32 = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioTrackPreview {
@@ -36,11 +30,7 @@ pub fn probe_ffmpeg_status(override_path: Option<&Path>) -> (bool, Option<PathBu
     let Ok(bin) = resolve_ffmpeg_binary(override_path) else {
         return (false, None, None);
     };
-    let Ok(out) = Command::new(&bin)
-        .args(["-hide_banner", "-version"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+    let Ok(out) = process::output(Command::new(&bin).args(["-hide_banner", "-version"])) else {
         return (false, None, None);
     };
     if !out.status.success() {
@@ -122,32 +112,15 @@ fn resolve_ffprobe_binary_with_exe_dir(exe_dir: Option<&Path>, ffmpeg_bin: &Path
     PathBuf::from("ffprobe.exe")
 }
 
-/// One value per stream of `path` that `streams` selects (ffprobe's stream specifier),
+/// One line per stream of `path` that `streams` selects (ffprobe's stream specifier),
 /// `None` when ffprobe could not be run or could not read the file.
-fn probe_stream_values(
-    ffmpeg_bin: &Path,
-    path: &Path,
-    streams: &str,
-    entry: &str,
-    spawn_flags: u32,
-) -> Option<Vec<String>> {
-    let ffprobe = resolve_ffprobe_binary(ffmpeg_bin);
-    let output = Command::new(&ffprobe)
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-select_streams",
-            streams,
-            "-show_entries",
-            entry,
-            "-of",
-            "csv=p=0",
-            &path.to_string_lossy(),
-        ])
-        .creation_flags(spawn_flags)
-        .output()
-        .ok()?;
+fn probe_streams(ffmpeg_bin: &Path, path: &Path, streams: &str, entries: &str) -> Option<Vec<String>> {
+    let mut command = Command::new(resolve_ffprobe_binary(ffmpeg_bin));
+    command
+        .args(["-hide_banner", "-v", "error", "-select_streams", streams])
+        .args(["-show_entries", entries, "-of", "csv=p=0"])
+        .arg(path);
+    let output = process::output(&mut command).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -162,51 +135,36 @@ fn probe_stream_values(
 
 /// How many audio streams `path` has. `None`: unknown (ffprobe missing, file unreadable).
 pub fn count_audio_streams(ffmpeg_bin: &Path, path: &Path) -> Option<usize> {
-    probe_stream_values(ffmpeg_bin, path, "a", "stream=index", CREATE_NO_WINDOW)
-        .map(|streams| streams.len())
+    probe_streams(ffmpeg_bin, path, "a", "stream=index").map(|streams| streams.len())
 }
 
 /// FFmpeg's name for the codec of the first video stream of `path` ("h264", "hevc", "av1").
-/// Runs at below-normal priority: nothing waits for it on screen.
 pub fn probe_video_codec_name(ffmpeg_bin: &Path, path: &Path) -> Option<String> {
-    probe_stream_values(ffmpeg_bin, path, "v:0", "stream=codec_name", BACKGROUND_SPAWN_FLAGS)?
-        .into_iter()
-        .next()
+    probe_streams(ffmpeg_bin, path, "v:0", "stream=codec_name")?.into_iter().next()
 }
 
 /// Width, height and FFmpeg's name for the pixel format (e.g. `yuv420p10le`) of the first
 /// video stream of `path`, as a player shows it.
 pub(crate) fn probe_video_shape(ffmpeg_bin: &Path, path: &Path) -> Option<(u32, u32, String)> {
-    let value = |entry: &str| {
-        probe_stream_values(ffmpeg_bin, path, "v:0", entry, CREATE_NO_WINDOW)?
-            .into_iter()
-            .next()
-    };
+    let line = probe_streams(ffmpeg_bin, path, "v:0", "stream=width,height,pix_fmt")?
+        .into_iter()
+        .next()?;
+    let mut values = line.split(',');
     Some((
-        value("stream=width")?.parse().ok()?,
-        value("stream=height")?.parse().ok()?,
-        value("stream=pix_fmt")?,
+        values.next()?.parse().ok()?,
+        values.next()?.parse().ok()?,
+        values.next()?.to_string(),
     ))
 }
 
 /// Returns the container duration of `path` in milliseconds, or `None` if ffprobe is missing
 /// or the file cannot be parsed.
 pub fn probe_media_duration_ms(ffmpeg_bin: &Path, path: &Path) -> Option<u64> {
-    let ffprobe = resolve_ffprobe_binary(ffmpeg_bin);
-    let output = Command::new(&ffprobe)
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "csv=p=0",
-            &path.to_string_lossy(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let mut command = Command::new(resolve_ffprobe_binary(ffmpeg_bin));
+    command
+        .args(["-hide_banner", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(path);
+    let output = process::output(&mut command).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -220,7 +178,33 @@ pub fn probe_media_duration_ms(ffmpeg_bin: &Path, path: &Path) -> Option<u64> {
     (secs.is_finite() && secs > 0.0).then(|| (secs * 1000.0).round() as u64)
 }
 
-fn tmp_path_with_ext(target: &Path, ext: &str) -> PathBuf {
+/// Held while a preview file, or a group of them, is made. Only one is made at a time:
+/// whoever asks for the same meanwhile waits here, and then finds it finished. That also
+/// makes it safe that unfinished files have one fixed name, so that a LumaClip that was
+/// ended half way leaves nothing behind that piles up.
+pub(crate) struct Turn(PathBuf);
+
+static IN_THE_MAKING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static ONE_IS_DONE: Condvar = Condvar::new();
+
+impl Turn {
+    pub(crate) fn wait(what: &Path) -> Self {
+        let mut making = IN_THE_MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        while !making.insert(what.to_path_buf()) {
+            making = ONE_IS_DONE.wait(making).unwrap_or_else(|e| e.into_inner());
+        }
+        Self(what.to_path_buf())
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        IN_THE_MAKING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        ONE_IS_DONE.notify_all();
+    }
+}
+
+pub(crate) fn tmp_path_with_ext(target: &Path, ext: &str) -> PathBuf {
     let stem = target
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -232,13 +216,13 @@ fn tmp_path_with_ext(target: &Path, ext: &str) -> PathBuf {
     }
 }
 
-fn is_nonempty_file(path: &Path) -> bool {
+pub(crate) fn is_nonempty_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
 }
 
-fn finalize_tmp_file(tmp_path: &Path, dest_path: &Path) -> Result<()> {
+pub(crate) fn finalize_tmp_file(tmp_path: &Path, dest_path: &Path) -> Result<()> {
     let len = std::fs::metadata(tmp_path)
         .with_context(|| format!("Missing FFmpeg temp output {}", tmp_path.display()))?
         .len();
@@ -249,9 +233,6 @@ fn finalize_tmp_file(tmp_path: &Path, dest_path: &Path) -> Result<()> {
             dest_path.display()
         ));
     }
-    if dest_path.exists() {
-        let _ = std::fs::remove_file(dest_path);
-    }
     std::fs::rename(tmp_path, dest_path).with_context(|| {
         format!(
             "Failed to atomically rename {} -> {}",
@@ -260,20 +241,6 @@ fn finalize_tmp_file(tmp_path: &Path, dest_path: &Path) -> Result<()> {
         )
     })?;
     Ok(())
-}
-
-/// Goes before the input: where the recording is decoded, and on how many threads. The
-/// processor has better things to do while a game runs, so the graphics card's own decoder
-/// is used where it can be; one thread is enough to feed that.
-pub(crate) fn decoding_options(card_decodes: bool) -> Vec<String> {
-    let threads = process::threads().to_string();
-    let mut options = vec!["-filter_complex_threads".into(), threads.clone()];
-    if card_decodes {
-        options.extend(["-hwaccel", "cuda", "-threads", "1"].map(String::from));
-    } else {
-        options.extend(["-threads".into(), threads]);
-    }
-    options
 }
 
 pub fn run_ffmpeg_with_progress<F>(
@@ -395,143 +362,33 @@ where
     Ok(())
 }
 
-/// Extracts a crisp, properly tone-mapped WebP thumbnail from a clip's midpoint (~60 ms).
-/// Uses GPU Vulkan `libplacebo` first and automatically falls back to calibrated CPU `zscale`.
-pub fn generate_tonemapped_thumbnail(
-    mp4_path: &Path,
-    thumb_path: &Path,
-    duration_ms: u64,
-    is_hdr: bool,
-    max_cll: u16,
-    ffmpeg_override: Option<&Path>,
+/// Runs FFmpeg with what `args` gives for a route, and by the next one if that fails for a
+/// reason that doing less on the graphics card can cure.
+pub(crate) fn run_by_route(
+    ffmpeg: &Path,
+    mut route: Route,
+    cancel: &AtomicBool,
+    args: impl Fn(Route) -> Vec<String>,
 ) -> Result<()> {
-    let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
-    if let Some(parent) = thumb_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let seek_secs = ((duration_ms as f64) / 2000.0).max(0.0);
-    let tmp_path = tmp_path_with_ext(thumb_path, "webp");
-
-    let run_thumb = |vf: &str| -> Result<()> {
-        let out = Command::new(&ffmpeg)
-            .args([
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-noaccurate_seek",
-                "-ss",
-                &format!("{seek_secs:.2}"),
-                "-threads",
-                "2",
-                "-i",
-                &mp4_path.to_string_lossy(),
-                "-an",
-                "-sn",
-                "-dn",
-                "-frames:v",
-                "1",
-                "-vf",
-                vf,
-                "-c:v",
-                "libwebp",
-                "-quality",
-                "82",
-                &tmp_path.to_string_lossy(),
-            ])
-            .creation_flags(BACKGROUND_SPAWN_FLAGS)
-            .output()
-            .context("Failed to run ffmpeg for thumbnail generation")?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "Thumbnail generation failed with {}: {}",
-                out.status,
-                err.trim()
-            ));
+    loop {
+        let mut all: Vec<String> = route.options();
+        all.extend(["-y", "-hide_banner", "-loglevel", "error"].map(String::from));
+        all.extend(args(route));
+        let Err(err) = run_ffmpeg_with_progress_cancellable(ffmpeg, &all, 1.0, cancel, &mut |_| {})
+        else {
+            return Ok(());
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(err);
         }
-        Ok(())
-    };
-
-    let tm = ToneMapParams::default();
-    let res = if is_hdr {
-        let vf_lp = format!("{},scale=640:-2:flags=lanczos", tm.build_libplacebo_filter());
-        match run_thumb(&vf_lp) {
-            Ok(()) => Ok(()),
-            Err(lp_err) => {
-                tracing::warn!(
-                    "libplacebo thumbnail failed ({lp_err:#}), falling back to CPU zscale"
-                );
-                let _ = std::fs::remove_file(&tmp_path);
-                let vf_zs = format!(
-                    "{},scale=640:-2:flags=lanczos",
-                    tm.build_ffmpeg_filter(max_cll)
-                );
-                run_thumb(&vf_zs)
-            }
-        }
-    } else {
-        run_thumb("scale=640:-2:flags=lanczos")
-    };
-
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+        tracing::warn!("FFmpeg with {route:?} failed: {err:#}");
+        route = route.after(&format!("{err:#}")).ok_or(err)?;
     }
-
-    finalize_tmp_file(&tmp_path, thumb_path)
 }
 
-/// Makes the Library thumbnail (640 wide WebP, like a clip's) of a picture that is already
-/// SDR, such as a screenshot's PNG.
-pub fn generate_image_thumbnail(
-    image_path: &Path,
-    thumb_path: &Path,
-    ffmpeg_override: Option<&Path>,
-) -> Result<()> {
-    let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
-    if let Some(parent) = thumb_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_path = tmp_path_with_ext(thumb_path, "webp");
-    let out = Command::new(&ffmpeg)
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "2",
-            "-i",
-            &image_path.to_string_lossy(),
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=640:-2:flags=lanczos",
-            "-c:v",
-            "libwebp",
-            "-quality",
-            "82",
-            &tmp_path.to_string_lossy(),
-        ])
-        .creation_flags(BACKGROUND_SPAWN_FLAGS)
-        .output()
-        .context("Failed to run ffmpeg for thumbnail generation")?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp_path);
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!(
-            "Thumbnail generation failed with {}: {}",
-            out.status,
-            err.trim()
-        ));
-    }
-    finalize_tmp_file(&tmp_path, thumb_path)
-}
-
-/// Generates a fast GPU tone-mapped 1080p SDR H.264 preview proxy for WebView2 playback.
-/// Uses NVDEC hardware decode (`-hwaccel cuda`) + GPU Vulkan `libplacebo` first, with automatic
-/// software-decode and CPU `zscale` fallback, and writes atomically.
+/// Makes the 1080p H.264 film that the editor plays when the window cannot play the
+/// recording itself. An HDR clip is shown the way an SDR copy with the usual look comes out
+/// ([`ToneMapParams::default`]), whatever look is chosen later, so this is not the original.
 pub fn generate_preview_proxy(
     mp4_path: &Path,
     proxy_path: &Path,
@@ -539,6 +396,7 @@ pub fn generate_preview_proxy(
     max_cll: u16,
     ffmpeg_override: Option<&Path>,
 ) -> Result<()> {
+    let _turn = Turn::wait(proxy_path);
     if is_nonempty_file(proxy_path) {
         return Ok(());
     }
@@ -547,116 +405,42 @@ pub fn generate_preview_proxy(
         std::fs::create_dir_all(parent)?;
     }
     let tmp_path = tmp_path_with_ext(proxy_path, "mp4");
-
-    let run_proxy = |vf: &str, use_hwaccel_cuda: bool| -> Result<()> {
-        let mut args: Vec<String> = vec![
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-        ];
-        if use_hwaccel_cuda {
-            args.extend(["-hwaccel".into(), "cuda".into()]);
+    let args = |route: Route| {
+        let mut steps = Vec::new();
+        if is_hdr {
+            steps.push(ToneMapParams::default().filter(route.card_tonemaps, max_cll));
         }
-        args.extend([
-            "-i".into(),
-            mp4_path.to_string_lossy().into_owned(),
-            "-map".into(),
-            "0:v:0".into(),
-            "-an".into(),
-            "-vf".into(),
-            vf.to_string(),
-            "-c:v".into(),
-            "h264_nvenc".into(),
-            "-preset".into(),
-            "p2".into(),
-            "-rc".into(),
-            "vbr".into(),
-            "-cq".into(),
-            "26".into(),
-            "-b:v".into(),
-            "0".into(),
-            "-maxrate".into(),
-            "25M".into(),
-            "-bufsize".into(),
-            "25M".into(),
-            "-rc-lookahead".into(),
-            "0".into(),
-            "-spatial-aq".into(),
-            "0".into(),
-            "-temporal-aq".into(),
-            "0".into(),
-            "-g".into(),
-            "30".into(),
-            "-color_primaries".into(),
-            "bt709".into(),
-            "-color_trc".into(),
-            "bt709".into(),
-            "-colorspace".into(),
-            "bt709".into(),
-            "-color_range".into(),
-            "tv".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-            tmp_path.to_string_lossy().into_owned(),
-        ]);
-        let out = Command::new(&ffmpeg)
-            .args(&args)
-            .creation_flags(BACKGROUND_SPAWN_FLAGS)
-            .output()
-            .context("Failed to run ffmpeg preview proxy")?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "Preview proxy encode failed with {}: {}",
-                out.status,
-                err.trim()
-            ));
-        }
-        Ok(())
-    };
-
-    let run_with_hwaccel_fallback = |vf: &str| -> Result<()> {
-        match run_proxy(vf, true) {
-            Ok(()) => Ok(()),
-            Err(cuda_err) => {
-                tracing::warn!("NVDEC cuda proxy decode failed ({cuda_err:#}), retrying software decode");
-                let _ = std::fs::remove_file(&tmp_path);
-                run_proxy(vf, false)
-            }
-        }
-    };
-
-    let tm = ToneMapParams::default();
-    let res = if is_hdr {
-        let vf_lp = format!(
-            "{},scale=-2:'min(1080,ih)':flags=bilinear,format=nv12",
-            tm.build_libplacebo_filter()
+        steps.push("scale=-2:'min(1080,ih)':flags=bilinear,format=nv12".into());
+        let mut args: Vec<String> = vec!["-i".into(), mp4_path.to_string_lossy().into_owned()];
+        args.extend(["-map", "0:v:0", "-an", "-vf"].map(String::from));
+        args.push(steps.join(","));
+        args.extend(
+            [
+                // Every picture at the time it has in the recording, as in an export.
+                "-fps_mode", "passthrough", "-enc_time_base", "1:90000",
+                "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "26", "-b:v", "0",
+                "-maxrate", "25M", "-bufsize", "25M", "-rc-lookahead", "0", "-spatial-aq", "0",
+                "-temporal-aq", "0", "-g", "30", "-color_primaries", "bt709", "-color_trc",
+                "bt709", "-colorspace", "bt709", "-color_range", "tv", "-movflags", "+faststart",
+            ]
+            .map(String::from),
         );
-        match run_with_hwaccel_fallback(&vf_lp) {
-            Ok(()) => Ok(()),
-            Err(lp_err) => {
-                tracing::warn!(
-                    "libplacebo preview proxy failed ({lp_err:#}), falling back to CPU zscale"
-                );
-                let _ = std::fs::remove_file(&tmp_path);
-                let vf_zs = format!(
-                    "{},scale=-2:'min(1080,ih)':flags=bilinear,format=nv12",
-                    tm.build_ffmpeg_filter(max_cll)
-                );
-                run_with_hwaccel_fallback(&vf_zs)
-            }
-        }
-    } else {
-        run_with_hwaccel_fallback("scale=-2:'min(1080,ih)':flags=bilinear,format=nv12")
+        args.push(tmp_path.to_string_lossy().into_owned());
+        args
     };
-
-    if let Err(e) = res {
+    let route = Route { card_decodes: true, card_tonemaps: is_hdr };
+    let made = run_by_route(&ffmpeg, route, &AtomicBool::new(false), args).and_then(|()| {
+        // It is kept for as long as the clip, so half a film must not get there.
+        let film = Mp4Index::read(&tmp_path)?;
+        if film.bytes_needed > std::fs::metadata(&tmp_path)?.len() {
+            return Err(anyhow!("The preview film is not complete"));
+        }
+        finalize_tmp_file(&tmp_path, proxy_path)
+    });
+    if made.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
     }
-
-    finalize_tmp_file(&tmp_path, proxy_path)
+    made
 }
 
 fn demux_single_audio_track(ffmpeg: &Path, mp4_path: &Path, m4a_path: &Path, idx: usize) -> bool {
@@ -664,27 +448,13 @@ fn demux_single_audio_track(ffmpeg: &Path, mp4_path: &Path, m4a_path: &Path, idx
         return true;
     }
     let tmp_path = tmp_path_with_ext(m4a_path, "m4a");
-    let ok = Command::new(ffmpeg)
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            &mp4_path.to_string_lossy(),
-            "-map",
-            &format!("0:a:{idx}"),
-            "-vn",
-            "-c:a",
-            "copy",
-            "-movflags",
-            "+faststart",
-            &tmp_path.to_string_lossy(),
-        ])
-        .creation_flags(BACKGROUND_SPAWN_FLAGS)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(mp4_path)
+        .args(["-map", &format!("0:a:{idx}"), "-vn", "-c:a", "copy", "-movflags", "+faststart"])
+        .arg(&tmp_path);
+    let ok = process::output(&mut command).is_ok_and(|out| out.status.success());
     if !ok || finalize_tmp_file(&tmp_path, m4a_path).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return false;
@@ -693,23 +463,12 @@ fn demux_single_audio_track(ffmpeg: &Path, mp4_path: &Path, m4a_path: &Path, idx
 }
 
 fn compute_peaks_for_m4a(ffmpeg: &Path, m4a_path: &Path) -> Result<Vec<f32>> {
-    let pcm_out = Command::new(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            &m4a_path.to_string_lossy(),
-            "-ac",
-            "1",
-            "-ar",
-            "2000",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .creation_flags(BACKGROUND_SPAWN_FLAGS)
-        .output()?;
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(m4a_path)
+        .args(["-ac", "1", "-ar", "2000", "-f", "s16le", "pipe:1"]);
+    let pcm_out = process::output(&mut command)?;
 
     let samples: Vec<f32> = pcm_out
         .stdout
@@ -765,6 +524,7 @@ pub fn extract_audio_tracks_and_peaks(
     track_count: usize,
     ffmpeg_override: Option<&Path>,
 ) -> Result<Vec<AudioTrackPreview>> {
+    let _turn = Turn::wait(&cache_dir.join("peaks.json"));
     if let Some(cached) = try_load_cached_audio_tracks_and_peaks(cache_dir, track_count) {
         return Ok(cached);
     }
@@ -803,12 +563,8 @@ pub fn extract_audio_tracks_and_peaks(
             tmp_targets.push((idx, tmp_path, final_path));
         }
 
-        let multi_ok = Command::new(&ffmpeg)
-            .args(&args)
-            .creation_flags(BACKGROUND_SPAWN_FLAGS)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let multi_ok = process::output(Command::new(&ffmpeg).args(&args))
+            .is_ok_and(|out| out.status.success());
 
         if multi_ok {
             for (idx, tmp_path, final_path) in tmp_targets {
@@ -886,235 +642,33 @@ pub fn extract_audio_tracks_and_peaks(
     Ok(out)
 }
 
-/// Returns cached filmstrip JPEG paths if all `frame_count` frames already exist on disk.
-pub fn try_load_cached_filmstrip_frames(cache_dir: &Path, frame_count: usize) -> Option<Vec<PathBuf>> {
-    let mut out = Vec::with_capacity(frame_count);
-    for idx in 0..frame_count {
-        let p = cache_dir.join(format!("filmstrip_{idx}.jpg"));
-        if !is_nonempty_file(&p) {
-            return None;
-        }
-        out.push(p);
-    }
-    Some(out)
-}
-
-/// Generates `frame_count` evenly spaced 160px-wide JPEG filmstrip thumbnails in parallel
-/// for Final Cut Pro-style timeline preview & hover skimming.
-pub fn generate_filmstrip_frames(
-    mp4_path: &Path,
-    cache_dir: &Path,
-    duration_ms: u64,
-    is_hdr: bool,
-    max_cll: u16,
-    frame_count: usize,
-    ffmpeg_override: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
-    let count = frame_count.clamp(4, 24);
-    if let Some(cached) = try_load_cached_filmstrip_frames(cache_dir, count) {
-        return Ok(cached);
-    }
-
-    let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
-    std::fs::create_dir_all(cache_dir)?;
-
-    let dur_secs = (duration_ms as f64 / 1000.0).max(0.2);
-    let tm = ToneMapParams::default();
-    let vf_lp = if is_hdr {
-        format!("{},scale=160:-2:flags=bilinear", tm.build_libplacebo_filter())
-    } else {
-        "scale=160:-2:flags=bilinear".to_string()
-    };
-    let vf_zs = format!(
-        "{},scale=160:-2:flags=bilinear",
-        tm.build_ffmpeg_filter(max_cll)
-    );
-
-    let indices: Vec<usize> = (0..count).collect();
-    let chunk_size = (count + 1) / 2;
-    std::thread::scope(|s| {
-        for chunk in indices.chunks(chunk_size.max(1)) {
-            let ff = &ffmpeg;
-            let vf_primary = &vf_lp;
-            let vf_fallback = &vf_zs;
-            s.spawn(move || {
-                for &idx in chunk {
-                    let dest = cache_dir.join(format!("filmstrip_{idx}.jpg"));
-                    if is_nonempty_file(&dest) {
-                        continue;
-                    }
-                    let frac = (idx as f64 + 0.5) / (count as f64);
-                    let seek_secs = (frac * dur_secs).clamp(0.0, (dur_secs - 0.05).max(0.0));
-                    let tmp = tmp_path_with_ext(&dest, "jpg");
-                    let run_one = |vf: &str| -> bool {
-                        Command::new(ff)
-                            .args([
-                                "-y",
-                                "-hide_banner",
-                                "-loglevel",
-                                "error",
-                                "-noaccurate_seek",
-                                "-ss",
-                                &format!("{seek_secs:.3}"),
-                                "-threads",
-                                "2",
-                                "-i",
-                                &mp4_path.to_string_lossy(),
-                                "-an",
-                                "-sn",
-                                "-dn",
-                                "-frames:v",
-                                "1",
-                                "-vf",
-                                vf,
-                                "-q:v",
-                                "6",
-                                &tmp.to_string_lossy(),
-                            ])
-                            .creation_flags(BACKGROUND_SPAWN_FLAGS)
-                            .status()
-                            .map(|st| st.success())
-                            .unwrap_or(false)
-                    };
-                    let ok = if run_one(vf_primary) {
-                        true
-                    } else if is_hdr {
-                        let _ = std::fs::remove_file(&tmp);
-                        run_one(vf_fallback)
-                    } else {
-                        false
-                    };
-                    if !ok || finalize_tmp_file(&tmp, &dest).is_err() {
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                }
-            });
-        }
-    });
-
-    let mut out = Vec::with_capacity(count);
-    for idx in 0..count {
-        let p = cache_dir.join(format!("filmstrip_{idx}.jpg"));
-        if is_nonempty_file(&p) {
-            out.push(p);
-        }
-    }
-    if out.is_empty() {
-        return Err(anyhow!("Failed to generate filmstrip frames"));
-    }
-    Ok(out)
-}
-
-/// Captures a single still frame at `timestamp_ms` (tone-mapped if HDR, optionally cropped)
-/// and copies it directly to the Windows clipboard as both PNG and CF_DIB.
-pub fn grab_still_frame_to_clipboard(
-    mp4_path: &Path,
-    timestamp_ms: u64,
-    is_hdr: bool,
-    max_cll: u16,
-    tonemap: &ToneMapParams,
-    crop_filter: Option<&str>,
-    ffmpeg_override: Option<&Path>,
-) -> Result<()> {
-    let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
-    let seek_secs = (timestamp_ms as f64) / 1000.0;
-    let uid = format!(
-        "{}_{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let tmp_png = std::env::temp_dir().join(format!("lumaclip_still_{uid}.png"));
-    let tmp_bmp = std::env::temp_dir().join(format!("lumaclip_still_{uid}.bmp"));
-
-    let build_vf = |use_libplacebo: bool| -> String {
-        let mut parts = Vec::new();
-        if is_hdr {
-            if use_libplacebo {
-                parts.push(tonemap.build_libplacebo_filter());
-            } else {
-                parts.push(tonemap.build_ffmpeg_filter(max_cll));
-            }
-        }
-        if let Some(cf) = crop_filter.filter(|s| !s.trim().is_empty()) {
-            parts.push(cf.to_string());
-        }
-        parts.join(",")
-    };
-
-    let run_grab = |vf: &str| -> Result<()> {
-        let mut args: Vec<String> = vec![
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-ss".into(),
-            format!("{seek_secs:.3}"),
-            "-i".into(),
-            mp4_path.to_string_lossy().into_owned(),
-            "-frames:v".into(),
-            "1".into(),
-        ];
-        if !vf.is_empty() {
-            args.extend(["-vf".into(), vf.to_string()]);
-        }
-        args.push(tmp_png.to_string_lossy().into_owned());
-        args.extend(["-frames:v".into(), "1".into()]);
-        if !vf.is_empty() {
-            args.extend(["-vf".into(), vf.to_string()]);
-        }
-        args.push(tmp_bmp.to_string_lossy().into_owned());
-
-        let out = Command::new(&ffmpeg)
-            .args(&args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .context("Failed to run ffmpeg still frame grab")?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "Still frame grab failed with {}: {}",
-                out.status,
-                err.trim()
-            ));
-        }
-        Ok(())
-    };
-
-    let grab_res = if is_hdr {
-        let vf_lp = build_vf(true);
-        match run_grab(&vf_lp) {
-            Ok(()) => Ok(()),
-            Err(lp_err) => {
-                tracing::warn!("libplacebo still grab failed ({lp_err:#}), retrying CPU zscale");
-                let _ = std::fs::remove_file(&tmp_png);
-                let _ = std::fs::remove_file(&tmp_bmp);
-                let vf_zs = build_vf(false);
-                run_grab(&vf_zs)
-            }
-        }
-    } else {
-        run_grab(&build_vf(false))
-    };
-
-    let res = grab_res.and_then(|()| {
-        let png_bytes = std::fs::read(&tmp_png).context("Failed to read captured PNG frame")?;
-        let bmp_bytes = std::fs::read(&tmp_bmp).context("Failed to read captured BMP frame")?;
-        copy_png_and_dib_to_clipboard(&png_bytes, &bmp_bytes)
-    });
-
-    let _ = std::fs::remove_file(&tmp_png);
-    let _ = std::fs::remove_file(&tmp_bmp);
-    res
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn whoever_asks_for_the_same_file_waits_until_it_is_made() {
+        let (this, other) = (Path::new("turn/this.jpg"), Path::new("turn/other.jpg"));
+        let done = AtomicBool::new(false);
+        let first = Turn::wait(this);
+        std::thread::scope(|s| {
+            let second = s.spawn(|| {
+                let _turn = Turn::wait(this);
+                assert!(done.load(Ordering::SeqCst), "both made it at the same time");
+            });
+            // Something else does not have to wait.
+            drop(Turn::wait(other));
+            std::thread::sleep(Duration::from_millis(30));
+            done.store(true, Ordering::SeqCst);
+            drop(first);
+            second.join().unwrap();
+        });
+        drop(Turn::wait(this));
+    }
+
+    #[test]
     fn resolve_ffmpeg_and_ffprobe_prefer_sibling_binaries_first() {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("lumaclip_ffmpeg_resolve_{}_{}", std::process::id(), seq));
+        let root = std::env::temp_dir().join(format!("lumaclip_ffmpeg_resolve_{}", std::process::id()));
         let exe_dir = root.join("app");
         let override_dir = root.join("override");
         std::fs::create_dir_all(&exe_dir).unwrap();

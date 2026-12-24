@@ -5,16 +5,16 @@ use super::*;
 use std::process::Command;
 
 /// Pictures a second in the test clips, unless a test says otherwise.
-const FPS: u32 = 60;
+pub(crate) const FPS: u32 = 60;
 /// The test clips' key frames: about every three seconds as in a recording, and like there
 /// at times that are not whole milliseconds.
 const KEY_FRAMES: u32 = 181;
 const WIDTH: usize = 256;
 const HEIGHT: usize = 144;
 
-struct Bench {
+pub(crate) struct Bench {
     dir: PathBuf,
-    ffmpeg: PathBuf,
+    pub(crate) ffmpeg: PathBuf,
     /// What the test clips are encoded with: something that needs no graphics card, unless a
     /// test says otherwise.
     encoder: &'static [&'static str],
@@ -28,7 +28,7 @@ impl Drop for Bench {
 
 impl Bench {
     /// `None`: no FFmpeg here.
-    fn new(name: &str) -> Option<Self> {
+    pub(crate) fn new(name: &str) -> Option<Self> {
         let ffmpeg = resolve_ffmpeg_binary(None).ok()?;
         if !Command::new(&ffmpeg).arg("-version").output().is_ok_and(|out| out.status.success()) {
             eprintln!("skipping: ffmpeg not found");
@@ -41,11 +41,11 @@ impl Bench {
         Some(Self { dir, ffmpeg, encoder })
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
 
-    fn run(&self, args: &[&str]) -> Vec<u8> {
+    pub(crate) fn run(&self, args: &[&str]) -> Vec<u8> {
         let out = Command::new(&self.ffmpeg)
             .args(["-y", "-hide_banner", "-loglevel", "error"])
             .args(args)
@@ -58,7 +58,7 @@ impl Bench {
     /// A clip of `secs` with `lanes` sound lanes. Every picture shows its number in sixteen
     /// black and white bars, and the sound is noise, so that any place in it can be told
     /// from any other. `times` moves the pictures ("" for evenly spaced ones).
-    fn clip(&self, name: &str, secs: u32, lanes: u32, times: &str) -> PathBuf {
+    pub(crate) fn clip(&self, name: &str, secs: u32, lanes: u32, times: &str) -> PathBuf {
         let path = self.path(name);
         let bars = format!(
             "nullsrc=size={WIDTH}x{HEIGHT}:rate={FPS}:duration={secs},\
@@ -88,10 +88,10 @@ impl Bench {
     }
 
     /// The numbers of the pictures a player shows, in order.
-    fn pictures(&self, path: &Path) -> Vec<u32> {
+    pub(crate) fn pictures(&self, path: &Path) -> Vec<u32> {
         let grey = self.run(&[
             "-i", &path.to_string_lossy(), "-map", "0:v:0", "-fps_mode", "passthrough",
-            "-vf", "format=gray", "-f", "rawvideo", "-",
+            "-vf", &format!("scale={WIDTH}:{HEIGHT}:flags=area,format=gray"), "-f", "rawvideo", "-",
         ]);
         let middle = WIDTH * HEIGHT / 2;
         grey.chunks_exact(WIDTH * HEIGHT)
@@ -108,7 +108,7 @@ impl Bench {
         pcm.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()
     }
 
-    fn request(&self, input: &Path, output: &str, range_ms: (u64, u64), lanes: u8) -> ExportRequest {
+    pub(crate) fn request(&self, input: &Path, output: &str, range_ms: (u64, u64), lanes: u8) -> ExportRequest {
         ExportRequest {
             input_path: input.to_path_buf(),
             output_path: self.path(output),
@@ -135,7 +135,7 @@ impl Bench {
     }
 
     /// Nothing but the named files is left in the folder.
-    fn holds_only(&self, names: &[&str]) {
+    pub(crate) fn holds_only(&self, names: &[&str]) {
         let mut found: Vec<String> = std::fs::read_dir(&self.dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

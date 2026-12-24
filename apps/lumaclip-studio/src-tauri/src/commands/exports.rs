@@ -331,6 +331,7 @@ pub(crate) async fn save_trimmed_clip(
     };
 
     let cancel_for_blocking = Arc::clone(&cancel_flag);
+    let moment = clip.moment();
     let thumb_path = paths.thumbnails_dir.join(format!("{new_id}.webp"));
     let ffmpeg_override = cfg.ffmpeg_path.clone();
     let max_cll = clip.hdr_stats.max_cll;
@@ -345,7 +346,7 @@ pub(crate) async fn save_trimmed_clip(
         let thumb_ok = generate_tonemapped_thumbnail(
             &exp.output_path,
             &thumb_path,
-            exp.duration_ms,
+            exp.map_source_ms(moment).unwrap_or(exp.duration_ms / 2),
             out_is_hdr,
             max_cll,
             ffmpeg_override.as_deref(),
@@ -481,6 +482,7 @@ pub(crate) async fn overwrite_original_clip(
     };
 
     let cancel_for_blocking = Arc::clone(&cancel_flag);
+    let moment = clip.moment();
     let orig_path = clip.file_path.clone();
     let preview_dir = paths.previews_dir.join(&clip.id);
     let thumb_path = paths.thumbnails_dir.join(format!("{}.webp", clip.id));
@@ -518,7 +520,7 @@ pub(crate) async fn overwrite_original_clip(
         let thumb_ok = generate_tonemapped_thumbnail(
             &orig_path,
             &thumb_path,
-            exp.duration_ms,
+            exp.map_source_ms(moment).unwrap_or(exp.duration_ms / 2),
             out_is_hdr,
             max_cll,
             ffmpeg_override.as_deref(),

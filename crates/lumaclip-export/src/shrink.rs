@@ -466,7 +466,7 @@ where
             _ => (0.92, 0.99),
         };
         loop {
-            let mut limited = ffmpeg::decoding_options(route.card_decodes);
+            let mut limited = route.options();
             limited.extend(args.iter().cloned());
             let Err(err) = ffmpeg::run_ffmpeg_with_progress_cancellable(
                 &ffmpeg_bin,

@@ -3,7 +3,10 @@ pub mod discord_fit;
 pub mod ffmpeg;
 #[cfg(test)]
 mod cut_tests;
+#[cfg(test)]
+mod picture_tests;
 mod mp4_index;
+mod pictures;
 mod process;
 pub mod shrink;
 pub mod still;
@@ -12,10 +15,15 @@ pub mod tonemap;
 pub use clipboard::{copy_file_to_clipboard, copy_files_to_clipboard, copy_png_and_dib_to_clipboard};
 pub use discord_fit::{compute_discord_fit_plan, reduced_fps, DiscordFitPlan, MIN_OUTPUT_HEIGHT};
 pub use ffmpeg::{
-    count_audio_streams, extract_audio_tracks_and_peaks, probe_video_codec_name, generate_filmstrip_frames, generate_image_thumbnail, generate_preview_proxy,
-    generate_tonemapped_thumbnail, grab_still_frame_to_clipboard, probe_ffmpeg_status,
-    resolve_ffmpeg_binary, run_ffmpeg_with_progress, run_ffmpeg_with_progress_cancellable,
-    try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
+    count_audio_streams, extract_audio_tracks_and_peaks, generate_preview_proxy,
+    probe_ffmpeg_status, probe_video_codec_name, resolve_ffmpeg_binary, run_ffmpeg_with_progress,
+    run_ffmpeg_with_progress_cancellable, try_load_cached_audio_tracks_and_peaks,
+    AudioTrackPreview,
+};
+pub use pictures::{
+    generate_filmstrip_frames, generate_filmstrip_part, generate_image_thumbnail,
+    generate_tonemapped_thumbnail, grab_still_frame_to_clipboard, render_sdr_still,
+    try_load_cached_filmstrip_frames, StripFrame,
 };
 pub use still::{write_still, WrittenStill};
 pub use tonemap::{ToneMapAlgorithm, ToneMapParams};
@@ -170,7 +178,9 @@ pub struct TrackMixSetting {
     pub muted: bool,
     /// Linear gain: `1.0` = 100%, `0.0` = muted, `2.0` = 200%.
     pub gain: f32,
-    /// Applies FFmpeg `arnndn` / highpass+afftdn speech noise reduction (ideal for Mic track).
+    /// Speech noise reduction (highpass and afftdn), for a microphone. Only when asked for:
+    /// it changes the sound, and the editor cannot play what it does.
+    #[serde(default)]
     pub noise_reduction: bool,
 }
 
@@ -326,10 +336,13 @@ pub const TONEMAP_FILTER_MISSING_NOTICE: &str = "The FFmpeg that LumaClip is usi
 /// Reads the cause of a failed GPU tone-map attempt out of FFmpeg's error output.
 fn classify_tonemap_failure(error_text: &str) -> TonemapFallbackCause {
     // FFmpeg: "[AVFilterGraph @ 0x...] No such filter: 'libplacebo'". Both on one line,
-    // so that a file path which happens to contain the word decides nothing.
+    // so that a file path which happens to contain the word decides nothing. An FFmpeg
+    // without Vulkan altogether says "Invalid device specification "vulkan=...": unknown
+    // device type".
     let filter_missing = error_text.lines().any(|line| {
         let line = line.to_ascii_lowercase();
         line.contains("no such filter") && line.contains("libplacebo")
+            || line.contains("unknown device type") && line.contains("vulkan")
     });
     if filter_missing {
         TonemapFallbackCause::FilterMissing
@@ -526,7 +539,7 @@ where
 
     // Runs FFmpeg once and returns the command line that wrote the file.
     let mut encode = |route: Route, discord_kbps: Option<u32>| -> Result<Vec<String>> {
-        let mut args = ffmpeg::decoding_options(route.card_decodes);
+        let mut args = route.options();
         args.extend(build_export_args_for_segments(
             req,
             tmp_output,
@@ -651,7 +664,7 @@ where
     })
 }
 
-/// What the graphics card does in an export besides encoding.
+/// What the graphics card does besides encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Route {
     card_decodes: bool,
@@ -660,6 +673,27 @@ struct Route {
 }
 
 impl Route {
+    /// For small pictures. The card is slower to start than the processor is to finish.
+    const PROCESSOR: Self = Self { card_decodes: false, card_tonemaps: false };
+
+    /// These go in front of FFmpeg's other arguments.
+    fn options(self) -> Vec<String> {
+        let threads = process::threads().to_string();
+        let mut options = vec!["-filter_complex_threads", &threads];
+        if self.card_tonemaps {
+            // Without this the filter starts Vulkan by itself, twice, half a second each.
+            options.extend(["-init_hw_device", "vulkan=card:NVIDIA", "-filter_hw_device", "card"]);
+        }
+        // The processor has better things to do while a game runs, so the card's own decoder
+        // is used where it can be; one thread is enough to feed that.
+        if self.card_decodes {
+            options.extend(["-hwaccel", "cuda", "-threads", "1"]);
+        } else {
+            options.extend(["-threads", &threads]);
+        }
+        options.into_iter().map(String::from).collect()
+    }
+
     /// What to try after a failure: less on the card, as long as that can cure it. An export
     /// that failed for want of disk space would only take three times as long to fail.
     fn after(self, said: &str) -> Option<Self> {
@@ -1544,12 +1578,7 @@ pub(crate) fn build_export_args_for_segments(
             ExportMode::GpuToneMapSdr { tonemap, use_av1 } => {
                 let mut steps: Vec<String> = Vec::new();
                 if req.src_is_hdr {
-                    let tm_filter = if use_libplacebo {
-                        tonemap.build_libplacebo_filter()
-                    } else {
-                        tonemap.build_ffmpeg_filter(req.src_max_cll)
-                    };
-                    steps.push(tm_filter);
+                    steps.push(tonemap.filter(use_libplacebo, req.src_max_cll));
                 }
                 append_crop_and_speed(&mut steps);
                 let plan = sdr_video_plan(req, eff_w, eff_h, *use_av1, speed, effective_dur_secs);
@@ -1622,12 +1651,7 @@ pub(crate) fn build_export_args_for_segments(
 
                 let mut steps: Vec<String> = Vec::new();
                 if req.src_is_hdr {
-                    let tm_filter = if use_libplacebo {
-                        tonemap.build_libplacebo_filter()
-                    } else {
-                        tonemap.build_ffmpeg_filter(req.src_max_cll)
-                    };
-                    steps.push(tm_filter);
+                    steps.push(tonemap.filter(use_libplacebo, req.src_max_cll));
                 }
                 append_crop_and_speed(&mut steps);
                 if plan.out_width != eff_w || plan.out_height != eff_h {

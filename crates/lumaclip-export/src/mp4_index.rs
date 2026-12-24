@@ -106,12 +106,6 @@ impl Track {
         shown[..shown.partition_point(|f| f.at < secs - ROUNDING_SECS)].last()
     }
 
-    /// Where decoding has to start for the frame at `at`. That frame may be a hidden one.
-    pub fn key_frame_for(&self, at: f64) -> Option<&Frame> {
-        let until = self.frames.partition_point(|f| f.at < at + SAME_SECS);
-        self.frames[..until].iter().rev().find(|f| f.key)
-    }
-
     /// The frames that start in `from..to`.
     pub fn between(&self, from: f64, to: f64) -> &[Frame] {
         let shown = self.shown();
@@ -510,10 +504,6 @@ pub(crate) mod tests {
         // A range that ends at the very moment a frame appears does not hold that frame.
         let last = |secs: f64| video.last_before(secs).map(|f| (f.at * 1000.0).round() as i64);
         assert_eq!([last(0.0), last(0.02), last(0.022), last(9.0)], [None, Some(0), Some(20), Some(40)]);
-        // Decoding for a frame can have to start with a hidden one.
-        let key = |secs: f64| (video.key_frame_for(secs).unwrap().at * 1000.0).round() as i64;
-        assert_eq!([key(0.0), key(0.02), key(-0.02)], [0, 0, -60]);
-        assert!(video.key_frame_for(-0.07).is_none());
     }
 
     #[test]

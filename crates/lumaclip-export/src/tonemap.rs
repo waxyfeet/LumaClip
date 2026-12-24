@@ -51,6 +51,16 @@ fn clamp_finite(val: f32, default: f32, min: f32, max: f32) -> f32 {
 }
 
 impl ToneMapParams {
+    /// The filter that turns HDR pictures into SDR ones, on the graphics card or on the
+    /// processor.
+    pub(crate) fn filter(&self, on_card: bool, measured_max_cll: u16) -> String {
+        if on_card {
+            self.build_libplacebo_filter()
+        } else {
+            self.build_ffmpeg_filter(measured_max_cll)
+        }
+    }
+
     /// Builds a calibrated CPU `zscale` + `tonemap` HDR -> SDR filter string using the clip's
     /// real measured `MaxCLL` peak nits, outputting `nv12` BT.709 TV-range ready for NVENC.
     /// Used as the automatic fallback when Vulkan `libplacebo` is unavailable.

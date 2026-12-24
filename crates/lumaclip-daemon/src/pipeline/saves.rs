@@ -657,6 +657,7 @@ pub(super) fn finalize_saved_clip(
     let thumb_path = paths.thumbnails_dir.join(format!("{clip_id}.webp"));
     let db_file = paths.db_file.clone();
     let ffmpeg_override = cfg.ffmpeg_path.clone();
+    let moment = record.moment();
     let is_hdr = mux.is_hdr;
     let max_cll = mux.hdr_stats.max_cll;
     let ui_thumb = ui_notifier.clone();
@@ -666,7 +667,7 @@ pub(super) fn finalize_saved_clip(
             if generate_tonemapped_thumbnail(
                 &thumb_mp4,
                 &thumb_path,
-                duration_ms,
+                moment,
                 is_hdr,
                 max_cll,
                 ffmpeg_override.as_deref(),
