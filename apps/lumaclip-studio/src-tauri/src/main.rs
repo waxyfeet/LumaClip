@@ -301,6 +301,8 @@ fn main() {
             commands::settings::list_audio_input_devices,
             commands::settings::pick_clips_folder,
             commands::settings::pick_folder,
+            commands::settings::list_running_programs,
+            commands::settings::pick_program,
             commands::settings::pick_ffmpeg_binary,
             commands::settings::check_ffmpeg_status,
             commands::settings::mark_onboarding_completed,

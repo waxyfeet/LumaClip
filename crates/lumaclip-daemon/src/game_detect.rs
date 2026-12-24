@@ -644,6 +644,76 @@ fn program_of(hwnd: HWND) -> Option<Arc<Program>> {
     }))
 }
 
+/// Windows' own programs, which nobody looks for in a list of programs.
+const PARTS_OF_WINDOWS: &[&str] = &[
+    "explorer.exe",
+    "applicationframehost.exe",
+    "lockapp.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "systemsettings.exe",
+    "textinputhost.exe",
+];
+
+/// A program that has a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramWithWindow {
+    /// What people know it by.
+    pub name: String,
+    /// The whole path of its file.
+    pub path: String,
+}
+
+/// The programs that have a window, to choose one from: the one that is on top first, each
+/// once, without LumaClip. Minimised ones too: a game that fills the screen is minimised
+/// while somebody looks at this list.
+///
+/// Reads files to find the names, so it is not for a thread that something waits for.
+pub fn programs_with_windows() -> Vec<ProgramWithWindow> {
+    unsafe extern "system" fn collect(hwnd: HWND, windows: LPARAM) -> BOOL {
+        (*(windows.0 as *mut Vec<HWND>)).push(hwnd);
+        BOOL(1)
+    }
+    let mut windows: Vec<HWND> = Vec::with_capacity(256);
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut windows as *mut Vec<HWND> as isize));
+    }
+    windows.retain(|&hwnd| {
+        let is_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        is_visible
+            && !is_cloaked(hwnd)
+            && ex_style(hwnd) & WS_EX_TOOLWINDOW.0 == 0
+            && !window_title(hwnd).is_empty()
+    });
+    to_choose_from(windows.into_iter().filter_map(program_of))
+        .into_iter()
+        .map(|(exe_name, path)| ProgramWithWindow {
+            name: names::program_display_name(&exe_name, Some(&path)),
+            path,
+        })
+        .collect()
+}
+
+/// Name and path of each program's file, once. A program that Windows does not name is left
+/// out: an entry for it in a list would count for every other one of that kind.
+fn to_choose_from(programs: impl Iterator<Item = Arc<Program>>) -> Vec<(String, String)> {
+    let mut chosen: Vec<(String, String)> = Vec::new();
+    for program in programs {
+        let Some(path) = &program.full_path else {
+            continue;
+        };
+        let is = |name: &&str| program.exe_name.eq_ignore_ascii_case(name);
+        if PARTS_OF_WINDOWS.iter().any(is) || is(&"LumaClip.exe") {
+            continue;
+        }
+        if !chosen.iter().any(|(_, known)| known.eq_ignore_ascii_case(path)) {
+            chosen.push((program.exe_name.clone(), path.clone()));
+        }
+    }
+    chosen
+}
+
 pub fn is_window_still_alive(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
         return false;
@@ -1370,6 +1440,32 @@ fn size_and_placement(hwnd: HWND) -> (i32, i32, Placement) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_of_running_programs_names_each_once_and_no_part_of_windows() {
+        let program = |pid: u32, path: Option<&str>| {
+            Arc::new(Program {
+                pid,
+                exe_name: path.map_or(UNKNOWN_EXE_NAME, |p| p.rsplit('\\').next().unwrap()).into(),
+                full_path: path.map(Into::into),
+            })
+        };
+        let open = [
+            program(1, Some(r"C:\Program Files\LumaClip\LumaClip.exe")),
+            program(2, Some(r"D:\Games\Cloud\CloudHopper.exe")),
+            program(3, Some(r"C:\Windows\explorer.exe")),
+            program(4, None),
+            program(5, Some(r"C:\Apps\Discord.exe")),
+            program(2, Some(r"d:\games\cloud\cloudhopper.exe")),
+            // The same name in another folder is another program.
+            program(6, Some(r"E:\Old\CloudHopper.exe")),
+        ];
+        let paths: Vec<String> = to_choose_from(open.into_iter()).into_iter().map(|(_, path)| path).collect();
+        assert_eq!(
+            paths,
+            [r"D:\Games\Cloud\CloudHopper.exe", r"C:\Apps\Discord.exe", r"E:\Old\CloudHopper.exe"]
+        );
+    }
 
     #[test]
     fn the_desktop_framework_check_is_not_repeated_on_every_poll() {

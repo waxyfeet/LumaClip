@@ -1,6 +1,8 @@
 //! Commands for the settings, the first start and the folders and programs they name.
 
 use crate::*;
+use lumaclip_daemon::game_detect::programs_with_windows;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct FfmpegStatus {
@@ -99,6 +101,12 @@ pub(crate) async fn pick_native_path(pick_folder: bool, title: String) -> Result
                 dialog
                     .SetOptions(flags)
                     .map_err(|e| format!("Failed to set dialog options: {e}"))?;
+                if !pick_folder {
+                    let programs = COMDLG_FILTERSPEC { pszName: w!("Programs"), pszSpec: w!("*.exe") };
+                    dialog
+                        .SetFileTypes(&[programs])
+                        .map_err(|e| format!("Failed to set dialog file types: {e}"))?;
+                }
                 let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
                 dialog
                     .SetTitle(PCWSTR(wide_title.as_ptr()))
@@ -137,6 +145,29 @@ pub(crate) async fn pick_clips_folder() -> Result<Option<String>, String> {
 #[tauri::command]
 pub(crate) async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
     pick_native_path(true, title.unwrap_or_else(|| "Select Folder".into())).await
+}
+
+/// A program with a window, to pick from.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RunningProgram {
+    pub(crate) name: String,
+    pub(crate) path: String,
+}
+
+#[tauri::command]
+pub(crate) async fn list_running_programs() -> Result<Vec<RunningProgram>, String> {
+    let programs = tokio::task::spawn_blocking(programs_with_windows)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(programs
+        .into_iter()
+        .map(|p| RunningProgram { name: p.name, path: p.path })
+        .collect())
+}
+
+#[tauri::command]
+pub(crate) async fn pick_program() -> Result<Option<String>, String> {
+    pick_native_path(false, "Choose a program".into()).await
 }
 
 #[tauri::command]
