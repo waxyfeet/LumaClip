@@ -109,7 +109,8 @@ fn earlier(at: DateTime<Utc>, ms: u64) -> DateTime<Utc> {
 /// the key is pressed. After that it saves what is there.
 const WAIT_FOR_NEWEST: Duration = Duration::from_millis(1_500);
 
-/// Saves the footage that was ordered for a replay of `asked_secs` seconds.
+/// Saves the footage that was ordered for a replay of `asked_secs` seconds. How that went is
+/// told with an event (`notify_event`) or to whoever waits for the `reply`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_replay_save_job(
     order: ReplayOrder,
@@ -145,11 +146,16 @@ pub(super) fn spawn_replay_save_job(
                 Err(e) => {
                     drop(ticket);
                     tracing::error!("No replay was saved: {e:#}");
-                    if notify_event {
-                        ui_notifier.notify(about_a_failed_replay(&e, &cfg));
-                    }
+                    let message = about_a_failed("clip", &e, &cfg);
                     if let Some(tx) = reply {
-                        let _ = tx.send(Err(e));
+                        let _ = tx.send(Err(anyhow!(message.clone())));
+                    }
+                    if notify_event {
+                        ui_notifier.notify(if e.is::<NothingRecorded>() {
+                            DaemonUiEvent::NothingToSave { message }
+                        } else {
+                            DaemonUiEvent::PipelineError { message }
+                        });
                     }
                     return;
                 }
@@ -166,7 +172,9 @@ pub(super) fn spawn_replay_save_job(
             // The "saving" sign comes down first, naming the clip that takes its place; then
             // the clip is announced.
             ticket.saved(&clip.id);
-            if notify_event {
+            // The answer to a button says only that it has worked, not what there is to know
+            // about the clip.
+            if notify_event || !notes.is_empty() {
                 ui_notifier.notify(clip.announcement(&footage.game_name, notes));
             }
             if let Some(tx) = reply {
@@ -220,15 +228,11 @@ impl std::fmt::Display for NotListed {
     }
 }
 
-fn about_a_failed_replay(e: &anyhow::Error, cfg: &AppConfig) -> DaemonUiEvent {
-    if e.is::<NothingRecorded>() {
-        return DaemonUiEvent::NothingToSave { message: e.to_string() };
-    }
-    DaemonUiEvent::PipelineError { message: about_a_failed("clip", e, cfg) }
-}
-
-/// `what`: "clip" or "picture".
+/// Why there is no new `what` ("clip" or "picture") in the library, for the user.
 pub(super) fn about_a_failed(what: &str, e: &anyhow::Error, cfg: &AppConfig) -> String {
+    if e.is::<NothingRecorded>() {
+        return e.to_string();
+    }
     if e.is::<NotListed>() {
         return format!("{e} ({})", e.root_cause());
     }

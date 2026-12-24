@@ -806,8 +806,8 @@ fn a_replay_save_in_order(tag: &str, mode: RingStorageMode) {
     let save_with = |ui: &UiNotifier, reply: Option<Sender<Result<(String, PathBuf)>>>| {
         let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
         spawn_replay_save_job(
-            snapshotter.order_replay(30, None),
-            30,
+            snapshotter.order_replay(3, None),
+            3,
             elden_ring(),
             cfg.clone(),
             paths.clone(),

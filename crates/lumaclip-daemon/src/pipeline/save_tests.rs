@@ -217,13 +217,39 @@ fn a_replay_without_any_footage_is_nothing_to_save_and_not_an_error() {
         .expect("spawn save job")
         .join()
         .unwrap();
-    assert!(reply_rx.try_recv().unwrap().is_err());
+    let told = reply_rx.try_recv().unwrap().unwrap_err();
+    assert!(told.to_string().starts_with("The recording has only just started"), "{told:#}");
     assert!(matches!(
         save_events(&heard).as_slice(),
         [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: None, .. }]
     ));
     assert!(ui.saves_in_progress().is_empty());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The button in the window shows by itself that a save has worked, but not how.
+#[test]
+fn what_there_is_to_know_about_a_clip_is_told_also_when_it_was_saved_by_button() {
+    let (root, paths, cfg) = temp_paths("by_button");
+    let _cleanup = RemoveFolder(root);
+    let save = |asked_secs| {
+        let (ui, heard) = listener();
+        let (reply_tx, reply_rx) = bounded(1);
+        let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
+        let order = replay_of([tiny_gop(0), tiny_gop(1)], &paths);
+        let (cfg, paths) = (cfg.clone(), paths.clone());
+        spawn_replay_save_job(order, asked_secs, elden_ring(), cfg, paths, false, ui, Some(reply_tx), ticket)
+            .expect("spawn save job")
+            .join()
+            .unwrap();
+        assert!(reply_rx.try_recv().unwrap().is_ok());
+        save_events(&heard)
+    };
+    assert_eq!(save(2).len(), 2, "started and ended");
+    match save(30).as_slice() {
+        [_, _, DaemonUiEvent::ReplaySaved { notes, .. }] => assert_eq!(notes, &["0:02 of 0:30"]),
+        other => panic!("unexpected events: {other:?}"),
+    }
 }
 
 /// A piece in the codec that the window plays as it is. Not a picture anybody could decode.
