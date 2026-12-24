@@ -166,15 +166,13 @@ pub fn list_monitors() -> Result<Vec<MonitorEntry>> {
 /// settings from before monitors had an id hold. `None`: that monitor is not connected.
 pub fn resolve_monitor(id: Option<&str>, index: u32) -> Option<u32> {
     let (adapter, _) = find_nvidia_adapter().ok()?;
-    let connected = connected_monitors();
     match id {
-        Some(id) if !connected.is_empty() => {
+        Some(id) => {
+            let connected = connected_monitors();
             let monitor = connected.iter().find(|m| m.id.eq_ignore_ascii_case(id))?;
             output_showing(&adapter, monitor).map(|(idx, _)| idx)
         }
-        // Also when Windows names no monitor at all, which it does while its lock screen is
-        // in front: nothing can be recorded then, and the reason is not a missing monitor.
-        _ => outputs(&adapter).map(|(idx, ..)| idx).find(|idx| *idx == index),
+        None => outputs(&adapter).map(|(idx, ..)| idx).find(|idx| *idx == index),
     }
 }
 
@@ -211,8 +209,6 @@ impl ConnectedMonitor {
     }
 }
 
-/// Empty when Windows does not say: the displays cannot be read while its lock screen or a
-/// security question is in front.
 pub(crate) fn connected_monitors() -> Vec<ConnectedMonitor> {
     active_display_paths()
         .iter()

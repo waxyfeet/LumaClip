@@ -288,13 +288,7 @@ impl DxgiOutputCapturer {
         if self.monitors.is_empty() {
             return get_output6_by_index(&adapter, self.monitor_index);
         }
-        let connected = connected_monitors();
-        if connected.is_empty() {
-            // The lock screen is in front. Asking for the picture of the output known so far
-            // brings the right reason.
-            return Ok(self.output6.clone());
-        }
-        connected
+        connected_monitors()
             .iter()
             .filter(|m| self.monitors.iter().any(|mine| mine.id == m.id))
             .find_map(|m| output_showing(&adapter, m))

@@ -14,7 +14,8 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HWND, RO_E_CLOSED, S_OK};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
@@ -399,8 +400,19 @@ impl WgcWindowCapturer {
 
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { tex.GetDesc(&mut src_desc) };
-            let resized = content_size.Width != self.last_size.Width
-                || content_size.Height != self.last_size.Height;
+            let buffer_size = SizeInt32 {
+                Width: src_desc.Width as i32,
+                Height: src_desc.Height as i32,
+            };
+            // The part of the buffer that shows the window. One that has just shrunk leaves
+            // the rest of a buffer of the old size as it was; one that has just grown does
+            // not fit into it.
+            let visible_size = SizeInt32 {
+                Width: content_size.Width.min(buffer_size.Width).max(2),
+                Height: content_size.Height.min(buffer_size.Height).max(2),
+            };
+            // A buffer of exactly the window's size needs no new pool, whatever came before.
+            let resized = content_size != self.last_size && content_size != buffer_size;
             let readable_in_place =
                 src_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
 
@@ -429,7 +441,7 @@ impl WgcWindowCapturer {
             } else {
                 // Copy this one frame and close it, as every frame was up to 1.1.0.
                 self.held = None;
-                self.copy_to_latched(&tex, &src_desc)?;
+                copy_visible(&self.gpu, &tex, &src_desc, visible_size, &mut self.latched_copy)?;
                 // The copy is the picture handed out from here on, whatever happens to
                 // the pool below, so it gets its number now. (If the rebuild fails, the
                 // size stays as it was and the next frame tries again.)
@@ -455,48 +467,51 @@ impl WgcWindowCapturer {
                     }
                 }
             }
-            self.last_size = SizeInt32 {
-                Width: content_size.Width.min(src_desc.Width as i32).max(2),
-                Height: content_size.Height.min(src_desc.Height as i32).max(2),
-            };
+            self.last_size = visible_size;
         }
 
         Ok(self.current_texture())
     }
+}
 
-    fn copy_to_latched(
-        &mut self,
-        src: &ID3D11Texture2D,
-        src_desc: &D3D11_TEXTURE2D_DESC,
-    ) -> Result<()> {
-        unsafe {
-            let needs_realloc = match self.latched_copy.as_ref() {
-                None => true,
-                Some(ex) => {
-                    let mut ex_desc = D3D11_TEXTURE2D_DESC::default();
-                    ex.GetDesc(&mut ex_desc);
-                    ex_desc.Width != src_desc.Width
-                        || ex_desc.Height != src_desc.Height
-                        || ex_desc.Format != src_desc.Format
-                }
-            };
-
-            if needs_realloc {
-                let mut dst_desc = *src_desc;
-                dst_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                dst_desc.MiscFlags = 0;
-                dst_desc.Usage = D3D11_USAGE_DEFAULT;
-                dst_desc.CPUAccessFlags = 0;
-                let mut dst = None;
-                self.gpu.device.CreateTexture2D(&dst_desc, None, Some(&mut dst))?;
-                self.latched_copy = dst;
+/// Copies the top left part of `src` into `copy`, which becomes a texture of just that size.
+fn copy_visible(
+    gpu: &GpuDeviceContext,
+    src: &ID3D11Texture2D,
+    src_desc: &D3D11_TEXTURE2D_DESC,
+    size: SizeInt32,
+    copy: &mut Option<ID3D11Texture2D>,
+) -> Result<()> {
+    let (width, height) = (size.Width as u32, size.Height as u32);
+    unsafe {
+        let needs_realloc = match copy.as_ref() {
+            None => true,
+            Some(ex) => {
+                let mut ex_desc = D3D11_TEXTURE2D_DESC::default();
+                ex.GetDesc(&mut ex_desc);
+                ex_desc.Width != width
+                    || ex_desc.Height != height
+                    || ex_desc.Format != src_desc.Format
             }
+        };
 
-            if let Some(ref dst) = self.latched_copy {
-                self.gpu.context.CopyResource(dst, src);
-            }
-            Ok(())
+        if needs_realloc {
+            let mut dst_desc = *src_desc;
+            dst_desc.Width = width;
+            dst_desc.Height = height;
+            dst_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            dst_desc.MiscFlags = 0;
+            dst_desc.Usage = D3D11_USAGE_DEFAULT;
+            dst_desc.CPUAccessFlags = 0;
+            *copy = None;
+            gpu.device.CreateTexture2D(&dst_desc, None, Some(copy))?;
         }
+
+        if let Some(dst) = copy {
+            let visible = D3D11_BOX { left: 0, top: 0, front: 0, right: width, bottom: height, back: 1 };
+            gpu.context.CopySubresourceRegion(&*dst, 0, 0, 0, 0, src, 0, Some(&visible));
+        }
+        Ok(())
     }
 }
 
@@ -549,6 +564,57 @@ mod tests {
             let delivered_per_sec = 1.0 / (refreshes_between * refresh);
             assert!(delivered_per_sec >= 60.0 - 1e-6, "{hz} Hz gives {delivered_per_sec:.1}");
         }
+    }
+
+    /// Needs an NVIDIA adapter, no window and no screen.
+    #[test]
+    fn the_first_picture_of_a_window_that_has_shrunk_shows_the_window_only() {
+        use crate::cursor_overlay::test_support::read_back;
+        use windows::Win32::Graphics::Direct3D11::{D3D11_SUBRESOURCE_DATA, D3D11_USAGE_DEFAULT};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            return eprintln!("skipped: no NVIDIA adapter");
+        };
+        // A buffer of 64x48 in which the window has shrunk to 33x20: the rest is left over.
+        let (window, left_over) = (0xFF20_40C8u32, 0xFFFF_FFFFu32);
+        let pixels: Vec<u32> = (0..64 * 48)
+            .map(|i| if i % 64 < 33 && i / 64 < 20 { window } else { left_over })
+            .collect();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 48,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr() as *const _,
+            SysMemPitch: 64 * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut src = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, Some(&data), Some(&mut src)) }.unwrap();
+        let src = src.unwrap();
+
+        let mut copy = None;
+        let size = SizeInt32 { Width: 33, Height: 20 };
+        copy_visible(&gpu, &src, &desc, size, &mut copy).expect("copy");
+        let shown = copy.clone().unwrap();
+        let mut shown_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { shown.GetDesc(&mut shown_desc) };
+        assert_eq!((shown_desc.Width, shown_desc.Height), (33, 20));
+        let bytes = read_back(&gpu.device, &gpu.context, &shown, 4);
+        assert_eq!(bytes.len(), 33 * 20 * 4);
+        assert!(bytes.chunks_exact(4).all(|px| px == window.to_le_bytes()));
+
+        // The next picture of that size goes into the same texture.
+        copy_visible(&gpu, &src, &desc, size, &mut copy).expect("copy");
+        assert_eq!(copy.unwrap().as_raw(), shown.as_raw());
     }
 
     // ---- A real capture of a window this test owns ---------------------------------
