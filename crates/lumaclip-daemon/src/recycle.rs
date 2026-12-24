@@ -213,10 +213,14 @@ fn read_number(hive: HKEY, key: &str, name: PCWSTR) -> Option<u32> {
     answer.is_ok().then_some(number)
 }
 
-/// `path` as the shell takes it: ended with a zero, and without the `\\?\` that it does not
-/// understand in front of a drive letter.
-fn for_the_shell(path: &Path) -> Vec<u16> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+/// `path` as the shell takes it: ended with a zero, with `\` where somebody wrote "D:/Clips"
+/// (the rest of Windows understands that, the shell does not), and without the `\\?\` that
+/// it does not understand in front of a drive letter.
+pub fn for_the_shell(path: &Path) -> Vec<u16> {
+    const SLASH: u16 = b'/' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let wide: Vec<u16> =
+        path.as_os_str().encode_wide().map(|c| if c == SLASH { BACKSLASH } else { c }).collect();
     let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
     let plain = match wide.strip_prefix(prefix.as_slice()) {
         Some(rest) if rest.get(1) == Some(&u16::from(b':')) => rest,
@@ -561,6 +565,19 @@ mod tests {
         assert!(answer.was_for_good && !answer.is_in_the_bin, "{answer:?} {performed:?}");
         assert!(file.exists());
         assert_eq!(what_became_of_it(performed, answer, is_there(&file)), Err(NotRemoved::NoRecycleBin));
+    }
+
+    /// The listener stops the delete, as in the test above.
+    #[test]
+    fn a_folder_that_was_written_with_other_slashes_is_the_same_one() {
+        let dir = TestDir::new();
+        let file = dir.file("clip.mp4");
+        let written = Path::new(&dir.0.to_string_lossy().replace('\\', "/")).join("clip.mp4");
+        let (performed, answer) = ask_windows(&written, FOF_NO_UI).unwrap();
+        assert!(answer.was_for_good, "Windows did not find it: {performed:?}");
+        assert!(file.exists());
+        assert_eq!(for_the_shell(&written), for_the_shell(&file));
+        assert!(Drive::of(Path::new("//no-such-server-lumaclip/share/clip.mp4")).is_none());
     }
 
     #[test]

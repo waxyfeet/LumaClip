@@ -1,8 +1,8 @@
 //! Dragging clips out of the window into another program, as files.
 
 use crate::*;
+use lumaclip_daemon::recycle::for_the_shell;
 use std::cell::{Cell, RefCell};
-use windows::core::HSTRING;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::{
@@ -104,7 +104,8 @@ fn data_object(files: &[PathBuf]) -> windows::core::Result<IDataObject> {
     let mut items = Vec::with_capacity(files.len());
     for file in files {
         let mut item = std::ptr::null_mut();
-        unsafe { SHParseDisplayName(&HSTRING::from(file.as_os_str()), None, &mut item, 0, None)? };
+        let file = for_the_shell(file);
+        unsafe { SHParseDisplayName(PCWSTR(file.as_ptr()), None, &mut item, 0, None)? };
         items.push(ItemId(item));
     }
     let ids: Vec<*const ITEMIDLIST> = items.iter().map(|item| item.0.cast_const()).collect();
@@ -163,6 +164,9 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "video").unwrap();
         }
+        // From a clips folder that somebody wrote with these slashes.
+        let written = PathBuf::from(files[0].to_string_lossy().replace('\\', "/"));
+        assert_eq!(files_in(&data_object(&[written]).unwrap()), files[..1]);
         for chosen in [&files[..1], &files[..2], &files[..]] {
             let data = data_object(chosen).unwrap();
             assert_eq!(files_in(&data), chosen);
