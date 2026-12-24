@@ -2,7 +2,7 @@
 import { Icon } from "../kit/icons";
 import { keyCap } from "../kit/keys";
 import { useConfig } from "../state/config";
-import { saveNow } from "../state/recorder";
+import { pause, saveNow } from "../state/recorder";
 import type { RecorderHealth, RecorderReport, SoundLane } from "../types";
 import { clock } from "../utils/format";
 import { laneName } from "../utils/sound";
@@ -13,16 +13,16 @@ interface HoldsProps {
   health: RecorderHealth;
   /** Null: not known yet. */
   report: RecorderReport | null;
-  /** The main button here plays the last seconds; false: something else is to be done first. */
-  proofFirst: boolean;
+  /** By hand, until it is told to go on. */
+  paused: boolean;
 }
 
-export function Holds({ health, report, proofFirst }: HoldsProps) {
+export function Holds({ health, report, paused }: HoldsProps) {
   const key = useConfig()?.hotkeys.save_replay;
   const { lamp, ready_secs, target_secs } = health;
   const closed = lamp === "closed";
-  // Nothing comes in then: how loud it is now says nothing about what was recorded.
-  const lanes = closed || lamp === "hidden" ? [] : report?.lanes;
+  // How loud it is now says nothing about what was recorded before.
+  const lanes = closed || lamp === "hidden" ? [] : (report?.lanes ?? []);
   const ready = clock(ready_secs * 1000);
   const full = ready_secs >= target_secs;
   return (
@@ -40,22 +40,29 @@ export function Holds({ health, report, proofFirst }: HoldsProps) {
           {closed ? (
             <>
               <p className="soft">It stays until the next game starts.</p>
-              <button type="button" className="btn main big" onClick={() => void saveNow()}>
+              <button type="button" className="btn main" onClick={() => void saveNow()}>
                 Save last {ready}
                 {key && <kbd>{keyCap(key)}</kbd>}
               </button>
             </>
-          ) : lanes === undefined ? null : (
-            lanes.length > 0 && (
-              <ul className="rec-lanes">
-                {lanes.map((lane) => (
-                  <Lane key={lane.name} lane={lane} />
-                ))}
-              </ul>
-            )
+          ) : paused ? (
+            <>
+              <p className="soft">Nothing is added to it until you start again.</p>
+              <button type="button" className="btn main" onClick={() => void pause(false)}>
+                Record again
+              </button>
+            </>
+          ) : lamp === "hidden" ? (
+            <p className="soft">Recording goes on by itself as soon as that is off the screen.</p>
+          ) : (
+            <ul className="rec-lanes">
+              {lanes.map((lane) => (
+                <Lane key={lane.name} lane={lane} />
+              ))}
+            </ul>
           )}
         </div>
-        <Proof readySecs={ready_secs} main={proofFirst && !closed} />
+        <Proof readySecs={ready_secs} main={!paused && !closed} />
       </div>
     </section>
   );

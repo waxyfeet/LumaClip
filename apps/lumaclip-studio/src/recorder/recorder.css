@@ -64,12 +64,15 @@
 }
 .rec-holds {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: minmax(0, 1fr) 290px;
   gap: 26px;
   margin-top: 14px;
 }
-.rec-holds .btn.big {
-  margin-top: 14px;
+.rec-holds .btn {
+  margin-top: 12px;
+}
+.rec-proof .btn {
+  margin: 0;
 }
 .rec-lanes li {
   display: grid;
@@ -185,13 +188,19 @@
 
 .rec-acts {
   display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
 }
+/* A long key goes under the label. */
 .rec-acts .btn {
-  height: 46px;
-  padding: 0 10px;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  height: auto;
+  min-height: 46px;
+  padding: 6px 8px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
 }
 .rec .rec-quiet {
   display: flex;

@@ -64,7 +64,9 @@ export function Popover({
   useEffect(() => {
     const button = anchor.current;
     const elsewhere = (e: PointerEvent) => {
-      const target = e.target as Node;
+      const target = e.target as Element;
+      // A question that was asked from in here lies on top.
+      if (target.closest(".cover")) return;
       if (!box.current?.contains(target) && !button?.contains(target)) close.current();
     };
     window.addEventListener("pointerdown", elsewhere, true);
@@ -88,7 +90,8 @@ export function Popover({
       className={`popover ${className}`}
       role={role}
       aria-label={label}
-      style={at ?? { visibility: "hidden", left: 0, top: 0 }}
+      // Until it has its place it is unseen, but what is in it can have the keyboard already.
+      style={at ?? { opacity: 0, left: 0, top: 0 }}
     >
       {children}
     </div>,
