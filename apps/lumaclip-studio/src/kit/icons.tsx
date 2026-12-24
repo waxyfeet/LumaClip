@@ -28,6 +28,7 @@ const ICONS = {
   folder: <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3l1.8 2H14a1.5 1.5 0 0 1 1.5 1.5V13a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 13z" />,
   tall: <rect x="6" y="2" width="6" height="14" rx="1.5" />,
   wide: <rect x="2" y="5" width="14" height="8" rx="1.5" />,
+  square: <rect x="3.5" y="3.5" width="11" height="11" rx="1.5" />,
   ok: <path d="m4 9.5 3.2 3.2L14 6" />,
   cut: <><circle cx="5" cy="5" r="2" /><circle cx="5" cy="13" r="2" /><path d="m6.7 6.2 8 6.3M6.7 11.8l8-6.3" /></>,
   mark: <path d="M9 3.5 14.5 9 9 14.5 3.5 9z" fill="currentColor" />,

@@ -88,7 +88,7 @@ export function Popover({
       className={`popover ${className}`}
       role={role}
       aria-label={label}
-      // Until it has its place it is unseen, but what is in it can have the keyboard already.
+      // Unseen until it has its place. Not `visibility`: what is hidden cannot take the keyboard.
       style={at ?? { opacity: 0, left: 0, top: 0 }}
     >
       {children}
