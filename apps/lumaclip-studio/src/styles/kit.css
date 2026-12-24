@@ -278,9 +278,9 @@
 .menu button > span {
   flex: 1;
 }
-/* The choices stand below each other, with the tick or without it. */
-.menu button[aria-checked="false"]:not(:has(svg)) {
-  padding-left: 38px;
+.menu button > i {
+  flex: none;
+  width: 18px;
 }
 .menu small {
   display: block;
@@ -290,10 +290,23 @@
 .menu hr {
   margin: 6px 0;
 }
-.menu p {
+.menu .foot {
   padding: 8px 10px 6px;
   font-size: 13px;
   color: var(--dim);
+}
+.menu .foot .link {
+  display: inline;
+  width: auto;
+  min-height: 0;
+  padding: 0;
+}
+.menu .foot .link:hover:enabled,
+.menu .foot .link:focus-visible {
+  background: none;
+}
+.menu .foot .link:focus-visible {
+  outline: 2px solid var(--live);
 }
 
 .cover {

@@ -1,30 +1,164 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { setLibraryVisible } from "../api";
 import { JobsButton, LampButton, SaveButton, SettingsButton } from "../kit/TopBar";
-import { useLibrary } from "../state/library";
-import { openClip } from "../state/view";
-import { playedAt } from "../utils/clips";
+import { library, readUnsaved, refreshOnReturn, useLibrary } from "../state/library";
+import { besideName, eveningName, eveningOf } from "../utils/evenings";
+import { Bar } from "./Bar";
+import { NoClips, NoMatch, Reading } from "./Empty";
+import { Evening } from "./Evening";
+import { Find } from "./Find";
+import { KeysDialog } from "./KeysDialog";
+import { Lines } from "./Lines";
+import { giveKeyboard, isFiltered, memory, move, nothingHasKeyboard, place, settle, showCard, usePlace } from "./place";
+import { watchPreview } from "./preview";
+import { CARD_GAP, look, useGrid } from "./sight";
+import { Side } from "./Side";
+import { useLibraryKeys } from "./useLibraryKeys";
+import { useMinute } from "./useMinute";
+import { useShelves, type Shown } from "./useShelves";
+import "./library.css";
+import "./card.css";
+import "./side.css";
 
-/** Stand-in: the evenings, the cards and everything around them go here. */
+/** The clips by evening: find the moment, send it. */
 export function Library() {
-  const clips = useLibrary((l) => l.clips);
+  const list = useRef<HTMLElement>(null);
+  const [keys, setKeys] = useState(false);
+  const now = new Date(useMinute() * 60_000);
+  const today = eveningOf(now);
+  const shown = useShelves(today);
+  const { shelves, query, game, starred } = shown;
+  const grid = useGrid(list);
+  const pile = usePlace((p) => p.pile);
+  const picking = usePlace((p) => p.picked.size > 0);
+  const loaded = useLibrary((l) => l.loaded);
+  const isEmpty = useLibrary((l) => l.clips.length === 0);
+  const found = shelves.reduce((sum, s) => sum + s.clips.length, 0);
+  const whole = !isFiltered(shown);
+  const columns = grid?.columns ?? 0;
+
+  useLibraryKeys(() => setKeys(true));
+  useVisible();
+  useComeBack(list, columns > 0);
+  useStanding(list, shown, columns, pile);
+  // The filter of a game whose last clip has gone would show nothing for ever.
+  useEffect(() => {
+    if (game && loaded && !library.get().clips.some((c) => c.game_name === game)) move({ game: null });
+  }, [game, loaded, shelves]);
+
   return (
     <div className="app">
       <header className="top">
         <LampButton />
-        <div className="grow" />
+        <Find found={found} />
         <JobsButton />
         <SaveButton />
         <SettingsButton />
       </header>
-      <main style={{ overflow: "auto", padding: 20 }}>
-        {clips.map((clip) => (
-          <p key={clip.id}>
-            <button type="button" className="link" onClick={() => openClip(clip.id)}>
-              {clip.title}
-            </button>{" "}
-            {playedAt(clip).toLocaleString()}
-          </p>
-        ))}
-      </main>
+      <div className={picking ? "lib-body is-picking" : "lib-body"}>
+        <Side shelves={shelves} today={today} />
+        <main
+          ref={list}
+          className="lib-list"
+          tabIndex={-1}
+          style={{ "--cols": columns, "--frame": `${grid?.frame ?? 0}px`, "--gap": `${CARD_GAP}px` } as React.CSSProperties}
+        >
+          <Lines />
+          {!loaded ? (
+            <Reading />
+          ) : shelves.length === 0 ? (
+            isEmpty ? (
+              <NoClips />
+            ) : (
+              <NoMatch query={query} game={game} starred={starred} />
+            )
+          ) : (
+            grid &&
+            shelves.map((shelf, i) => (
+              <Evening
+                key={shelf.evening}
+                shelf={shelf}
+                name={eveningName(shelf.evening, now)}
+                beside={besideName(shelf.evening, now)}
+                first={i === 0}
+                whole={whole}
+                columns={columns}
+                open={pile && shelf.clips.some((c) => pile.includes(c.id)) ? pile : null}
+              />
+            ))
+          )}
+        </main>
+        <Bar />
+      </div>
+      {keys && <KeysDialog onClose={() => setKeys(false)} />}
     </div>
   );
+}
+
+/** The program makes pictures of new clips at once only while somebody can see them. */
+function useVisible() {
+  useEffect(() => {
+    const tell = () => void setLibraryVisible(!document.hidden).catch(console.error);
+    tell();
+    document.addEventListener("visibilitychange", tell);
+    const film = watchPreview();
+    void readUnsaved();
+    if (Object.keys(library.get().offline.clips).length > 0) refreshOnReturn();
+    return () => {
+      document.removeEventListener("visibilitychange", tell);
+      film();
+      void setLibraryVisible(false).catch(console.error);
+    };
+  }, []);
+}
+
+/**
+ * Keeps in step with the cards as they stand. What is looked for begins at the top. When
+ * the search is over, the list is where it was before, or at the clip that was found.
+ */
+function useStanding(
+  list: React.RefObject<HTMLElement | null>,
+  { shelves, query, game, starred }: Shown,
+  columns: number,
+  pile: readonly string[] | null
+) {
+  const filter = JSON.stringify([query, game, starred]);
+  const last = useRef(filter);
+  useLayoutEffect(() => {
+    if (columns === 0) return;
+    const { current } = place.get();
+    const { scroll } = memory;
+    settle(shelves, columns);
+    if (last.current !== filter && list.current) {
+      last.current = filter;
+      const { before } = memory;
+      const now = place.get().current;
+      if (isFiltered({ query, game, starred })) {
+        list.current.scrollTop = 0;
+        memory.before = { scroll: before?.scroll ?? scroll, current: before ? before.current : current, then: now };
+      } else if (before) {
+        memory.before = null;
+        const isFound = now !== null && now !== before.then;
+        list.current.scrollTop = before.scroll;
+        if (!isFound) move({ current: before.current });
+        else queueMicrotask(() => showCard(now));
+      }
+    }
+    look();
+  }, [list, shelves, filter, columns, pile, query, game, starred]);
+}
+
+/** Back from a clip the Library stands as it was left, with the keyboard at the same card. */
+function useComeBack(list: React.RefObject<HTMLElement | null>, isMeasured: boolean) {
+  const scroll = useRef(memory.scroll);
+  useLayoutEffect(() => {
+    if (!isMeasured || !list.current) return;
+    list.current.scrollTop = scroll.current;
+    look();
+    // After the cards near it are on the page, and only when nothing else has it.
+    queueMicrotask(() => {
+      const { current } = place.get();
+      if (current && nothingHasKeyboard()) giveKeyboard(current);
+    });
+  }, [isMeasured, list]);
 }

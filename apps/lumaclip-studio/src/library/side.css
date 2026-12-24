@@ -1,0 +1,179 @@
+/* The column at the left: the nights, the games, the room the clips take. */
+.lib-side {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 20px 18px 16px;
+  border-right: 1px solid var(--line);
+  overflow: hidden;
+}
+.lib-part {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  font: 500 14px/20px var(--sans);
+  color: var(--soft);
+  white-space: nowrap;
+}
+.lib-part span {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--dim);
+}
+
+.lib-nights {
+  display: grid;
+  gap: 3px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dim);
+}
+.lib-nights > div {
+  display: grid;
+  grid-template-columns: 27px repeat(7, 1fr);
+  gap: 3px;
+}
+.lib-nights > div:first-child span {
+  text-align: center;
+}
+.lib-nights button {
+  position: relative;
+  height: 16px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--live) calc(var(--clips) * 100%), #171a1f);
+}
+.lib-nights button.is-seen {
+  outline: 1.5px solid var(--ink);
+  outline-offset: 0;
+}
+.lib-nights button:hover {
+  outline: 1.5px solid var(--soft);
+  outline-offset: 0;
+}
+.lib-nights button:focus-visible {
+  outline: 2px solid var(--live);
+  outline-offset: 2px;
+  border-radius: 3px;
+  z-index: 1;
+}
+.lib-nights button[aria-disabled="true"]:not(.is-seen):hover {
+  outline: 0;
+}
+.lib-nights i {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.lib-games {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 120px;
+}
+.lib-games ul {
+  flex: 1;
+  overflow: hidden auto;
+  /* The rows stand out over the edge of the column's text by as much as they are rounded. */
+  margin: 0 -8px;
+  padding: 2px;
+  list-style: none;
+}
+.lib-games button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 30px;
+  padding: 0 6px;
+  border-radius: 6px;
+}
+.lib-games button .cut {
+  flex: 1;
+}
+.lib-games button .num {
+  font-size: 13px;
+  color: var(--dim);
+}
+.lib-games button:hover {
+  background: var(--raised);
+}
+.lib-games button[aria-pressed="true"] {
+  background: var(--lifted);
+  box-shadow: inset 2px 0 0 var(--live);
+}
+.lib-games button:focus-visible {
+  outline: 2px solid var(--live);
+  outline-offset: -2px;
+}
+.lib-small {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 16px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--lifted);
+}
+.lib-small:has(svg) {
+  background: none;
+  overflow: visible;
+}
+.lib-small img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.lib-room {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--dim);
+}
+.lib-room .lib-part {
+  margin: 0;
+}
+.lib-room .lib-part span {
+  color: var(--soft);
+}
+.lib-room .meter {
+  height: 5px;
+}
+.lib-room .link {
+  justify-self: start;
+  min-height: 28px;
+}
+
+/* A low window: the map gives way before the games do. */
+@media (max-height: 760px) {
+  .lib-side {
+    gap: 16px;
+    padding-top: 16px;
+  }
+  .lib-nights {
+    line-height: 11px;
+  }
+  .lib-nights,
+  .lib-nights > div {
+    gap: 2px 3px;
+  }
+  .lib-nights button {
+    height: 11px;
+  }
+}
+@media (max-width: 1100px) {
+  .lib-side {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+}

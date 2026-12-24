@@ -4,7 +4,7 @@ import type { ClipRecord, OfflineState } from "../types";
 import { momentOf } from "../utils/clips";
 import { byEvening, eveningName } from "../utils/evenings";
 import { count, formatBytes } from "../utils/format";
-import { describeOfflinePlaces, summarizeOfflineClips } from "../utils/offline";
+import { placesText, summarizeOfflineClips } from "../utils/offline";
 import { pilesOf } from "../utils/piles";
 
 /** What becomes of a clip. */
@@ -57,7 +57,7 @@ export function takeEvening(
 function leftOutText({ ids, drives, folders }: ReturnType<typeof summarizeOfflineClips>): string {
   const what = `${count(ids.length, "clip")} of this evening ${ids.length === 1 ? "is" : "are"} left out`;
   if (folders.length === 0) {
-    return `${what}: ${describeOfflinePlaces(drives)} ${drives.length === 1 ? "is" : "are"} not connected.`;
+    return `${what}: ${placesText(drives, "drives")} ${drives.length === 1 ? "is" : "are"} not connected.`;
   }
   if (drives.length > 0) return `${what}: a drive is not connected, and a folder was not found.`;
   return `${what}: ${folders.length === 1 ? "the folder was" : "the folders were"} not found.`;

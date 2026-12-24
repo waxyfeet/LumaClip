@@ -5,7 +5,7 @@ import { prepareEditorSound, preparePreviewFilm } from "../api";
 import { useLibrary } from "../state/library";
 import { sentence } from "../state/toasts";
 import type { ClipRecord, PreparedAudioLane } from "../types";
-import { offlineBadge, unreachablePlaceOf } from "../utils/offline";
+import { awayText, unreachablePlaceOf } from "../utils/offline";
 import type { Preparing } from "./prepare";
 
 /** Whoever goes past a clip quickly does not need its sound. */
@@ -90,7 +90,7 @@ export function usePlayable(clip: ClipRecord, wanted: boolean, preparing: Prepar
   return {
     src: begun && mediaBase && film !== "failed" ? (preview ?? own) : null,
     film,
-    trouble: film === "failed" ? (away ? offlineBadge(away).detail : trouble) : null,
+    trouble: film === "failed" ? (away ? awayText(away) : trouble) : null,
     lanes,
     sound: clip.tracks.length === 0 ? "none" : severalTracks && lanes === null ? "game" : "all",
     settled: film !== "getting" && (!severalTracks || lanes !== null || soundFailed),

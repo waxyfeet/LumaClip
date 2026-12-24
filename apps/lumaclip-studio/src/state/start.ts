@@ -18,12 +18,15 @@ import {
 import { readConfig, readHardware } from "./config";
 import { jobChanged, readJobs } from "./jobs";
 import {
+  cameIn,
   changeSaves,
+  checkAfterStart,
   library,
   pictureReady,
   readMediaBase,
   refreshLibrary,
   refreshOnReturn,
+  seen,
   showReceipt,
 } from "./library";
 import { readTelemetry } from "./recorder";
@@ -58,8 +61,10 @@ function hear(event: RecorderUiEvent) {
       break;
     case "save_ended":
       changeSaves((s) => saveEnded(s, event.save_id, event.clip_id, Date.now()));
+      if (event.clip_id) cameIn(event.clip_id);
       break;
     case "replay_saved": {
+      cameIn(event.clip_id);
       const kind = kindOfSavedClip(library.get().saves, event.clip_id) ?? "replay";
       const notes = event.notes.length > 0 ? ` ${event.notes.join(" ")}` : "";
       toast(`${savedMessage(kind, event.game_name, event.duration_ms)}${notes}`, { key: "save" });
@@ -110,7 +115,7 @@ export function startWindow(): () => void {
   ];
 
   void readMediaBase().catch(console.error);
-  void refreshLibrary();
+  void refreshLibrary().then(checkAfterStart);
   void readJobs();
   void readHardware();
   void readConfig()
@@ -118,6 +123,11 @@ export function startWindow(): () => void {
       if (!stopped && !config.onboarding_completed) showStart(true);
     })
     .catch(console.error);
+
+  const stopLooking = view.subscribe(() => {
+    const { screen } = view.get();
+    if (screen.name === "editor") seen([screen.clipId]);
+  });
 
   let lastAsked = 0;
   const ask = () => {
@@ -149,6 +159,7 @@ export function startWindow(): () => void {
   return () => {
     stopped = true;
     stopKeys();
+    stopLooking();
     window.clearInterval(timer);
     document.removeEventListener("visibilitychange", returned);
     window.removeEventListener("focus", wakeUp);

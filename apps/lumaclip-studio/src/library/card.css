@@ -1,0 +1,308 @@
+/* A card, what lies over its picture, and a pile that is open. */
+.lib-grid,
+.lib-pile ul {
+  display: grid;
+  grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
+  gap: 22px var(--gap);
+  list-style: none;
+}
+.lib-grid {
+  /* What is not in sight is not drawn, and its height is known before it is. The room
+     around it is for outlines and the edge of a pile, which would be cut off. */
+  --inside: calc(var(--rows) * (var(--card) + 22px) - 22px);
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--inside);
+  padding: 14px;
+  margin: -14px;
+}
+/* How tall the clips of a pile are is known only when they are laid out. */
+.lib-grid.is-open {
+  content-visibility: visible;
+}
+.lib-grid + .lib-grid {
+  margin-top: -6px;
+}
+.lib-grid.is-far {
+  height: calc(var(--inside) + 28px);
+}
+
+.lib-card {
+  position: relative;
+  height: var(--card);
+}
+.lib-frame {
+  position: relative;
+  height: var(--frame);
+  border-radius: 6px;
+  background: var(--raised);
+}
+.lib-open {
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+}
+.lib-open:focus-visible {
+  outline-offset: 3px;
+}
+.lib-open img,
+.lib-film {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 6px;
+}
+.lib-stage {
+  position: absolute;
+  inset: 0;
+}
+.lib-film {
+  visibility: hidden;
+}
+.lib-film.is-on {
+  visibility: visible;
+}
+.lib-none {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.lib-length {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 20px;
+  background: rgb(5 6 8 / 0.82);
+}
+.lib-open > svg {
+  position: absolute;
+  right: 11px;
+  top: 11px;
+  filter: drop-shadow(0 0 2px #000);
+}
+
+/* Over the picture of the card that the mouse or the keyboard is at. */
+.lib-tick,
+.lib-star {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+}
+.lib-tick {
+  left: 2px;
+  top: 2px;
+  opacity: 0;
+  color: transparent;
+}
+.lib-tick svg {
+  box-sizing: content-box;
+  padding: 3px;
+  border-radius: 50%;
+  background: rgb(5 6 8 / 0.7);
+  box-shadow: 0 0 0 1.5px var(--ink);
+}
+.lib-tick:hover {
+  color: var(--ink);
+}
+.is-picking .lib-tick,
+.lib-card:hover .lib-tick,
+.lib-card:has(:focus-visible) .lib-tick {
+  opacity: 1;
+}
+.is-picked .lib-tick {
+  opacity: 1;
+  color: var(--live-ink);
+}
+.is-picked .lib-tick svg {
+  background: var(--live);
+  box-shadow: 0 0 0 1px var(--ground);
+}
+.lib-star {
+  right: 3px;
+  top: 3px;
+  border-radius: 6px;
+  background: rgb(9 10 12 / 0.9);
+}
+.lib-star:hover {
+  background: var(--hover);
+}
+.lib-over {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  gap: 6px;
+}
+.lib-over .btn {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
+  background: var(--ground);
+}
+.lib-over .btn:hover,
+.lib-over .btn[aria-expanded="true"] {
+  background: var(--hover);
+}
+.lib-over .btn.done {
+  background: var(--live);
+}
+.lib-over .btn.job {
+  flex: 0 1 auto;
+}
+/* While it works, and for what to do next, it has the whole width. */
+.lib-over .btn.job:not(.idle) {
+  flex: 1;
+}
+.lib-over .btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lib-over .lib-more {
+  flex: none;
+  width: 32px;
+  padding: 0;
+}
+
+/* Below the picture: always as tall, whatever is known about the clip. */
+.lib-strip {
+  height: 18px;
+}
+.lib-name {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  height: 22px;
+  margin-top: 7px;
+  line-height: 22px;
+}
+.lib-name > :first-child {
+  flex: 1;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.lib-name button.soft {
+  font-weight: 400;
+}
+.lib-name button:hover:enabled {
+  text-decoration: underline;
+  text-decoration-color: var(--dim);
+  text-underline-offset: 3px;
+}
+.lib-name button:disabled {
+  opacity: 1;
+}
+.lib-name input {
+  height: 26px;
+  margin: -2px 0 -2px -7px;
+  padding: 0 6px;
+  border: 1px solid var(--dim);
+  border-radius: 6px;
+  background: var(--raised);
+}
+.lib-name time {
+  flex: none;
+  font-size: 13px;
+  color: var(--soft);
+}
+.lib-under {
+  height: 21px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dim);
+}
+.lib-under b {
+  font-weight: 600;
+  color: var(--live);
+}
+
+.is-picked .lib-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 3px var(--live);
+  pointer-events: none;
+}
+.is-away .lib-open img,
+.is-away .lib-none {
+  opacity: 0.4;
+}
+.is-saving .lib-frame {
+  background: #101216;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+/* Several saves of one moment: the edges of those below stand out above the first. */
+.is-pile .lib-frame::before {
+  content: "";
+  position: absolute;
+  inset: -5px 6px auto;
+  height: 10px;
+  border-radius: 6px 6px 0 0;
+  background: #59606a;
+  box-shadow: 0 0 0 1px var(--ground);
+}
+.is-pile .lib-open {
+  background: var(--raised);
+  box-shadow: 0 0 0 1px var(--ground);
+}
+.is-pile .lib-open:focus-visible {
+  box-shadow: none;
+}
+.is-head .lib-open img,
+.is-head .lib-none {
+  opacity: 0.35;
+}
+.lib-pile {
+  position: relative;
+  grid-column: 1 / -1;
+  margin: 0 -14px;
+  padding: 0 14px 14px;
+  border-radius: 10px;
+  background: var(--raised);
+}
+/* Points at the card it was opened from. */
+.lib-pile::before {
+  content: "";
+  position: absolute;
+  top: -7px;
+  left: calc(14px + (100% - 28px + var(--gap)) / var(--cols) * (var(--column) + 0.5) - var(--gap) / 2 - 7px);
+  width: 14px;
+  height: 14px;
+  background: var(--raised);
+  rotate: 45deg;
+}
+.lib-pile > header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 50px;
+}
+.lib-pile > header .btn {
+  margin: 0 -10px 0 auto;
+}
+.lib-pile .lib-card {
+  height: calc(var(--card) + 46px);
+}
+.lib-pile .lib-frame {
+  background: var(--lifted);
+}
+.lib-keep {
+  width: 100%;
+  height: 34px;
+  margin-top: 8px;
+}

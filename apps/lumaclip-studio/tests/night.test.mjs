@@ -56,8 +56,8 @@ test("clips that cannot be reached are left out, and that is said", () => {
   const taken = n.takeEvening(evening, "2026-12-25", { "first save": drive("E:\\"), late: drive("E:\\") });
   same(taken.ids, ["old", "again1", "again2"]);
   same([...taken.again], ["again2"], "the clip before is one that is there");
-  eq(taken.leftOut, "2 clips of this evening are left out: E:\\ is not connected.");
-  eq(words({ late: drive("E:\\"), old: drive("F:\\") }), "2 clips of this evening are left out: E:\\ and F:\\ are not connected.");
+  eq(taken.leftOut, "2 clips of this evening are left out: E: is not connected.");
+  eq(words({ late: drive("E:\\"), old: drive("F:\\") }), "2 clips of this evening are left out: E: and F: are not connected.");
   eq(words({ late: folder("D:\\Old") }), "1 clip of this evening is left out: the folder was not found.");
   eq(words({ late: folder("D:\\Old"), old: drive("F:\\") }), "2 clips of this evening are left out: a drive is not connected, and a folder was not found.");
   eq(words({ "from another evening": drive("E:\\") }), null);

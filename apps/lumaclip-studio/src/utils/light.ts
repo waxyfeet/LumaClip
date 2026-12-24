@@ -54,8 +54,16 @@ export function lightBars(
 ): LightBar[] | null {
   if (!clip.is_hdr || clip.nit_timeline.length === 0) return null;
   const white = whiteHeight(clip);
-  return Array.from({ length: count }, (_, i) => {
-    const nits = nitsAt(clip, fromMs + ((i + 0.5) / count) * (toMs - fromMs)) ?? 0;
+  // The brightest value in each stretch, so that a flash is not lost between two bars.
+  const peaks = new Array<number | undefined>(count);
+  for (const { sec_offset, peak_nits } of clip.nit_timeline) {
+    const i = Math.floor(((sec_offset * 1000 - fromMs) / (toMs - fromMs)) * count);
+    if (i >= 0 && i < count) peaks[i] = Math.max(peaks[i] ?? 0, peak_nits);
+  }
+  let nits = nitsAt(clip, fromMs) ?? 0;
+  return Array.from(peaks, (peak) => {
+    // Nothing was measured in it: as bright as before.
+    nits = peak ?? nits;
     const height = lightHeight(nits);
     return height > white + ABOVE_WHITE_BY
       ? { grey: white, amber: height - white }

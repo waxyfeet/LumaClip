@@ -1,40 +1,34 @@
 // The clips, and everything about them that more than one screen needs.
 //
-// Questions to the program overlap (a save, coming back to the window and an event can
-// each ask for the list), so answers can arrive out of order. Each question is numbered,
-// and an answer that is older than the one on screen is dropped.
+// The list is read again after everything that may have changed it. One read at a time:
+// what is asked for while one runs is answered by one more read after it. A star that was
+// set or a clip that was deleted here while a read was open is not in its answer yet; that
+// answer is not shown, or the change would jump back for a moment.
 import {
-  deleteClips,
   getMediaBase,
   getOfflineState,
   getStorageOutlook,
+  getUnsavedRecordings,
   listClips,
   listPlaySessions,
   reconcileLibrary,
-  removeOfflineClips,
-  renameClip,
-  setClipMoment,
-  setClipsStarred,
-  undoDelete,
 } from "../api";
+import { withReceipt } from "../library/words";
 import type {
   ClipRecord,
   OfflineState,
   PlaySession,
   StorageOutlook,
   TidyReceipt,
+  UnsavedRecordingsInfo,
 } from "../types";
-import { automaticName, momentOf } from "../utils/clips";
-import { count } from "../utils/format";
-import {
-  libraryRefreshMessage,
-  libraryRefreshPendingMessage,
-  removeOfflineMessage,
-  summarizeOfflineClips,
-} from "../utils/offline";
-import type { PendingSave } from "../utils/pendingSaves";
+import { momentOf } from "../utils/clips";
+import { refreshedMessage, summarizeOfflineClips } from "../utils/offline";
+import { clipsListed, type PendingSave } from "../utils/pendingSaves";
 import { createStore, useStore } from "./store";
-import { toast, toastError, sentence } from "./toasts";
+import { sentence, toast } from "./toasts";
+
+export * from "./clipChanges";
 
 export interface LibraryState {
   /** Newest first. Empty without meaning "no clips" while `loaded` is false. */
@@ -52,8 +46,12 @@ export interface LibraryState {
   sessions: PlaySession[];
   /** Saves under way or just over (see utils/pendingSaves.ts). */
   saves: PendingSave[];
-  /** What the storage rule removed last, until the user has read it. */
+  /** Clips that came in while the window was open and nobody has looked at yet. */
+  fresh: ReadonlySet<string>;
+  /** What the storage rule deleted, until somebody has read it. */
   receipt: TidyReceipt | null;
+  /** Recordings that could not be saved and wait for another try; null until asked. */
+  unsaved: UnsavedRecordingsInfo | null;
   /** Counts the new pictures of a clip, for its address. */
   pictures: Record<string, number>;
   /** Where the program serves pictures and films. */
@@ -69,7 +67,9 @@ export const library = createStore<LibraryState>({
   outlook: null,
   sessions: [],
   saves: [],
+  fresh: new Set(),
   receipt: null,
+  unsaved: null,
   pictures: {},
   mediaBase: "",
 });
@@ -79,12 +79,13 @@ export const useLibrary = <S>(select: (state: LibraryState) => S): S => useStore
 
 const change = (part: Partial<LibraryState>) => library.set((now) => ({ ...now, ...part }));
 
+/** What was read keeps its object when it says the same: nothing is drawn again for it. */
+function changeWhenNew<K extends keyof LibraryState>(key: K, value: LibraryState[K]) {
+  if (JSON.stringify(value) !== JSON.stringify(library.get()[key])) change({ [key]: value });
+}
+
 /** The nights that the Library's map shows. */
 const SESSION_DAYS = 85;
-
-const list = { asked: 0, shown: 0, failed: 0 };
-const drives = { asked: 0, shown: 0, open: 0 };
-const outlook = { asked: 0, shown: 0 };
 
 export async function readMediaBase() {
   change({ mediaBase: await getMediaBase() });
@@ -98,46 +99,54 @@ export function pictureOf(clip: ClipRecord, state = library.get()): string | nul
 }
 
 /**
- * Finds out which clips cannot be reached. Asks Windows about drives, which can take many
- * seconds with a share that is switched off. Null when it could not be found out.
+ * A question whose answers can overtake each other: one that is older than what is on
+ * screen is dropped. Says whether there was an answer; without one the last stays.
  */
-async function readDrives(): Promise<OfflineState | null> {
-  const nr = ++drives.asked;
-  drives.open += 1;
-  try {
-    const now = await getOfflineState();
-    if (nr > drives.shown) {
-      drives.shown = nr;
-      if (JSON.stringify(now) !== JSON.stringify(library.get().offline)) change({ offline: now });
+function question<T>(ask: () => Promise<T>, show: (answer: T) => void) {
+  const nr = { asked: 0, shown: 0, open: 0 };
+  const run = async (): Promise<boolean> => {
+    const mine = ++nr.asked;
+    nr.open += 1;
+    try {
+      const answer = await ask();
+      if (mine > nr.shown) {
+        nr.shown = mine;
+        show(answer);
+      }
+      return true;
+    } catch (e) {
+      console.error(e);
+      return false;
+    } finally {
+      nr.open -= 1;
     }
-    return library.get().offline;
-  } catch (e) {
-    console.error(e);
-    return null;
+  };
+  return Object.assign(run, { nr });
+}
+
+/** Asks Windows about drives, which can take many seconds with a share that is switched off. */
+const readDrives = question(getOfflineState, (now) => changeWhenNew("offline", now));
+export const readOutlook = question(getStorageOutlook, (now) => changeWhenNew("outlook", now));
+const readSessions = question(
+  () => listPlaySessions(SESSION_DAYS),
+  (now) => changeWhenNew("sessions", now)
+);
+export const readUnsaved = question(getUnsavedRecordings, (now) => changeWhenNew("unsaved", now));
+
+/**
+ * Changes made here that the program has not confirmed yet, and how many changes there
+ * have been in all, those it told about by itself too.
+ */
+const told = { open: new Set<Promise<unknown>>(), made: 0 };
+
+/** Every change of clips goes through here, so that the list is not read past it. */
+export async function telling<T>(what: Promise<T>): Promise<T> {
+  told.made += 1;
+  told.open.add(what);
+  try {
+    return await what;
   } finally {
-    drives.open -= 1;
-  }
-}
-
-async function readOutlook() {
-  const nr = ++outlook.asked;
-  try {
-    const now = await getStorageOutlook();
-    if (nr < outlook.shown) return;
-    outlook.shown = nr;
-    change({ outlook: now });
-  } catch (e) {
-    // The figures that were read last stay.
-    console.error(e);
-  }
-}
-
-async function readSessions() {
-  try {
-    const now = await listPlaySessions(SESSION_DAYS);
-    if (JSON.stringify(now) !== JSON.stringify(library.get().sessions)) change({ sessions: now });
-  } catch (e) {
-    console.error(e);
+    told.open.delete(what);
   }
 }
 
@@ -152,34 +161,51 @@ function keepUnchanged(before: ClipRecord[], now: ClipRecord[]): ClipRecord[] {
   return same ? before : next;
 }
 
+const inList = (clips: readonly ClipRecord[]) => (id: string) => clips.some((c) => c.id === id);
+
+let reading: Promise<ClipRecord[] | null> | null = null;
+let readAgain = false;
+
+async function readList(): Promise<ClipRecord[] | null> {
+  let worked = false;
+  while (readAgain) {
+    readAgain = false;
+    // One question about drives at a time: with a share that is off each takes long.
+    if (readDrives.nr.open === 0) void readDrives();
+    void readOutlook();
+    void readSessions();
+    const made = told.made;
+    try {
+      const now = await listClips();
+      if (told.open.size > 0 || told.made !== made) {
+        await Promise.allSettled([...told.open]);
+        readAgain = true;
+        continue;
+      }
+      library.set((state) => {
+        const clips = keepUnchanged(state.clips, now);
+        // In the same step, so that a clip and the card of its save are never both there.
+        return { ...state, clips, saves: clipsListed(state.saves, inList(clips)), loaded: true, error: null };
+      });
+      worked = true;
+    } catch (e) {
+      console.error(e);
+      change({ error: sentence(e) });
+      worked = false;
+    }
+  }
+  reading = null;
+  return worked ? library.get().clips : null;
+}
+
 /**
  * Reads the clip list again. Gives the list that is on screen afterwards, or null when it
  * could not be read. Drives, storage figures and nights follow by themselves.
  */
-export async function refreshLibrary(): Promise<ClipRecord[] | null> {
-  // One question about drives at a time: with a share that is off each takes long.
-  if (drives.open === 0) void readDrives();
-  void readOutlook();
-  void readSessions();
-  const nr = ++list.asked;
-  try {
-    const now = await listClips();
-    if (nr < list.shown) return library.get().clips;
-    list.shown = nr;
-    library.set((state) => ({
-      ...state,
-      clips: keepUnchanged(state.clips, now),
-      loaded: true,
-      // A newer try has failed already: this list may be out of date, so that stays said.
-      error: list.failed < nr ? null : state.error,
-    }));
-    return library.get().clips;
-  } catch (e) {
-    console.error(e);
-    list.failed = Math.max(list.failed, nr);
-    if (nr > list.shown) change({ error: sentence(e) });
-    return null;
-  }
+export function refreshLibrary(): Promise<ClipRecord[] | null> {
+  readAgain = true;
+  reading ??= readList();
+  return reading;
 }
 
 /**
@@ -201,6 +227,12 @@ async function reconcile(force: boolean, always: boolean) {
 
 let lastReturn = 0;
 
+/** The window has just opened and read the list: what was deleted elsewhere meanwhile goes. */
+export function checkAfterStart() {
+  lastReturn = Date.now();
+  void reconcile(false, false);
+}
+
 /**
  * The user came back to the window: a drive may have been taken out or put back, and
  * nothing else tells. Not more than every few seconds; a click into the window counts as
@@ -209,42 +241,32 @@ let lastReturn = 0;
 export function refreshOnReturn() {
   const now = Date.now();
   const always = now - lastReturn >= 3000;
-  if (always) lastReturn = now;
+  if (always) {
+    lastReturn = now;
+    void readUnsaved();
+  }
   void reconcile(false, always);
 }
 
-/** The Refresh button and F5. Always says something, or it looks as if it did nothing. */
+/** F5 and "Try again". Always says something, or it looks as if it did nothing. */
 export async function refreshByHand() {
   if (library.get().refreshing) return;
   change({ refreshing: true });
   try {
-    // Asked now, so that the answer is from after the click.
+    // Asked now, so that the answer is from after the key.
     const reachable = readDrives();
     const { removed, checked } = await reconcile(true, true);
     // A list that could not be read is on screen as an error already.
-    if (list.failed > list.shown) return;
+    if (library.get().error !== null) return;
     if (!checked) {
-      toast("The Library was read again, but could not be checked against the files on disk.", {
-        key: "refresh",
-      });
+      toast("The list was read again, but not compared with the files on the drive.", { key: "refresh" });
       return;
     }
-    const answer = await Promise.race([
-      reachable,
-      new Promise<"slow">((r) => window.setTimeout(() => r("slow"), 4000)),
-    ]);
-    if (list.failed > list.shown) return;
-    const { clips } = library.get();
-    toast(
-      answer === "slow"
-        ? libraryRefreshPendingMessage(clips.length, removed)
-        : libraryRefreshMessage(
-            clips.length,
-            removed,
-            answer ? summarizeOfflineClips(clips, answer.clips) : null
-          ),
-      { key: "refresh" }
-    );
+    const slow = new Promise<"asking">((r) => window.setTimeout(() => r("asking"), 4000));
+    const answer = await Promise.race([reachable, slow]);
+    const { clips, offline } = library.get();
+    const away = answer === true ? summarizeOfflineClips(clips, offline.clips) : answer || null;
+    toast(refreshedMessage(clips.length, removed, away), { key: "refresh" });
   } finally {
     change({ refreshing: false });
   }
@@ -260,10 +282,14 @@ export function patchClips(ids: readonly string[], patch: Partial<ClipRecord>) {
 }
 
 /** Puts a clip that the program just changed on screen. */
-export const putClip = (clip: ClipRecord) => patchClips([clip.id], clip);
+export function putClip(clip: ClipRecord) {
+  told.made += 1;
+  patchClips([clip.id], clip);
+}
 
 /** A new picture of a clip is there (`path`), or its old one was made again. */
 export function pictureReady(id: string, path: string) {
+  told.made += 1;
   library.set((state) => ({
     ...state,
     clips: state.clips.map((c) => (c.id === id ? { ...c, thumbnail_path: path } : c)),
@@ -271,102 +297,25 @@ export function pictureReady(id: string, path: string) {
   }));
 }
 
-/** Shows a change at once, tells the program, and takes it back when that fails. */
-async function tryChange(
-  ids: readonly string[],
-  patch: Partial<ClipRecord>,
-  tell: () => Promise<unknown>,
-  failed: string
-) {
-  patchClips(ids, patch);
-  try {
-    await tell();
-  } catch (e) {
-    toastError(failed, e);
-    await refreshLibrary();
-  }
+/** A clip came in while the window was open: it is marked as new. */
+export const cameIn = (id: string) =>
+  library.set((state) => (state.fresh.has(id) ? state : { ...state, fresh: new Set(state.fresh).add(id) }));
+
+/** These clips have been opened, played or starred: they are not new any more. */
+export function seen(ids: readonly string[]) {
+  const { fresh } = library.get();
+  if (ids.some((id) => fresh.has(id))) change({ fresh: new Set([...fresh].filter((id) => !ids.includes(id))) });
 }
 
-export async function star(ids: string[], starred: boolean) {
-  await tryChange(ids, { starred }, () => setClipsStarred(ids, starred), "The star was not kept");
-  // What the storage rule removes next depends on the stars.
-  void readOutlook();
-}
-
-/** An empty name gives the clip its automatic one back. */
-export async function rename(clip: ClipRecord, name: string) {
-  const title = name.trim() || automaticName(clip);
-  if (title === clip.title) return;
-  await tryChange([clip.id], { title }, () => renameClip(clip.id, title), "The name was not kept");
-}
-
-export async function setMoment(clip: ClipRecord, ms: number | null) {
-  try {
-    putClip(await setClipMoment(clip.id, ms));
-  } catch (e) {
-    toastError("The moment was not kept", e);
-  }
-}
-
-/**
- * Takes clips out of the Library, with Undo for a few seconds; their files go to the
- * Recycle Bin after that.
- */
-export async function removeClips(ids: string[]) {
-  if (ids.length === 0) return;
-  try {
-    const batch = await deleteClips(ids);
-    const gone = new Set(batch.clip_ids);
-    library.set((state) => ({ ...state, clips: state.clips.filter((c) => !gone.has(c.id)) }));
-    if (gone.size > 0) {
-      const what = count(gone.size, "clip");
-      const where = batch.to_recycle_bin
-        ? `${what} ${gone.size === 1 ? "goes" : "go"} to the Recycle Bin.`
-        : `${what} will be deleted for good: that drive has no Recycle Bin.`;
-      toast(where, {
-        key: "delete",
-        ms: batch.undo_secs * 1000,
-        action: { label: "Undo", run: () => void bringBack(batch.token) },
-      });
-    }
-    for (const kept of batch.kept) toast(`"${kept.title}" was not deleted: ${kept.reason}.`, { bad: true });
-    if (batch.kept.length > 0) await refreshLibrary();
-    else void readOutlook();
-  } catch (e) {
-    toastError("Nothing was deleted", e);
-    await refreshLibrary();
-  }
-}
-
-async function bringBack(token: string) {
-  try {
-    const n = await undoDelete(token);
-    toast(n > 0 ? `${count(n, "clip")} back in the Library.` : "Too late: already in the Recycle Bin.", {
-      key: "delete",
-    });
-  } catch (e) {
-    toastError("Not undone", e);
-  }
-  await refreshLibrary();
-}
-
-/** Forgets clips whose drive or folder is away. Their files stay where they are. */
-export async function forgetOffline(ids: string[]) {
-  try {
-    toast(removeOfflineMessage(ids.length, await removeOfflineClips(ids)));
-  } catch (e) {
-    toastError("The clips were not taken out", e);
-  }
-  await refreshLibrary();
-}
-
-export const showReceipt = (receipt: TidyReceipt) => change({ receipt });
+export const showReceipt = (receipt: TidyReceipt) =>
+  change({ receipt: withReceipt(library.get().receipt, receipt) });
+/** The one on screen has been read; another kind may come after it. */
 export const receiptRead = () => change({ receipt: null });
 
 /** Every change of the saves under way goes through here. */
 export function changeSaves(next: (saves: PendingSave[]) => PendingSave[]) {
   library.set((state) => {
-    const saves = next(state.saves);
+    const saves = clipsListed(next(state.saves), inList(state.clips));
     return saves === state.saves ? state : { ...state, saves };
   });
 }
