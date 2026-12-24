@@ -7,6 +7,7 @@
 mod events;
 mod handle;
 mod notes;
+mod proof;
 mod recorder_loop;
 mod recovery;
 mod saves;

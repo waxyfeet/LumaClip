@@ -199,6 +199,74 @@ fn a_replay_without_any_footage_is_nothing_to_save_and_not_an_error() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A piece in the codec that the window plays as it is. Not a picture anybody could decode.
+fn in_av1(id: u64) -> GopChunk {
+    let mut piece = GopChunk {
+        codec: lumaclip_core::VideoCodec::Av110Bit,
+        sequence_header: vec![0x0A, 0x03, 0, 0, 0],
+        ..tiny_gop(id)
+    };
+    for picture in &mut piece.video_packets {
+        picture.data = vec![0x32, 0x01, 0x55];
+    }
+    piece
+}
+
+#[test]
+fn the_film_of_the_last_seconds_is_the_only_one_and_not_in_the_library() {
+    let (root, paths, cfg) = temp_paths("proof");
+    let _cleanup = RemoveFolder(root);
+    std::fs::create_dir_all(paths.proof_dir()).unwrap();
+    std::fs::write(paths.proof_dir().join("earlier.mp4"), b"film").unwrap();
+    let replay = replay_of([in_av1(0), in_av1(1)], &paths).wait(Duration::ZERO);
+    let film = proof::make_proof(&replay, &paths, &cfg).unwrap();
+    assert_eq!(files_in(&paths.proof_dir()), [film.file_name().unwrap().to_string_lossy()]);
+    assert!(std::fs::read(&film).unwrap().windows(4).any(|kind| kind == b"av01"));
+    assert!(!paths.db_file.exists());
+
+    let nothing = replay_of([], &paths).wait(Duration::ZERO);
+    let error = proof::make_proof(&nothing, &paths, &cfg).unwrap_err();
+    assert!(error.to_string().starts_with("The recording has only just started"), "{error:#}");
+}
+
+/// The window plays only the first track. The voice is in another one.
+#[test]
+fn all_sound_tracks_of_the_last_seconds_are_heard() {
+    use lumaclip_export::{count_audio_streams, resolve_ffmpeg_binary};
+    let ffmpeg = resolve_ffmpeg_binary(None).unwrap();
+    let run = |args: &[&str]| std::process::Command::new(&ffmpeg).args(args).output();
+    if run(&["-version"]).is_err() {
+        eprintln!("skipping: no FFmpeg here");
+        return;
+    }
+    let (root, _paths, _cfg) = temp_paths("proof_sound");
+    let _cleanup = RemoveFolder(root.clone());
+    let [recorded, film] = ["recorded.mp4", "film.mp4"].map(|name| root.join(name));
+    let path = |file: &Path| file.to_string_lossy().into_owned();
+    // A silent game, and a voice that sets in after a second.
+    let made = run(&[
+        "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=2",
+        "-f", "lavfi", "-i", "anullsrc=sample_rate=48000:duration=2",
+        "-itsoffset", "1", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+        "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-c:a", "aac", &path(&recorded),
+    ])
+    .unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    assert_eq!(count_audio_streams(&ffmpeg, &recorded), Some(2));
+
+    proof::with_one_track(&recorded, &recorded, 2, &film, &ffmpeg).unwrap();
+    assert_eq!(count_audio_streams(&ffmpeg, &film), Some(1));
+    let loudest = |from: &str| -> f32 {
+        let film = path(&film);
+        let measure = ["-ss", from, "-t", "0.8", "-i", &film, "-af", "volumedetect", "-f", "null", "-"];
+        let told = String::from_utf8_lossy(&run(&measure).unwrap().stderr).into_owned();
+        let level = told.split("max_volume: ").nth(1).expect("a level");
+        level.split(' ').next().unwrap().parse().unwrap()
+    };
+    assert!(loudest("0") < -60.0, "silence, until the voice sets in: {}", loudest("0"));
+    assert!(loudest("1.1") > -30.0, "the voice: {}", loudest("1.1"));
+}
+
 fn marked(mut piece: GopChunk, ms: u64, kind: MarkerKind) -> GopChunk {
     piece.markers.push(HighlightMarker {
         id: Uuid::new_v4().to_string(),

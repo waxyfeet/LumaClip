@@ -200,7 +200,7 @@ pub(super) fn spawn_replay_save_job(
 
 /// Marks the error of a replay for which there is no footage at all.
 #[derive(Debug, Clone, Copy)]
-struct NothingRecorded;
+pub(super) struct NothingRecorded;
 
 impl std::fmt::Display for NothingRecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -591,12 +591,11 @@ pub(super) fn save_replay(
     new.enter(mux, paths, ui).map_err(|e| e.context(NotListed(path)))
 }
 
-/// Writes the footage of `order` as one video into [`LumaClipPaths::proof_dir`], for the
-/// window to play. It does not go in the Library, and nobody is told.
+/// Writes the footage of `order` as a short film for the window to play ([`proof`]). It does
+/// not go in the Library, and nobody is told.
 #[expect(dead_code, reason = "the recorder's loop is going to call it")]
-pub(super) fn write_proof(order: ReplayOrder, _paths: &LumaClipPaths, _cfg: &AppConfig) -> Result<PathBuf> {
-    drop(order);
-    Err(anyhow!("This is not available yet"))
+pub(super) fn write_proof(order: ReplayOrder, paths: &LumaClipPaths, cfg: &AppConfig) -> Result<PathBuf> {
+    proof::make_proof(&order.wait(WAIT_FOR_NEWEST), paths, cfg)
 }
 
 /// Which half of saving a spill failed. Attached to the error as context.
