@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { loadTs } from "./load-ts.mjs";
 
 const m = {};
-for (const part of ["clips", "light", "lamp", "jobs", "format"]) {
+for (const part of ["clips", "light", "lamp", "jobs", "lengths", "format"]) {
   Object.assign(m, await loadTs(`src/utils/${part}.ts`));
 }
 const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
@@ -50,6 +50,18 @@ test("lengths and places in a clip", () => {
   eq(m.fineClock(14_260), "0:14.2");
   eq(m.count(1, "clip"), "1 clip");
   eq(m.count(1200, "copy", "copies"), "1,200 copies");
+});
+
+test("the lengths to send, and what comes out", () => {
+  const labels = (ms, steps = [15, 30, 60]) => m.lengthChoices(ms, steps).map((c) => c.label);
+  same(labels(120_000), ["Last 15 s", "Last 30 s", "Last 1 min", "All 2:00"]);
+  same(labels(30_000), ["Last 15 s", "All 0:30"], "all of it is offered once");
+  same(labels(31_000, [15, 30]), ["Last 15 s", "All 0:31"], "one second less is no choice");
+  same(labels(9_400), ["All 0:09"]);
+  eq(m.lengthChoices(9_400, [15])[0].secs, 9.4, "all of it, to the tenth");
+  const plan = { width: 1920, height: 1080, fps: 60, fits: true, soft: false };
+  eq(m.planResult(plan), "1080p, 60 fps, sharp");
+  eq(m.planResult({ ...plan, fits: false }), "too long");
 });
 
 test("the light strip: grey up to white, amber above it", () => {
