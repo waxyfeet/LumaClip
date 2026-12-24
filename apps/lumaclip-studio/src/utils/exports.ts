@@ -1,11 +1,5 @@
 // What an export comes out as: sizes, crops, ready-made choices.
-import type {
-  AspectPreset,
-  CropSettings,
-  ExportCodec,
-  ExportQuality,
-  OutputOptions,
-} from "../types";
+import type { AspectPreset, CropSettings, OutputOptions } from "../types";
 import { formatBytes } from "./format";
 
 /** "120.0 MB to 84.2 MB, 30% smaller": what a shrink saved, in the app's own units. */
@@ -168,134 +162,18 @@ export function resolutionChoices(
   });
 }
 
-/** A length for a sentence: "45 s", "2 min 20 s". Whole seconds, never "2 min 60 s". */
-export function formatFitDuration(secs: number): string {
-  const whole = Math.max(1, Math.round(secs));
-  if (whole < 90) return `${whole} s`;
-  return `${Math.floor(whole / 60)} min ${whole % 60} s`;
-}
-
 /** A limit that is one of `choices`, or none: a limit that would change nothing is dropped. */
 export function limitAmong(limit: number | null | undefined, choices: number[]): number | null {
   return limit != null && choices.includes(limit) ? limit : null;
 }
 
-export type ExportPresetId = "vertical" | "x" | "youtube_sdr";
-
-/** A ready-made set of Export tab choices for one place a clip is posted. */
-export interface ExportPreset {
-  id: ExportPresetId;
-  label: string;
-  /** The crop the preset sets. `null` leaves the crop as it is. */
-  crop: AspectPreset | null;
-  quality: ExportQuality;
-  codec: ExportCodec;
-  /** Height limit for a landscape or square picture, and for an upright one. */
-  maxHeight: { landscape: number | null; upright: number | null };
-  maxFps: number | null;
-  /** The longest clip and largest file the target takes, where that is known. */
-  maxSeconds: number | null;
-  maxMb: number | null;
-  /** Offered only for HDR clips. */
-  hdrClipsOnly: boolean;
-  summary: string;
-  /** Said when the selection or the file is over a limit. */
-  limitNote: string;
-}
-
-export const EXPORT_PRESETS: ExportPreset[] = [
-  {
-    id: "vertical",
-    label: "Shorts / Reels / TikTok",
-    crop: "ratio9x16",
-    quality: "best",
-    codec: "auto",
-    maxHeight: { landscape: 1080, upright: 1920 },
-    maxFps: 60,
-    maxSeconds: 180,
-    maxMb: null,
-    hdrClipsOnly: false,
-    summary: "Upright 9:16, up to 1080 x 1920 and 60 fps, H.264, Best quality. Drag the picture to choose what the crop keeps.",
-    limitNote: "YouTube Shorts take up to 3 minutes (checked December 2026); Reels and TikTok have limits of their own.",
-  },
-  {
-    id: "x",
-    label: "X",
-    crop: null,
-    quality: "best",
-    codec: "auto",
-    maxHeight: { landscape: 1080, upright: 1920 },
-    maxFps: 60,
-    maxSeconds: 140,
-    maxMb: 512,
-    hdrClipsOnly: false,
-    summary: "Up to 1080p and 60 fps, H.264, Best quality.",
-    limitNote: "Without Premium, X takes up to 2 min 20 s and 512 MB (checked December 2026).",
-  },
-  {
-    id: "youtube_sdr",
-    label: "YouTube (SDR)",
-    crop: null,
-    quality: "best",
-    codec: "auto",
-    maxHeight: { landscape: null, upright: null },
-    maxFps: null,
-    maxSeconds: null,
-    maxMb: null,
-    hdrClipsOnly: true,
-    summary: "Standard-range picture at the recording's size and frame rate, H.264, Best quality. To upload in HDR, use the YouTube tab instead.",
-    limitNote: "",
-  },
-];
-
-/** The Export tab choices `preset` sets for a picture that is upright or not. */
-export function presetChoices(preset: ExportPreset, upright: boolean): OutputOptions {
-  return {
-    quality: preset.quality,
-    codec: preset.codec,
-    max_height: upright ? preset.maxHeight.upright : preset.maxHeight.landscape,
-    max_fps: preset.maxFps,
-  };
-}
-
-/**
- * Whether what `preset` sets is what is in effect. `crop` is the crop in effect ("original"
- * for none) and `sdr` says whether the export is a standard-range one.
- *
- * Two presets can set the same choices (X and the upright preset, for an upright picture),
- * so this cannot say which preset is meant: the editor keeps the one that was clicked and
- * asks here whether it still holds.
- */
-export function presetInEffect(
-  preset: ExportPreset,
-  choices: OutputOptions,
-  crop: AspectPreset,
-  upright: boolean,
-  sdr: boolean
-): boolean {
-  const want = presetChoices(preset, upright);
-  return (
-    sdr &&
-    (preset.crop === null || preset.crop === crop) &&
-    want.quality === choices.quality &&
-    want.codec === choices.codec &&
-    want.max_height === choices.max_height &&
-    want.max_fps === choices.max_fps
-  );
-}
-
-/** What of `preset`'s limits a selection of `seconds`, or a file of `bytes`, is over. */
-export function presetLimitExceeded(
-  preset: ExportPreset,
-  seconds: number,
-  bytes: number | null
-): "length" | "size" | null {
-  // Half a second of slack: lengths are shown in whole seconds, and "2 min 20 s is over
-  // 2 min 20 s" helps no one. Sizes are counted the way the app shows them (1024 x 1024).
-  if (preset.maxSeconds !== null && seconds >= preset.maxSeconds + 0.5) return "length";
-  if (preset.maxMb !== null && bytes !== null && bytes > preset.maxMb * 1024 * 1024) return "size";
-  return null;
-}
+/** For phones: 1080 pixels on the short side, and H.264, which plays everywhere. */
+export const forPhones = (upright: boolean): OutputOptions => ({
+  quality: "best",
+  codec: "h264",
+  max_height: upright ? 1920 : 1080,
+  max_fps: 60,
+});
 
 /** Heights (and frame rates) an export can be reduced to: those below the clip's own. */
 export function smallerChoices(choices: number[], own: number): number[] {
