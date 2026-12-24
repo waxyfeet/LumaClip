@@ -161,6 +161,8 @@ fn main() {
         commands::shell::COMMIT.unwrap_or("not known")
     );
 
+    // What the user has to be told, once everything runs.
+    let mut notes: Vec<String> = Vec::new();
     let config = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
     {
         Ok(loaded) => {
@@ -170,7 +172,7 @@ fn main() {
             // A reset settings file is a one-time event worth interrupting for; an unplugged
             // clips drive is not (it would nag on every login) and is only logged.
             if loaded.config_was_reset {
-                show_warning(&loaded.notes.join("\n\n"));
+                notes.extend(loaded.notes);
             }
             loaded.config
         }
@@ -184,13 +186,11 @@ fn main() {
     };
 
     let db = match catalogue_copy::open_or_recover(&paths) {
-        Ok((catalog, notes)) => {
-            for note in &notes {
+        Ok((catalog, about_it)) => {
+            for note in &about_it {
                 tracing::warn!("Clip catalogue: {note}");
             }
-            if !notes.is_empty() {
-                show_warning(&notes.join("\n\n"));
-            }
+            notes.extend(about_it);
             catalog
         }
         Err(e) => {
@@ -267,6 +267,7 @@ fn main() {
                 ui_rx,
                 Arc::clone(&tray_shutting_down),
             )?;
+            show_notes(notes, Arc::clone(&tray_recorder), Arc::clone(&tray_shutting_down));
             spawn_ui_stall_watchdog(
                 app.handle().clone(),
                 Arc::clone(&tray_recorder),
