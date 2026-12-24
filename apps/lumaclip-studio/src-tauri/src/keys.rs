@@ -30,6 +30,8 @@ const TRY_AGAIN_EVERY_MS: u32 = 30_000;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// A recording that runs until it is stopped is under way.
 static RECORDING: AtomicBool = AtomicBool::new(false);
+/// Settings listens for a new key, so none of them does anything.
+static ALL_LET_GO: AtomicBool = AtomicBool::new(false);
 
 fn tell(message: u32) {
     let thread = THREAD.load(Ordering::Acquire);
@@ -42,12 +44,18 @@ fn tell(message: u32) {
 
 /// The keys in the settings have changed, or Settings has stopped listening for one.
 pub(crate) fn reload() {
+    ALL_LET_GO.store(false, Ordering::Release);
     tell(RELOAD);
 }
 
 /// Lets go of every key while Settings listens for a new one.
 pub(crate) fn let_go() {
+    ALL_LET_GO.store(true, Ordering::Release);
     tell(LET_GO);
+}
+
+pub(crate) fn are_let_go() -> bool {
+    ALL_LET_GO.load(Ordering::Acquire)
 }
 
 /// Tries once more to get the keys another program had.

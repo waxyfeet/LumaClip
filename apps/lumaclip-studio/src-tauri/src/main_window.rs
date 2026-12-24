@@ -2,11 +2,15 @@
 //! game covers it.
 
 use crate::startup::show_fatal_error;
+use crate::state::StudioState;
 use crate::{keys, tray};
+use lumaclip_core::ClipHold;
+use lumaclip_daemon::RecorderHandle;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use tauri::webview::Webview;
 use tauri::{AppHandle, LogicalSize, Manager, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -90,12 +94,26 @@ pub(crate) fn on_event(window: &Window, event: &WindowEvent) {
     if window.label() != LABEL {
         return;
     }
+    let state = window.state::<StudioState>();
     match event {
-        WindowEvent::CloseRequested { .. } => {
-            remember(&window.state::<crate::state::StudioState>().paths.config_dir)
+        WindowEvent::CloseRequested { .. } => remember(&state.paths.config_dir),
+        WindowEvent::Destroyed => {
+            WINDOW.store(0, Ordering::Release);
+            take_back_what_the_page_said(&state.recorder, &state.open_clip);
         }
-        WindowEvent::Destroyed => WINDOW.store(0, Ordering::Release),
         _ => {}
+    }
+}
+
+/// What the page has said about itself ends with it. It cannot take it back: closing the
+/// window ends it in the middle of whatever it does.
+fn take_back_what_the_page_said(recorder: &RecorderHandle, open_clip: &Mutex<Option<ClipHold>>) {
+    // The clip in the editor may be deleted and tidied away again.
+    *open_clip.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    recorder.thumbnails.set_library_visible(false);
+    // Settings was listening for a new key.
+    if keys::are_let_go() {
+        recorder.set_hotkeys_suspended(false);
     }
 }
 
@@ -207,7 +225,7 @@ fn put_in_place(app: &AppHandle, win: &WebviewWindow, window: HWND) -> tauri::Re
             None => return Ok(()),
         },
     };
-    let saved = read(&app.state::<crate::state::StudioState>().paths.config_dir);
+    let saved = read(&app.state::<StudioState>().paths.config_dir);
     let (place, screen) = place(saved, &screens, user_at);
 
     if let Some(settings) = app.config().app.windows.first() {
@@ -374,6 +392,48 @@ fn covered(ours: Area, front: Area, edge: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumaclip_core::{AppConfig, LumaClipPaths};
+    use lumaclip_daemon::DaemonUiEvent;
+
+    #[test]
+    fn a_window_that_is_gone_holds_neither_a_clip_nor_the_keys() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_page_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = LumaClipPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.join("cache"),
+            default_clips_dir: dir.join("Clips"),
+            config_file: dir.join("config.toml"),
+            db_file: dir.join("clips.db"),
+            ring_file: dir.join("ring.luma"),
+            thumbnails_dir: dir.join("thumbnails"),
+            previews_dir: dir.join("previews"),
+        };
+        let mut settings = AppConfig::default_with_clips_dir(paths.default_clips_dir.clone());
+        settings.replay_enabled = false;
+        let (events, heard) = std::sync::mpsc::channel();
+        let recorder = RecorderHandle::start(paths, settings, Some(events)).unwrap();
+        let keys_came_back = || {
+            heard.try_iter().any(|event| matches!(event, DaemonUiEvent::HotkeysSuspended { suspended: false }))
+        };
+
+        // The editor is open. No key field listens: the keys are left as they are.
+        let open_clip = Mutex::new(Some(recorder.clips_in_use.hold("clip-1")));
+        assert!(recorder.clips_in_use.contains("clip-1"));
+        take_back_what_the_page_said(&recorder, &open_clip);
+        assert!(!recorder.clips_in_use.contains("clip-1"), "it could never be deleted");
+        assert!(!keys_came_back());
+
+        // Settings is open, and one does.
+        keys::let_go();
+        take_back_what_the_page_said(&recorder, &open_clip);
+        assert!(keys_came_back(), "the key for saving would do nothing for half a minute");
+        keys::reload();
+
+        drop(recorder);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn area(x: i32, y: i32, width: i32, height: i32) -> Area {
         Area { x, y, width, height }
