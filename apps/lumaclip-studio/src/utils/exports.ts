@@ -1,28 +1,8 @@
 // What an export comes out as: sizes, crops, ready-made choices.
 import type { AspectPreset, CropSettings, OutputOptions } from "../types";
-import { formatBytes } from "./format";
 
-/** "120.0 MB to 84.2 MB, 30% smaller": what a shrink saved, in the app's own units. */
-export function shrinkSaving(beforeBytes: number, afterBytes: number): string {
-  const percent =
-    beforeBytes > 0 ? Math.round(((beforeBytes - afterBytes) / beforeBytes) * 100) : 0;
-  return `${formatBytes(beforeBytes)} to ${formatBytes(afterBytes)}, ${percent}% smaller`;
-}
-
-/** Sizes the size-fitter offers as buttons, in MB; any other size can be typed. */
+/** Sizes that a copy for Discord can be made to fit, in MB. */
 export const SIZE_CHOICES_MB = [10, 20, 25, 50, 100];
-
-/** Range of a typed size, in MB. */
-export const CUSTOM_SIZE_MIN_MB = 5;
-
-export const CUSTOM_SIZE_MAX_MB = 500;
-
-/** A typed size as a whole number of MB within the allowed range, or null. */
-export function parseCustomSizeMb(text: string): number | null {
-  if (!/^\s*\d+\s*$/.test(text)) return null;
-  const mb = Number(text);
-  return mb >= CUSTOM_SIZE_MIN_MB && mb <= CUSTOM_SIZE_MAX_MB ? mb : null;
-}
 
 /** NVENC's H.264 encoder cannot take a picture wider or taller than this many pixels. */
 export const H264_MAX_DIMENSION = 4096;

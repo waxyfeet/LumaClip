@@ -22,9 +22,13 @@ import { Send } from "./send/Send";
 import { Sound } from "./Sound";
 import { Strip } from "./Strip";
 import { Tools } from "./Tools";
-import "./editor.css";
+import "./picture.css";
+import "./tools.css";
+import "./overview.css";
 import "./strip.css";
 import "./send.css";
+// Last: it says how the others get smaller.
+import "./editor.css";
 
 /** Asked for once: it does not change while the program runs. */
 let naturalTone: ToneMapParams | null = null;
@@ -48,7 +52,7 @@ function useNaturalTone(): ToneMapParams | null {
 
 export function Editor({ clipId }: { clipId: string }) {
   const clip = useLibrary((l) => l.clips.find((c) => c.id === clipId));
-  const known = useLibrary((l) => l.clips.length > 0);
+  const loaded = useLibrary((l) => l.loaded);
   const natural = useNaturalTone();
 
   useEffect(() => {
@@ -62,7 +66,7 @@ export function Editor({ clipId }: { clipId: string }) {
     };
   }, [clipId]);
 
-  if (!clip) return known ? <Gone /> : null;
+  if (!clip) return loaded ? <Gone /> : null;
   // The picture is there at once; this answer takes no longer than one frame.
   if (!natural) return null;
   // A file that was replaced is opened anew: other lengths, other pictures.

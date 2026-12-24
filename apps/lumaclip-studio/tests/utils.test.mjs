@@ -94,15 +94,6 @@ test("times and sizes are formatted for display", () => {
 
 test("a typed size is a whole number of MB in range, and the buttons stop at 100", () => {
   same(m.SIZE_CHOICES_MB, [10, 20, 25, 50, 100], "sizes offered as buttons");
-  eq(m.parseCustomSizeMb("35"), 35, "plain number");
-  eq(m.parseCustomSizeMb(" 500 "), 500, "upper end, spaces");
-  eq(m.parseCustomSizeMb("5"), 5, "lower end");
-  eq(m.parseCustomSizeMb("4"), null, "too small");
-  eq(m.parseCustomSizeMb("501"), null, "too large");
-  eq(m.parseCustomSizeMb(""), null, "empty");
-  eq(m.parseCustomSizeMb("12.5"), null, "not whole");
-  eq(m.parseCustomSizeMb("1e2"), null, "not digits");
-  eq(m.parseCustomSizeMb("-20"), null, "negative");
 });
 
 test("an export is only offered sizes and frame rates below the clip's own", () => {
@@ -190,12 +181,6 @@ test("resolutions are offered below the picture's own, and named so they cannot 
 test("a file for phones is 1080 on its short side", () => {
   same(m.forPhones(true), { quality: "best", codec: "h264", max_height: 1920, max_fps: 60 }, "upright");
   eq(m.forPhones(false).max_height, 1080, "as recorded");
-});
-
-test("a shrink reports its saving in the units the Library shows", () => {
-  eq(m.shrinkSaving(122_039_396, 85_897_868), "116.4 MB to 81.9 MB, 30% smaller", "megabytes");
-  eq(m.shrinkSaving(3 * 1024 ** 3, 1.5 * 1024 ** 3), "3.00 GB to 1.50 GB, 50% smaller", "gigabytes");
-  eq(m.shrinkSaving(0, 0), "0 B to 0 B, 0% smaller", "nothing to divide by");
 });
 
 test("clips that cannot be reached are counted, named and reported", () => {
