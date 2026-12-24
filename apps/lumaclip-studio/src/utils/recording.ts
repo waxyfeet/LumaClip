@@ -1,21 +1,33 @@
-// What the recording settings mean: bitrates, sizes, the length of the replay.
-import type { AppConfig, EncoderMode, HardwareCapabilities, QualityTier } from "../types";
-import { formatBytes } from "./format";
+// What the settings for recording mean, in words and in figures: lengths, bitrates, sizes.
+import type { AppConfig, EncoderMode, MonitorInfo, QualityTier, ResolutionPreset } from "../types";
+
+type Video = AppConfig["video"];
 
 export const MIN_REPLAY_DURATION_SECS = 15;
-
 export const MAX_REPLAY_DURATION_SECS = 1200;
 
-export const REPLAY_DURATION_PRESETS: ReadonlyArray<{ secs: number; label: string }> = [
-  { secs: 30, label: "30s" },
-  { secs: 60, label: "1m" },
-  { secs: 120, label: "2m" },
-  { secs: 300, label: "5m" },
-  { secs: 600, label: "10m" },
-  { secs: 1200, label: "20m" },
+/** The lengths that are offered; any other between the two limits can be typed. */
+export const LENGTHS_SECS: readonly number[] = [30, 60, 120, 300, 600, 1200];
+
+/** "2 minutes", "45 seconds", "1 minute 30 seconds". */
+export function lengthName(secs: number): string {
+  const whole = Math.round(secs);
+  const said = (n: number, one: string) => (n > 0 ? `${n} ${one}${n === 1 ? "" : "s"}` : "");
+  return [said(Math.floor(whole / 60), "minute"), said(whole % 60, "second")].filter(Boolean).join(" ");
+}
+
+/** The picture sizes that are offered. */
+export const PICTURE_SIZES: readonly { value: ResolutionPreset; name: string }[] = [
+  { value: "native", name: "Same as the game" },
+  { value: "p2160", name: "2160p" },
+  { value: "p1440", name: "1440p" },
+  { value: "p1080", name: "1080p" },
 ];
 
-/** The recording quality steps that come with a fixed bitrate limit, lowest first. */
+/** Frames per second that are offered. */
+export const FRAME_RATES: readonly number[] = [60, 120];
+
+/** The steps of quality that come with a bitrate limit of their own. */
 export type QualityStep = Exclude<QualityTier, "custom">;
 
 /**
@@ -31,79 +43,78 @@ const QUALITY_STEP_LIMITS_MBPS: Record<QualityStep, [[number, number], [number, 
   maximum: [[45, 65], [70, 100], [100, 140]],
 };
 
-/** The quality steps as Settings names them. "archival" is shown as High. */
-export const QUALITY_STEPS: ReadonlyArray<{ tier: QualityStep; name: string; note?: string }> = [
-  { tier: "compact", name: "Compact" },
-  { tier: "balanced", name: "Balanced", note: "Recommended" },
+/** The quality steps, smallest files first. */
+export const QUALITY_STEPS: readonly { tier: QualityStep; name: string }[] = [
+  { tier: "compact", name: "Small files" },
+  { tier: "balanced", name: "Balanced" },
   { tier: "archival", name: "High" },
-  { tier: "maximum", name: "Maximum" },
+  { tier: "maximum", name: "Highest" },
 ];
 
 export const MIN_CUSTOM_BITRATE_MBPS = 5;
-
 export const MAX_CUSTOM_BITRATE_MBPS = 200;
+/** The number behind a quality step, for who sets it by hand; a lower one is sharper. */
+export const MIN_CUSTOM_CQ = 12;
+export const MAX_CUSTOM_CQ = 40;
 
-/** The two recording priorities as Settings names them, the default first. */
-export const ENCODER_MODES: ReadonlyArray<{ mode: EncoderMode; name: string; note?: string }> = [
-  { mode: "performance", name: "Game Performance", note: "Recommended" },
-  { mode: "quality", name: "Sharper Recording" },
+/** What the recording gives way to when the game needs the whole card, the normal one first. */
+export const ENCODER_MODES: readonly { mode: EncoderMode; name: string; meaning: string }[] = [
+  {
+    mode: "performance",
+    name: "Keep the game smooth",
+    meaning: "Recording stays on a part of the card that games do not use. Very fast scenes come out a little softer.",
+  },
+  {
+    mode: "quality",
+    name: "Keep the recording sharp",
+    meaning: "Recording also uses the part that draws your game: a game that needs the whole card can lose frames.",
+  },
 ];
 
 /**
- * The priority these video settings ask for. Settings saved by a version without the
- * setting have none, and a later version may know more names: the recorder then uses
- * Game Performance (`encoder_mode_or_default` in crates/lumaclip-core/src/config.rs),
- * and so does this.
+ * The mode these settings ask for. Older settings have none and a later version may know
+ * more: the recorder then keeps the game smooth (`encoder_mode_or_default` in
+ * crates/lumaclip-core/src/config.rs), and so does this.
  */
-export function encoderModeOf(video: { encoder_mode?: string | null }): EncoderMode {
-  return video.encoder_mode === "quality" ? "quality" : "performance";
-}
+export const encoderModeOf = (video: { encoder_mode?: string | null }): EncoderMode =>
+  video.encoder_mode === "quality" ? "quality" : "performance";
 
-/** A priority as a choice in a list: "Game Performance (Recommended)". */
-export function encoderModeLabel(mode: { name: string; note?: string }): string {
-  return `${mode.name}${mode.note ? ` (${mode.note})` : ""}`;
-}
-
-/**
- * What the chosen priority does to the game and to the recording. Says in both cases
- * that the bitrate limit is not what it changes: that is the setting above it. (Below the
- * limit the two do not spend exactly the same bits, so it promises the limit only.)
- */
-export function describeEncoderMode(video: { encoder_mode?: string | null }): string {
-  return encoderModeOf(video) === "quality"
-    ? "Sharper Recording: every frame is analysed twice and its detail redistributed, for a slightly sharper picture within the same bitrate limit. That work runs on the part of the graphics card your game renders with and needs more video memory, so a game that already uses the whole card can lose frames."
-    : "Game Performance: every frame is encoded once, on the graphics card's dedicated video encoder, which your game does not use. Same bitrate limit; fast scenes are very slightly softer than with Sharper Recording.";
+/** The screen the settings mean; the main one while the chosen one is not connected. */
+export function chosenScreen(
+  video: Pick<Video, "monitor_id" | "monitor_index">,
+  screens: readonly MonitorInfo[]
+): MonitorInfo | null {
+  const chosen = video.monitor_id
+    ? screens.find((s) => s.id === video.monitor_id)
+    : screens.find((s) => s.index === video.monitor_index);
+  return chosen ?? screens.find((s) => s.primary) ?? screens[0] ?? null;
 }
 
 /**
- * The picture height a recording is expected to have: the chosen size, never more than
- * the monitor. With "Native" it is the monitor's height (4K when the monitor is not known).
+ * The height of the picture to expect: the chosen size, never more than the screen has.
+ * "Same as the game" counts as the whole screen, and an unknown screen as 2160 lines.
  */
-export function expectedRecordingHeight(
-  config: AppConfig,
-  hardware: HardwareCapabilities | null
-): number {
-  const monH =
-    hardware?.monitors.find((m) => m.monitor_index === config.video.monitor_index)?.height ?? 2160;
-  if (config.video.resolution === "p1080") return Math.min(monH, 1080);
-  if (config.video.resolution === "p1440") return Math.min(monH, 1440);
-  if (config.video.resolution === "p2160") return Math.min(monH, 2160);
-  return monH;
+export function recordingHeight(video: Pick<Video, "resolution">, screenHeight: number | null): number {
+  const most = screenHeight ?? 2160;
+  if (video.resolution === "p1080") return Math.min(most, 1080);
+  if (video.resolution === "p1440") return Math.min(most, 1440);
+  if (video.resolution === "p2160") return Math.min(most, 2160);
+  return most;
 }
 
 /**
  * The most a recording may use, in Mbps, with these video settings at picture height
- * `outH`; `tier` asks about another quality step than the chosen one. HEVC gets 30 % more
- * than AV1 for the same picture, also in Custom, so with HEVC this is more than was typed.
+ * `outH`; `tier` asks about another quality than the chosen one. HEVC gets 30 % more than
+ * AV1 for the same picture, also with a typed limit, so there it is more than was typed.
  */
 export function recordingBitrateLimitMbps(
-  video: AppConfig["video"],
+  video: Pick<Video, "codec" | "fps" | "quality_tier" | "custom_max_bitrate_mbps">,
   outH: number,
   tier: QualityTier = video.quality_tier
 ): number {
   const hevcMult = video.codec === "hevc10_bit" ? 1.3 : 1.0;
-  // A name that is not in the table (only Custom, unless the settings come from another
-  // version) is worked out the way Custom is.
+  // A name that is not in the table (only "custom", unless the settings come from another
+  // version) is worked out the way "custom" is.
   const limits = tier === "custom" ? undefined : QUALITY_STEP_LIMITS_MBPS[tier];
   const baseMaxMbps = limits
     ? limits[outH >= 2000 ? 2 : outH >= 1350 ? 1 : 0][video.fps >= 100 ? 1 : 0]
@@ -111,48 +122,51 @@ export function recordingBitrateLimitMbps(
   return Math.round(Math.fround(baseMaxMbps * Math.fround(hevcMult)));
 }
 
-/** A quality step as a choice in a list: "Balanced · 20 Mbps (Recommended)". */
-export function qualityStepLabel(step: { name: string; note?: string }, mbps: number): string {
-  return `${step.name} · ${mbps} Mbps${step.note ? ` (${step.note})` : ""}`;
-}
+/** The most the picture can take in `secs` seconds at a bitrate limit. Calm scenes take less. */
+export const bytesAtMbps = (mbps: number, secs: number): number => (mbps * 1_000_000 * secs) / 8;
+
+const wholeLength = (secs: number) =>
+  Math.min(MAX_REPLAY_DURATION_SECS, Math.max(MIN_REPLAY_DURATION_SECS, secs || 120));
 
 /**
- * One sentence on what the chosen quality costs: the bitrate limit, what it was worked
- * out for, and the most a minute of recording can weigh.
+ * The size of the file on the disk that the replay goes round in. It is made in one piece
+ * when recording starts, for the largest picture there could be: "Same as the game" counts
+ * as 2160 lines on every screen (`ring_bitrate_hint_kbps` in the recorder), and 35 % on
+ * top of the bitrate limit are kept free (`open_split` in crates/lumaclip-buffer).
  */
-export function describeRecordingBitrate(config: AppConfig, hardware: HardwareCapabilities | null): string {
-  const outH = expectedRecordingHeight(config, hardware);
-  const mbps = recordingBitrateLimitMbps(config.video, outH);
-  const codec = config.video.codec === "hevc10_bit" ? "HEVC" : "AV1";
-  const size =
-    config.video.quality_tier === "custom"
-      ? codec
-      : `${recordingSizeLabel(outH)} ${config.video.fps} FPS ${codec}`;
-  return `Up to ${mbps} Mbps (${size}): at most about ${formatBytes(
-    bytesPerMinuteAtMbps(mbps)
-  )} per minute. Busy scenes use the whole limit, calm ones less.`;
+export function replayFileBytes({ video, buffer }: Pick<AppConfig, "video" | "buffer">): number {
+  const kbps = recordingBitrateLimitMbps(video, recordingHeight(video, null)) * 1000 + 1024;
+  return Math.max(64 * 1024 * 1024, Math.floor((wholeLength(buffer.replay_duration_secs) * kbps * 1000 * 1.35) / 8));
 }
 
-/** "1080p", "1440p", "1600p", "4K": a picture height as it is usually named. */
-export function recordingSizeLabel(outH: number): string {
-  return outH === 2160 ? "4K" : `${outH}p`;
-}
-
-/** The largest size one minute of recording can have at `mbps`, in bytes (video only). */
-export function bytesPerMinuteAtMbps(mbps: number): number {
-  return (mbps * 1_000_000 * 60) / 8;
-}
-
-export function estimateRingFootprintBytes(
-  config: AppConfig,
-  hardware: HardwareCapabilities | null
+/** The most memory the replay takes when it is kept there: what was recorded, and no more. */
+export function replayMemoryBytes(
+  { video, buffer, audio }: Pick<AppConfig, "video" | "buffer" | "audio">,
+  screenHeight: number | null
 ): number {
-  const maxBitrateKbps =
-    recordingBitrateLimitMbps(config.video, expectedRecordingHeight(config, hardware)) * 1000;
-  const durationSecs = Math.min(
-    MAX_REPLAY_DURATION_SECS,
-    Math.max(MIN_REPLAY_DURATION_SECS, config.buffer.replay_duration_secs || 120)
-  );
-  const estBytes = durationSecs * (((maxBitrateKbps + 1024) * 1000) / 8);
-  return Math.max(64 * 1024 * 1024, Math.floor((estBytes * 135) / 100));
+  const tracks = [
+    audio.capture_game_track,
+    audio.capture_voice_track,
+    audio.capture_mic_track,
+    audio.capture_other_desktop_track,
+  ].filter(Boolean).length;
+  const mbps = recordingBitrateLimitMbps(video, recordingHeight(video, screenHeight));
+  // A few seconds more than asked for: a replay starts at a whole picture.
+  const secs = wholeLength(buffer.replay_duration_secs) + 4;
+  return bytesAtMbps(mbps + (tracks * soundKbps(audio.aac_bitrate_kbps)) / 1000, secs);
+}
+
+/** The bitrates of a sound track that Windows' encoder can really do. */
+export const SOUND_KBPS: readonly number[] = [96, 128, 160, 192];
+
+/** The bitrate a saved number comes out as. Older versions offered more than there is. */
+export const soundKbps = (saved: number): number =>
+  saved <= 112 ? 96 : saved <= 144 ? 128 : saved <= 176 ? 160 : 192;
+
+/** A size as one says it: "458 MB", "1.1 GB", "38 GB". */
+export function roughSize(bytes: number): string {
+  const mb = bytes / 1024 ** 2;
+  if (mb < 999.5) return `${bytes > 0 ? Math.max(1, Math.round(mb)) : 0} MB`;
+  const gb = mb / 1024;
+  return `${gb < 9.95 ? gb.toFixed(1).replace(/\.0$/, "") : Math.round(gb).toLocaleString("en")} GB`;
 }

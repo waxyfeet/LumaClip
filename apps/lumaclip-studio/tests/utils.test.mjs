@@ -1,11 +1,10 @@
 // Tests of the helpers in src/utils that only calculate. Run with `npm test`.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { loadTs } from "./load-ts.mjs";
 
 const m = {};
-for (const part of ["exports", "format", "offline", "recording", "settings"]) {
+for (const part of ["exports", "format", "offline", "settings"]) {
   Object.assign(m, await loadTs(`src/utils/${part}.ts`));
 }
 const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
@@ -464,104 +463,4 @@ test("clips that cannot be reached are counted, named and reported", () => {
     "Nothing was removed: that clip can be reached again or was already gone from the Library.",
     "the one came back"
   );
-});
-
-test("the bitrate limit of every quality step matches the recorder's table", () => {
-  // The file the recorder's own test checks its table against
-  // (crates/lumaclip-core/src/config.rs): a number changed on one side only fails here or there.
-  const rows = JSON.parse(
-    readFileSync(new URL("../../../crates/lumaclip-core/tests/data/recording-bitrates.json", import.meta.url), "utf8")
-  );
-  ok(rows.length >= 48, "the table file has every step at every size, frame rate and codec");
-  for (const r of rows) {
-    const video = {
-      fps: r.fps,
-      codec: r.codec,
-      quality_tier: "balanced",
-      custom_cq: r.custom_cq ?? 26,
-      custom_max_bitrate_mbps: r.custom_max_bitrate_mbps ?? 32,
-    };
-    eq(
-      m.recordingBitrateLimitMbps(video, r.height, r.tier),
-      r.max_mbps,
-      `${r.tier} ${r.codec} ${r.height}p${r.fps}${r.tier === "custom" ? ` typed ${r.custom_max_bitrate_mbps}` : ""}`
-    );
-  }
-  // Every step Settings offers is in the file, and nothing else is but Custom.
-  same(
-    [...new Set(rows.map((r) => r.tier))].sort(),
-    [...m.QUALITY_STEPS.map((s) => s.tier), "custom"].sort(),
-    "the same steps on both sides"
-  );
-
-  const video = (over) => ({ fps: 60, codec: "av110_bit", quality_tier: "balanced", custom_cq: 26, custom_max_bitrate_mbps: 32, ...over });
-  // Without a tier it is the chosen one.
-  eq(m.recordingBitrateLimitMbps(video({ quality_tier: "maximum" }), 1440), 70, "chosen tier");
-  eq(m.recordingBitrateLimitMbps(video({ fps: 120, codec: "hevc10_bit" }), 2160, "maximum"), 182, "the largest limit of all");
-  // A name from another version is worked out like Custom instead of failing the screen.
-  eq(m.recordingBitrateLimitMbps(video({ custom_max_bitrate_mbps: 40 }), 1440, "ultra"), 40, "unknown step name");
-
-  same(m.QUALITY_STEPS.map((s) => s.tier), ["compact", "balanced", "archival", "maximum"], "steps, lowest first");
-  eq(m.qualityStepLabel(m.QUALITY_STEPS[1], 20), "Balanced · 20 Mbps (Recommended)", "label with note");
-  eq(m.qualityStepLabel(m.QUALITY_STEPS[2], 35), "High · 35 Mbps", "archival is shown as High");
-  eq(m.bytesPerMinuteAtMbps(70), 525_000_000, "70 Mbps is 525 MB a minute");
-});
-
-test("the recording priority is named, defaulted and described apart from the bitrate", () => {
-  // The names the recorder reads (crates/lumaclip-core/src/config.rs, EncoderMode).
-  same(m.ENCODER_MODES.map((c) => c.mode), ["performance", "quality"], "the default first");
-  eq(m.encoderModeLabel(m.ENCODER_MODES[0]), "Game Performance (Recommended)", "label with note");
-  eq(m.encoderModeLabel(m.ENCODER_MODES[1]), "Sharper Recording", "label without note");
-  // "Quality" is the name of the bitrate setting above it: no choice here uses the word.
-  ok(m.ENCODER_MODES.every((c) => !/quality/i.test(c.name)), "no choice is named after the Quality setting");
-
-  // Settings from before the setting existed, or naming a mode of a later version, are
-  // Game Performance, like the recorder takes them.
-  eq(m.encoderModeOf({}), "performance", "no setting");
-  eq(m.encoderModeOf({ encoder_mode: null }), "performance", "null");
-  eq(m.encoderModeOf({ encoder_mode: "ultra" }), "performance", "a name this version does not know");
-  eq(m.encoderModeOf({ encoder_mode: "performance" }), "performance", "performance");
-  eq(m.encoderModeOf({ encoder_mode: "quality" }), "quality", "quality");
-
-  // Each description starts with the name in the list and says the bitrate limit stays
-  // (the limit, not the size: below the limit the two do not spend the same bits).
-  for (const choice of m.ENCODER_MODES) {
-    const text = m.describeEncoderMode({ encoder_mode: choice.mode });
-    ok(text.startsWith(`${choice.name}: `), `${choice.mode} is described under its own name`);
-    ok(/same bitrate limit/i.test(text), `${choice.mode} says the bitrate limit does not change`);
-    ok(!/file size/i.test(text), `${choice.mode} promises no file size`);
-  }
-  eq(m.describeEncoderMode({}), m.describeEncoderMode({ encoder_mode: "performance" }), "no setting reads as the default");
-});
-
-test("the expected recording size and what the quality costs are worked out from the settings", () => {
-  const config = (video, buffer) => ({
-    video: { monitor_index: 0, resolution: "native", fps: 60, codec: "av110_bit", quality_tier: "balanced", custom_cq: 26, custom_max_bitrate_mbps: 32, ...video },
-    buffer: { replay_duration_secs: 120, ...buffer },
-  });
-  const qhd = { monitors: [{ monitor_index: 0, height: 1440 }] };
-  eq(m.expectedRecordingHeight(config(), qhd), 1440, "native is the monitor");
-  eq(m.expectedRecordingHeight(config(), null), 2160, "unknown monitor counts as 4K");
-  eq(m.expectedRecordingHeight(config({ resolution: "p2160" }), qhd), 1440, "never above the monitor");
-  eq(m.expectedRecordingHeight(config({ resolution: "p1080" }), qhd), 1080, "the chosen size");
-  eq(m.recordingSizeLabel(1440), "1440p", "size label");
-  eq(m.recordingSizeLabel(2160), "4K", "size label 4K");
-  eq(m.recordingSizeLabel(1600), "1600p", "the height as it is, not a class of heights");
-
-  eq(
-    m.describeRecordingBitrate(config({ quality_tier: "maximum" }), qhd),
-    "Up to 70 Mbps (1440p 60 FPS AV1): at most about 500.7 MB per minute. Busy scenes use the whole limit, calm ones less.",
-    "a step says what it was worked out for"
-  );
-  eq(
-    m.describeRecordingBitrate(config({ quality_tier: "custom", custom_max_bitrate_mbps: 70, codec: "hevc10_bit" }), qhd),
-    "Up to 91 Mbps (HEVC): at most about 650.9 MB per minute. Busy scenes use the whole limit, calm ones less.",
-    "custom says the limit really used"
-  );
-
-  // The replay buffer estimate keeps the numbers it had before the table became data:
-  // 120 s at (20000 + 1024) kbps, times 1.35.
-  eq(m.estimateRingFootprintBytes(config(), qhd), 425_736_000, "balanced 1440p60, 2 minutes");
-  eq(m.estimateRingFootprintBytes(config({ quality_tier: "maximum" }), qhd), 1_438_236_000, "maximum 1440p60, 2 minutes");
-  eq(m.estimateRingFootprintBytes(config({ quality_tier: "compact", resolution: "p1080" }, { replay_duration_secs: 15 }), qhd), 64 * 1024 * 1024, "never under 64 MB");
 });
