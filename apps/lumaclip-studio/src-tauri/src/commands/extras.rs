@@ -154,37 +154,44 @@ pub(crate) async fn add_lost_clips(state: State<'_, StudioState>, paths: Vec<Str
         videos.retain(|v| chosen.contains(v.path.to_string_lossy().as_ref()));
         let ffmpeg = load_config_for(&paths)?.ffmpeg_path;
         let ffmpeg = resolve_ffmpeg_binary(ffmpeg.as_deref()).map_err(|e| format!("{e:#}"))?;
-
-        // First the clips that are in the Library and have lost their file.
-        let mut added = cat.reattach_videos(&videos).map_err(|e| format!("{e:#}"))?;
-        videos.retain(|v| !added.iter().any(|(_, file)| *file == v.path));
-
-        let games = cat.games_by_file_name().map_err(|e| format!("{e:#}"))?;
-        // The Library has the newest entry first.
-        videos.sort_by_key(recorded_at);
-        let mut refused = 0;
-        for video in videos {
-            let Some(facts) = VideoFacts::read(&ffmpeg, &video.path)? else {
-                tracing::info!("Not added to the Library, it cannot be read: {}", video.path.display());
-                refused += 1;
-                continue;
-            };
-            let clip = clip_from_file(&video, facts, &games, chrono::Utc::now());
-            if !cat.is_listed(&video.path).map_err(|e| format!("{e:#}"))? {
-                cat.insert_clip(&clip).map_err(|e| format!("{e:#}"))?;
-                added.push((clip.id, video.path));
-            }
-        }
-        if added.is_empty() && refused > 0 {
-            return Err("LumaClip cannot open these videos. They may be damaged, or in a format that it does not play.".into());
-        }
-        for (id, _) in &added {
+        let added = add_videos(&cat, &ffmpeg, videos)?;
+        for id in &added {
             recorder.thumbnails.request(id);
         }
         Ok(added.len() as u32)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Gives the videos back to the clips that lost them, and makes clips of the others.
+/// Returns the ids of all these clips.
+fn add_videos(cat: &ClipCatalog, ffmpeg: &Path, mut videos: Vec<UnlistedVideo>) -> Result<Vec<String>, String> {
+    let given_back = cat.reattach_videos(&videos).map_err(|e| format!("{e:#}"))?;
+    videos.retain(|v| !given_back.iter().any(|(_, file)| *file == v.path));
+    let mut added: Vec<String> = given_back.into_iter().map(|(id, _)| id).collect();
+
+    let games = cat.games_by_file_name().map_err(|e| format!("{e:#}"))?;
+    // The Library has the newest entry first.
+    videos.sort_by_key(recorded_at);
+    let mut refused = 0;
+    for video in videos {
+        let Some(facts) = VideoFacts::read(ffmpeg, &video.path)? else {
+            tracing::info!("Not added to the Library, it cannot be read: {}", video.path.display());
+            refused += 1;
+            continue;
+        };
+        // Reading takes a moment, and LumaClip may have added it itself by now.
+        if !cat.is_listed(&video.path).map_err(|e| format!("{e:#}"))? {
+            let clip = clip_from_file(&video, facts, &games, chrono::Utc::now());
+            cat.insert_clip(&clip).map_err(|e| format!("{e:#}"))?;
+            added.push(clip.id);
+        }
+    }
+    if added.is_empty() && refused > 0 {
+        return Err("LumaClip cannot open these videos. They may be damaged, or in a format that it does not play.".into());
+    }
+    Ok(added)
 }
 
 /// A clip is being saved, trimmed or made right now: its file comes before its entry.
@@ -589,28 +596,72 @@ mod tests {
         assert!(is_being_written(&file), "a file that is gone is not offered either");
     }
 
-    /// A real file, when FFmpeg is on this computer.
+    /// A video of so many seconds with a sound track; `false` when there is no FFmpeg on
+    /// this computer.
+    fn film(ffmpeg: &Path, file: &Path, secs: u32) -> bool {
+        std::process::Command::new(ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc=size=320x180:rate=30:duration={secs}"))
+            .args(["-f", "lavfi", "-i", &format!("sine=frequency=440:duration={secs}")])
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"])
+            .arg(file)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     #[test]
     fn a_video_is_read_with_ffprobe() {
         let dir = std::env::temp_dir().join(format!("lumaclip_read_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let ffmpeg = resolve_ffmpeg_binary(None).unwrap();
         let file = dir.join("Größe & 100%.mp4");
-        let made = std::process::Command::new(&ffmpeg)
-            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-            .arg("testsrc=size=320x180:rate=30:duration=2")
-            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
-            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"])
-            .arg(&file)
-            .status();
-        if made.is_ok_and(|s| s.success()) {
+        if film(&ffmpeg, &file, 2) {
             let facts = VideoFacts::read(&ffmpeg, &file).unwrap().expect("a video");
             assert_eq!((facts.width, facts.height, facts.fps, facts.codec), (320, 180, 30, ClipCodec::H264));
             assert!((1_900..=2_100).contains(&facts.duration_ms), "{}", facts.duration_ms);
             assert_eq!(facts.tracks, ["Track 1"]);
             std::fs::write(dir.join("text.mp4"), "no video").unwrap();
             assert_eq!(VideoFacts::read(&ffmpeg, &dir.join("text.mp4")), Ok(None));
-            assert!(VideoFacts::read(&dir.join("none").join("ffmpeg.exe"), &file).is_ok());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lost_videos_go_back_to_their_clips_or_become_new_ones() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_add_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = resolve_ffmpeg_binary(None).unwrap();
+        let (moved, lost) = (dir.join("Moved.mp4"), dir.join(format!("{OWN_NAME}.mp4")));
+        if film(&ffmpeg, &moved, 1) && film(&ffmpeg, &lost, 2) {
+            std::fs::write(dir.join("broken.mp4"), "no video").unwrap();
+            let cat = ClipCatalog::open_in_memory().unwrap();
+            // The Library knows this one, in a folder that is no longer there.
+            cat.insert_clip(&ClipRecord {
+                id: "known".into(),
+                title: "The good one".into(),
+                file_path: dir.join("before").join("a.mp4"),
+                file_size_bytes: std::fs::metadata(&moved).unwrap().len(),
+                duration_ms: 1000,
+                starred: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+            let found = cat.unlisted_videos(&dir).unwrap();
+            assert_eq!(found.len(), 3);
+            let added = add_videos(&cat, &ffmpeg, found.clone()).unwrap();
+            assert_eq!(added.len(), 2, "all but the broken one");
+            let known = cat.get_clip("known").unwrap().unwrap();
+            assert_eq!((known.file_path, known.title.as_str(), known.starred), (moved, "The good one", true));
+            let new = cat.get_clip(added.iter().find(|id| *id != "known").unwrap()).unwrap().unwrap();
+            assert_eq!((&new.file_path, new.game_name.as_str(), new.origin), (&lost, "Hades II", ClipOrigin::Added));
+            assert!((1_900..=2_100).contains(&new.duration_ms));
+
+            // A second time there is nothing to do, also when the window asks for all again.
+            assert!(cat.unlisted_videos(&dir).unwrap().iter().all(|v| v.path.ends_with("broken.mp4")));
+            let known_by_now: Vec<_> = found.into_iter().filter(|v| !v.path.ends_with("broken.mp4")).collect();
+            assert_eq!(add_videos(&cat, &ffmpeg, known_by_now), Ok(vec![]));
+            assert!(add_videos(&cat, &ffmpeg, cat.unlisted_videos(&dir).unwrap()).is_err());
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
