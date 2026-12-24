@@ -2,7 +2,7 @@
 //! question before quitting.
 
 use crate::jobs::JobInfo;
-use lumaclip_core::{DaemonTelemetry, HotkeyConfig, RecorderHealth, RecorderState};
+use lumaclip_core::{DaemonTelemetry, HotkeyConfig, Lamp, RecorderHealth, RecorderState};
 use lumaclip_daemon::health::clock;
 
 /// What a line of the menu does. The number is what Windows sends back.
@@ -64,7 +64,12 @@ pub(crate) fn lines(
     recording: bool,
 ) -> Vec<Line> {
     let health = &status.health;
-    let ready = if status.replay_enabled { health.ready_secs.min(health.target_secs) } else { 0 };
+    let ready = match health.lamp {
+        _ if !status.replay_enabled => 0,
+        // The light counts a few seconds less than the chosen length as the whole of it.
+        Lamp::Recording => health.target_secs,
+        _ => health.ready_secs.min(health.target_secs),
+    };
     let capturing = matches!(status.state, RecorderState::Buffering | RecorderState::ManualRecording);
     let paused = status.state == RecorderState::Paused;
 
@@ -217,7 +222,6 @@ pub(crate) fn quit_question(unfinished: &[JobInfo]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::jobs::JobState;
-    use lumaclip_core::Lamp;
 
     fn playing(ready_secs: u32) -> DaemonTelemetry {
         DaemonTelemetry {
@@ -225,7 +229,7 @@ mod tests {
             replay_enabled: true,
             active_game: Some("Hades II".into()),
             health: RecorderHealth {
-                lamp: Lamp::Recording,
+                lamp: if ready_secs >= 117 { Lamp::Recording } else { Lamp::Filling },
                 ready_secs,
                 target_secs: 120,
                 title: "Hades II".into(),
@@ -275,7 +279,7 @@ mod tests {
             [
                 "(Hades II, last 2:00 ready)",
                 "-",
-                "Save the last 1:58 | Alt+F10",
+                "Save the last 2:00 | Alt+F10",
                 "Save the last 0:30 | Alt+F11",
                 "Copy the last 0:30 of Hades II for Discord",
                 "Mark this moment | Alt+F9",
@@ -294,6 +298,7 @@ mod tests {
     fn lines_that_can_do_nothing_are_grey() {
         let mut waiting = playing(0);
         waiting.state = RecorderState::Idle;
+        waiting.health.lamp = Lamp::Waiting;
         waiting.active_game = None;
         assert_eq!(
             read_menu(&waiting, None, false)[2..],
@@ -321,6 +326,7 @@ mod tests {
     fn what_a_closed_game_left_can_still_be_saved() {
         let mut closed = playing(100);
         closed.state = RecorderState::Idle;
+        closed.health.lamp = Lamp::Closed;
         let menu = read_menu(&closed, None, false);
         assert_eq!(menu[2], "Save the last 1:40 | Alt+F10");
         assert_eq!(menu[5], "(Mark this moment | Alt+F9)");
