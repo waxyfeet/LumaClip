@@ -317,7 +317,7 @@ pub struct TidyReceipt {
     /// use, or could not be removed. 0: the limit is met.
     #[serde(default)]
     pub over_bytes: u64,
-    /// Clips that are in the library again because their file is. They have no picture.
+    /// Clips that are in the library again because their file is. They need a new picture.
     #[serde(default)]
     pub came_back: Vec<String>,
 }
@@ -616,17 +616,15 @@ pub struct DeletesFinished {
 pub struct Reconciled {
     /// Clips that are hidden now because their file is gone.
     pub missing: usize,
-    /// Hidden clips that are in the library again because their file is there again. A clip
-    /// that LumaClip had deleted has no picture any more.
+    /// Clips that are in the library because their file is there again, or was found under
+    /// another name. One that LumaClip had deleted has no picture any more.
     pub came_back: Vec<String>,
-    /// Clips whose file was found under another name or in another folder.
-    pub found: usize,
 }
 
 impl Reconciled {
     /// Whether the list of clips is another one than before.
     pub fn changed_the_library(&self) -> bool {
-        self.missing + self.came_back.len() + self.found > 0
+        self.missing + self.came_back.len() > 0
     }
 }
 
@@ -696,7 +694,7 @@ pub fn unreachable_clips(
 }
 
 /// The version of the catalogue's tables and columns that this program writes.
-const SCHEMA_VERSION: i64 = 4;
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 /// How long a connection waits while another one writes.
 const WAIT_FOR_OTHERS: Duration = Duration::from_secs(5);
 
@@ -710,9 +708,14 @@ impl ClipCatalog {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite catalog at {}", path.display()))?;
         conn.busy_timeout(WAIT_FOR_OTHERS)?;
-        Self::use_write_ahead_log(&conn)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
         let catalog = Self { conn };
+
+        // Up to here nothing in the file has changed. What has to happen while a catalogue
+        // still has the form that an earlier version gave it (`user_version` from 1 to below
+        // `SCHEMA_VERSION`; 0 is a new file) belongs here.
+
+        Self::use_write_ahead_log(&catalog.conn)?;
+        catalog.conn.pragma_update(None, "synchronous", "NORMAL")?;
         catalog.migrate()?;
         Ok(catalog)
     }
@@ -750,7 +753,7 @@ impl ClipCatalog {
         }
     }
 
-    fn user_version(&self) -> Result<i64> {
+    pub(crate) fn user_version(&self) -> Result<i64> {
         Ok(self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
@@ -1383,6 +1386,12 @@ impl ClipCatalog {
         Self::volume_root(path).is_some_and(|root| matches!(root.try_exists(), Ok(true)))
     }
 
+    /// The name of the drive or share `path` is on, as in [`UnreachablePlace::place`]. Empty
+    /// for a path without one.
+    pub fn drive_name(path: &Path) -> String {
+        Self::volume_root(path).unwrap_or_default().display().to_string()
+    }
+
     /// The drive or share `dir` is on, when it is not connected right now. `None` when it
     /// is there, whether or not `dir` itself exists yet.
     pub fn offline_drive(dir: &Path) -> Option<String> {
@@ -1583,16 +1592,22 @@ impl ClipCatalog {
 
         // The last chance for a clip without a file: it may only have another name. Asked
         // for as long as one is missing, because a file can turn up later.
-        let some_are_missing: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM clips WHERE missing_since IS NOT NULL AND trashed_at IS NULL)",
-            [],
-            |r| r.get(0),
+        let still_missing = self.id_and_file(
+            "SELECT id, file_path FROM clips WHERE missing_since IS NOT NULL AND trashed_at IS NULL",
         )?;
-        if some_are_missing {
-            done.found = self.reattach_moved_files(clips_dir).unwrap_or_else(|e| {
-                tracing::warn!("Could not look for files that were moved: {e:#}");
-                0
-            });
+        if !still_missing.is_empty() {
+            match self.reattach_moved_files(clips_dir) {
+                Ok(0) => {}
+                Ok(found) => {
+                    tracing::info!("Found under another name: the files of {found} clip(s)");
+                    for (id, _) in still_missing {
+                        if self.is_in_library(&id)? {
+                            done.came_back.push(id);
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!("Could not look for files that were moved: {e:#}"),
+            }
         }
         for row in hidden_now {
             if !self.is_in_library(&row.id)? {

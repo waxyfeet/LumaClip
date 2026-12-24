@@ -235,7 +235,7 @@ pub(crate) async fn export_clip(
     let export_res = result?;
     if payload.delete_original && !export_res.tonemap_cpu_fallback {
         let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
-        db.delete_clip(&clip.id, false)
+        db.remove_entry(&clip.id)
             .map_err(|e| format!("Failed to remove original clip from catalog: {e:#}"))?;
     }
 
