@@ -279,9 +279,6 @@ pub(crate) fn extract_bundle_entry(
             out.write_all(&buf[..n])?;
             total_written += n as u64;
         }
-        out.flush()?;
-        drop(out);
-
         if total_written != entry.uncomp_size {
             bail!(
                 "Extracted size mismatch for {}: expected {} bytes, got {}",
@@ -302,6 +299,11 @@ pub(crate) fn extract_bundle_entry(
         if &first_two != b"MZ" && !is_bundle_notice_file(&entry.name) {
             bail!("Extracted binary {} is not a valid PE executable", entry.name);
         }
+        // Windows may keep what was written in memory for a while. If the power went in that
+        // time, the file would have its name and its size and nothing in it, with the old one
+        // deleted. So it has to be on the drive before it gets its name.
+        out.sync_all()?;
+        drop(out);
 
         let mut last_err = None;
         for attempt in 0..8 {
@@ -342,5 +344,5 @@ pub(crate) fn write_uninstaller_stub(
         out.seek(SeekFrom::Start(entry))?;
         out.write_all(&[0u8; 8])?;
     }
-    Ok(())
+    out.sync_all().with_context(|| format!("Failed to write {}", dest_path.display()))
 }

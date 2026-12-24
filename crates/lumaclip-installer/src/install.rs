@@ -11,6 +11,7 @@ use crate::make_way::{make_way, Front};
 use crate::registration::{build_uninstall_entry, make_shortcuts, remove_shortcuts_into};
 use crate::*;
 use std::fs;
+use std::io::Write;
 
 #[derive(Debug, Clone)]
 pub(crate) struct InstallConfig {
@@ -125,11 +126,13 @@ fn replace_files(
     if !cfg.portable_test {
         computer.register(&build_uninstall_entry(paths, size))?;
     }
+    // Only now, with every new file on the drive and in its place, are the old ones deleted.
     aside.finish();
     Ok(())
 }
 
-/// Unpacks everything that goes in the install folder and returns its size.
+/// Unpacks everything that goes in the install folder, all the way onto the drive, and returns
+/// its size.
 fn unpack(
     setup_exe: &Path,
     bundle: &AppendedBundle,
@@ -158,7 +161,11 @@ fn unpack(
     let mut names = new.names();
     names.push(INSTALLED_LIST.into());
     names.sort_by_key(|name| name.to_ascii_lowercase());
-    fs::write(new.dir().join(INSTALLED_LIST), installed_list_text(&names))
+    fs::File::create(new.dir().join(INSTALLED_LIST))
+        .and_then(|mut list| {
+            list.write_all(installed_list_text(&names).as_bytes())?;
+            list.sync_all()
+        })
         .context("The list of installed files could not be written")?;
     Ok(size)
 }
