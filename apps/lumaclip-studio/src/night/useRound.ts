@@ -148,5 +148,3 @@ export function useRound(evening: string) {
     },
   };
 }
-
-export type RoundNow = ReturnType<typeof useRound>;

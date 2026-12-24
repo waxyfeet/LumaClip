@@ -16,12 +16,10 @@ export const fineClock = (ms: number): string =>
 export const count = (n: number, one: string, many = `${one}s`): string =>
   `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
 
-export function formatTimecode(ms: number): string {
-  const totalSec = Math.max(0, ms / 1000);
-  const mins = Math.floor(totalSec / 60);
-  const secs = Math.floor(totalSec % 60);
-  const cs = Math.floor((totalSec * 100) % 100);
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+/** For "about 40": 7, 40, 250. Exact while it is few. */
+export function about(n: number): number {
+  const step = n < 10 ? 1 : n < 100 ? 5 : 50;
+  return Math.max(step, Math.round(n / step) * step);
 }
 
 export function formatBytes(bytes: number): string {

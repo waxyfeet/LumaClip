@@ -82,10 +82,8 @@ test("settings that would empty or cut the replay are told from the others", () 
   eq(waits("video", { capture_cursor: false }), false);
 });
 
-test("times and sizes are formatted for display", () => {
-  eq(m.formatTimecode(0), "00:00.00", "zero");
-  eq(m.formatTimecode(61_500), "01:01.50", "minutes, seconds, hundredths");
-  eq(m.formatTimecode(-5), "00:00.00", "never negative");
+test("sizes and rough numbers are formatted for display", () => {
+  assert.deepStrictEqual([3, 7, 12, 56, 98, 274, 1290].map(m.about), [3, 7, 10, 55, 100, 250, 1300], "about: exact while it is few");
   eq(m.formatBytes(0), "0 B", "zero bytes");
   eq(m.formatBytes(1024 * 1024), "1.0 MB", "one megabyte");
   eq(m.formatBytes(3 * 1024 ** 3), "3.00 GB", "gigabytes");

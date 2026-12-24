@@ -2,7 +2,7 @@
 import type { ClipRecord, StorageOutlook, TidiedClip, TidyReceipt, UnsavedRecordingsInfo } from "../types";
 import { ownName, playedAt } from "../utils/clips";
 import { dateOf, eveningOf } from "../utils/evenings";
-import { count, formatBytes } from "../utils/format";
+import { about, count, formatBytes } from "../utils/format";
 
 const GB = 1024 ** 3;
 
@@ -22,12 +22,6 @@ export const usedText = ({ used_bytes, starred_bytes, cap_bytes }: StorageOutloo
 export const sizeText = (bytes: number): string =>
   bytes >= GB ? `${(bytes / GB).toFixed(1)} GB` : formatBytes(bytes).replace(/\.\d+ MB/, " MB");
 
-/** 7, 40, 250: exact while it is few. */
-function about(n: number): number {
-  const step = n < 10 ? 1 : n < 100 ? 5 : 50;
-  return Math.max(step, Math.round(n / step) * step);
-}
-
 const RULE = "the oldest clip without a star goes to the Recycle Bin";
 
 /** What the storage rule does next, in one or two sentences. */
@@ -37,7 +31,7 @@ export function ruleText({ cap_bytes, used_bytes, room_for, over_count, next_ids
   if (over_count > 0) return `${count(over_count, "clip")} ${over_count === 1 ? "goes" : "go"} at the next save.`;
   if (room_for === null) return `When it is full, ${RULE}.`;
   if (room_for === 0) return `It is full: at the next save ${RULE}.`;
-  return `Room for about ${about(room_for)} more. Then ${RULE}.`;
+  return `Room for about ${about(room_for).toLocaleString("en")} more. Then ${RULE}.`;
 }
 
 /** From this share of the limit on the clip that goes next is named. */

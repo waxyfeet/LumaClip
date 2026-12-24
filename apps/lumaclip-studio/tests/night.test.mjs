@@ -169,6 +169,7 @@ test("storage, what LumaClip uses, and frames that came late", () => {
   const outlook = { drive: "D:\\", cap_bytes: 50 * GB, room_for: 40, drive_free_bytes: 412 * GB };
   eq(w.storageLine(outlook), "Drive D:, room for about 40 more clips");
   eq(w.storageLine({ ...outlook, room_for: 1 }), "Drive D:, room for about 1 more clip");
+  eq(w.storageLine({ ...outlook, room_for: 56 }), "Drive D:, room for about 55 more clips", "the same number as in the Library");
   eq(w.storageLine({ ...outlook, room_for: 0 }), "Drive D:, full: the oldest clip without a star makes room for each new one");
   eq(w.storageLine({ ...outlook, cap_bytes: 0, room_for: null }), "Drive D:, 412.00 GB free", "no limit");
   eq(w.storageLine({ ...outlook, room_for: null, drive_free_bytes: null }), "Drive D:", "nothing known");

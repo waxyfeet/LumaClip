@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { getStorageOutlook, openClipsFolder, pickFolder } from "../api";
 import { config } from "../state/config";
 import type { StorageOutlook } from "../types";
-import { count } from "../utils/format";
+import { about, count } from "../utils/format";
 import { roughSize } from "../utils/recording";
 import { PathField, pathProblem } from "./controls";
 import { EarlierRow, LostRow, WaitingRow } from "./BackAgain";
@@ -52,7 +52,7 @@ export function limitText(outlook: StorageOutlook): string {
   }
   if (outlook.room_for === null) return used;
   return outlook.room_for > 0
-    ? `${roughSize(outlook.used_bytes)} used, room for about ${outlook.room_for.toLocaleString("en")} more. Then the oldest without a star goes`
+    ? `${roughSize(outlook.used_bytes)} used, room for about ${about(outlook.room_for).toLocaleString("en")} more. Then the oldest without a star goes`
     : `${used}. The oldest clip without a star goes with the next one`;
 }
 
