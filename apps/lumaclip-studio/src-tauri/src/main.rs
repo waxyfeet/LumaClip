@@ -9,6 +9,7 @@ mod commands;
 mod diagnostics;
 mod drag_out;
 mod jobs;
+mod light;
 mod media_server;
 mod sessions;
 mod sounds;
