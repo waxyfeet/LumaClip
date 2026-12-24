@@ -60,6 +60,8 @@ pub enum NotRemoved {
     IsOpen,
     NotAllowed,
     PlaceIsAway,
+    /// Nothing is known about the file then: it can still go later.
+    NoAnswer,
     /// Anything else, with Windows' own number for it.
     Failed(HRESULT),
 }
@@ -71,6 +73,7 @@ impl std::fmt::Display for NotRemoved {
             Self::IsOpen => f.write_str("another program has the file open"),
             Self::NotAllowed => f.write_str("Windows does not let LumaClip remove the file"),
             Self::PlaceIsAway => f.write_str("its drive or folder is not there"),
+            Self::NoAnswer => f.write_str("Windows does not answer"),
             Self::Failed(code) => write!(f, "Windows could not remove the file ({:#010x})", code.0),
         }
     }
@@ -351,6 +354,9 @@ impl IFileOperationProgressSink_Impl for OnlyIntoTheBin_Impl {
     }
 }
 
+/// Longer than a drive takes to wake up. Whoever waits holds up the next save.
+const WINDOWS_ANSWERS_WITHIN: Duration = Duration::from_secs(60);
+
 /// Asks Windows to delete `path`. On a thread of its own, because the shell wants a COM
 /// apartment of its kind and the caller's thread may be in another one.
 fn ask_windows(path: &Path, flags: FILEOPERATION_FLAGS) -> Result<(windows::core::Result<()>, Answer)> {
@@ -363,28 +369,32 @@ fn ask_windows(path: &Path, flags: FILEOPERATION_FLAGS) -> Result<(windows::core
     }
 
     let path = for_the_shell(path);
-    let asking = std::thread::Builder::new()
+    let ask = move || -> Result<_> {
+        // SAFETY: the interfaces are made, used and let go of on this thread, inside the
+        // apartment; `path` ends with a zero and lives as long as they do.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+            let _apartment = Apartment;
+            let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            operation.SetOperationFlags(flags)?;
+            let answer = Rc::new(Cell::new(Answer::default()));
+            let listener: IFileOperationProgressSink = OnlyIntoTheBin(answer.clone()).into();
+            let file: windows::core::Result<IShellItem> =
+                SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None);
+            let performed = file
+                .and_then(|file| operation.DeleteItem(&file, &listener))
+                .and_then(|()| operation.PerformOperations());
+            Ok((performed, answer.get()))
+        }
+    };
+    let (tell, hear) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
         .name("lumaclip-recycle".into())
-        .spawn(move || -> Result<_> {
-            // SAFETY: the interfaces are made, used and let go of on this thread, inside the
-            // apartment; `path` ends with a zero and lives as long as they do.
-            unsafe {
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
-                let _apartment = Apartment;
-                let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-                operation.SetOperationFlags(flags)?;
-                let answer = Rc::new(Cell::new(Answer::default()));
-                let listener: IFileOperationProgressSink = OnlyIntoTheBin(answer.clone()).into();
-                let file: windows::core::Result<IShellItem> =
-                    SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None);
-                let performed = file
-                    .and_then(|file| operation.DeleteItem(&file, &listener))
-                    .and_then(|()| operation.PerformOperations());
-                Ok((performed, answer.get()))
-            }
+        .spawn(move || {
+            let _ = tell.send(ask());
         })
         .context("could not start the thread that removes files")?;
-    asking.join().map_err(|_| anyhow::anyhow!("asking Windows to remove a file crashed"))?
+    hear.recv_timeout(WINDOWS_ANSWERS_WITHIN).map_err(|_| NotRemoved::NoAnswer)?
 }
 
 /// What it all means for the file. `is_there_now`: an error when its place is away.

@@ -51,8 +51,7 @@ impl From<ConfirmedDelete> for DeleteClipOutcome {
     }
 }
 
-/// Compares the Library with the files. Clips that are back have pictures made of them, and
-/// the window is told when it has not asked for this itself, or would not see it.
+/// Compares the Library with the files, and asks for a picture of every clip that is back.
 fn reconcile(
     catalog: &ClipCatalog,
     clips_dir: &Path,

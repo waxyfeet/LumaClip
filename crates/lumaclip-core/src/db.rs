@@ -886,6 +886,10 @@ impl ClipCatalog {
     /// may be asked of `clips` without saying which of these rows are meant.
     const IN_LIBRARY: &'static str = "trashed_at IS NULL AND missing_since IS NULL";
 
+    /// The rows whose file is where they say: the library, and what Undo can bring back.
+    const WITH_FILE: &'static str =
+        "(trash_batch IS NOT NULL OR (trashed_at IS NULL AND missing_since IS NULL))";
+
     /// Makes a hidden row a clip in the library again.
     const SHOW_AGAIN: &'static str =
         "trashed_at = NULL, trash_batch = NULL, trash_for_good = NULL, missing_since = NULL";
@@ -1476,6 +1480,7 @@ impl ClipCatalog {
         struct Row {
             id: String,
             path: PathBuf,
+            bytes: i64,
             hidden: bool,
             /// Since when; `None` also when that cannot be read.
             since: Option<DateTime<Utc>>,
@@ -1483,7 +1488,7 @@ impl ClipCatalog {
         // Not the ones that Undo can still bring back: their files are where they were, and
         // [`Self::finish_deletes`] deals with them.
         let mut stmt = self.conn.prepare(
-            "SELECT id, file_path, COALESCE(missing_since, trashed_at) FROM clips \
+            "SELECT id, file_path, COALESCE(missing_since, trashed_at), file_size_bytes FROM clips \
              WHERE trash_batch IS NULL",
         )?;
         let rows: Vec<Row> = stmt
@@ -1492,6 +1497,7 @@ impl ClipCatalog {
                 Ok(Row {
                     id: r.get(0)?,
                     path: PathBuf::from(r.get::<_, String>(1)?),
+                    bytes: r.get(3)?,
                     hidden: since.is_some(),
                     since: Self::optional_time(since),
                 })
@@ -1562,6 +1568,10 @@ impl ClipCatalog {
             );
         }
 
+        // A name can have been given twice: a trim is deleted, and the next one of the same
+        // clip is called the same. Then the file is not that of the clip that is hidden but
+        // of the one that has it now, or else of the one that it has the size of.
+        back.sort_by_key(|row| !row.path.metadata().is_ok_and(|m| m.len() == row.bytes as u64));
         for row in back {
             // Not while a file is being removed: its row is ahead of it then.
             let _no_removal_now = one_removal_at_a_time();
@@ -1572,11 +1582,12 @@ impl ClipCatalog {
             // it at the next save.
             let shown = self.conn.execute(
                 &format!(
-                    "UPDATE clips SET taken_back_at = ?2, {} WHERE id = ?1 AND trash_batch IS NULL AND NOT ({})",
+                    "UPDATE clips SET taken_back_at = ?2, {} WHERE id = ?1 AND NOT {with_file} AND NOT EXISTS \
+                     (SELECT 1 FROM clips WHERE file_path = ?3 COLLATE NOCASE AND {with_file})",
                     Self::SHOW_AGAIN,
-                    Self::IN_LIBRARY
+                    with_file = Self::WITH_FILE
                 ),
-                params![row.id, now.to_rfc3339()],
+                params![row.id, now.to_rfc3339(), row.path.to_string_lossy()],
             )?;
             if shown > 0 {
                 done.came_back.push(row.id);
@@ -1639,8 +1650,8 @@ impl ClipCatalog {
             .conn
             .query_row(
                 &format!(
-                    "DELETE FROM clips WHERE id = ?1 AND trash_batch IS NULL AND NOT ({}) RETURNING thumbnail_path",
-                    Self::IN_LIBRARY
+                    "DELETE FROM clips WHERE id = ?1 AND NOT {} RETURNING thumbnail_path",
+                    Self::WITH_FILE
                 ),
                 params![id],
                 |r| r.get(0),
@@ -2048,10 +2059,8 @@ impl ClipCatalog {
     /// Ids of the clips whose cache folder is still needed: the ones in the library, and
     /// the ones that Undo can bring back.
     pub fn all_clip_ids(&self) -> Result<std::collections::HashSet<String>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT id FROM clips WHERE trash_batch IS NOT NULL OR ({})",
-            Self::IN_LIBRARY
-        ))?;
+        let mut stmt =
+            self.conn.prepare(&format!("SELECT id FROM clips WHERE {}", Self::WITH_FILE))?;
         let ids = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<_, _>>()?;
@@ -3948,6 +3957,38 @@ mod tests {
         // The picture of the one that LumaClip deleted went with the file: a new one is due.
         assert!(db.get_clip("by-us").unwrap().unwrap().thumbnail_path.is_none());
         assert!(dir.picture("by-hand").exists());
+    }
+
+    #[test]
+    fn a_file_that_has_the_name_of_a_deleted_one_does_not_bring_the_deleted_clip_back() {
+        let dir = TestDir::new("same_name");
+        let db = dir.catalog();
+        let look = || db.reconcile_missing_files(&dir.clips()).unwrap().came_back;
+        let trim = |id: &str, bytes: usize| {
+            std::fs::write(dir.file("trim"), vec![0u8; bytes]).unwrap();
+            let clip = make_test_clip(id, id, "Game", dir.file("trim"));
+            db.insert_clip(&ClipRecord { file_size_bytes: bytes as u64, ..clip }).unwrap();
+        };
+        let delete = |id: &str| {
+            db.begin_delete(id, &[(id.into(), false)], Utc::now()).unwrap();
+            // While Undo is possible the file is there, and it is not the older clip's.
+            assert!(look().is_empty());
+            let mut remove = |file: &Path, _| dir.recycle(file);
+            db.finish_deletes(Some(id), Utc::now(), &|_| false, &mut remove).unwrap();
+        };
+
+        trim("first", 100);
+        delete("first");
+        trim("second", 200);
+        assert!(look().is_empty());
+        assert_eq!(listed(&db), ["second"]);
+
+        // Both are deleted, and the second one is put back.
+        delete("second");
+        std::fs::rename(dir.in_bin("trim"), dir.file("trim")).unwrap();
+        assert_eq!(look(), ["second"]);
+        assert!(look().is_empty());
+        assert_eq!(listed(&db), ["second"]);
     }
 
     #[test]
