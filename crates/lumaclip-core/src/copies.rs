@@ -246,8 +246,8 @@ fn check(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Reads the file once from front to back. The check reads small pieces from all over the
-/// disk; with 5,000 clips that took 260 ms after a start of Windows, and takes 26 ms when
-/// the file is in memory.
+/// file: with 5,000 clips and nothing of it in memory that took 260 ms, and takes less than
+/// 30 ms together with this.
 fn read_ahead(path: &Path) -> std::io::Result<()> {
     let mut file = std::io::BufReader::with_capacity(1 << 20, File::open(path)?);
     std::io::copy(&mut file, &mut std::io::sink())?;
