@@ -1,9 +1,8 @@
 use crate::display::{find_nvidia_adapter, NvidiaAdapterInfo};
+use crate::light_meter::{LightMeter, LightSample};
 use anyhow::{anyhow, bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
-use lumaclip_core::{
-    compute_light_stats_from_histogram, ColorSpaceEpoch, HdrLightStats, NIT_HISTOGRAM_BINS,
-};
+use lumaclip_core::ColorSpaceEpoch;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::OnceLock;
@@ -17,18 +16,16 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
     ID3D11Multithread, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
-    D3D11_BUFFER_DESC, D3D11_BUFFER_UAV, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_MAP_WRITE_DISCARD, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SDK_VERSION,
+    D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SDK_VERSION,
     D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC,
-    D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING,
+    D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
     DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_UNORM,
-    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter1, IDXGIAdapter3, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
@@ -199,9 +196,7 @@ pub struct ColorConvertPipeline {
     cs_bgra_to_p010_sdr: ID3D11ComputeShader,
     cs_bgra_to_nv12: ID3D11ComputeShader,
     cbuffer: ID3D11Buffer,
-    hist_buffer: ID3D11Buffer,
-    hist_uav: ID3D11UnorderedAccessView,
-    hist_staging: ID3D11Buffer,
+    light: LightMeter,
     srv_cache: Vec<CachedSrv>,
     /// Counts calls of `convert`; the clock for dropping unused source views.
     conversions: u64,
@@ -240,47 +235,7 @@ impl ColorConvertPipeline {
             buf.context("CreateBuffer cbuffer returned null")?
         };
 
-        let hist_bytes = (NIT_HISTOGRAM_BINS * std::mem::size_of::<u32>()) as u32;
-        let (hist_buffer, hist_uav, hist_staging) = unsafe {
-            let buf_desc = D3D11_BUFFER_DESC {
-                ByteWidth: hist_bytes,
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
-                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-                StructureByteStride: 4,
-                ..Default::default()
-            };
-            let mut hb = None;
-            gpu.device.CreateBuffer(&buf_desc, None, Some(&mut hb))?;
-            let hb = hb.context("CreateBuffer hist_buffer returned null")?;
-
-            let mut uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_UNKNOWN,
-                ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
-                ..Default::default()
-            };
-            uav_desc.Anonymous.Buffer = D3D11_BUFFER_UAV {
-                FirstElement: 0,
-                NumElements: NIT_HISTOGRAM_BINS as u32,
-                Flags: 0,
-            };
-            let mut huav = None;
-            gpu.device
-                .CreateUnorderedAccessView(&hb, Some(&uav_desc), Some(&mut huav))?;
-            let huav = huav.context("CreateUnorderedAccessView hist returned null")?;
-
-            let stg_desc = D3D11_BUFFER_DESC {
-                ByteWidth: hist_bytes,
-                Usage: D3D11_USAGE_STAGING,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                StructureByteStride: 4,
-                ..Default::default()
-            };
-            let mut stg = None;
-            gpu.device.CreateBuffer(&stg_desc, None, Some(&mut stg))?;
-            let stg = stg.context("CreateBuffer hist_staging returned null")?;
-            (hb, huav, stg)
-        };
+        let light = LightMeter::new(&gpu.device, &gpu.context)?;
 
         let out_format = if use_p010 {
             DXGI_FORMAT_P010
@@ -290,7 +245,7 @@ impl ColorConvertPipeline {
 
         let pool = create_output_pool(&gpu.device, out_width, out_height, out_format)?;
 
-        let mut pipe = Self {
+        Ok(Self {
             gpu,
             cs_scrgb_to_p010,
             cs_rgb10pq_to_p010,
@@ -298,9 +253,7 @@ impl ColorConvertPipeline {
             cs_bgra_to_p010_sdr,
             cs_bgra_to_nv12,
             cbuffer,
-            hist_buffer,
-            hist_uav,
-            hist_staging,
+            light,
             srv_cache: Vec::with_capacity(MAX_SRV_CACHE_ENTRIES),
             conversions: 0,
             pool,
@@ -309,9 +262,7 @@ impl ColorConvertPipeline {
             out_format,
             next_slot: 0,
             last_slot: None,
-        };
-        pipe.clear_histogram();
-        Ok(pipe)
+        })
     }
 
     /// Exposes the pre-allocated output textures so `NvencEncoder` can pre-register them once.
@@ -334,8 +285,10 @@ impl ColorConvertPipeline {
         self.out_format
     }
 
-    /// Reallocates output pool if resolution or P010/NV12 format changed.
+    /// Reallocates output pool if resolution or P010/NV12 format changed. The brightness is
+    /// measured afresh in any case: another recording begins, maybe in another colour space.
     pub fn reconfigure(&mut self, out_width: u32, out_height: u32, use_p010: bool) -> Result<()> {
+        self.clear_histogram();
         let fmt = if use_p010 {
             DXGI_FORMAT_P010
         } else {
@@ -352,7 +305,6 @@ impl ColorConvertPipeline {
         self.out_height = out_height;
         self.out_format = fmt;
         self.next_slot = 0;
-        self.clear_histogram();
         Ok(())
     }
 
@@ -503,7 +455,7 @@ impl ColorConvertPipeline {
             let uavs = [
                 Some(slot.uav_y.clone()),
                 Some(slot.uav_uv.clone()),
-                Some(self.hist_uav.clone()),
+                Some(self.light.counts_view().clone()),
             ];
             ctx.CSSetUnorderedAccessViews(0, 3, Some(uavs.as_ptr()), None);
 
@@ -516,6 +468,9 @@ impl ColorConvertPipeline {
             ctx.CSSetShaderResources(0, Some(&[None]));
             let null_uavs = [None, None, None];
             ctx.CSSetUnorderedAccessViews(0, 3, Some(null_uavs.as_ptr()), None);
+            if params.collect_histogram != 0 {
+                self.light.frame_counted();
+            }
 
             self.last_slot = Some(slot_idx);
             Ok(ConvertedSurface {
@@ -529,44 +484,17 @@ impl ColorConvertPipeline {
         }
     }
 
-    /// Reads back the current GOP's 256-byte GPU nit histogram at GOP boundary, computes
-    /// true `p99.9` MaxCLL + MaxFALL, and clears the histogram for the next GOP.
-    pub fn drain_hdr_light_stats(&mut self) -> Result<HdrLightStats> {
-        unsafe {
-            self.gpu
-                .context
-                .CopyResource(&self.hist_staging, &self.hist_buffer);
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.gpu
-                .context
-                .Map(&self.hist_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-
-            if mapped.pData.is_null() {
-                self.gpu.context.Unmap(&self.hist_staging, 0);
-                self.clear_histogram();
-                return Err(anyhow!("D3D11 Map(hist_staging) returned null pData"));
-            }
-
-            let mut bins = [0u32; NIT_HISTOGRAM_BINS];
-            std::ptr::copy_nonoverlapping(
-                mapped.pData as *const u32,
-                bins.as_mut_ptr(),
-                NIT_HISTOGRAM_BINS,
-            );
-            self.gpu.context.Unmap(&self.hist_staging, 0);
-            self.clear_histogram();
-
-            Ok(compute_light_stats_from_histogram(&bins))
-        }
+    /// How bright the frames converted with `collect_histogram` since the last call were, up
+    /// to half a second ago: true `p99.9` MaxCLL and MaxFALL. Never waits for the graphics
+    /// card. The sample before again when no newer frame has arrived; `None` when there was
+    /// none since the start or [`Self::clear_histogram`].
+    pub fn take_light_sample(&mut self) -> Option<LightSample> {
+        self.light.take()
     }
 
+    /// Forgets the brightness of every frame converted so far.
     pub fn clear_histogram(&mut self) {
-        unsafe {
-            self.gpu
-                .context
-                .ClearUnorderedAccessViewUint(&self.hist_uav, &[0u32; 4]);
-        }
+        self.light.clear();
     }
 }
 
@@ -715,6 +643,11 @@ fn create_cs(device: &ID3D11Device, entry: &str) -> Result<ID3D11ComputeShader> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumaclip_core::HdrLightStats;
+    use std::time::Duration;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    };
 
     /// Reference CPU check matching `color_convert.hlsl` ST.2084 PQ + Limited Range P010 math.
     fn pq_oetf(nits: f64) -> f64 {
@@ -938,6 +871,19 @@ mod tests {
         assert_eq!(pipe.pool_textures().len(), OUTPUT_POOL_SIZE);
     }
 
+    /// The brightness of the frames converted so far, as soon as it is known.
+    fn measured_light(pipe: &mut ColorConvertPipeline) -> HdrLightStats {
+        unsafe { pipe.gpu.context.Flush() };
+        let started = Instant::now();
+        loop {
+            if let Some(sample) = pipe.take_light_sample() {
+                return sample.stats;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "the brightness never arrived");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A recording of an HDR display on which SDR white has this brightness.
     fn hdr_epoch(sdr_white_level_nits: f32) -> ColorSpaceEpoch {
         ColorSpaceEpoch::HdrRec2020Pq { mastering_display: Default::default(), sdr_white_level_nits }
@@ -973,9 +919,10 @@ mod tests {
                 );
             }
             // The clip's brightness figures know this picture too.
-            let stats = pipe.drain_hdr_light_stats().expect("light stats");
+            let stats = measured_light(&mut pipe);
             let peak = f32::from(stats.max_cll) / white_nits;
             assert!((0.85..=1.15).contains(&peak), "{white_nits} nits measured as {stats:?}");
+            pipe.clear_histogram();
         }
     }
 
@@ -1230,7 +1177,7 @@ mod tests {
             );
         }
 
-        let stats = pipe.drain_hdr_light_stats().expect("drain_hdr_light_stats");
+        let stats = measured_light(&mut pipe);
         assert!(stats.max_cll >= 800, "Expected ~1000-nit histogram peak, got {}", stats.max_cll);
     }
 }
