@@ -361,14 +361,11 @@ impl ClipInProgress {
         starts_anew: bool,
         out: &mut impl Write,
     ) -> Result<()> {
-        let mut from_before = std::mem::take(&mut self.late_sound);
-        if starts_anew {
-            from_before.clear();
-        }
+        let from_before = std::mem::take(&mut self.late_sound);
         let mut by_track: BTreeMap<u8, Vec<&StoredAudioPacket>> = BTreeMap::new();
         for packet in from_before.iter().chain(&gop.audio_packets) {
             if starts_anew && packet.pts_us + sound_us(1) <= piece.from_us {
-                continue; // over before the first picture
+                continue; // over before the first picture: from the break, if there was one
             }
             let after_us = packet.pts_us - piece.until_us;
             if after_us < 0 {
@@ -2593,5 +2590,457 @@ mod tests {
         assert!(sample_count >= 5, "expected padded silent frames, got {sample_count}");
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// A folder of its own for a test, removed when the test is over.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("lumaclip_mux_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let entries = std::fs::read_dir(&self.0).unwrap();
+            entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A picture or a frame of sound the way a player finds it: through the tables.
+    struct Sample {
+        /// Where in the clip it begins.
+        at_us: i64,
+        length_us: i64,
+        data: Vec<u8>,
+    }
+
+    /// The samples of every track of a clip, pictures first.
+    fn read_clip(path: &Path) -> Vec<Vec<Sample>> {
+        let file = std::fs::read(path).unwrap();
+        let be32 = |data: &[u8], at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+        let be64 = |data: &[u8], at: usize| u64::from_be_bytes(data[at..at + 8].try_into().unwrap());
+        let moov = find_box(&file, b"moov").unwrap();
+        let mut tracks = Vec::new();
+        for trak in find_all_boxes(moov, b"trak") {
+            let mdia = find_box(trak, b"mdia").unwrap();
+            let timescale = be32(find_box(mdia, b"mdhd").unwrap(), 20) as i64;
+            let stbl = find_box(find_box(mdia, b"minf").unwrap(), b"stbl").unwrap();
+            let table = |tag: &[u8; 4]| find_box(stbl, tag).unwrap();
+
+            // What the edit list puts before the track, or skips of it.
+            let elst = find_box(find_box(trak, b"edts").unwrap(), b"elst").unwrap();
+            let mut offset_us = 0;
+            for entry in elst[8..].chunks(20) {
+                match be64(entry, 8) as i64 {
+                    -1 => offset_us += be64(entry, 0) as i64 * 1_000_000 / VIDEO_TIMESCALE as i64,
+                    skipped => offset_us -= skipped * 1_000_000 / timescale,
+                }
+            }
+
+            let stts = table(b"stts");
+            let lengths = stts[8..]
+                .chunks(8)
+                .flat_map(|run| std::iter::repeat_n(be32(run, 4) as i64, be32(run, 0) as usize));
+            let sizes: Vec<usize> = table(b"stsz")[12..].chunks(4).map(|s| be32(s, 0) as usize).collect();
+            let co64: Vec<usize> = table(b"co64")[8..].chunks(8).map(|c| be64(c, 0) as usize).collect();
+            let stsc: Vec<(usize, usize)> = table(b"stsc")[8..]
+                .chunks(12)
+                .map(|run| (be32(run, 0) as usize, be32(run, 4) as usize))
+                .collect();
+            let mut starts = Vec::new();
+            for (chunk, offset) in co64.iter().enumerate() {
+                let run = stsc.iter().rev().find(|(first, _)| *first <= chunk + 1).unwrap();
+                let mut at = *offset;
+                for _ in 0..run.1 {
+                    let index: usize = starts.len();
+                    starts.push(at);
+                    at += sizes[index];
+                }
+            }
+            assert_eq!(starts.len(), sizes.len(), "every sample is in one chunk");
+
+            let mut ticks = 0;
+            let samples: Vec<Sample> = lengths
+                .zip(starts.iter().zip(&sizes))
+                .map(|(length, (start, size))| {
+                    let at_us = ticks * 1_000_000 / timescale + offset_us;
+                    ticks += length;
+                    Sample {
+                        at_us,
+                        length_us: length * 1_000_000 / timescale,
+                        data: file[*start..*start + *size].to_vec(),
+                    }
+                })
+                .collect();
+            assert_eq!(samples.len(), sizes.len(), "every sample has a length");
+            tracks.push(samples);
+        }
+        tracks
+    }
+
+    /// Pictures and frames of sound that carry the time they were recorded at.
+    fn timed_gop(id: u64, picture_us: &[i64], sound: &[(u8, i64)]) -> GopChunk {
+        GopChunk {
+            video_packets: picture_us
+                .iter()
+                .enumerate()
+                .map(|(n, us)| StoredVideoPacket {
+                    data: [&[0x32, 0x08], &us.to_le_bytes()[..]].concat(),
+                    pts_us: *us,
+                    duration_us: 16_667,
+                    is_keyframe: n == 0,
+                })
+                .collect(),
+            audio_packets: sound
+                .iter()
+                .map(|(track, us)| StoredAudioPacket {
+                    track_index: *track,
+                    track_name: format!("Track {track}"),
+                    data: [&[0x21, *track], &us.to_le_bytes()[..]].concat(),
+                    pts_us: *us,
+                    duration_us: 21_333,
+                })
+                .collect(),
+            ..test_gop(id, picture_us.first().copied().unwrap_or(0), 1920, None)
+        }
+    }
+
+    /// The time a sample carries. `None`: silence that was put in.
+    fn recorded_us(sample: &Sample) -> Option<i64> {
+        let time = sample.data.get(2..10)?;
+        Some(i64::from_le_bytes(time.try_into().unwrap()))
+    }
+
+    fn even_pictures(from_us: i64, count: i64) -> Vec<i64> {
+        (0..count).map(|n| from_us + n * 1_000_000 / 60).collect()
+    }
+
+    fn even_sound(track: u8, from_us: i64, until_us: i64) -> Vec<(u8, i64)> {
+        (0..).map(|n| (track, from_us + sound_us(n))).take_while(|(_, us)| *us < until_us).collect()
+    }
+
+    #[test]
+    fn pictures_and_sound_stay_in_step_across_gaps_of_every_size() {
+        const SEC: i64 = 1_000_000;
+        let folder = Folder::new("gaps");
+        let path = folder.0.join("clip.mp4");
+        // From a dropped frame to a pause of a quarter of an hour. Up to two seconds the
+        // picture stands still, longer ones are cut out.
+        for gap_us in [0, 16_667, 300_000, 700_000, SEC, 1_900_000, 2 * SEC, 2_100_000, 3 * SEC, 900 * SEC] {
+            // The clock does not start at 0, and the sound is not in line with the pictures.
+            let begin = 7_000_123;
+            let resume = begin + 6 * SEC + gap_us;
+            let mut gops = Vec::new();
+            for from in [begin, begin + 3 * SEC, resume, resume + 3 * SEC] {
+                let mut sound = even_sound(0, from + 9_000, from + 3 * SEC);
+                sound.extend(even_sound(2, from + 1_500, from + 3 * SEC));
+                gops.push(timed_gop(gops.len() as u64, &even_pictures(from, 180), &sound));
+            }
+            let recorded = gops.iter().map(|gop| gop.audio_packets.len()).sum::<usize>();
+            let result = mux_gops_to_mp4(&gops, &path).unwrap();
+
+            let cut_us = if gap_us > 2 * SEC { gap_us } else { 0 };
+            let in_clip = |us: i64| us - begin - if us >= resume { cut_us } else { 0 };
+            let tracks = read_clip(&path);
+            assert_eq!(tracks.len(), 3);
+            assert_eq!(tracks[0].len(), 4 * 180);
+            for (n, picture) in tracks[0].iter().enumerate() {
+                let taken = recorded_us(picture).unwrap();
+                let off_us = picture.at_us - in_clip(taken);
+                assert!(off_us.abs() < 100, "gap {gap_us}: picture {n} is {off_us} us off");
+            }
+            let mut heard = 0;
+            for frame in tracks[1..].iter().flatten() {
+                let Some(taken) = recorded_us(frame) else { continue };
+                let off_us = frame.at_us - in_clip(taken);
+                assert!(off_us.abs() <= SOUND_TOLERANCE_US, "gap {gap_us}: sound is {off_us} us off");
+                heard += 1;
+            }
+            assert!(recorded - heard <= 2, "gap {gap_us}: {heard} of {recorded} frames of sound");
+
+            assert_eq!(result.duration_ms as i64, (12 * SEC + gap_us - cut_us) / 1000);
+            let gap = ClipGap { at_ms: 6_000, length_ms: whole_ms(gap_us) };
+            assert_eq!(result.gaps, if cut_us > 0 { vec![gap] } else { vec![] });
+            assert_eq!(result.end_pts_us, resume + 6 * SEC);
+        }
+    }
+
+    #[test]
+    fn sound_from_a_break_is_heard_only_when_the_break_is_in_the_clip() {
+        const SEC: i64 = 1_000_000;
+        let folder = Folder::new("overhang");
+        let path = folder.0.join("clip.mp4");
+        // The pictures stop after three seconds and the sound goes on; then both are back.
+        let clip = |outage_us: i64| {
+            let resume = 3 * SEC + outage_us;
+            let gops = [
+                timed_gop(0, &even_pictures(0, 180), &even_sound(0, 0, resume)),
+                timed_gop(1, &even_pictures(resume, 180), &even_sound(0, resume + 5_000, resume + 3 * SEC)),
+            ];
+            let result = mux_gops_to_mp4(&gops, &path).unwrap();
+            (result, read_clip(&path).remove(1))
+        };
+
+        let (result, sound) = clip(5 * SEC);
+        assert_eq!(result.duration_ms, 6_000);
+        for frame in &sound {
+            let taken = recorded_us(frame).expect("there is sound all along: no silence is put in");
+            let expected = if taken < 3 * SEC { taken } else { taken - 5 * SEC };
+            assert!(!(3 * SEC..8 * SEC).contains(&taken), "sound from the break, taken at {taken} us");
+            assert!((frame.at_us - expected).abs() <= SOUND_TOLERANCE_US);
+        }
+        // Without a hole after the cut either.
+        assert!(sound.len() as i64 >= 6 * SEC / sound_us(1) - 1, "{} frames", sound.len());
+
+        let (result, sound) = clip(3 * SEC / 2);
+        assert_eq!(result.duration_ms, 7_500);
+        let in_the_break = sound
+            .iter()
+            .filter_map(recorded_us)
+            .filter(|us| (3 * SEC..9 * SEC / 2).contains(us))
+            .count();
+        assert_eq!(in_the_break, 70, "a second and a half of sound under a still picture");
+
+        // After the last picture of the clip there is nothing to hear.
+        let gop = timed_gop(0, &even_pictures(0, 60), &even_sound(0, 0, 2 * SEC));
+        mux_gops_to_mp4(&[gop], &path).unwrap();
+        let sound = read_clip(&path).remove(1);
+        assert!(sound.last().unwrap().at_us < SEC);
+    }
+
+    #[test]
+    fn a_recording_slower_than_its_frame_rate_keeps_its_length() {
+        let folder = Folder::new("slow");
+        let path = folder.0.join("clip.mp4");
+        let mut noise = 0x9E37_79B9_7F4A_7C15u64;
+        let mut jitter = move |up_to: i64| {
+            noise = noise.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (noise >> 33) as i64 % (2 * up_to + 1) - up_to
+        };
+        // Time between two pictures, how much it varies, and the frame rate that was set.
+        for (step_us, varies_us, fps) in [
+            (9_500, 0, 120), // just too slow for 120, which used to cost 7 s a minute
+            (8_333, 0, 120),
+            (8_333, 1_400, 120),
+            (17_900, 1_000, 60),
+            (16_667, 1_400, 60),
+            (33_000, 9_000, 60),
+            (7_000, 300, 144),
+            (6_100, 0, 165), // no whole number of ticks
+        ] {
+            let taken: Vec<i64> = (0..60_000_000 / step_us)
+                .map(|n| (n * step_us + jitter(varies_us)).max(n))
+                .collect();
+            let mut gops: Vec<GopChunk> = taken
+                .chunks(3 * fps as usize)
+                .enumerate()
+                .map(|(id, pictures)| timed_gop(id as u64, pictures, &[]))
+                .collect();
+            gops.iter_mut().for_each(|gop| gop.fps = fps);
+            let result = mux_gops_to_mp4(&gops, &path).unwrap();
+
+            let what = format!("a picture every {step_us} us at {fps} fps");
+            let recorded_ms = (taken[taken.len() - 1] - taken[0] + 16_667) / 1000;
+            assert!((result.duration_ms as i64 - recorded_ms).abs() <= 5, "{what}: {} ms", result.duration_ms);
+            let nearly = 1_000_000 / fps as i64 / 4 + 20;
+            let pictures = read_clip(&path).remove(0);
+            for picture in &pictures {
+                let off_us = picture.at_us - (recorded_us(picture).unwrap() - taken[0]);
+                assert!(off_us.abs() <= nearly, "{what}: a picture is {off_us} us off");
+            }
+        }
+
+        // An even recording has one length throughout, for editors that want it constant.
+        let uneven: Vec<i64> = (0..3_600).map(|n| n * 1_000_000 / 60 + jitter(1_000)).collect();
+        let from_first: Vec<i64> = uneven.iter().map(|us| us - uneven[0]).collect();
+        let lengths = video_sample_durations(&from_first, 16_667, 60);
+        assert!(lengths.iter().all(|ticks| *ticks == 1500), "{lengths:?}");
+    }
+
+    #[test]
+    fn a_track_that_was_off_for_long_comes_back_in_step() {
+        const SEC: i64 = 1_000_000;
+        let folder = Folder::new("silence");
+        let path = folder.0.join("clip.mp4");
+        // A picture a second is enough here. The microphone is off for a quarter of an hour.
+        let off = 30 * SEC..930 * SEC;
+        let gops: Vec<GopChunk> = (0..320i64)
+            .map(|n| {
+                let from = n * 3 * SEC;
+                let mut gop = timed_gop(n as u64, &[from, from + SEC, from + 2 * SEC], &[]);
+                gop.video_packets.iter_mut().for_each(|p| p.duration_us = SEC);
+                let mut sound = even_sound(0, from, from + 3 * SEC);
+                if !off.contains(&from) {
+                    sound.extend(even_sound(1, from, from + 3 * SEC));
+                }
+                gop.audio_packets = timed_gop(0, &[], &sound).audio_packets;
+                gop
+            })
+            .collect();
+        mux_gops_to_mp4(&gops, &path).unwrap();
+        let tracks = read_clip(&path);
+        for frame in tracks[1..].iter().flatten() {
+            let Some(taken) = recorded_us(frame) else { continue };
+            let off_us = frame.at_us - taken;
+            assert!(off_us.abs() <= SOUND_TOLERANCE_US, "sound of {taken} us is {off_us} us off");
+        }
+        let silent = tracks[2].iter().filter(|frame| recorded_us(frame).is_none()).count();
+        assert!((sound_us(silent) - 900 * SEC).abs() < SEC, "{silent} frames of silence");
+        assert!(tracks[1].iter().all(|frame| recorded_us(frame).is_some()));
+    }
+
+    #[test]
+    fn a_sound_clock_that_runs_slightly_off_does_not_drift_away() {
+        let folder = Folder::new("drift");
+        let path = folder.0.join("clip.mp4");
+        // Half an hour with a sound clock that is 0.03% slow, then one that is as much fast.
+        for step_ns in [21_340_000i64, 21_327_000] {
+            let gops: Vec<GopChunk> = (0..600i64)
+                .map(|n| {
+                    let from = n * 3_000_000;
+                    let first = (from * 1000 + step_ns - 1) / step_ns;
+                    let sound: Vec<(u8, i64)> = (first..)
+                        .map(|k| (0, k * step_ns / 1000))
+                        .take_while(|(_, us)| *us < from + 3_000_000)
+                        .collect();
+                    let mut gop = timed_gop(n as u64, &[from], &sound);
+                    gop.video_packets[0].duration_us = 3_000_000;
+                    gop
+                })
+                .collect();
+            mux_gops_to_mp4(&gops, &path).unwrap();
+            let sound = read_clip(&path).remove(1);
+            let worst = sound
+                .iter()
+                .filter_map(|frame| Some((frame.at_us - recorded_us(frame)?).abs()))
+                .max();
+            assert!(worst.unwrap() <= SOUND_TOLERANCE_US, "{worst:?} us off");
+        }
+    }
+
+    #[test]
+    fn a_mark_from_a_break_goes_to_the_nearest_picture() {
+        const SEC: i64 = 1_000_000;
+        let folder = Folder::new("marks");
+        let path = folder.0.join("clip.mp4");
+        let mark = |us: i64| test_gop(0, 0, 1920, Some((us / 1000) as u64)).markers.remove(0);
+        let mut first = timed_gop(0, &even_pictures(0, 180), &[]);
+        first.markers = vec![mark(SEC), mark(20 * SEC)];
+        let mut second = timed_gop(1, &even_pictures(60 * SEC, 180), &[]);
+        second.markers = vec![mark(50 * SEC), mark(61 * SEC)];
+        let result = mux_gops_to_mp4(&[first, second], &path).unwrap();
+        let marks: Vec<u64> = result.markers.iter().map(|m| m.timestamp_ms).collect();
+        assert_eq!(marks, [1_000, 3_000, 3_000, 4_000]);
+    }
+
+    #[test]
+    fn the_tables_go_to_the_end_when_the_room_at_the_front_is_too_small() {
+        let folder = Folder::new("tables");
+        let path = folder.0.join("clip.mp4");
+        let gops: Vec<GopChunk> = (0..60)
+            .map(|n| timed_gop(n, &even_pictures(n as i64 * 1_000_000, 60), &even_sound(0, n as i64 * 1_000_000, (n as i64 + 1) * 1_000_000)))
+            .collect();
+        let mut clips = Vec::new();
+        for (hint, tables_in_front) in [(60, true), (1, false), (0, false)] {
+            let result = mux_gop_reader_to_mp4(hint, gops.iter().map(Ok), 192, &path).unwrap();
+            let file = std::fs::read(&path).unwrap();
+            assert_eq!(result.file_size_bytes, file.len() as u64);
+            let place = |tag: &[u8; 4]| file.windows(4).position(|w| w == tag).unwrap();
+            assert_eq!(place(b"moov") < place(b"mdat"), tables_in_front, "expected {hint} pieces");
+            // The boxes fill the file from the first byte to the last.
+            let mut at = 0;
+            while at < file.len() {
+                let short = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+                let long = u64::from_be_bytes(file[at + 8..at + 16].try_into().unwrap()) as usize;
+                at += if short == 1 { long } else { short };
+            }
+            assert_eq!(at, file.len());
+            clips.push(read_clip(&path));
+        }
+        for clip in &clips[1..] {
+            for (track, first) in clip.iter().zip(&clips[0]) {
+                let same = |(a, b): (&Sample, &Sample)| {
+                    (a.at_us, a.length_us, &a.data) == (b.at_us, b.length_us, &b.data)
+                };
+                assert!(track.len() == first.len() && track.iter().zip(first).all(same));
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_no_file_behind() {
+        let folder = Folder::new("failed");
+        let path = folder.0.join("Game_2026-01-31_20-15-00_123_1a2b3c4d.mp4");
+        let good = || Ok(timed_gop(0, &even_pictures(0, 60), &[]));
+        let unfinished = || {
+            let names = folder.names();
+            assert_eq!(names.len(), 1, "{names:?}");
+            assert!(is_unfinished_output(&names[0]), "{names:?}");
+            // Tidying up must not hit a clip that is being written.
+            #[cfg(windows)]
+            assert!(std::fs::remove_file(folder.0.join(&names[0])).is_err());
+        };
+
+        // The footage cannot be read any further.
+        let failing = [0, 1].into_iter().map(|n| {
+            if n == 0 {
+                return good();
+            }
+            unfinished();
+            Err(anyhow!("the drive went away"))
+        });
+        let error = mux_gop_reader_to_mp4(2, failing, 192, &path).unwrap_err();
+        assert_eq!(error.to_string(), "the drive went away");
+        assert!(folder.names().is_empty(), "{:?}", folder.names());
+
+        // A crash in the middle.
+        let crashing = [0, 1].into_iter().map(|n| if n == 0 { good() } else { panic!("a bug") });
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mux_gop_reader_to_mp4(2, crashing, 192, &path)
+        }));
+        assert!(crash.is_err());
+        assert!(folder.names().is_empty(), "{:?}", folder.names());
+
+        // Nothing to show.
+        assert!(mux_gops_to_mp4(&[timed_gop(0, &[], &[(0, 0)])], &path).is_err());
+        assert!(mux_gops_to_mp4(&[], &path).is_err());
+        // The name is taken by something that cannot be replaced.
+        std::fs::create_dir(&path).unwrap();
+        assert!(mux_gop_reader_to_mp4(1, [good()].into_iter(), 192, &path).is_err());
+        assert_eq!(folder.names(), ["Game_2026-01-31_20-15-00_123_1a2b3c4d.mp4"]);
+    }
+
+    #[test]
+    fn unfinished_clips_are_told_from_everything_else() {
+        for name in [
+            "Game_2026-01-31_20-15-00_123_1a2b3c4d.mp4.lumaclip-tmp",
+            "Renamed.mp4.lumaclip-tmp",
+            // What earlier versions left behind.
+            "Game_2026-01-31_20-15-00_123_1a2b3c4d.mp4.tmp",
+            "Dead Space\u{2122} \u{2014} Teil 2_2025-12-01_00-00-59_999_deadbeef.mp4.tmp",
+        ] {
+            assert!(is_unfinished_output(name), "{name}");
+        }
+        for name in [
+            "Game_2026-01-31_20-15-00_123_1a2b3c4d.mp4",
+            "holiday.mp4.tmp",
+            "Game_2026-01-31_20-15-00_123_1a2b3c4d.tmp",
+            "Game_2026-01-31_20-15-00_123_1a2b3c4g.mp4.tmp",
+            "_2026-01-31.mp4.tmp",
+            ".mp4.tmp",
+            "\u{2122}.mp4.tmp",
+            "",
+        ] {
+            assert!(!is_unfinished_output(name), "{name}");
+        }
     }
 }
