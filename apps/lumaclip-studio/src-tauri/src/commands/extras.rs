@@ -21,9 +21,23 @@ pub(crate) struct CatalogueCopy {
 
 /// The sessions of the last `days` days, oldest first.
 #[tauri::command]
-pub(crate) async fn list_play_sessions(_state: State<'_, StudioState>, days: u32) -> Result<Vec<PlaySession>, String> {
-    let _ = days;
-    Ok(Vec::new())
+pub(crate) async fn list_play_sessions(state: State<'_, StudioState>, days: u32) -> Result<Vec<PlaySession>, String> {
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || -> Result<Vec<PlaySession>, String> {
+        let since = chrono::Utc::now() - chrono::TimeDelta::days(days.min(400).into());
+        let mut sessions = {
+            let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+            db.sessions_since(since).map_err(|e| format!("{e:#}"))?
+        };
+        // The one under way is written once a minute. This is how far it is now.
+        if let Some(under_way) = sessions::current() {
+            sessions.retain(|s| s.id != under_way.id);
+            sessions.push(under_way);
+        }
+        Ok(sessions)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Starts dragging the clips' files out of the window (called while the mouse button is
