@@ -166,9 +166,15 @@ pub fn list_monitors() -> Result<Vec<MonitorEntry>> {
 /// settings from before monitors had an id hold. `None`: that monitor is not connected.
 pub fn resolve_monitor(id: Option<&str>, index: u32) -> Option<u32> {
     let (adapter, _) = find_nvidia_adapter().ok()?;
+    let connected = connected_monitors();
     match id {
-        Some(id) => output_of_monitor(&adapter, |m| m.id.eq_ignore_ascii_case(id)).map(|o| o.0),
-        None => outputs(&adapter).map(|(idx, ..)| idx).find(|idx| *idx == index),
+        Some(id) if !connected.is_empty() => {
+            let monitor = connected.iter().find(|m| m.id.eq_ignore_ascii_case(id))?;
+            output_showing(&adapter, monitor).map(|(idx, _)| idx)
+        }
+        // Also when Windows names no monitor at all, which it does while its lock screen is
+        // in front: nothing can be recorded then, and the reason is not a missing monitor.
+        _ => outputs(&adapter).map(|(idx, ..)| idx).find(|idx| *idx == index),
     }
 }
 
@@ -205,6 +211,8 @@ impl ConnectedMonitor {
     }
 }
 
+/// Empty when Windows does not say: the displays cannot be read while its lock screen or a
+/// security question is in front.
 pub(crate) fn connected_monitors() -> Vec<ConnectedMonitor> {
     active_display_paths()
         .iter()
@@ -257,12 +265,11 @@ fn outputs(
         })
 }
 
-/// The output whose picture one of the wanted monitors shows, and its place in the list.
-pub(crate) fn output_of_monitor(
+/// The output whose picture the monitor shows, and its place in the list.
+pub(crate) fn output_showing(
     adapter: &IDXGIAdapter1,
-    wanted: impl Fn(&ConnectedMonitor) -> bool,
+    monitor: &ConnectedMonitor,
 ) -> Option<(u32, IDXGIOutput6)> {
-    let monitor = connected_monitors().into_iter().find(wanted)?;
     outputs(adapter)
         .find(|(_, _, desc)| monitor.shows(&utf16_to_string(&desc.DeviceName)))
         .map(|(idx, output6, _)| (idx, output6))
@@ -379,7 +386,8 @@ pub(crate) fn refresh_adapter_if_stale(adapter: &IDXGIAdapter1) -> Result<IDXGIA
         let factory: IDXGIFactory4 = all_adapters_factory()?.cast()?;
         factory
             .EnumAdapterByLuid(adapter.GetDesc1()?.AdapterLuid)
-            .context("The NVIDIA adapter is no longer there")
+            // Not as the cause: "not found" further up means a monitor.
+            .map_err(|e| anyhow!("The NVIDIA adapter is no longer there ({e})"))
     }
 }
 

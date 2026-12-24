@@ -27,7 +27,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter1, IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    IDXGIAdapter1, IDXGIAdapter3, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 
 const SHADER_SOURCE: &str = include_str!("shaders/color_convert.hlsl");
@@ -127,6 +129,24 @@ impl GpuDeviceContext {
     /// keeps failing, so the whole context must be recreated with [`Self::create_nvidia`].
     pub fn is_device_lost(&self) -> bool {
         unsafe { self.device.GetDeviceRemovedReason().is_err() }
+    }
+
+    /// The question to ask after an error from anything made on this device (capture,
+    /// conversion, encoder): is the device itself gone? Then trying again is of no use. Let
+    /// go of everything made on it first, the encoder before the pipeline whose textures it
+    /// holds and the capturer whose monitor nobody else gets until then, and start again
+    /// with [`Self::create_nvidia`], as often as it takes.
+    pub fn is_lost_by(&self, error: &anyhow::Error) -> bool {
+        let says_so = |e: &windows::core::Error| {
+            matches!(
+                e.code(),
+                DXGI_ERROR_DEVICE_REMOVED
+                    | DXGI_ERROR_DEVICE_RESET
+                    | DXGI_ERROR_DEVICE_HUNG
+                    | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+            )
+        };
+        self.is_device_lost() || error.downcast_ref().is_some_and(says_so)
     }
 
     /// The video memory this process holds on the graphics card right now, in MiB, as

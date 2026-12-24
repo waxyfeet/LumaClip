@@ -1,10 +1,14 @@
 use crate::cursor_overlay::{decode_pointer_shape, CursorOverlay, MAX_POINTER_SHAPE_BYTES};
-use crate::display::{get_output6_by_index, is_adapter_factory_current, query_output_info};
+use crate::display::{
+    connected_monitors, get_output6_by_index, is_output_current, output_showing,
+    query_output_info, refresh_adapter_if_stale, ConnectedMonitor,
+};
 use crate::gpu_pipeline::GpuDeviceContext;
 use anyhow::{Context, Result};
 use lumaclip_core::ColorSpaceEpoch;
 use std::time::{Duration, Instant};
-use windows::core::Interface;
+use windows::core::{Interface, HRESULT};
+use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
@@ -13,7 +17,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
-    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
+    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 
@@ -27,19 +32,71 @@ fn default_dxgi_format_for_epoch(epoch: &ColorSpaceEpoch) -> DXGI_FORMAT {
     }
 }
 
-fn reconcile_epoch_transition<T>(
-    last_texture: &mut Option<T>,
-    pixel_format: &mut DXGI_FORMAT,
-    prev_is_hdr: bool,
-    prev_legacy: bool,
-    new_epoch: &ColorSpaceEpoch,
-    new_legacy: bool,
-) {
-    if prev_is_hdr != new_epoch.is_hdr() || prev_legacy != new_legacy {
-        *last_texture = None;
+/// Why there is no picture of a monitor. `to_string()` gives the words for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoPicture {
+    /// Switched off or unplugged. Recording goes on by itself when it comes back.
+    MonitorGone(String),
+    /// Windows shows its lock screen or asks for permission, where no program may look. That
+    /// is normal and passes.
+    LockScreen,
+    /// The screen is in a mode that Windows cannot copy, which takes a program that has it
+    /// to itself.
+    ExclusiveAccess,
+    /// Windows lets four programs at a time record the screen this way.
+    TooManyRecorders,
+}
+
+impl std::fmt::Display for NoPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MonitorGone(name) => write!(f, "{name} is switched off or not connected."),
+            Self::LockScreen => {
+                f.write_str("The lock screen or a Windows security question is in front.")
+            }
+            Self::ExclusiveAccess => f.write_str("Another program has the screen to itself."),
+            Self::TooManyRecorders => {
+                f.write_str("Too many programs are recording the screen at the same time.")
+            }
+        }
     }
-    if last_texture.is_none() {
-        *pixel_format = default_dxgi_format_for_epoch(new_epoch);
+}
+
+/// What Windows' answer means, as far as it can be told.
+fn no_picture_because(code: HRESULT, monitor: &str) -> Option<NoPicture> {
+    match code {
+        DXGI_ERROR_NOT_FOUND => Some(NoPicture::MonitorGone(monitor.into())),
+        E_ACCESSDENIED | DXGI_ERROR_SESSION_DISCONNECTED => Some(NoPicture::LockScreen),
+        DXGI_ERROR_UNSUPPORTED => Some(NoPicture::ExclusiveAccess),
+        DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => Some(NoPicture::TooManyRecorders),
+        _ => None,
+    }
+}
+
+/// Puts the reason in front of an error, for whoever shows it.
+fn with_reason(e: anyhow::Error, monitors: &[ConnectedMonitor]) -> anyhow::Error {
+    let monitor = monitors.first().map_or("The chosen monitor", |m| &m.name);
+    let code = e.downcast_ref::<windows::core::Error>().map(|e| e.code());
+    match code.and_then(|code| no_picture_because(code, monitor)) {
+        Some(reason) => e.context(reason),
+        None => e,
+    }
+}
+
+/// A time without a duplication that works.
+struct Outage {
+    since: Instant,
+    reason: Option<NoPicture>,
+    /// Attempts to end it, and the earliest time of the next one; avoids retrying and
+    /// logging at capture frame rate.
+    attempts: u32,
+    retry_at: Instant,
+}
+
+impl Outage {
+    fn begin() -> Self {
+        let now = Instant::now();
+        Self { since: now, reason: None, attempts: 0, retry_at: now }
     }
 }
 
@@ -48,18 +105,20 @@ fn reconcile_epoch_transition<T>(
 pub struct DxgiOutputCapturer {
     gpu: GpuDeviceContext,
     monitor_index: u32,
+    /// The monitor this capturer was made for (all of them when several mirror each other).
+    /// Its place in the list changes when monitors come and go. Empty when Windows did not
+    /// say; then the place is all there is.
+    monitors: Vec<ConnectedMonitor>,
     output6: IDXGIOutput6,
     dupl: Option<IDXGIOutputDuplication>,
     last_texture: Option<ID3D11Texture2D>,
     color_epoch: ColorSpaceEpoch,
-    pixel_format: DXGI_FORMAT,
     width: u32,
     height: u32,
     using_legacy_dupl: bool,
-    /// Consecutive failed attempts to (re)create the duplication (locked PC, UAC prompt).
-    dupl_failures: u32,
-    /// Earliest time of the next attempt; avoids retrying and logging at capture frame rate.
-    dupl_retry_at: Instant,
+    /// From the loss of the duplication (locked PC, UAC prompt, monitor unplugged) until a
+    /// new one has worked.
+    outage: Option<Outage>,
     last_color_poll: Instant,
     /// Present while "Capture Mouse Cursor" is on. Desktop duplication leaves the pointer
     /// out of the desktop image, so it is drawn onto a copy of each frame.
@@ -80,10 +139,27 @@ fn duplication_retry_delay(failures: u32) -> std::time::Duration {
     std::time::Duration::from_millis(250u64 << exp)
 }
 
+/// Answers that are about this moment and not about the way of asking. The older call would
+/// be refused as well, or accepted an instant later, and then an HDR monitor would be
+/// recorded in SDR until the next change of the display.
+fn is_only_for_now(code: HRESULT) -> bool {
+    matches!(
+        code,
+        E_ACCESSDENIED
+            | DXGI_ERROR_SESSION_DISCONNECTED
+            | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+            | DXGI_ERROR_ACCESS_LOST
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+    )
+}
+
 /// Surface formats to ask desktop duplication for. An SDR display is asked for 8-bit BGRA
 /// only: with Auto Color Management (Windows 11 24H2+) the desktop is composed in FP16 even
 /// though the display is SDR, and an FP16 frame would go through the HDR shader into a
-/// stream tagged BT.709, giving dark, grey clips. DXGI converts to the requested format.
+/// stream tagged BT.709, giving dark, grey clips. DXGI converts to the requested format,
+/// all but the first picture (see `update_cached_texture`).
 fn duplication_formats(is_hdr: bool) -> &'static [DXGI_FORMAT] {
     if is_hdr {
         &[
@@ -98,22 +174,27 @@ fn duplication_formats(is_hdr: bool) -> &'static [DXGI_FORMAT] {
 
 impl DxgiOutputCapturer {
     /// `capture_cursor`: draw the Windows mouse pointer into the recorded frames.
+    ///
+    /// Where the reason of a failure is known, the error holds a [`NoPicture`]
+    /// (`e.downcast_ref::<NoPicture>()`).
     pub fn new(gpu: GpuDeviceContext, monitor_index: u32, capture_cursor: bool) -> Result<Self> {
-        let output6 = get_output6_by_index(&gpu.adapter, monitor_index)?;
+        let output6 = get_output6_by_index(&gpu.adapter, monitor_index)
+            .map_err(|e| with_reason(e, &[]))?;
         let info = query_output_info(&output6, monitor_index)?;
+        let mut monitors = connected_monitors();
+        monitors.retain(|m| m.shows(&info.device_name));
         let mut cap = Self {
             gpu,
             monitor_index,
+            monitors,
             output6,
             dupl: None,
             last_texture: None,
             color_epoch: info.color_epoch,
-            pixel_format: default_dxgi_format_for_epoch(&info.color_epoch),
             width: info.width,
             height: info.height,
             using_legacy_dupl: false,
-            dupl_failures: 0,
-            dupl_retry_at: Instant::now(),
+            outage: None,
             last_color_poll: Instant::now(),
             cursor: None,
             pointer_drawable: true,
@@ -124,27 +205,59 @@ impl DxgiOutputCapturer {
         // After the duplication: creating a capturer is retried several times a second
         // while the desktop cannot be duplicated, and none of this is needed until it can.
         if capture_cursor {
-            match CursorOverlay::new(&cap.gpu.device) {
-                Ok(overlay) => cap.cursor = Some(overlay),
-                Err(e) => tracing::warn!(
-                    "The mouse pointer cannot be drawn in Full Monitor capture ({e:#}); recording continues without it"
-                ),
-            }
-            if !cap.pointer_drawable {
-                tracing::info!(
-                    "The display is rotated; the mouse pointer is not drawn in Full Monitor capture"
-                );
-            }
+            cap.start_drawing_the_pointer();
         }
         Ok(cap)
+    }
+
+    fn start_drawing_the_pointer(&mut self) {
+        match CursorOverlay::new(&self.gpu.device) {
+            Ok(overlay) => self.cursor = Some(overlay),
+            Err(e) => tracing::warn!(
+                "The mouse pointer cannot be drawn in Full Monitor capture ({e:#}); recording continues without it"
+            ),
+        }
+        if !self.pointer_drawable {
+            tracing::info!(
+                "The display is rotated; the mouse pointer is not drawn in Full Monitor capture"
+            );
+        }
+    }
+
+    /// Switches the mouse pointer in the recorded frames on or off while recording goes on.
+    pub fn set_cursor(&mut self, on: bool) {
+        if on == self.cursor.is_some() {
+            return;
+        }
+        self.cursor = None;
+        if on {
+            self.start_drawing_the_pointer();
+            // Windows reports a pointer when it changes, and to a new duplication: with this
+            // one, a pointer that keeps its shape would not be drawn at all.
+            self.dupl = None;
+        }
+    }
+
+    /// For how long the monitor could not be recorded, so that no picture came. `None` while
+    /// it can, also when nothing moves on it.
+    pub fn no_picture_for(&self) -> Option<Duration> {
+        self.outage.as_ref().map(|outage| outage.since.elapsed())
+    }
+
+    /// The reason for that, when Windows tells it.
+    pub fn no_picture_reason(&self) -> Option<&NoPicture> {
+        self.outage.as_ref()?.reason.as_ref()
     }
 
     pub fn color_epoch(&self) -> ColorSpaceEpoch {
         self.color_epoch
     }
 
+    /// The format the pictures of this monitor have as a rule. A single one may come in
+    /// another (a full-screen game's own); that changes nothing about the recording, the
+    /// conversion looks at the texture itself.
     pub fn pixel_format(&self) -> DXGI_FORMAT {
-        self.pixel_format
+        default_dxgi_format_for_epoch(&self.color_epoch)
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -159,14 +272,43 @@ impl DxgiOutputCapturer {
         self.frame_serial
     }
 
+    /// Lets go of the duplication and asks for a new one.
     pub fn recreate_duplication(&mut self) -> Result<()> {
-        let prev_is_hdr = self.color_epoch.is_hdr();
-        let prev_legacy = self.using_legacy_dupl;
+        let result = self.duplicate_monitor().map_err(|e| with_reason(e, &self.monitors));
+        let reason = result.as_ref().err().and_then(|e| e.downcast_ref::<NoPicture>());
+        // It ends with the first answer of the new duplication, not here: Windows can grant
+        // one and take it away again at once.
+        self.outage.get_or_insert_with(Outage::begin).reason = reason.cloned();
+        result
+    }
 
-        // Release old duplication first, but retain `last_texture` across transient failures
-        // unless the color epoch or duplication mode changed.
+    /// The output that this capturer's monitor shows, wherever it stands in the list by now.
+    fn find_output(&self) -> Result<IDXGIOutput6> {
+        let adapter = refresh_adapter_if_stale(&self.gpu.adapter)?;
+        if self.monitors.is_empty() {
+            return get_output6_by_index(&adapter, self.monitor_index);
+        }
+        let connected = connected_monitors();
+        if connected.is_empty() {
+            // The lock screen is in front. Asking for the picture of the output known so far
+            // brings the right reason.
+            return Ok(self.output6.clone());
+        }
+        connected
+            .iter()
+            .filter(|m| self.monitors.iter().any(|mine| mine.id == m.id))
+            .find_map(|m| output_showing(&adapter, m))
+            .map(|(_, output6)| output6)
+            .ok_or_else(|| windows::core::Error::from_hresult(DXGI_ERROR_NOT_FOUND).into())
+    }
+
+    fn duplicate_monitor(&mut self) -> Result<()> {
+        let before =
+            (self.color_epoch.is_hdr(), self.using_legacy_dupl, self.width, self.height);
+
+        // Release old duplication first, but retain `last_texture` across transient failures.
         self.dupl = None;
-        let output6 = get_output6_by_index(&self.gpu.adapter, self.monitor_index)?;
+        let output6 = self.find_output()?;
         let info = query_output_info(&output6, self.monitor_index)?;
 
         let (dupl, color_epoch, using_legacy_dupl) = unsafe {
@@ -176,16 +318,15 @@ impl DxgiOutputCapturer {
             let formats = duplication_formats(info.color_epoch.is_hdr());
             match output5.DuplicateOutput1(&self.gpu.device, 0, formats) {
                 Ok(d) => (d, info.color_epoch, false),
+                Err(e) if is_only_for_now(e.code()) => return Err(e.into()),
                 Err(e) => {
-                    if self.dupl_failures == 0 {
-                        tracing::warn!(
-                            "DuplicateOutput1 failed ({e}), falling back to IDXGIOutput1::DuplicateOutput (SDR Rec.709)"
-                        );
-                    }
                     let output1: IDXGIOutput1 = output6.cast()?;
-                    let d = output1
-                        .DuplicateOutput(&self.gpu.device)
-                        .context("IDXGIOutput1::DuplicateOutput fallback failed")?;
+                    let d = output1.DuplicateOutput(&self.gpu.device).with_context(|| {
+                        format!("DuplicateOutput1 failed ({e}) and DuplicateOutput as well")
+                    })?;
+                    tracing::warn!(
+                        "DuplicateOutput1 failed ({e}), falling back to IDXGIOutput1::DuplicateOutput (SDR Rec.709)"
+                    );
                     (d, ColorSpaceEpoch::SdrRec709, true)
                 }
             }
@@ -196,14 +337,10 @@ impl DxgiOutputCapturer {
         self.width = info.width;
         self.height = info.height;
         self.using_legacy_dupl = using_legacy_dupl;
-        reconcile_epoch_transition(
-            &mut self.last_texture,
-            &mut self.pixel_format,
-            prev_is_hdr,
-            prev_legacy,
-            &self.color_epoch,
-            self.using_legacy_dupl,
-        );
+        if before != (self.color_epoch.is_hdr(), self.using_legacy_dupl, self.width, self.height) {
+            // Taken in other colours or in another size: not to be shown as a picture of now.
+            self.last_texture = None;
+        }
         self.pointer_drawable = unsafe {
             let rotation = dupl.GetDesc().Rotation;
             rotation == DXGI_MODE_ROTATION_IDENTITY || rotation == DXGI_MODE_ROTATION_UNSPECIFIED
@@ -231,77 +368,116 @@ impl DxgiOutputCapturer {
         }
         self.last_color_poll = Instant::now();
 
-        if self.using_legacy_dupl {
+        // Without a duplication there is nothing to adapt; the next one starts with the
+        // colours as they are then.
+        if self.using_legacy_dupl || self.dupl.is_none() {
             return false;
         }
 
-        if !is_adapter_factory_current(&self.gpu.adapter) {
-            if let Ok(fresh_out6) = get_output6_by_index(&self.gpu.adapter, self.monitor_index) {
+        let was_hdr = self.color_epoch.is_hdr();
+        self.refresh_color_epoch();
+        if self.color_epoch.is_hdr() != was_hdr {
+            tracing::info!(
+                "DXGI detected live HDR toggle -> {}",
+                if self.color_epoch.is_hdr() { "HDR10/scRGB" } else { "SDR Rec.709" }
+            );
+            // Clear stale cached texture immediately so DXGI_ERROR_WAIT_TIMEOUT can never
+            // return a pre-transition surface into the new SDR/HDR epoch.
+            self.last_texture = None;
+            let _ = self.recreate_duplication();
+            return true;
+        }
+        false
+    }
+
+    /// Reads the colours of the monitor as they are now.
+    fn refresh_color_epoch(&mut self) {
+        if !is_output_current(&self.output6) {
+            if let Ok(fresh_out6) = self.find_output() {
                 self.output6 = fresh_out6;
             }
         }
-
         if let Ok(info) = query_output_info(&self.output6, self.monitor_index) {
-            let hdr_changed = info.color_epoch.is_hdr() != self.color_epoch.is_hdr();
             self.color_epoch = info.color_epoch;
-            if hdr_changed {
-                tracing::info!(
-                    "DXGI detected live HDR toggle -> {}",
-                    if self.color_epoch.is_hdr() { "HDR10/scRGB" } else { "SDR Rec.709" }
-                );
-                // Clear stale cached texture immediately so DXGI_ERROR_WAIT_TIMEOUT can never
-                // return a pre-transition surface into the new SDR/HDR epoch.
-                self.last_texture = None;
-                self.pixel_format = default_dxgi_format_for_epoch(&self.color_epoch);
-                self.dupl = None;
-                let _ = self.recreate_duplication();
-                return true;
+        }
+    }
+
+    /// The duplication. Without one: an attempt at a new one, when it is time for that.
+    fn duplication(&mut self) -> Result<Option<IDXGIOutputDuplication>> {
+        if self.dupl.is_none() {
+            // While the desktop cannot be duplicated (lock screen, UAC prompt) retry with a
+            // backoff and log once per outage instead of at capture frame rate.
+            let outage = self.outage.get_or_insert_with(Outage::begin);
+            let now = Instant::now();
+            if now < outage.retry_at {
+                return Ok(None);
+            }
+            outage.attempts += 1;
+            outage.retry_at = now + duplication_retry_delay(outage.attempts);
+            let first = outage.attempts == 1;
+            if let Err(e) = self.recreate_duplication() {
+                if self.gpu.is_lost_by(&e) {
+                    return Err(e);
+                }
+                if first {
+                    tracing::warn!(
+                        "DXGI desktop duplication unavailable ({e:#}); retrying in the background"
+                    );
+                }
+                return Ok(None);
             }
         }
-        false
+        Ok(self.dupl.clone())
+    }
+
+    /// The duplication has answered: whatever was wrong is over.
+    fn end_outage(&mut self) {
+        if let Some(outage) = self.outage.take().filter(|outage| outage.attempts > 1) {
+            tracing::info!(
+                "DXGI desktop duplication re-acquired after {} attempts",
+                outage.attempts
+            );
+        }
+    }
+
+    /// The duplication failed. Tries once to replace it on the spot, which is all a mode
+    /// switch takes; after that [`Self::duplication`] goes on trying.
+    fn duplication_lost(
+        &mut self,
+        dupl: IDXGIOutputDuplication,
+        e: windows::core::Error,
+    ) -> Result<()> {
+        // Windows gives a program one duplication per monitor. While this one is held nobody
+        // gets another, neither this capturer nor the one that replaces it.
+        drop(dupl);
+        self.dupl = None;
+        // A new duplication that fails at once is not replaced on the spot again and again.
+        let first = self.outage.is_none();
+        self.outage.get_or_insert_with(Outage::begin);
+        let e = anyhow::Error::from(e);
+        if self.gpu.is_lost_by(&e) {
+            return Err(e);
+        }
+        if first {
+            tracing::info!("DXGI mode-switch / access-lost ({e:#}) — rebuilding duplication");
+            let _ = self.recreate_duplication();
+        }
+        Ok(())
     }
 
     /// Non-blocking acquire (`timeout_ms = 0`) that drains the latest desktop frame directly into
     /// a cached VRAM texture for the CFR pacer. Automatically recovers from `DXGI_ERROR_ACCESS_LOST`
     /// (HDR toggle / resolution switch / UAC prompt) and polls live HDR state every 500 ms.
+    ///
+    /// `Ok(None)`: no picture this time (see [`Self::no_picture_for`]); asking again is all
+    /// there is to do. After an error [`GpuDeviceContext::is_lost_by`] tells whether the
+    /// graphics device is gone.
     pub fn acquire_latest_texture(&mut self) -> Result<Option<ID3D11Texture2D>> {
         if self.poll_color_space_if_due() {
             return Ok(None);
         }
-
-        if self.dupl.is_none() {
-            // While the desktop cannot be duplicated (lock screen, UAC prompt) retry with a
-            // backoff and log once per outage instead of at capture frame rate.
-            if Instant::now() < self.dupl_retry_at {
-                return Ok(None);
-            }
-            match self.recreate_duplication() {
-                Ok(()) => {
-                    if self.dupl_failures > 0 {
-                        tracing::info!(
-                            "DXGI desktop duplication re-acquired after {} attempts",
-                            self.dupl_failures
-                        );
-                    }
-                    self.dupl_failures = 0;
-                }
-                Err(e) => {
-                    if self.dupl_failures == 0 {
-                        tracing::warn!(
-                            "DXGI desktop duplication unavailable ({e:#}); retrying in the background"
-                        );
-                    }
-                    self.dupl_failures = self.dupl_failures.saturating_add(1);
-                    self.dupl_retry_at =
-                        Instant::now() + duplication_retry_delay(self.dupl_failures);
-                    return Ok(None);
-                }
-            }
-        }
-
-        let dupl = match self.dupl.as_ref() {
-            Some(d) => d.clone(),
-            None => return Ok(None),
+        let Some(dupl) = self.duplication()? else {
+            return Ok(None);
         };
 
         unsafe {
@@ -309,10 +485,11 @@ impl DxgiOutputCapturer {
             let mut resource = None;
             match dupl.AcquireNextFrame(0, &mut frame_info, &mut resource) {
                 Ok(()) => {
+                    self.end_outage();
                     let should_copy = !(frame_info.LastPresentTime == 0
                         && frame_info.AccumulatedFrames == 0
                         && self.last_texture.is_some());
-                    let mut update_res = Ok(());
+                    let mut update_res = Ok(false);
                     let mut new_image = false;
                     if should_copy {
                         if let Some(res) = resource {
@@ -320,7 +497,7 @@ impl DxgiOutputCapturer {
                                 // Copy to our persistent VRAM texture so we can ReleaseFrame immediately
                                 // and never stall DWM presentation!
                                 update_res = self.update_cached_texture(&tex);
-                                new_image = update_res.is_ok();
+                                new_image = matches!(update_res, Ok(true));
                             }
                         }
                     }
@@ -333,36 +510,10 @@ impl DxgiOutputCapturer {
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     // Screen didn't change since last tick; reuse latest cached VRAM frame (CFR smooth!)
+                    self.end_outage();
                     Ok(self.hand_out(false))
                 }
-                Err(e)
-                    if e.code() == DXGI_ERROR_DEVICE_REMOVED
-                        || e.code() == DXGI_ERROR_DEVICE_RESET =>
-                {
-                    Err(e.into())
-                }
-                Err(e)
-                    if e.code() == DXGI_ERROR_ACCESS_LOST
-                        || e.code() == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
-                        || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE =>
-                {
-                    tracing::info!(
-                        "DXGI mode-switch / access-lost ({:?}) — rebuilding duplication",
-                        e.code()
-                    );
-                    self.dupl = None;
-                    let _ = self.recreate_duplication();
-                    Ok(None)
-                }
-                Err(e) => {
-                    if self.gpu.device.GetDeviceRemovedReason().is_err() {
-                        return Err(e.into());
-                    }
-                    tracing::debug!("Transient DXGI AcquireNextFrame error ({e}) — rebuilding duplication");
-                    self.dupl = None;
-                    let _ = self.recreate_duplication();
-                    Ok(None)
-                }
+                Err(e) => self.duplication_lost(dupl, e).map(|()| None),
             }
         }
     }
@@ -462,10 +613,18 @@ impl DxgiOutputCapturer {
         }
     }
 
-    fn update_cached_texture(&mut self, src: &ID3D11Texture2D) -> Result<()> {
+    /// `false`: the picture was left out.
+    fn update_cached_texture(&mut self, src: &ID3D11Texture2D) -> Result<bool> {
         unsafe {
             let mut src_desc = Default::default();
             src.GetDesc(&mut src_desc);
+
+            if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && !self.color_epoch.is_hdr() {
+                // The first picture of a duplication comes the way the desktop is composed,
+                // whatever was asked for. Such a picture cannot be recorded in SDR; the next
+                // one follows with the display's next refresh and is as it should be.
+                return Ok(false);
+            }
 
             let (needs_realloc, format_changed) = match &self.last_texture {
                 None => (true, false),
@@ -480,16 +639,7 @@ impl DxgiOutputCapturer {
             };
 
             if format_changed && !self.using_legacy_dupl {
-                if !is_adapter_factory_current(&self.gpu.adapter) {
-                    if let Ok(fresh_out6) =
-                        get_output6_by_index(&self.gpu.adapter, self.monitor_index)
-                    {
-                        self.output6 = fresh_out6;
-                    }
-                }
-                if let Ok(info) = query_output_info(&self.output6, self.monitor_index) {
-                    self.color_epoch = info.color_epoch;
-                }
+                self.refresh_color_epoch();
             }
 
             if needs_realloc {
@@ -504,7 +654,6 @@ impl DxgiOutputCapturer {
                 self.last_texture = dst;
                 self.width = src_desc.Width;
                 self.height = src_desc.Height;
-                self.pixel_format = src_desc.Format;
             }
 
             if let Some(ref dst) = self.last_texture {
@@ -514,7 +663,7 @@ impl DxgiOutputCapturer {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -533,14 +682,7 @@ mod tests {
     /// the real pointer of this desktop, drawn by the real driver.
     #[test]
     fn monitor_capture_numbers_its_pictures() {
-        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
-            eprintln!("skipped: no NVIDIA adapter");
-            return;
-        };
-        let Ok(mut cap) = DxgiOutputCapturer::new(gpu.clone(), 0, true) else {
-            eprintln!("skipped: the desktop cannot be duplicated here");
-            return;
-        };
+        let Some((_turn, _gpu, mut cap)) = real_capture(true) else { return };
         // What the recorder relies on to skip converting a picture twice: while the
         // number stays, the very same texture is handed out; a new number is a higher one.
         let started = Instant::now();
@@ -574,14 +716,7 @@ mod tests {
         use crate::cursor_overlay::test_support::read_back;
         use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
 
-        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
-            eprintln!("skipped: no NVIDIA adapter");
-            return;
-        };
-        let Ok(mut cap) = DxgiOutputCapturer::new(gpu.clone(), 0, true) else {
-            eprintln!("skipped: the desktop cannot be duplicated here");
-            return;
-        };
+        let Some((_turn, gpu, mut cap)) = real_capture(true) else { return };
         assert!(cap.cursor.is_some(), "the pointer shaders must build on real hardware");
         // Stop at the first frame that has the pointer drawn and compare it at once: both
         // textures are updated in place by the next acquire.
@@ -634,6 +769,165 @@ mod tests {
         assert!(inside < (w * h) as u32, "the whole rectangle was painted, not a pointer shape");
     }
 
+    /// The capture of the primary monitor, or `None` where that is not possible. Windows
+    /// gives this process one at a time, so the tests that need it take turns.
+    fn real_capture(
+        cursor: bool,
+    ) -> Option<(std::sync::MutexGuard<'static, ()>, GpuDeviceContext, DxgiOutputCapturer)> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return None;
+        };
+        match DxgiOutputCapturer::new(gpu.clone(), 0, cursor) {
+            Ok(cap) => Some((turn, gpu, cap)),
+            Err(e) => {
+                eprintln!("skipped: the desktop cannot be duplicated here ({e:#})");
+                None
+            }
+        }
+    }
+
+    /// Asks for pictures for up to a second, until one satisfies `enough`.
+    fn poll_until(
+        cap: &mut DxgiOutputCapturer,
+        mut enough: impl FnMut(&DxgiOutputCapturer, Option<ID3D11Texture2D>) -> bool,
+    ) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            let frame = cap.acquire_latest_texture().expect("acquire");
+            if enough(cap, frame) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        false
+    }
+
+    fn lose(cap: &mut DxgiOutputCapturer, code: HRESULT) -> Result<()> {
+        let dupl = cap.dupl.clone().expect("a duplication to lose");
+        cap.duplication_lost(dupl, windows::core::Error::from_hresult(code))
+    }
+
+    #[test]
+    fn a_lost_duplication_is_replaced_at_once() {
+        let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
+        assert!(poll_until(&mut cap, |_, frame| frame.is_some()), "no picture");
+        assert_eq!(cap.no_picture_for(), None);
+        for _ in 0..5 {
+            // Windows refuses a second duplication of the same monitor: this only works when
+            // the old one is really gone.
+            lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
+            assert!(cap.dupl.is_some(), "not replaced: {:?}", cap.no_picture_reason());
+            // The last picture stays until the new duplication has one, also when its first
+            // cannot be used.
+            let frame = cap.acquire_latest_texture().expect("acquire").expect("no gap");
+            let mut desc = Default::default();
+            unsafe { frame.GetDesc(&mut desc) };
+            let hdr = cap.color_epoch().is_hdr();
+            assert!(hdr || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, "{:?}", desc.Format);
+            assert!(poll_until(&mut cap, |cap, _| cap.no_picture_for().is_none()));
+        }
+        // One that fails again before it has shown anything is not replaced over and over.
+        lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
+        lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
+        assert!(cap.dupl.is_none() && cap.no_picture_for().is_some());
+        assert!(poll_until(&mut cap, |cap, _| cap.no_picture_for().is_none()));
+    }
+
+    #[test]
+    fn a_monitor_that_is_gone_is_named_and_found_again() {
+        let Some((_turn, gpu, mut cap)) = real_capture(false) else { return };
+        assert!(poll_until(&mut cap, |_, frame| frame.is_some()), "no picture");
+        assert!(!cap.monitors.is_empty(), "the monitor of this capture has no name");
+        // The place in the list means nothing once the monitor is known.
+        cap.monitor_index = 99;
+        cap.recreate_duplication().expect("found by what it is");
+        assert!(poll_until(&mut cap, |cap, _| cap.no_picture_for().is_none()));
+
+        // Nobody pulls a plug here: the capturer looks for a monitor that does not exist.
+        let known = cap.monitors.clone();
+        let name = known[0].name.clone();
+        cap.monitors.iter_mut().for_each(|m| m.id.push_str(" elsewhere"));
+        lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
+        for _ in 0..20 {
+            assert!(cap.acquire_latest_texture().expect("acquire").is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cap.no_picture_for().unwrap() >= Duration::from_millis(100));
+        assert_eq!(cap.no_picture_reason(), Some(&NoPicture::MonitorGone(name)));
+        // It is plugged in again.
+        cap.monitors = known;
+        assert!(poll_until(&mut cap, |cap, frame| {
+            frame.is_some() && cap.no_picture_for().is_none()
+        }));
+        assert_eq!(cap.no_picture_reason(), None);
+
+        // The same goes for a start on a monitor that is not there.
+        let e = DxgiOutputCapturer::new(gpu, 99, false).err().expect("there is no monitor 99");
+        assert_eq!(
+            e.downcast_ref::<NoPicture>(),
+            Some(&NoPicture::MonitorGone("The chosen monitor".into()))
+        );
+    }
+
+    #[test]
+    fn a_lost_device_is_reported_and_leaves_the_monitor_to_others() {
+        let Some((_turn, gpu, mut cap)) = real_capture(false) else { return };
+        assert!(!gpu.is_device_lost());
+        let e = lose(&mut cap, DXGI_ERROR_DEVICE_REMOVED).expect_err("this ends the capture");
+        assert!(gpu.is_lost_by(&e) && gpu.is_lost_by(&e.context("while recording")));
+        assert!(!gpu.is_lost_by(&anyhow::anyhow!("something else")));
+        assert!(cap.no_picture_for().is_some());
+        // The old capturer still exists and no longer stands in the way.
+        let mut next = DxgiOutputCapturer::new(gpu, 0, false).expect("the monitor is free");
+        assert!(poll_until(&mut next, |_, frame| frame.is_some()), "no picture");
+        drop(cap);
+    }
+
+    #[test]
+    fn the_pointer_can_be_switched_while_recording() {
+        let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
+        assert!(poll_until(&mut cap, |_, frame| frame.is_some()), "no picture");
+        cap.set_cursor(true);
+        assert!(cap.cursor.is_some(), "the pointer shaders must build on real hardware");
+        // Nobody moves the mouse here: the pointer has to come with the new duplication.
+        let drawn = poll_until(&mut cap, |cap, frame| {
+            let desktop = cap.last_texture.as_ref().map(|tex| tex.as_raw());
+            frame.is_some_and(|frame| Some(frame.as_raw()) != desktop)
+        });
+        if !drawn {
+            eprintln!("not checked: the pointer is hidden or not on this display");
+        }
+        cap.set_cursor(true); // already on: nothing is thrown away
+        assert!(cap.dupl.is_some());
+        cap.set_cursor(false);
+        let serial = cap.frame_serial();
+        let frame = cap.acquire_latest_texture().expect("acquire").expect("no gap");
+        assert_eq!(Some(frame.as_raw()), cap.last_texture.as_ref().map(|tex| tex.as_raw()));
+        assert!(!drawn || cap.frame_serial() > serial, "a picture without the pointer is new");
+    }
+
+    #[test]
+    fn the_reasons_are_told_apart_and_in_plain_words() {
+        let say = |code| no_picture_because(code, "DELL AW3423DW").map(|r| r.to_string());
+        for (code, words) in [
+            (DXGI_ERROR_NOT_FOUND, "DELL AW3423DW is switched off or not connected."),
+            (E_ACCESSDENIED, "The lock screen or a Windows security question is in front."),
+            (DXGI_ERROR_UNSUPPORTED, "Another program has the screen to itself."),
+        ] {
+            assert_eq!(say(code).as_deref(), Some(words));
+        }
+        // Nothing is made up about the rest.
+        assert_eq!(say(DXGI_ERROR_ACCESS_LOST), None);
+        // The reason is in front and the cause stays readable behind it.
+        let cause = windows::core::Error::from_hresult(E_ACCESSDENIED);
+        let e = with_reason(anyhow::Error::from(cause).context("DuplicateOutput"), &[]);
+        assert_eq!(e.downcast_ref::<NoPicture>(), Some(&NoPicture::LockScreen));
+        assert!(e.downcast_ref::<windows::core::Error>().is_some());
+    }
+
     #[test]
     fn duplication_retry_backs_off_to_two_seconds() {
         let ms = |n| duplication_retry_delay(n).as_millis();
@@ -658,78 +952,5 @@ mod tests {
             default_dxgi_format_for_epoch(&sample_hdr_epoch()),
             DXGI_FORMAT_R16G16B16A16_FLOAT
         );
-    }
-
-    #[test]
-    fn sdr_hdr_transition_clears_stale_texture_and_resets_pixel_format() {
-        // 1. SDR -> HDR clears cached BGRA8 texture and switches pixel_format to FP16
-        let mut last_tex = Some(1u32);
-        let mut fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-        reconcile_epoch_transition(
-            &mut last_tex,
-            &mut fmt,
-            false,
-            false,
-            &sample_hdr_epoch(),
-            false,
-        );
-        assert!(last_tex.is_none());
-        assert_eq!(fmt, DXGI_FORMAT_R16G16B16A16_FLOAT);
-
-        // 2. HDR -> SDR clears cached FP16/R10G10B10A2 texture and switches pixel_format to BGRA8
-        let mut last_tex = Some(2u32);
-        let mut fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
-        reconcile_epoch_transition(
-            &mut last_tex,
-            &mut fmt,
-            true,
-            false,
-            &ColorSpaceEpoch::SdrRec709,
-            false,
-        );
-        assert!(last_tex.is_none());
-        assert_eq!(fmt, DXGI_FORMAT_B8G8R8A8_UNORM);
-
-        // 3. Same-epoch transient recreate preserves cached texture & format (including R10G10B10A2 MPO)
-        let mut last_tex = Some(3u32);
-        let mut fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
-        reconcile_epoch_transition(
-            &mut last_tex,
-            &mut fmt,
-            true,
-            false,
-            &sample_hdr_epoch(),
-            false,
-        );
-        assert_eq!(last_tex, Some(3u32));
-        assert_eq!(fmt, DXGI_FORMAT_R10G10B10A2_UNORM);
-
-        // 4. Legacy duplication mode switch clears cached texture and resets format
-        let mut last_tex = Some(4u32);
-        let mut fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        reconcile_epoch_transition(
-            &mut last_tex,
-            &mut fmt,
-            false,
-            false,
-            &ColorSpaceEpoch::SdrRec709,
-            true,
-        );
-        assert!(last_tex.is_none());
-        assert_eq!(fmt, DXGI_FORMAT_B8G8R8A8_UNORM);
-
-        // 5. Whenever last_texture is None (e.g. cleared by poll_color_space_if_due), pixel_format resets
-        let mut last_tex: Option<u32> = None;
-        let mut fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-        reconcile_epoch_transition(
-            &mut last_tex,
-            &mut fmt,
-            true,
-            false,
-            &sample_hdr_epoch(),
-            false,
-        );
-        assert!(last_tex.is_none());
-        assert_eq!(fmt, DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
 }
