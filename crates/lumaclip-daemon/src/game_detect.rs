@@ -560,7 +560,7 @@ fn ex_style(hwnd: HWND) -> u32 {
 
 /// Windows answers this from its own memory for windows of other programs, so a program
 /// that hangs does not hold anything up.
-fn window_title(hwnd: HWND) -> String {
+pub(crate) fn window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 512];
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..len.min(buf.len())])

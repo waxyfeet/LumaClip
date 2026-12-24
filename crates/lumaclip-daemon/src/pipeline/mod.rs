@@ -8,6 +8,8 @@ mod events;
 #[allow(dead_code)] // the loop still writes the replay by itself
 mod footage;
 mod handle;
+#[allow(dead_code)] // the loop still looks for games by itself
+mod lookout;
 mod recorder_loop;
 mod recovery;
 mod saves;
