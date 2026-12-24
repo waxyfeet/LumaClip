@@ -33,10 +33,10 @@ LumaClip is a native Windows 11 zero-copy D3D11 + HLSL + NVENC gameplay recorder
 
 <img src="docs/assets/hdr-split.png" alt="LumaClip HDR Lab split-screen comparing original HDR highlights against GPU BT.2390 SDR tone-mapping" width="100%" />
 
-- **Zero-Copy 10-Bit HDR &amp; Pointer Capture**: Captures via Windows 11 `Windows.Graphics.Capture` (borderless alt-tab resilient) or DXGI Desktop Duplication with zero-copy D3D11/HLSL mouse pointer compositing (`8-bit SDR`, `scRGB FP16`, and `HDR10 PQ`). Queries HDR state across every adapter and protects SDR displays under Windows Auto Color Management.
+- **10-Bit HDR &amp; Pointer Capture**: Captures the game's window via Windows 11 `Windows.Graphics.Capture` without copying its frames (borderless alt-tab resilient), or a full monitor via DXGI Desktop Duplication, which copies each frame and needs more video memory. The mouse pointer is drawn in on the GPU (`8-bit SDR`, `scRGB FP16`, and `HDR10 PQ`). Queries HDR state across every adapter and protects SDR displays under Windows Auto Color Management.
 - **RTX 40+ AV1 10-Bit &amp; 20/30 HEVC Fallback**: Encodes directly from VRAM using **AV1 10-bit** or automatic **HEVC 10-bit** fallback (`hvc1` tagged) on RTX 20/30 GPUs. A **Priority** setting chooses what the encoder favours: `Game Performance` (the default: one pass on the dedicated NVENC chip, with none of the encoder features that run on the cores your game renders with, and Dual-NVENC Split-Frame only where one encoder cannot keep up, such as 4K at 120 FPS) or `Sharper Recording` (two passes with adaptive quantization, Split-Frame from 1440p up). A frame the game has not replaced is encoded again as it is instead of being converted twice.
 - **0% GPU Game-Only Standby**: Sleeps idle until positive game detection passes a 2-second debounce (ignoring browsers and desktop utilities), leaving **0 MB WebView2 RAM** when the Studio window is closed to the tray. Includes path-keyed **Not a Game (Ignore)** and **Always Treat as a Game** overrides (blocking `unknown.exe` ignores so anti-cheat games aren't silenced).
-- **Compact, Crash-Safe Replays**: Configurable `15s–20m` circular disk or RAM ring with CQ-VBR quality steps (`Compact`, `Balanced`, `High`, `Maximum`, or a bitrate limit you type) and `3-second` IDR GOPs. Each step is a quality target with a bitrate limit — `14 / 20 / 35 / 70 Mbps` at 1440p60 AV1 — so a 2-minute 1440p60 clip is at most ~300 MB on `Balanced` and ~1 GB on `Maximum`; calm scenes use less. Saving flushes the active GOP so the final `0–3 s` aren't clipped off, trims pauses `&gt;2 s` without audio drift, splits cleanly on mode changes, and salvages intact footage after crashes or unplugged drives.
+- **Compact Replays**: Configurable `15s–20m` circular disk or RAM ring with CQ-VBR quality steps (`Compact`, `Balanced`, `High`, `Maximum`, or a bitrate limit you type) and `3-second` IDR GOPs. Each step is a quality target with a bitrate limit — `14 / 20 / 35 / 70 Mbps` at 1440p60 AV1 — so a 2-minute 1440p60 clip is at most ~300 MB on `Balanced` and ~1 GB on `Maximum`; calm scenes use less. Saving flushes the active GOP so the final `0–3 s` aren't clipped off, trims pauses `&gt;2 s` without audio drift, and splits cleanly on mode changes. Manual recordings are recovered after a crash; the replay buffer starts empty.
 
 ---
 
@@ -70,6 +70,8 @@ LumaClip is a native Windows 11 zero-copy D3D11 + HLSL + NVENC gameplay recorder
 
 Download and run **`LumaClipSetup.exe`** from the **[Latest Release](https://github.com/waxyfeet/LumaClip/releases/latest)** — shared FFmpeg `9.1` binaries and notices are bundled automatically (zero separate setup), and upgrading preserves your existing clips, settings, webhooks, and startup choice.
 
+The installer is not signed, so Windows may say "Windows protected your PC" when you open it: choose **More info**, then **Run anyway** (with Smart App Control switched on, Windows may block it altogether). To check your download, run `(Get-FileHash .\LumaClipSetup.exe).Hash` in PowerShell in the folder it is in and compare the result with the one in the release notes.
+
 - **OS**: Windows 11 (64-bit) with Edge WebView2 Runtime (built into Windows 11)
 - **GPU**: NVIDIA GeForce RTX 40/50-series recommended for AV1 10-bit; **RTX 20/30-series** supported via automatic HEVC 10-bit fallback
 
@@ -79,7 +81,7 @@ Download and run **`LumaClipSetup.exe`** from the **[Latest Release](https://git
 
 Prerequisites:
 - Rust toolchain (`stable-msvc`) &amp; Visual Studio 2022 C++ Build Tools
-- Node.js 20+ &amp; npm (`npm --prefix apps\lumaclip-studio install`)
+- Node.js 22+ &amp; npm (`npm --prefix apps\lumaclip-studio ci`)
 - Shared FFmpeg build (`winget install Gyan.FFmpeg.Shared`, or pass `-FfmpegDir &lt;path-to-bin&gt;` with `ffmpeg.exe`, `ffprobe.exe`, and shared `*.dll` files)
 
 Build and package `dist\LumaClip.exe` + `dist\LumaClipSetup.exe`:
@@ -88,7 +90,9 @@ Build and package `dist\LumaClip.exe` + `dist\LumaClipSetup.exe`:
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
-The script checks the FFmpeg build it is about to bundle against `scripts/ffmpeg-pin.json` (version, SHA-256 of each file, and required filters/encoders). After updating FFmpeg intentionally, run once with `-WriteFfmpegPin` and commit the pin file; for local development with another FFmpeg build, pass `-IgnoreFfmpegPin`.
+The script checks the FFmpeg build it is about to bundle against `scripts/ffmpeg-pin.json` (version, SHA-256 of each file, and required filters/encoders). After updating FFmpeg intentionally, run once with `-WriteFfmpegPin` and commit the pin file.
+
+It also refuses to build from files that are not committed or a commit that is not on GitHub. For local development pass `-AllowLocalChanges`, and `-IgnoreFfmpegPin` with another FFmpeg build; the result is then called `LumaClipSetup-dev.exe`.
 
 ---
 
@@ -96,5 +100,5 @@ The script checks the FFmpeg build it is about to bundle against `scripts/ffmpeg
 
 Bug reports, PRs, and feature suggestions are welcome! See **[CONTRIBUTING.md](CONTRIBUTING.md)** for local build/test setup and PR guidelines, or export a sanitized diagnostics bundle from **Settings &rarr; Sharing &amp; System &rarr; Advanced Tooling &rarr; Export Diagnostics** and attach the `.zip` to your issue.
 
-- **Source Code**: Licensed under the **[MIT License](LICENSE)**.
+- **Source Code**: Licensed under the **[MIT License](LICENSE)**. The installer places it next to the program as `LUMACLIP-LICENSE.txt`, with the licences of all libraries in LumaClip in `THIRD-PARTY-NOTICES.txt`.
 - **FFmpeg Bundling Notice**: Official installer builds bundle unmodified **FFmpeg** shared binaries (`ffmpeg.exe`, `ffprobe.exe`, and associated `*.dll` libraries) alongside `LumaClip.exe`, invoking them out-of-process as separate CLI executables. Depending on the FFmpeg build configuration (`Gyan.FFmpeg.Shared`), those FFmpeg binaries are distributed under the **GNU LGPL v2.1+** or **GNU GPL v3+** (`Gyan.FFmpeg.Shared` is GPL v3); the installer places FFmpeg's licence and build notice next to the binaries as `FFMPEG-LICENSE.txt` and `FFMPEG-README.txt`, with corresponding upstream source code and build notices available from [FFmpeg.org](https://ffmpeg.org/download.html) and [gyan.dev/ffmpeg/builds](https://www.gyan.dev/ffmpeg/builds/).
