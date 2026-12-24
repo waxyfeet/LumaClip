@@ -489,6 +489,33 @@ test("the bitrate limit of every quality step matches the recorder's table", () 
   eq(m.bytesPerMinuteAtMbps(70), 525_000_000, "70 Mbps is 525 MB a minute");
 });
 
+test("the recording priority is named, defaulted and described apart from the bitrate", () => {
+  // The names the recorder reads (crates/lumaclip-core/src/config.rs, EncoderMode).
+  same(m.ENCODER_MODES.map((c) => c.mode), ["performance", "quality"], "the default first");
+  eq(m.encoderModeLabel(m.ENCODER_MODES[0]), "Game Performance (Recommended)", "label with note");
+  eq(m.encoderModeLabel(m.ENCODER_MODES[1]), "Sharper Recording", "label without note");
+  // "Quality" is the name of the bitrate setting above it: no choice here uses the word.
+  ok(m.ENCODER_MODES.every((c) => !/quality/i.test(c.name)), "no choice is named after the Quality setting");
+
+  // Settings from before the setting existed, or naming a mode of a later version, are
+  // Game Performance, like the recorder takes them.
+  eq(m.encoderModeOf({}), "performance", "no setting");
+  eq(m.encoderModeOf({ encoder_mode: null }), "performance", "null");
+  eq(m.encoderModeOf({ encoder_mode: "ultra" }), "performance", "a name this version does not know");
+  eq(m.encoderModeOf({ encoder_mode: "performance" }), "performance", "performance");
+  eq(m.encoderModeOf({ encoder_mode: "quality" }), "quality", "quality");
+
+  // Each description starts with the name in the list and says the bitrate limit stays
+  // (the limit, not the size: below the limit the two do not spend the same bits).
+  for (const choice of m.ENCODER_MODES) {
+    const text = m.describeEncoderMode({ encoder_mode: choice.mode });
+    ok(text.startsWith(`${choice.name}: `), `${choice.mode} is described under its own name`);
+    ok(/same bitrate limit/i.test(text), `${choice.mode} says the bitrate limit does not change`);
+    ok(!/file size/i.test(text), `${choice.mode} promises no file size`);
+  }
+  eq(m.describeEncoderMode({}), m.describeEncoderMode({ encoder_mode: "performance" }), "no setting reads as the default");
+});
+
 test("the expected recording size and what the quality costs are worked out from the settings", () => {
   const config = (video, buffer) => ({
     video: { monitor_index: 0, resolution: "native", fps: 60, codec: "av110_bit", quality_tier: "balanced", custom_cq: 26, custom_max_bitrate_mbps: 32, ...video },

@@ -148,8 +148,22 @@ export function TopBar({
                     ) : (
                       <span className="pill pill-sdr">SDR 10-BIT</span>
                     )}
-                    <span className="telemetry-metrics" style={{ color: "var(--text-muted)", whiteSpace: "nowrap" }}>
-                      GPU {telemetry.gpu_shader_ms.toFixed(2)}ms · NVENC {telemetry.nvenc_encode_ms.toFixed(1)}ms · BUF{" "}
+                    <span
+                      className="telemetry-metrics"
+                      style={{ color: "var(--text-muted)", whiteSpace: "nowrap" }}
+                      title="GPU: time to queue a frame's conversion. NVENC: time to encode a frame. VRAM: video memory the recorder holds on the graphics card (this window's own is not in it). BUF: seconds in the replay buffer."
+                    >
+                      {/* The least telling figure: next to the video memory it is shown only
+                          where the window has room for both (styles.css). */}
+                      <span
+                        className={
+                          (telemetry.gpu_vram_mb ?? 0) > 0 ? "telemetry-metric-wide" : undefined
+                        }
+                      >
+                        GPU {telemetry.gpu_shader_ms.toFixed(2)}ms ·{" "}
+                      </span>
+                      NVENC {telemetry.nvenc_encode_ms.toFixed(1)}ms
+                      {(telemetry.gpu_vram_mb ?? 0) > 0 && <> · VRAM {Math.round(telemetry.gpu_vram_mb)} MB</>} · BUF{" "}
                       {telemetry.buffered_secs}s
                     </span>
                     <span

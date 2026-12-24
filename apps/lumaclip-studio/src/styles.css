@@ -123,6 +123,15 @@ select,
   flex-shrink: 0;
 }
 
+/* The video memory figure takes about the room of the conversion time. Below this width
+   the strip has no room for both (the game's name would be squeezed out), and the
+   conversion time is the one that tells least. */
+@media (max-width: 1599px) {
+  .telemetry-metric-wide {
+    display: none;
+  }
+}
+
 @media (max-width: 1220px) {
   .brand-sub {
     display: none;

@@ -1,6 +1,6 @@
 use crate::sys::*;
 use anyhow::{anyhow, Context, Result};
-use lumaclip_core::{ColorSpaceEpoch, ResolvedEncodeParams, VideoCodec};
+use lumaclip_core::{ColorSpaceEpoch, EncoderMode, ResolvedEncodeParams, VideoCodec};
 use std::ffi::c_void;
 use std::time::Instant;
 use windows::core::Interface;
@@ -60,6 +60,38 @@ impl NvencSessionConfig {
     }
 }
 
+/// What an [`EncoderMode`] asks of NVENC. NVIDIA's guide (section "Encoder Features
+/// using CUDA") lists two-pass rate control and every adaptive quantization mode as work
+/// done on the CUDA cores, which a game renders on too; the encoder hardware itself is
+/// separate from them. `Performance` therefore uses neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModeSettings {
+    preset: (GUID, &'static str),
+    /// Tried when the driver does not have the first preset.
+    fallback: (GUID, &'static str),
+    /// A first pass at quarter size before the real one; it also takes video memory.
+    two_pass: bool,
+    /// Spatial adaptive quantization.
+    spatial_aq: bool,
+}
+
+fn mode_settings(mode: EncoderMode) -> ModeSettings {
+    match mode {
+        EncoderMode::Performance => ModeSettings {
+            preset: (NV_ENC_PRESET_P4_GUID, "P4"),
+            fallback: (NV_ENC_PRESET_P3_GUID, "P3"),
+            two_pass: false,
+            spatial_aq: false,
+        },
+        EncoderMode::Quality => ModeSettings {
+            preset: (NV_ENC_PRESET_P6_GUID, "P6"),
+            fallback: (NV_ENC_PRESET_P5_GUID, "P5"),
+            two_pass: true,
+            spatial_aq: true,
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EncodedVideoPacket {
     pub data: Vec<u8>,
@@ -93,7 +125,7 @@ impl Drop for BitstreamLockGuard<'_> {
 /// Zero-copy NVIDIA DirectX NVENC encoder targeting RTX 40-series and newer GPUs.
 ///
 /// Binds directly to the D3D11 device shared with capture & HLSL shaders, pre-registering
-/// the 3 reusable `P010` / `NV12` textures so encoding performs zero CPU readbacks and
+/// the reusable `P010` / `NV12` textures so encoding performs zero CPU readbacks and
 /// zero per-frame allocations.
 pub struct NvencEncoder {
     api: &'static NvencApi,
@@ -184,20 +216,22 @@ impl NvencEncoder {
             let tuning_info = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_HIGH_QUALITY;
 
             // Fetch driver-recommended preset base config via MaybeUninit (safe for non-zero Rust enums).
-            // Prefer P6 (higher quality) on RTX 40-series+, falling back to P5 only if P6 query fails.
+            // The preset comes from the encoder mode; its neighbour is tried if the driver
+            // does not have it.
             let get_preset = this
                 .api
                 .fns
                 .nvEncGetEncodePresetConfigEx
                 .context("missing nvEncGetEncodePresetConfigEx")?;
 
-            let mut preset_guid = NV_ENC_PRESET_P6_GUID;
+            let mode = mode_settings(this.config.rate_control.encoder_mode);
+            let (mut preset_guid, mut preset_name) = mode.preset;
             let mut preset_uninit = std::mem::MaybeUninit::<NV_ENC_PRESET_CONFIG>::zeroed();
             let mut preset_ptr = preset_uninit.as_mut_ptr();
             (*preset_ptr).version = NV_ENC_PRESET_CONFIG_VER;
             (*preset_ptr).presetCfg.version = NV_ENC_CONFIG_VER;
 
-            if let Err(p6_err) = check_nv(
+            if let Err(first_err) = check_nv(
                 get_preset(
                     this.encoder,
                     codec_guid,
@@ -205,12 +239,13 @@ impl NvencEncoder {
                     tuning_info,
                     preset_ptr,
                 ),
-                "nvEncGetEncodePresetConfigEx(P6)",
+                "nvEncGetEncodePresetConfigEx",
             ) {
                 tracing::warn!(
-                    "NVENC P6 preset unavailable ({p6_err}); falling back to NV_ENC_PRESET_P5_GUID"
+                    "NVENC preset {preset_name} unavailable ({first_err}); falling back to {}",
+                    mode.fallback.1
                 );
-                preset_guid = NV_ENC_PRESET_P5_GUID;
+                (preset_guid, preset_name) = mode.fallback;
                 preset_uninit = std::mem::MaybeUninit::<NV_ENC_PRESET_CONFIG>::zeroed();
                 preset_ptr = preset_uninit.as_mut_ptr();
                 (*preset_ptr).version = NV_ENC_PRESET_CONFIG_VER;
@@ -223,7 +258,7 @@ impl NvencEncoder {
                         tuning_info,
                         preset_ptr,
                     ),
-                    "nvEncGetEncodePresetConfigEx(P5)",
+                    "nvEncGetEncodePresetConfigEx (fallback preset)",
                 )?;
             }
 
@@ -325,7 +360,11 @@ impl NvencEncoder {
             init_params.tuningInfo = tuning_info;
             init_params.bufferFormat = nv_buf_fmt;
 
-            // RTX 4080 Dual-NVENC Split-Frame Encoding for 1440p/4K!
+            // Split-frame encoding over both engines (RTX 4070 Ti and up), where the
+            // settings ask for it. Otherwise the field stays at the driver's automatic
+            // mode, which splits only frames of 2048 lines or more at its two fastest
+            // presets: never at the presets used here.
+            let mut split_frames = false;
             if this.config.rate_control.split_frame_encoding {
                 let engines = query_cap(
                     this.api,
@@ -337,6 +376,7 @@ impl NvencEncoder {
                     init_params.set_splitEncodeMode(
                         _NV_ENC_SPLIT_ENCODE_MODE::NV_ENC_SPLIT_AUTO_FORCED_MODE as u32,
                     );
+                    split_frames = true;
                 }
             }
 
@@ -364,7 +404,7 @@ impl NvencEncoder {
             )?;
             this.bitstream_buf = (*bs_uninit.as_ptr()).bitstreamBuffer;
 
-            // Pre-register the 3 reusable D3D11 textures so encoding has zero per-frame registration cost
+            // Pre-register the reusable D3D11 textures so encoding has zero per-frame registration cost
             let reg_fn = this
                 .api
                 .fns
@@ -392,16 +432,20 @@ impl NvencEncoder {
             }
 
             tracing::info!(
-                "NVENC {:?} initialized ({}): {}x{}@{}fps | CQ {} cap {} Mbps | {} | SplitFrame={}",
+                "NVENC {:?} initialized ({:?} mode: {}, {}, AQ {}{}): {}x{}@{}fps | CQ {} cap {} Mbps | {} | SplitFrame={}",
                 this.config.codec,
-                if preset_guid == NV_ENC_PRESET_P6_GUID { "P6" } else { "P5" },
+                this.config.rate_control.encoder_mode,
+                preset_name,
+                if mode.two_pass { "two passes" } else { "one pass" },
+                if mode.spatial_aq { "on" } else { "off" },
+                if this.config.rate_control.temporal_aq { " + temporal AQ" } else { "" },
                 this.config.width,
                 this.config.height,
                 this.config.fps,
                 this.config.rate_control.cq,
                 this.config.rate_control.max_bitrate_kbps / 1000,
                 if is_hdr { "HDR10 BT.2020 PQ" } else { "SDR BT.709" },
-                this.config.rate_control.split_frame_encoding
+                split_frames
             );
         }
 
@@ -638,18 +682,24 @@ fn apply_rate_control_params(rc: &mut NV_ENC_RC_PARAMS, params: &ResolvedEncodeP
     rc.maxBitRate = params.max_bitrate_kbps * 1000;
     rc.vbvBufferSize = params.max_bitrate_kbps * 1000;
     rc.vbvInitialDelay = (params.max_bitrate_kbps * 1000) / 2;
-    rc.multiPass = _NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
-    rc.set_enableAQ(1);
-    rc.set_aqStrength(8);
+    // Every field the preset may have filled in is set here, so that a mode means the same
+    // on every driver.
+    let mode = mode_settings(params.encoder_mode);
+    rc.multiPass = if mode.two_pass {
+        _NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+    } else {
+        _NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED
+    };
+    rc.set_enableAQ(u32::from(mode.spatial_aq));
+    rc.set_aqStrength(if mode.spatial_aq { 8 } else { 0 });
 
-    // Lookahead stays OFF in both modes. With lookahead NVENC buffers input and answers
+    // Lookahead stays OFF in every mode. With lookahead NVENC buffers input and answers
     // `NV_ENC_ERR_NEED_MORE_INPUT` for the first frames; this session is strictly
     // one-frame-in / one-packet-out and treats any non-success status as fatal, so enabling it
     // tore the encoder down on every frame and the recorder silently captured nothing.
-    // Turning "Zero CUDA Contention" off therefore only enables Temporal AQ.
     rc.set_enableLookahead(0);
     rc.lookaheadDepth = 0;
-    rc.set_enableTemporalAQ(if params.zero_cuda_contention { 0 } else { 1 });
+    rc.set_enableTemporalAQ(u32::from(params.temporal_aq));
 }
 
 fn check_nv(status: NVENCSTATUS, op: &str) -> Result<()> {
@@ -665,7 +715,7 @@ mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
-    fn sample_session_config(zero_cuda_contention: bool) -> NvencSessionConfig {
+    fn sample_session_config(encoder_mode: EncoderMode, temporal_aq: bool) -> NvencSessionConfig {
         NvencSessionConfig {
             width: 3840,
             height: 2160,
@@ -678,14 +728,15 @@ mod tests {
                 max_bitrate_kbps: 65_000,
                 avg_bitrate_kbps: 42_250,
                 split_frame_encoding: true,
-                zero_cuda_contention,
+                encoder_mode,
+                temporal_aq,
             },
         }
     }
 
     #[test]
     fn nvenc_session_config_validates_boundaries() {
-        let valid = sample_session_config(true);
+        let valid = sample_session_config(EncoderMode::Performance, false);
         assert!(valid.validate().is_ok());
 
         let mut odd_width = valid.clone();
@@ -709,27 +760,70 @@ mod tests {
         assert!(zero_bitrate.validate().is_err());
     }
 
+    /// Rate control as a session of this mode gets it, starting from what a preset may
+    /// have left switched on.
+    fn rate_control_for(encoder_mode: EncoderMode, temporal_aq: bool) -> NV_ENC_RC_PARAMS {
+        let mut rc = unsafe { std::mem::MaybeUninit::<NV_ENC_RC_PARAMS>::zeroed().assume_init() };
+        rc.multiPass = _NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_FULL_RESOLUTION;
+        rc.set_enableAQ(1);
+        rc.set_enableTemporalAQ(1);
+        rc.set_enableLookahead(1);
+        rc.lookaheadDepth = 16;
+        let cfg = sample_session_config(encoder_mode, temporal_aq);
+        apply_rate_control_params(&mut rc, &cfg.rate_control);
+        rc
+    }
+
     #[test]
-    fn zero_cuda_contention_toggles_temporal_aq_and_never_enables_lookahead() {
-        let mut rc_zero_cuda = unsafe { std::mem::MaybeUninit::<NV_ENC_RC_PARAMS>::zeroed().assume_init() };
-        let zero_cfg = sample_session_config(true);
-        apply_rate_control_params(&mut rc_zero_cuda, &zero_cfg.rate_control);
-        assert_eq!(rc_zero_cuda.enableLookahead(), 0);
-        assert_eq!(rc_zero_cuda.lookaheadDepth, 0);
-        assert_eq!(rc_zero_cuda.enableTemporalAQ(), 0);
-        assert_eq!(rc_zero_cuda.maxBitRate, 65_000_000);
-        assert_eq!(rc_zero_cuda.targetQuality, 19);
+    fn performance_mode_asks_for_nothing_that_runs_on_the_cuda_cores() {
+        let rc = rate_control_for(EncoderMode::Performance, false);
+        assert_eq!(rc.multiPass, _NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED);
+        assert_eq!(rc.enableAQ(), 0);
+        assert_eq!(rc.enableTemporalAQ(), 0);
+        assert_eq!(rc.enableLookahead(), 0);
+        assert_eq!(rc.lookaheadDepth, 0);
+        // The bitrate side is the same in both modes.
+        assert_eq!(rc.maxBitRate, 65_000_000);
+        assert_eq!(rc.targetQuality, 19);
 
-        let mut rc_lookahead = unsafe { std::mem::MaybeUninit::<NV_ENC_RC_PARAMS>::zeroed().assume_init() };
-        let lookahead_cfg = sample_session_config(false);
-        apply_rate_control_params(&mut rc_lookahead, &lookahead_cfg.rate_control);
+        let settings = mode_settings(EncoderMode::Performance);
+        assert_eq!(settings.preset.1, "P4");
+        assert_eq!(settings.preset.0, NV_ENC_PRESET_P4_GUID);
+        assert_eq!(settings.fallback.0, NV_ENC_PRESET_P3_GUID);
+        assert!(!settings.two_pass && !settings.spatial_aq);
+    }
+
+    #[test]
+    fn quality_mode_is_what_every_session_was_before_the_modes() {
+        let rc = rate_control_for(EncoderMode::Quality, false);
+        assert_eq!(rc.multiPass, _NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+        assert_eq!(rc.enableAQ(), 1);
+        assert_eq!(rc.aqStrength(), 8);
+        assert_eq!(rc.enableTemporalAQ(), 0);
+        assert_eq!(rc.maxBitRate, 65_000_000);
+        assert_eq!(rc.targetQuality, 19);
+
+        let settings = mode_settings(EncoderMode::Quality);
+        assert_eq!(settings.preset.0, NV_ENC_PRESET_P6_GUID);
+        assert_eq!(settings.fallback.0, NV_ENC_PRESET_P5_GUID);
+        assert!(settings.two_pass && settings.spatial_aq);
+    }
+
+    #[test]
+    fn temporal_aq_follows_its_switch_and_lookahead_is_never_enabled() {
+        let rc_off = rate_control_for(EncoderMode::Quality, false);
+        assert_eq!(rc_off.enableLookahead(), 0);
+        assert_eq!(rc_off.lookaheadDepth, 0);
+        assert_eq!(rc_off.enableTemporalAQ(), 0);
+
+        let rc_on = rate_control_for(EncoderMode::Quality, true);
         // Lookahead would make NVENC return NEED_MORE_INPUT, which this one-in/one-out session
-        // cannot handle, so it must stay off even when CUDA contention is allowed.
-        assert_eq!(rc_lookahead.enableLookahead(), 0);
-        assert_eq!(rc_lookahead.lookaheadDepth, 0);
-        assert_eq!(rc_lookahead.enableTemporalAQ(), 1);
+        // cannot handle, so it must stay off even with temporal AQ on.
+        assert_eq!(rc_on.enableLookahead(), 0);
+        assert_eq!(rc_on.lookaheadDepth, 0);
+        assert_eq!(rc_on.enableTemporalAQ(), 1);
 
-        let mut nv12_cfg = sample_session_config(true);
+        let mut nv12_cfg = sample_session_config(EncoderMode::Performance, false);
         nv12_cfg.input_format = DXGI_FORMAT_NV12;
         assert!(nv12_cfg.validate().is_ok());
 

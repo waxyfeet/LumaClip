@@ -205,6 +205,8 @@ pub struct CursorOverlay {
     drawn: Option<(i32, i32, i32, i32)>,
     last_white_nits: f32,
     warned_format: bool,
+    /// See [`Self::draws`].
+    draws: u64,
 }
 
 impl CursorOverlay {
@@ -249,6 +251,7 @@ impl CursorOverlay {
                 drawn: None,
                 last_white_nits: 0.0,
                 warned_format: false,
+                draws: 0,
             })
         }
     }
@@ -297,6 +300,13 @@ impl CursorOverlay {
     /// The capturer copied a new desktop image into the frame it hands to [`Self::compose`].
     pub fn mark_desktop_changed(&mut self) {
         self.desktop_stale = true;
+    }
+
+    /// How many times [`Self::compose`] has redrawn the frame it hands out. A caller that
+    /// sees the same number before and after a call, and gets the same texture, was given
+    /// the same picture as last time.
+    pub fn draws(&self) -> u64 {
+        self.draws
     }
 
     /// The frame to record: `desktop` itself while there is no pointer to draw on it,
@@ -468,6 +478,7 @@ impl CursorOverlay {
         self.desktop_stale = false;
         self.pointer_stale = false;
         self.drawn = Some((x, y, pointer.width, pointer.height));
+        self.draws += 1;
         Ok(composited.texture.clone())
     }
 }

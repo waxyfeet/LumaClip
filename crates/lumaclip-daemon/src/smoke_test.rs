@@ -39,7 +39,7 @@ pub fn run_smoke_test(paths: LumaClipPaths, mut config: AppConfig, secs: u64) ->
 
     let tel = rec.telemetry_snapshot();
     tracing::info!(
-        "Live Telemetry: {}x{}@{}fps | codec={:?} | HDR={} (peak {} nits) | shader={:.2}ms | nvenc={:.2}ms | RAM={:.1} MB | buffered={}s | dropped_gops={}",
+        "Live Telemetry: {}x{}@{}fps | codec={:?} | HDR={} (peak {} nits) | shader={:.2}ms | nvenc={:.2}ms | RAM={:.1} MB | VRAM={:.0} MB | repeated_frames={} | buffered={}s | dropped_gops={}",
         tel.width,
         tel.height,
         tel.fps,
@@ -49,6 +49,8 @@ pub fn run_smoke_test(paths: LumaClipPaths, mut config: AppConfig, secs: u64) ->
         tel.gpu_shader_ms,
         tel.nvenc_encode_ms,
         tel.daemon_ram_mb,
+        tel.gpu_vram_mb,
+        tel.repeated_frames,
         tel.buffered_secs,
         tel.dropped_gops
     );

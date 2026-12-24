@@ -52,6 +52,16 @@ pub struct DaemonTelemetry {
     pub replay_enabled: bool,
     #[serde(default = "default_silent_db")]
     pub audio_peak_db: f32,
+    /// Video memory LumaClip's recorder holds on the graphics card, in MiB, as Windows
+    /// counts it for this process (`0` when Windows cannot say). The Studio window's own
+    /// video memory belongs to other processes (WebView2) and is not in this figure.
+    #[serde(default)]
+    pub gpu_vram_mb: f32,
+    /// Recorded frames for which the game had shown nothing new, so the frame before was
+    /// encoded again without converting it a second time. Counted since the recorder
+    /// started; with a game at 30 FPS and a 60 FPS recording it grows by about 30 a second.
+    #[serde(default)]
+    pub repeated_frames: u64,
 }
 
 impl Default for DaemonTelemetry {
@@ -80,6 +90,8 @@ impl Default for DaemonTelemetry {
             dropped_gops: 0,
             replay_enabled: false,
             audio_peak_db: default_silent_db(),
+            gpu_vram_mb: 0.0,
+            repeated_frames: 0,
         }
     }
 }
@@ -197,5 +209,7 @@ mod tests {
         assert_eq!(parsed.dropped_gops, 0);
         assert!(!parsed.replay_enabled);
         assert_eq!(parsed.audio_peak_db, -96.0);
+        assert_eq!(parsed.gpu_vram_mb, 0.0);
+        assert_eq!(parsed.repeated_frames, 0);
     }
 }

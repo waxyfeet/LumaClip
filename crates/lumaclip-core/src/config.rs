@@ -111,6 +111,23 @@ impl Default for QualityTier {
     }
 }
 
+/// How hard the video encoder works on each frame. This is a different dial from the
+/// bitrate ([`QualityTier`]): the bitrate limit caps the file size, this decides what
+/// recording costs the game and how well each megabit is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderMode {
+    /// One pass per frame on the GPU's video encoder and nothing besides it: no first
+    /// pass, no adaptive quantization. NVIDIA runs those on the CUDA cores, which the game
+    /// renders on too, and the first pass takes video memory of its own.
+    #[default]
+    Performance,
+    /// What LumaClip did up to 1.1.0: a slower preset, a first pass at quarter size and
+    /// adaptive quantization. Sharper within the same bitrate limit, and it takes GPU time
+    /// and video memory from the game. Settings shows it as "Sharper Recording".
+    Quality,
+}
+
 /// Effective NVENC rate-control parameters resolved for a given output size/fps/codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedEncodeParams {
@@ -118,8 +135,21 @@ pub struct ResolvedEncodeParams {
     pub max_bitrate_kbps: u32,
     pub avg_bitrate_kbps: u32,
     pub split_frame_encoding: bool,
-    pub zero_cuda_contention: bool,
+    /// See [`EncoderMode`]; the encoder takes its preset, passes and adaptive quantization
+    /// from it.
+    pub encoder_mode: EncoderMode,
+    /// Temporal adaptive quantization, the heaviest of the CUDA features: only in
+    /// [`EncoderMode::Quality`], and only when the user asked for it.
+    pub temporal_aq: bool,
 }
+
+/// In [`EncoderMode::Performance`] a frame is split over both encoder engines only when
+/// one engine may not keep up: above this many pixels a second. NVIDIA measured about
+/// 1,000 million a second for one engine at a mid preset (RTX 4090, AV1), and splitting
+/// costs a little picture quality, so it stays off below 60% of that. For a 16:9 picture
+/// it starts above 72 FPS at 4K and above 162 FPS at 1440p; a 32:9 picture has twice the
+/// pixels and is split at half those rates (5120x1440 above 81 FPS, 7680x2160 above 36).
+const PERFORMANCE_SPLIT_FRAME_PIXELS_PER_SEC: u64 = 600_000_000;
 
 /// Where rolling replay GOPs live before you hit Save Replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +190,27 @@ where
     })
 }
 
+/// Reads the encoder mode the same forgiving way: a name this version does not know
+/// becomes the default instead of making the whole settings file count as damaged.
+fn encoder_mode_or_default<'de, D>(deserializer: D) -> Result<EncoderMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Known(EncoderMode),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Lenient::deserialize(deserializer)? {
+        Lenient::Known(mode) => mode,
+        Lenient::Other(_) => {
+            tracing::warn!("The settings name an encoder mode this version does not know; using Performance");
+            EncoderMode::default()
+        }
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoConfig {
     pub capture_mode: CaptureMode,
@@ -170,10 +221,19 @@ pub struct VideoConfig {
     pub quality_tier: QualityTier,
     pub custom_cq: u8,
     pub custom_max_bitrate_mbps: u32,
-    /// Keeps Temporal AQ OFF so NVENC uses 0% CUDA/3D shaders. (Lookahead is always off: the
-    /// synchronous encode session cannot consume NVENC's delayed lookahead output.)
+    /// See [`EncoderMode`]. A settings file from before this setting has none and gets
+    /// `Performance`; an older LumaClip ignores it.
+    #[serde(default, deserialize_with = "encoder_mode_or_default")]
+    pub encoder_mode: EncoderMode,
+    /// `false` turns Temporal AQ on, in [`EncoderMode::Quality`] only (the name is the one
+    /// the settings file has always used; the Settings window shows it as "Temporal AQ").
+    /// In that mode two-pass and adaptive quantization already run on the CUDA cores, so
+    /// `true` does not keep the encoder off them: only `Performance` does. (Lookahead is
+    /// always off: the synchronous encode session cannot consume its delayed output.)
     pub zero_cuda_contention: bool,
-    /// Enables Dual-NVENC Split-Frame encoding on RTX 4070 Ti / 4080 / 4090 / 5080 / 5090.
+    /// Lets a frame be split over both encoder engines (RTX 4070 Ti / 4080 / 4090 / 5080 /
+    /// 5090). In `Quality` every frame of 1440 lines or more is split, as before; in
+    /// `Performance` only where one engine may not keep up.
     pub dual_nvenc_split_frame: bool,
     /// Use 10-bit P010 even for SDR capture (eliminates dark banding + ~10% better AV1 compression).
     pub ten_bit_sdr: bool,
@@ -202,6 +262,7 @@ impl Default for VideoConfig {
             quality_tier: QualityTier::Balanced,
             custom_cq: 26,
             custom_max_bitrate_mbps: 32,
+            encoder_mode: EncoderMode::Performance,
             zero_cuda_contention: true,
             dual_nvenc_split_frame: true,
             ten_bit_sdr: true,
@@ -216,7 +277,10 @@ impl Default for VideoConfig {
 
 impl VideoConfig {
     /// Resolves optimal RTX 40-series+ CQ-VBR parameters based on actual output height & FPS.
-    pub fn resolve_encode_params(&self, out_h: u32) -> ResolvedEncodeParams {
+    /// The bitrate follows the height, as the picture sizes in Settings do; whether a frame
+    /// is split over both encoders follows the real number of pixels, so the width is
+    /// needed too (an ultrawide picture has up to twice the pixels of a 16:9 one).
+    pub fn resolve_encode_params(&self, out_w: u32, out_h: u32) -> ResolvedEncodeParams {
         let is_high_fps = self.fps >= 100;
         let hevc_multiplier = match self.codec {
             VideoCodec::Av110Bit => 1.0_f32,
@@ -292,8 +356,24 @@ impl VideoConfig {
             cq,
             max_bitrate_kbps,
             avg_bitrate_kbps,
-            split_frame_encoding: self.dual_nvenc_split_frame && out_h >= 1440,
-            zero_cuda_contention: self.zero_cuda_contention,
+            split_frame_encoding: self.split_frame_wanted(out_w, out_h),
+            encoder_mode: self.encoder_mode,
+            temporal_aq: self.encoder_mode == EncoderMode::Quality && !self.zero_cuda_contention,
+        }
+    }
+
+    /// Whether a frame of `out_w` x `out_h` is to be split over both encoder engines (the
+    /// encoder still checks that the card has two). Never below 1440 lines, as before.
+    fn split_frame_wanted(&self, out_w: u32, out_h: u32) -> bool {
+        if !self.dual_nvenc_split_frame || out_h < 1440 {
+            return false;
+        }
+        match self.encoder_mode {
+            EncoderMode::Quality => true,
+            EncoderMode::Performance => {
+                u64::from(out_w) * u64::from(out_h) * u64::from(self.fps)
+                    > PERFORMANCE_SPLIT_FRAME_PIXELS_PER_SEC
+            }
         }
     }
 }
@@ -1160,63 +1240,65 @@ mod tests {
         assert_eq!(cfg.custom_cq, 26);
         assert_eq!(cfg.custom_max_bitrate_mbps, 32);
 
-        let p4k = cfg.resolve_encode_params(2160);
+        let p4k = cfg.resolve_encode_params(3840, 2160);
         assert_eq!(p4k.cq, 26);
         assert_eq!(p4k.max_bitrate_kbps, 32_000);
         assert_eq!(p4k.avg_bitrate_kbps, 20_800);
-        assert!(p4k.split_frame_encoding);
-        assert!(p4k.zero_cuda_contention);
+        // The default mode: one engine is enough for 4K at 60 FPS, and nothing on CUDA.
+        assert_eq!(p4k.encoder_mode, EncoderMode::Performance);
+        assert!(!p4k.split_frame_encoding);
+        assert!(!p4k.temporal_aq);
 
-        let p1440 = cfg.resolve_encode_params(1440);
+        let p1440 = cfg.resolve_encode_params(2560, 1440);
         assert_eq!(p1440.cq, 26);
         assert_eq!(p1440.max_bitrate_kbps, 20_000);
 
-        let p1080 = cfg.resolve_encode_params(1080);
+        let p1080 = cfg.resolve_encode_params(1920, 1080);
         assert_eq!(p1080.cq, 26);
         assert_eq!(p1080.max_bitrate_kbps, 12_000);
         assert!(!p1080.split_frame_encoding);
 
         let mut cfg_120 = cfg.clone();
         cfg_120.fps = 120;
-        assert_eq!(cfg_120.resolve_encode_params(2160).max_bitrate_kbps, 48_000);
-        assert_eq!(cfg_120.resolve_encode_params(1440).max_bitrate_kbps, 30_000);
-        assert_eq!(cfg_120.resolve_encode_params(1080).max_bitrate_kbps, 18_000);
+        assert_eq!(cfg_120.resolve_encode_params(3840, 2160).max_bitrate_kbps, 48_000);
+        assert_eq!(cfg_120.resolve_encode_params(2560, 1440).max_bitrate_kbps, 30_000);
+        assert_eq!(cfg_120.resolve_encode_params(1920, 1080).max_bitrate_kbps, 18_000);
 
         let mut compact = cfg.clone();
         compact.quality_tier = QualityTier::Compact;
-        assert_eq!(compact.resolve_encode_params(2160).cq, 30);
-        assert_eq!(compact.resolve_encode_params(2160).max_bitrate_kbps, 22_000);
-        assert_eq!(compact.resolve_encode_params(1440).max_bitrate_kbps, 14_000);
-        assert_eq!(compact.resolve_encode_params(1080).max_bitrate_kbps, 8_000);
+        assert_eq!(compact.resolve_encode_params(3840, 2160).cq, 30);
+        assert_eq!(compact.resolve_encode_params(3840, 2160).max_bitrate_kbps, 22_000);
+        assert_eq!(compact.resolve_encode_params(2560, 1440).max_bitrate_kbps, 14_000);
+        assert_eq!(compact.resolve_encode_params(1920, 1080).max_bitrate_kbps, 8_000);
         compact.fps = 120;
-        assert_eq!(compact.resolve_encode_params(2160).max_bitrate_kbps, 33_000);
-        assert_eq!(compact.resolve_encode_params(1440).max_bitrate_kbps, 21_000);
-        assert_eq!(compact.resolve_encode_params(1080).max_bitrate_kbps, 12_000);
+        assert_eq!(compact.resolve_encode_params(3840, 2160).max_bitrate_kbps, 33_000);
+        assert_eq!(compact.resolve_encode_params(2560, 1440).max_bitrate_kbps, 21_000);
+        assert_eq!(compact.resolve_encode_params(1920, 1080).max_bitrate_kbps, 12_000);
 
         let mut archival = cfg.clone();
         archival.quality_tier = QualityTier::Archival;
-        assert_eq!(archival.resolve_encode_params(2160).cq, 20);
-        assert_eq!(archival.resolve_encode_params(2160).max_bitrate_kbps, 55_000);
-        assert_eq!(archival.resolve_encode_params(1440).max_bitrate_kbps, 35_000);
-        assert_eq!(archival.resolve_encode_params(1080).max_bitrate_kbps, 22_000);
+        assert_eq!(archival.resolve_encode_params(3840, 2160).cq, 20);
+        assert_eq!(archival.resolve_encode_params(3840, 2160).max_bitrate_kbps, 55_000);
+        assert_eq!(archival.resolve_encode_params(2560, 1440).max_bitrate_kbps, 35_000);
+        assert_eq!(archival.resolve_encode_params(1920, 1080).max_bitrate_kbps, 22_000);
 
         archival.fps = 120;
-        assert_eq!(archival.resolve_encode_params(2160).max_bitrate_kbps, 82_000);
-        assert_eq!(archival.resolve_encode_params(1440).max_bitrate_kbps, 52_000);
-        assert_eq!(archival.resolve_encode_params(1080).max_bitrate_kbps, 33_000);
+        assert_eq!(archival.resolve_encode_params(3840, 2160).max_bitrate_kbps, 82_000);
+        assert_eq!(archival.resolve_encode_params(2560, 1440).max_bitrate_kbps, 52_000);
+        assert_eq!(archival.resolve_encode_params(1920, 1080).max_bitrate_kbps, 33_000);
 
         let mut maximum = cfg.clone();
         maximum.quality_tier = QualityTier::Maximum;
-        assert_eq!(maximum.resolve_encode_params(2160).cq, 18);
-        assert_eq!(maximum.resolve_encode_params(2160).max_bitrate_kbps, 100_000);
-        assert_eq!(maximum.resolve_encode_params(1440).max_bitrate_kbps, 70_000);
-        assert_eq!(maximum.resolve_encode_params(1080).max_bitrate_kbps, 45_000);
+        assert_eq!(maximum.resolve_encode_params(3840, 2160).cq, 18);
+        assert_eq!(maximum.resolve_encode_params(3840, 2160).max_bitrate_kbps, 100_000);
+        assert_eq!(maximum.resolve_encode_params(2560, 1440).max_bitrate_kbps, 70_000);
+        assert_eq!(maximum.resolve_encode_params(1920, 1080).max_bitrate_kbps, 45_000);
         maximum.fps = 120;
-        assert_eq!(maximum.resolve_encode_params(2160).max_bitrate_kbps, 140_000);
-        assert_eq!(maximum.resolve_encode_params(1440).max_bitrate_kbps, 100_000);
-        assert_eq!(maximum.resolve_encode_params(1080).max_bitrate_kbps, 65_000);
+        assert_eq!(maximum.resolve_encode_params(3840, 2160).max_bitrate_kbps, 140_000);
+        assert_eq!(maximum.resolve_encode_params(2560, 1440).max_bitrate_kbps, 100_000);
+        assert_eq!(maximum.resolve_encode_params(1920, 1080).max_bitrate_kbps, 65_000);
         maximum.codec = VideoCodec::Hevc10Bit;
-        assert_eq!(maximum.resolve_encode_params(2160).max_bitrate_kbps, 182_000);
+        assert_eq!(maximum.resolve_encode_params(3840, 2160).max_bitrate_kbps, 182_000);
 
         // Each step is above the one before it, at every size and frame rate.
         for fps in [60, 120] {
@@ -1230,7 +1312,7 @@ mod tests {
                 .into_iter()
                 .map(|quality_tier| {
                     let v = VideoConfig { fps, quality_tier, ..cfg.clone() };
-                    v.resolve_encode_params(out_h).max_bitrate_kbps
+                    v.resolve_encode_params(out_h * 16 / 9, out_h).max_bitrate_kbps
                 })
                 .collect();
                 assert!(caps.windows(2).all(|w| w[0] < w[1]), "{out_h}p{fps}: {caps:?}");
@@ -1264,7 +1346,7 @@ mod tests {
                     .unwrap_or(cfg.custom_max_bitrate_mbps),
                 ..cfg.clone()
             };
-            let got = v.resolve_encode_params(r.height);
+            let got = v.resolve_encode_params(r.height * 16 / 9, r.height);
             let what = format!("{:?} {:?} {}p{}", r.tier, r.codec, r.height, r.fps);
             assert_eq!(got.cq, r.cq, "{what}: quality target");
             assert_eq!(got.max_bitrate_kbps, r.max_mbps * 1000, "{what}: bitrate limit");
@@ -1331,9 +1413,9 @@ mod tests {
 
         let mut hevc_balanced = cfg.clone();
         hevc_balanced.codec = VideoCodec::Hevc10Bit;
-        assert_eq!(hevc_balanced.resolve_encode_params(1080).max_bitrate_kbps, 16_000);
-        assert_eq!(hevc_balanced.resolve_encode_params(1440).max_bitrate_kbps, 26_000);
-        assert_eq!(hevc_balanced.resolve_encode_params(2160).max_bitrate_kbps, 42_000);
+        assert_eq!(hevc_balanced.resolve_encode_params(1920, 1080).max_bitrate_kbps, 16_000);
+        assert_eq!(hevc_balanced.resolve_encode_params(2560, 1440).max_bitrate_kbps, 26_000);
+        assert_eq!(hevc_balanced.resolve_encode_params(3840, 2160).max_bitrate_kbps, 42_000);
     }
 
     #[test]
@@ -1359,7 +1441,7 @@ mod tests {
         assert_eq!(parsed.video.codec, VideoCodec::Av110Bit);
         assert_eq!(parsed.video.quality_tier, QualityTier::Balanced);
         assert!(parsed.video.ignored_game_executables.is_empty());
-        assert_eq!(parsed.video.resolve_encode_params(2160).avg_bitrate_kbps, 20_800);
+        assert_eq!(parsed.video.resolve_encode_params(3840, 2160).avg_bitrate_kbps, 20_800);
     }
 
     #[test]
@@ -1490,5 +1572,141 @@ mod tests {
         assert!(with_legacy.contains("youtube_client_id"));
         let parsed: AppConfig = toml::from_str(&with_legacy).unwrap();
         assert_eq!(parsed.upload.default_discord_limit_mb, def.upload.default_discord_limit_mb);
+    }
+}
+
+#[cfg(test)]
+mod encoder_mode_tests {
+    use super::*;
+
+    fn video(encoder_mode: EncoderMode, fps: u32) -> VideoConfig {
+        VideoConfig { encoder_mode, fps, ..VideoConfig::default() }
+    }
+
+    #[test]
+    fn the_mode_changes_the_encoders_work_and_never_the_bitrate() {
+        for fps in [60u32, 120] {
+            for height in [1080u32, 1440, 2160] {
+                let width = height * 16 / 9;
+                let fast =
+                    video(EncoderMode::Performance, fps).resolve_encode_params(width, height);
+                let sharp = video(EncoderMode::Quality, fps).resolve_encode_params(width, height);
+                assert_eq!(fast.encoder_mode, EncoderMode::Performance);
+                assert_eq!(sharp.encoder_mode, EncoderMode::Quality);
+                assert_eq!(
+                    (fast.cq, fast.max_bitrate_kbps, fast.avg_bitrate_kbps),
+                    (sharp.cq, sharp.max_bitrate_kbps, sharp.avg_bitrate_kbps),
+                    "{height}p{fps}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quality_splits_frames_as_before_and_performance_only_where_one_engine_is_short() {
+        // (width, lines, fps, Performance, Quality)
+        for (width, height, fps, fast, sharp) in [
+            (1920u32, 1080u32, 60u32, false, false),
+            (1920, 1080, 120, false, false),
+            (1920, 1080, 240, false, false),
+            (2560, 1440, 60, false, true),
+            (2560, 1440, 120, false, true),
+            (2560, 1440, 144, false, true),
+            (2560, 1440, 165, true, true),
+            (2560, 1440, 240, true, true),
+            (3840, 2160, 30, false, true),
+            (3840, 2160, 60, false, true),
+            (3840, 2160, 72, false, true),
+            (3840, 2160, 75, true, true),
+            (3840, 2160, 120, true, true),
+            // Ultrawide: the pixels count, not the lines. 21:9 at 1440 lines and 120 FPS
+            // is just under the limit; 32:9 has twice the pixels of 16:9.
+            (3440, 1440, 60, false, true),
+            (3440, 1440, 120, false, true),
+            (3840, 1600, 120, true, true),
+            (5120, 1440, 60, false, true),
+            (5120, 1440, 120, true, true),
+            (7680, 2160, 60, true, true),
+            // A tall picture has fewer pixels than its lines suggest.
+            (1440, 2560, 60, false, true),
+            // Never below 1440 lines, however wide or fast.
+            (2560, 1080, 120, false, false),
+            (3840, 1080, 240, false, false),
+        ] {
+            assert_eq!(
+                video(EncoderMode::Performance, fps)
+                    .resolve_encode_params(width, height)
+                    .split_frame_encoding,
+                fast,
+                "Performance {width}x{height}@{fps}"
+            );
+            assert_eq!(
+                video(EncoderMode::Quality, fps)
+                    .resolve_encode_params(width, height)
+                    .split_frame_encoding,
+                sharp,
+                "Quality {width}x{height}@{fps}"
+            );
+        }
+        // The switch still turns it off everywhere.
+        for mode in [EncoderMode::Performance, EncoderMode::Quality] {
+            let off = VideoConfig { dual_nvenc_split_frame: false, ..video(mode, 120) };
+            assert!(!off.resolve_encode_params(3840, 2160).split_frame_encoding, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn temporal_aq_needs_quality_mode_and_the_users_switch() {
+        for (mode, zero_cuda_contention, expected) in [
+            (EncoderMode::Performance, true, false),
+            // The old switch alone must not bring CUDA work back in Performance.
+            (EncoderMode::Performance, false, false),
+            (EncoderMode::Quality, true, false),
+            (EncoderMode::Quality, false, true),
+        ] {
+            let cfg = VideoConfig { zero_cuda_contention, ..video(mode, 60) };
+            assert_eq!(
+                cfg.resolve_encode_params(2560, 1440).temporal_aq,
+                expected,
+                "{mode:?}, zero_cuda_contention = {zero_cuda_contention}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_from_before_the_mode_get_performance_and_unknown_names_do_no_harm() {
+        let written = toml::to_string(&VideoConfig::default()).unwrap();
+        assert!(written.contains("encoder_mode = \"performance\""), "{written}");
+
+        // 1.1.0 and older wrote no such line.
+        let old: String = written
+            .lines()
+            .filter(|line| !line.starts_with("encoder_mode"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old.contains("encoder_mode"));
+        let read: VideoConfig = toml::from_str(&old).unwrap();
+        assert_eq!(read.encoder_mode, EncoderMode::Performance);
+        assert_eq!(read.fps, 60);
+
+        let quality = written.replace("encoder_mode = \"performance\"", "encoder_mode = \"quality\"");
+        let read: VideoConfig = toml::from_str(&quality).unwrap();
+        assert_eq!(read.encoder_mode, EncoderMode::Quality);
+
+        // A name from a later version, or a hand edit: the default, and the rest is kept.
+        for odd in ["encoder_mode = \"turbo\"", "encoder_mode = 3"] {
+            let text = written
+                .replace("encoder_mode = \"performance\"", odd)
+                .replace("fps = 60", "fps = 120");
+            let read: VideoConfig = toml::from_str(&text).unwrap();
+            assert_eq!(read.encoder_mode, EncoderMode::Performance, "{odd}");
+            assert_eq!(read.fps, 120, "{odd}");
+        }
+
+        // The interface sends the same names as JSON.
+        let json = serde_json::to_string(&video(EncoderMode::Quality, 60)).unwrap();
+        assert!(json.contains("\"encoder_mode\":\"quality\""), "{json}");
+        let back: VideoConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.encoder_mode, EncoderMode::Quality);
     }
 }

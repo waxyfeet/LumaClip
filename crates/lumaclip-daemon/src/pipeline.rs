@@ -182,6 +182,24 @@ impl ActiveCapturer {
             Self::Dxgi(cap) => cap.acquire_latest_texture(),
         }
     }
+
+    /// A number for the picture the last `acquire_latest_texture` handed out: the same
+    /// while the game (or the desktop) has shown nothing new, another one as soon as it
+    /// has, and never one that another capturer has used.
+    fn frame_serial(&self) -> u64 {
+        match self {
+            Self::Wgc { cap, .. } => cap.frame_serial(),
+            Self::Dxgi(cap) => cap.frame_serial(),
+        }
+    }
+
+    /// The recording's frame rate changed. Game-window capture asks Windows for frames at
+    /// about that rate; Full Monitor capture takes what is there on every tick.
+    fn set_target_fps(&mut self, fps: u32) {
+        if let Self::Wgc { cap, .. } = self {
+            cap.set_target_fps(fps);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -816,6 +834,12 @@ struct ActivePipeline {
     cur_markers: Vec<HighlightMarker>,
     cur_gop_start_us: i64,
     needs_gpu_rebuild: bool,
+    /// `ActiveCapturer::frame_serial` of the picture that was converted last. While the
+    /// capturer still reports it, the converted frame is encoded again as it is.
+    converted_serial: Option<u64>,
+    /// A sample for the HDR brightness histogram was due on a tick that converted
+    /// nothing; the next conversion takes it.
+    hist_owed: bool,
 }
 
 impl ActivePipeline {
@@ -831,6 +855,7 @@ impl ActivePipeline {
                     gpu.clone(),
                     HWND(sg.hwnd_raw as *mut _),
                     cfg.video.capture_cursor,
+                    cfg.video.fps,
                 ) {
                     Ok(wgc) => {
                         tracing::info!(
@@ -877,7 +902,7 @@ impl ActivePipeline {
         let use_p010 = current_epoch.is_hdr() || cfg.video.ten_bit_sdr;
 
         let shader_pipe = ColorConvertPipeline::new(gpu.clone(), out_w, out_h, use_p010)?;
-        let encode_params = cfg.video.resolve_encode_params(out_h);
+        let encode_params = cfg.video.resolve_encode_params(out_w, out_h);
         let encoder = NvencEncoder::new(
             &gpu.device,
             &shader_pipe.pool_textures(),
@@ -923,6 +948,8 @@ impl ActivePipeline {
             cur_markers: Vec::new(),
             cur_gop_start_us: qpc_now_us(),
             needs_gpu_rebuild: false,
+            converted_serial: None,
+            hist_owed: false,
         })
     }
 }
@@ -941,7 +968,8 @@ fn ring_bitrate_hint_kbps(cfg: &AppConfig) -> u32 {
         ResolutionPreset::P1440 => 1440,
         ResolutionPreset::P2160 | ResolutionPreset::Native => 2160,
     };
-    cfg.video.resolve_encode_params(hint_h).max_bitrate_kbps
+    // Only the bitrate is read, and that follows the height.
+    cfg.video.resolve_encode_params(hint_h * 16 / 9, hint_h).max_bitrate_kbps
 }
 
 /// Chooses the effective hardware 10-bit codec for the active GPU, automatically falling back
@@ -1043,6 +1071,8 @@ fn run_pipeline_thread(
     let mut manual_recording = false;
     let mut manual_spill: Option<GopSpillFile> = None;
     let mut dropped_frames = 0u64;
+    // Recorded frames that were the frame before, encoded again (see step 9 of the loop).
+    let mut repeated_frames = 0u64;
     let mut gop_counter = 0u64;
 
     let mut sticky_game: Option<StickyGame> = None;
@@ -1430,6 +1460,7 @@ fn run_pipeline_thread(
                                         gpu.clone(),
                                         HWND(sg.hwnd_raw as *mut _),
                                         new_cfg.video.capture_cursor,
+                                        new_cfg.video.fps,
                                     ) {
                                         Ok(wgc) => {
                                             ap.capturer = ActiveCapturer::Wgc {
@@ -1476,6 +1507,8 @@ fn run_pipeline_thread(
                                 Ok(new_pacer) => ap.pacer = new_pacer,
                                 Err(e) => tracing::warn!("Failed to rebuild CFR pacer: {e:#}"),
                             }
+                            // A capturer attached just above already has the new rate.
+                            ap.capturer.set_target_fps(new_cfg.video.fps);
                         }
 
                         // 3. Audio config change
@@ -1517,7 +1550,8 @@ fn run_pipeline_thread(
                         let new_epoch = ap.capturer.color_epoch();
                         let new_px_fmt = ap.capturer.pixel_format();
                         let target_p010 = new_epoch.is_hdr() || new_cfg.video.ten_bit_sdr;
-                        let new_encode_params = new_cfg.video.resolve_encode_params(target_h);
+                        let new_encode_params =
+                            new_cfg.video.resolve_encode_params(target_w, target_h);
 
                         let video_reconfig_needed = target_w != ap.out_w
                             || target_h != ap.out_h
@@ -1551,6 +1585,9 @@ fn run_pipeline_thread(
                                 );
                             }
                             ap.cur_gop_start_us = qpc_now_us();
+                            // Whatever was converted was made for the old settings.
+                            ap.converted_serial = None;
+                            ap.hist_owed = false;
 
                             // Critical: drop NVENC before shader_pipe reallocates registered pool textures!
                             ap.encoder = None;
@@ -1836,6 +1873,7 @@ fn run_pipeline_thread(
                                     gpu.clone(),
                                     HWND(f.hwnd_raw as *mut _),
                                     cfg.video.capture_cursor,
+                                    cfg.video.fps,
                                 ) {
                                     Ok(wgc) => {
                                         tracing::info!(
@@ -1935,7 +1973,9 @@ fn run_pipeline_thread(
             }
 
             {
+                let gpu_vram_mb = gpu.process_video_memory_mb().unwrap_or(0.0);
                 let mut tel = telemetry_arc.write();
+                tel.gpu_vram_mb = gpu_vram_mb;
                 tel.state = if paused {
                     RecorderState::Paused
                 } else if privacy_blanked {
@@ -2084,6 +2124,8 @@ fn run_pipeline_thread(
                     ap.current_pixel_format = new_px;
                     ap.encode_params = new_params;
                     ap.needs_gpu_rebuild = false;
+                    ap.converted_serial = None;
+                    ap.hist_owed = false;
                     ap.cur_video.clear();
                     ap.cur_audio.clear();
                     ap.cur_markers.clear();
@@ -2205,7 +2247,9 @@ fn run_pipeline_thread(
             }
             if last_paused_tel_update.elapsed().as_millis() >= 200 {
                 last_paused_tel_update = Instant::now();
+                let gpu_vram_mb = gpu.process_video_memory_mb().unwrap_or(0.0);
                 let mut tel = telemetry_arc.write();
+                tel.gpu_vram_mb = gpu_vram_mb;
                 tel.state = if privacy_blanked {
                     RecorderState::PrivacyBlanked
                 } else {
@@ -2423,6 +2467,9 @@ fn run_pipeline_thread(
                 );
             }
             ap.cur_gop_start_us = frame_pts_us;
+            // Whatever was converted was made for the old size or colour space.
+            ap.converted_serial = None;
+            ap.hist_owed = false;
 
             // Drop encoder BEFORE reallocating shader_pipe pool textures!
             ap.encoder = None;
@@ -2442,7 +2489,7 @@ fn run_pipeline_thread(
                 continue;
             }
 
-            let new_params = cfg.video.resolve_encode_params(target_h);
+            let new_params = cfg.video.resolve_encode_params(target_w, target_h);
             match NvencEncoder::new(
                 &gpu.device,
                 &sp.pool_textures(),
@@ -2574,7 +2621,10 @@ fn run_pipeline_thread(
         if flushed_gop_stats.is_some() || last_tel_update.elapsed() >= Duration::from_secs(1) {
             last_tel_update = Instant::now();
             // Update telemetry once per second (minimal lock contention)
+            let gpu_vram_mb = gpu.process_video_memory_mb().unwrap_or(0.0);
             let mut tel = telemetry_arc.write();
+            tel.gpu_vram_mb = gpu_vram_mb;
+            tel.repeated_frames = repeated_frames;
             tel.state = if manual_recording {
                 RecorderState::ManualRecording
             } else {
@@ -2671,7 +2721,16 @@ fn run_pipeline_thread(
             }
         }
 
-        // 9. Dispatch 3-way HLSL compute shader (scRGB/PQ/SDR -> P010/NV12 + Lanczos-2 + Nit Histogram)
+        // 9. Convert the captured picture for the encoder with the HLSL compute shader
+        //    (scRGB/PQ/SDR -> P010/NV12 + Lanczos-2 + Nit Histogram) -- unless it is the
+        //    picture that was converted last. A game running below the recording's frame
+        //    rate shows every picture for several ticks; converting it again would be a
+        //    full-screen pass on the part of the GPU the game renders with, for a frame
+        //    that is already in the pool. The encoder still gets a frame on every tick, so
+        //    the recording keeps its constant frame rate; a repeat costs it next to nothing.
+        //    The first frame of a GOP is always converted: every rebuild of the encoder or
+        //    the pool starts a new GOP, so nothing made for another size or colour space
+        //    is ever encoded again, and every GOP gets its brightness histogram.
         let sp = match ap.shader_pipe.as_mut() {
             Some(sp) => sp,
             None => {
@@ -2679,23 +2738,42 @@ fn run_pipeline_thread(
                 continue;
             }
         };
-        let collect_hist = (ap.cur_video.len() % 4) == 0;
-        let converted = match sp.convert(&src_tex, ap.current_epoch.is_hdr(), collect_hist) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!("Shader convert warning: {e:#}");
-                if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
-                    ap.needs_gpu_rebuild = true;
-                }
-                dropped_frames += 1;
-                continue;
+        let frame_serial = ap.capturer.frame_serial();
+        let hist_due = (ap.cur_video.len() % 4) == 0 || ap.hist_owed;
+        let reuse_slot = slot_to_encode_again(
+            ap.cur_video.is_empty(),
+            ap.converted_serial,
+            frame_serial,
+            sp.last_converted_slot(),
+        );
+        let (slot_index, shader_time_ms) = match reuse_slot {
+            Some(slot) => {
+                // The histogram sample that was due waits for the next new picture.
+                ap.hist_owed = hist_due;
+                repeated_frames += 1;
+                (slot, None)
             }
+            None => match sp.convert(&src_tex, ap.current_epoch.is_hdr(), hist_due) {
+                Ok(c) => {
+                    ap.converted_serial = Some(frame_serial);
+                    ap.hist_owed = false;
+                    (c.slot_index, Some(c.shader_time_ms))
+                }
+                Err(e) => {
+                    tracing::debug!("Shader convert warning: {e:#}");
+                    if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
+                        ap.needs_gpu_rebuild = true;
+                    }
+                    dropped_frames += 1;
+                    continue;
+                }
+            },
         };
 
         // 10. Encode pre-registered VRAM texture directly on RTX NVENC silicon
         let force_idr = ap.cur_video.is_empty();
         let enc = ap.encoder.as_mut().expect("encoder checked above");
-        let pkt = match enc.encode_pool_slot(converted.slot_index, frame_pts_us, force_idr) {
+        let pkt = match enc.encode_pool_slot(slot_index, frame_pts_us, force_idr) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("NVENC encode error: {e:#}");
@@ -2725,7 +2803,10 @@ fn run_pipeline_thread(
         }
         {
             let mut tel = telemetry_arc.write();
-            tel.gpu_shader_ms = converted.shader_time_ms;
+            // On a repeated frame nothing was converted: the last conversion's time stays.
+            if let Some(ms) = shader_time_ms {
+                tel.gpu_shader_ms = ms;
+            }
             tel.nvenc_encode_ms = pkt.encode_time_ms;
             tel.audio_peak_db = ap.audio_mgr.active_peak_db();
             if tel.state == RecorderState::Idle {
@@ -2891,6 +2972,25 @@ fn finalize_manual_recording(
     }
 }
 
+/// The pool slot to hand to the encoder again on this tick, or `None` when the captured
+/// picture has to be converted first.
+///
+/// A slot is encoded again only when all of this holds: the tick is not the first frame of
+/// a GOP (`first_frame_of_gop`), the capturer reports the very picture that was converted
+/// last (`frame_serial` equals `converted_serial`), and the pool still holds that
+/// conversion (`last_converted_slot`, which a rebuilt pool no longer does).
+fn slot_to_encode_again(
+    first_frame_of_gop: bool,
+    converted_serial: Option<u64>,
+    frame_serial: u64,
+    last_converted_slot: Option<usize>,
+) -> Option<usize> {
+    if first_frame_of_gop || converted_serial != Some(frame_serial) {
+        return None;
+    }
+    last_converted_slot
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flush_current_gop(
     gop_counter: &mut u64,
@@ -2980,6 +3080,7 @@ fn rebuild_gpu_stack(
                 gpu.clone(),
                 HWND(sg.hwnd_raw as *mut _),
                 cfg.video.capture_cursor,
+                cfg.video.fps,
             ) {
                 Ok(wgc) => ActiveCapturer::Wgc {
                     cap: wgc,
@@ -3015,7 +3116,7 @@ fn rebuild_gpu_stack(
     let px_fmt = capturer.pixel_format();
     let use_p010 = epoch.is_hdr() || cfg.video.ten_bit_sdr;
     let sp = ColorConvertPipeline::new(gpu.clone(), out_w, out_h, use_p010)?;
-    let params = cfg.video.resolve_encode_params(out_h);
+    let params = cfg.video.resolve_encode_params(out_w, out_h);
     let enc = NvencEncoder::new(
         &gpu.device,
         &sp.pool_textures(),
@@ -5975,7 +6076,7 @@ mod tests {
     /// program) and the combination is left out.
     #[test]
     fn every_quality_step_opens_an_encoder_session_on_this_gpu() {
-        use lumaclip_core::{QualityTier, VideoCodec, VideoConfig};
+        use lumaclip_core::{EncoderMode, QualityTier, VideoCodec, VideoConfig};
 
         let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
             eprintln!("skipping: no NVIDIA GPU in this session");
@@ -6008,17 +6109,18 @@ mod tests {
             };
             for &codec in &codecs {
                 for fps in [60u32, 120] {
-                    let open = |quality_tier: QualityTier| {
+                    let open = |quality_tier: QualityTier, encoder_mode: EncoderMode| {
                         let video = VideoConfig {
                             fps,
                             codec,
                             quality_tier,
+                            encoder_mode,
                             // The most a custom setting can ask for.
                             custom_cq: 12,
                             custom_max_bitrate_mbps: 200,
                             ..VideoConfig::default()
                         };
-                        let mut rate_control = video.resolve_encode_params(h);
+                        let mut rate_control = video.resolve_encode_params(w, h);
                         rate_control.split_frame_encoding &= caps.supports_split_frame;
                         let mbps = rate_control.max_bitrate_kbps / 1000;
                         NvencEncoder::new(
@@ -6039,30 +6141,246 @@ mod tests {
                         .map_err(|e| (mbps, e))
                     };
 
-                    if let Err((_, e)) = open(QualityTier::Balanced) {
+                    // Balanced in Quality mode is what every version up to 1.1.0 asked for.
+                    if let Err((_, e)) = open(QualityTier::Balanced, EncoderMode::Quality) {
                         eprintln!("skipping {codec:?} {w}x{h}@{fps}: no session even at Balanced ({e:#})");
                         continue;
                     }
                     sessions += 1;
-                    for quality_tier in [
-                        QualityTier::Compact,
-                        QualityTier::Archival,
-                        QualityTier::Maximum,
-                        QualityTier::Custom,
-                    ] {
-                        if let Err((mbps, e)) = open(quality_tier) {
-                            // Balanced opened a moment ago with everything else the same.
-                            panic!(
-                                "NVENC refused {codec:?} {w}x{h}@{fps} {quality_tier:?} (up to {mbps} Mbps): {e:#}"
-                            );
+                    for encoder_mode in [EncoderMode::Quality, EncoderMode::Performance] {
+                        for quality_tier in [
+                            QualityTier::Compact,
+                            QualityTier::Balanced,
+                            QualityTier::Archival,
+                            QualityTier::Maximum,
+                            QualityTier::Custom,
+                        ] {
+                            if let Err((mbps, e)) = open(quality_tier, encoder_mode) {
+                                // Balanced opened a moment ago with everything else the same.
+                                panic!(
+                                    "NVENC refused {codec:?} {w}x{h}@{fps} {quality_tier:?} in {encoder_mode:?} mode (up to {mbps} Mbps): {e:#}"
+                                );
+                            }
+                            sessions += 1;
                         }
-                        sessions += 1;
                     }
                 }
             }
         }
         if sessions == 0 {
             eprintln!("skipping: no encoder session could be opened at all in this session");
+        }
+    }
+
+    #[test]
+    fn a_frame_is_encoded_again_only_when_it_is_the_one_converted_last() {
+        // The game showed nothing new since the last conversion: slot 1 goes in again.
+        assert_eq!(slot_to_encode_again(false, Some(41), 41, Some(1)), Some(1));
+        // A new picture.
+        assert_eq!(slot_to_encode_again(false, Some(41), 42, Some(1)), None);
+        // The first frame of a GOP is always converted, whatever was converted before:
+        // every rebuild of the encoder starts a GOP, and every GOP gets a histogram sample.
+        assert_eq!(slot_to_encode_again(true, Some(41), 41, Some(1)), None);
+        // Nothing converted yet, or the pool was rebuilt since.
+        assert_eq!(slot_to_encode_again(false, None, 41, Some(1)), None);
+        assert_eq!(slot_to_encode_again(false, Some(41), 41, None), None);
+        // A capturer that has handed out nothing reports 0; that is no picture either.
+        assert_eq!(slot_to_encode_again(false, None, 0, None), None);
+    }
+
+    /// A full-size picture of smooth shading and hard edges; `seed` moves the edges, so
+    /// two seeds are two frames with motion between them.
+    fn test_picture(
+        gpu: &GpuDeviceContext,
+        width: u32,
+        height: u32,
+        seed: u32,
+    ) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            let tile = ((x + seed * 24) / 96 + y / 96) % 2;
+            px[0] = (40 + tile * 120) as u8;
+            px[1] = (y * 200 / height.max(1) + 20) as u8;
+            px[2] = (x * 200 / width.max(1) + 20) as u8;
+            px[3] = 255;
+        }
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr() as *const _,
+                SysMemPitch: width * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            gpu.device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                .expect("CreateTexture2D");
+            tex.expect("texture null")
+        }
+    }
+
+    /// Both encoder modes, on the real GPU, fed the way the recorder feeds them since it
+    /// stopped converting a picture twice: a new picture, then the same pool slot again.
+    /// Every frame, new or repeated, has to come back as a packet with its own time.
+    /// Prints, for each size, codec and frame rate, what a frame took to encode and the
+    /// video memory the open session added, per mode: the numbers the Performance mode is
+    /// there to bring down. (The sizes are printed and not checked: this picture moves so
+    /// much that the encoder sits at its bitrate limit, and then spends the limit on a
+    /// repeated frame too, improving it. That is the encoder's doing and was the same
+    /// when the repeated picture was converted a second time.) Skipped without an NVIDIA
+    /// GPU; a combination that does not open in Quality mode (what every version up to
+    /// 1.1.0 asked for) is left out, one that then does not open in Performance mode fails.
+    #[test]
+    fn both_encoder_modes_encode_new_and_repeated_frames_on_this_gpu() {
+        use lumaclip_core::{EncoderMode, VideoCodec, VideoConfig};
+
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipping: no NVIDIA GPU in this session");
+            return;
+        };
+        let Ok(caps) = NvencEncoder::probe_capabilities(&gpu.device) else {
+            eprintln!("skipping: NVENC is not available in this session");
+            return;
+        };
+        let codecs: Vec<VideoCodec> = [
+            (VideoCodec::Av110Bit, caps.supports_av1_10bit),
+            (VideoCodec::Hevc10Bit, caps.supports_hevc_10bit),
+        ]
+        .into_iter()
+        .filter_map(|(codec, supported)| supported.then_some(codec))
+        .collect();
+
+        const FRAMES: usize = 40;
+        let mean = |values: &[f32]| values.iter().sum::<f32>() / values.len().max(1) as f32;
+
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            let mut pool = match ColorConvertPipeline::new(gpu.clone(), w, h, true) {
+                Ok(pool) => pool,
+                Err(e) => {
+                    eprintln!("skipping {w}x{h}: no frame pool ({e:#})");
+                    continue;
+                }
+            };
+            let pictures = [test_picture(&gpu, w, h, 1), test_picture(&gpu, w, h, 2)];
+            // What this process holds with no encoder session open, once the pictures
+            // and both pool slots have been used: what a session's memory is counted from.
+            for picture in &pictures {
+                pool.convert(picture, false, false).expect("convert");
+            }
+            unsafe { gpu.context.Flush() };
+            std::thread::sleep(Duration::from_millis(100));
+            let without_session_mb = gpu.process_video_memory_mb();
+            for &codec in &codecs {
+                for fps in [60u32, 120] {
+                    for encoder_mode in [EncoderMode::Quality, EncoderMode::Performance] {
+                        let video = VideoConfig {
+                            fps,
+                            codec,
+                            encoder_mode,
+                            ..VideoConfig::default()
+                        };
+                        let mut rate_control = video.resolve_encode_params(w, h);
+                        rate_control.split_frame_encoding &= caps.supports_split_frame;
+                        let split = rate_control.split_frame_encoding;
+
+                        let mut enc = match NvencEncoder::new(
+                            &gpu.device,
+                            &pool.pool_textures(),
+                            NvencSessionConfig {
+                                width: w,
+                                height: h,
+                                fps,
+                                codec,
+                                input_format: pool.output_format(),
+                                color_epoch: ColorSpaceEpoch::SdrRec709,
+                                rate_control,
+                            },
+                        ) {
+                            Ok(enc) => enc,
+                            Err(e) if encoder_mode == EncoderMode::Quality => {
+                                eprintln!("skipping {codec:?} {w}x{h}@{fps}: no session ({e:#})");
+                                break;
+                            }
+                            Err(e) => panic!(
+                                "NVENC opened {codec:?} {w}x{h}@{fps} in Quality mode and refused it in Performance mode: {e:#}"
+                            ),
+                        };
+
+                        let (mut new_ms, mut new_bytes) = (Vec::new(), Vec::new());
+                        let (mut again_ms, mut again_bytes) = (Vec::new(), Vec::new());
+                        for i in 0..FRAMES {
+                            // Even ticks bring a new picture, odd ticks none: a game at
+                            // half the recording's frame rate.
+                            let repeated = i % 2 == 1;
+                            let slot = if repeated {
+                                pool.last_converted_slot().expect("converted on the tick before")
+                            } else {
+                                pool.convert(&pictures[(i / 2) % 2], false, false)
+                                    .expect("convert")
+                                    .slot_index
+                            };
+                            let pts_us = i as i64 * 1_000_000 / i64::from(fps);
+                            let pkt = enc
+                                .encode_pool_slot(slot, pts_us, i == 0)
+                                .unwrap_or_else(|e| {
+                                    panic!("{codec:?} {w}x{h}@{fps} {encoder_mode:?}: frame {i} was not encoded: {e:#}")
+                                });
+                            assert!(
+                                !pkt.data.is_empty(),
+                                "{codec:?} {w}x{h}@{fps} {encoder_mode:?}: frame {i} came back empty"
+                            );
+                            assert_eq!(pkt.pts_us, pts_us);
+                            assert_eq!(pkt.is_keyframe, i == 0, "frame {i}");
+                            // The first frames warm the session up.
+                            if i >= 4 {
+                                let (ms, bytes) = if repeated {
+                                    (&mut again_ms, &mut again_bytes)
+                                } else {
+                                    (&mut new_ms, &mut new_bytes)
+                                };
+                                ms.push(pkt.encode_time_ms);
+                                bytes.push(pkt.data.len() as f32);
+                            }
+                        }
+                        let session_mb = match (without_session_mb, gpu.process_video_memory_mb()) {
+                            (Some(without), Some(now)) => format!("{:.0} MB", now - without),
+                            _ => "unknown".to_string(),
+                        };
+                        eprintln!(
+                            "{codec:?} {w}x{h}@{fps} {encoder_mode:?}{}: session video memory {session_mb}; new frame (convert + encode) {:.2} ms / {:.0} KB, repeated frame (encode only) {:.2} ms / {:.1} KB",
+                            if split { " (split across encoders)" } else { "" },
+                            mean(&new_ms),
+                            mean(&new_bytes) / 1024.0,
+                            mean(&again_ms),
+                            mean(&again_bytes) / 1024.0,
+                        );
+                        // Let the closed session's memory go before the next one is measured.
+                        drop(enc);
+                        unsafe { gpu.context.Flush() };
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
         }
     }
 

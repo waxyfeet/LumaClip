@@ -15,3 +15,13 @@ pub use frame_grab::PendingFrameGrab;
 pub use gpu_pipeline::{ColorConvertPipeline, ConvertedSurface, GpuDeviceContext};
 pub use pacer::{qpc_now_us, CfrFramePacer};
 pub use wgc_capture::WgcWindowCapturer;
+
+/// A number for a newly captured image, different from every number handed out before in
+/// this process. Both capturers report one for the image they last handed out, so the
+/// recorder can tell "the same image as last time" (and skip converting it again) even
+/// right after one capturer was swapped for another.
+pub(crate) fn next_frame_serial() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}

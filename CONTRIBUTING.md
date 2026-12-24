@@ -25,7 +25,7 @@ Thanks for helping improve **LumaClip**! LumaClip is an early-alpha Windows 11 z
 |---|---|
 | `crates/lumaclip-core` | Config (`AppConfig`), `LumaClipPaths` & `resolve_storage_layout`, SQLite `ClipCatalog`, HDR types |
 | `crates/lumaclip-capture` | `Windows.Graphics.Capture`, DXGI Desktop Duplication, Win11 ACM/HDR monitor detection, HLSL GPU color pipeline |
-| `crates/lumaclip-encode` | NVENC C FFI & 10-bit AV1/HEVC session encoding (3s GOP, zero-CUDA contention, split-frame) |
+| `crates/lumaclip-encode` | NVENC C FFI & 10-bit AV1/HEVC session encoding (3s GOP, Game Performance / Sharper Recording encoder modes, split-frame) |
 | `crates/lumaclip-audio` | Multi-track WASAPI capture (Game PID tree, Voice Chat, Mic, Desktop), resampling, Media Foundation AAC |
 | `crates/lumaclip-buffer` | Disk/RAM GOP circular ring buffer & MP4/fMP4 muxing |
 | `crates/lumaclip-export` | Final Cut timeline editing (`ffmpeg.rs` sibling-first lookup), `libplacebo` HDR→SDR tone mapping, Discord size-fitting |
