@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LumaClip — 10-Bit HDR Replay &amp; Inline Clipper</title>
-  <meta name="description" content="A lightweight Windows 11 HDR gameplay recorder and inline clip trimmer built for NVIDIA RTX 40-series AV1 NVENC.">
+  <meta name="description" content="A lightweight Windows 11 HDR gameplay recorder for NVIDIA RTX cards: press a key, trim in seconds, paste it in Discord.">
   <link rel="icon" type="image/png" href="assets/icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -17,7 +17,8 @@
       <a class="wordmark" href="#top">LumaClip</a>
       <nav class="nav-links" aria-label="Primary">
         <a href="#hdr">HDR Lab</a>
-        <a href="#trim">Inline Trim</a>
+        <a href="#trim">Editor</a>
+        <a href="#night">Library</a>
         <a href="#sheet">Specification</a>
         <a href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub</a>
       </nav>
@@ -30,7 +31,7 @@
         <div class="hero-top">
           <h1>Ten-bit HDR replay, zero bloat.</h1>
           <div class="hero-side">
-            <p class="lead">Built for RTX 40-series AV1 capture, inline trimming, and one-click Discord fitting.</p>
+            <p class="lead">Press a key, and the last minutes of your game are safe. Ctrl+C in LumaClip, Ctrl+V in Discord.</p>
             <div class="actions">
               <a class="btn btn--primary" href="https://github.com/waxyfeet/LumaClip/releases/latest" target="_blank" rel="noopener">Download v1.2.1</a>
               <a class="btn" href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub Repo</a>
@@ -41,11 +42,11 @@
         <figure>
           <div class="print-frame">
             <div class="print-crop">
-              <img class="print-img" src="assets/hero-library.png" alt="LumaClip Replay Library showing 10-bit HDR clips with peak nit badges and live AV1 NVENC telemetry">
+              <img class="print-img" src="assets/library.jpg" alt="The Library of LumaClip: the clips of an evening below the line of what was played, with the brightness of each HDR clip">
             </div>
           </div>
           <figcaption class="print-caption">
-            <span class="plate-num">Plate 01 — Replay Library with per-clip HDR peak nit metadata and live AV1 10-bit telemetry</span>
+            <span class="plate-num">Plate 01 — The Library: an evening, its games, its clips and how bright they were (demo clips)</span>
             <span>v1.2.1 for Windows 11</span>
           </figcaption>
         </figure>
@@ -57,19 +58,19 @@
         <div class="figures-grid">
           <div class="figure-cell">
             <div class="figure">10-BIT</div>
-            <p class="small">AV1 P010 hardware encode on RTX 40-series NVENC, with HEVC 10-bit fallback on 20 and 30-series.</p>
+            <p class="small">AV1 on the NVENC chip of RTX 40 and 50 cards, HEVC on RTX 20 and 30, in HDR when your game is in HDR.</p>
           </div>
           <div class="figure-cell">
             <div class="figure">0 MB</div>
-            <p class="small">WebView2 UI memory while gaming. Closing Clip Studio leaves only the native Rust capture loop.</p>
+            <p class="small">WebView2 memory while you play. With the window closed only the native Rust recorder is left.</p>
           </div>
           <div class="figure-cell">
             <div class="figure">20 MIN</div>
             <p class="small">Configurable circular disk ring buffer (15 seconds to 20 minutes) without bloating system RAM.</p>
           </div>
           <div class="figure-cell">
-            <div class="figure">10 MB</div>
-            <p class="small">Discord free-tier size-fitter (10–100 MB or custom) auto-fits, verifies against the cap, and copies the MP4 to your clipboard.</p>
+            <div class="figure">20 MB</div>
+            <p class="small">or whatever your Discord takes: a copy of a clip is made to fit, in the best picture that size can hold, and is ready to paste.</p>
           </div>
         </div>
       </div>
@@ -78,45 +79,45 @@
     <section class="section" id="hdr">
       <div class="container">
         <div class="section-head">
-          <h2>HDR that stays true to the screen.</h2>
-          <p class="lead">ShadowPlay washes out highlights when you toggle HDR per game. LumaClip reads scRGB FP16, Direct Flip PQ, and SDR seamlessly.</p>
+          <h2>HDR for you, the right look for them.</h2>
+          <p class="lead">ShadowPlay washes out highlights when you toggle HDR per game. LumaClip keeps the HDR original and shows you, before you send it, exactly what a friend with a normal screen will see.</p>
         </div>
 
         <div class="picker-layout">
           <div>
             <div class="plate-cells" role="group" aria-label="HDR color pipeline modes">
               <button type="button" class="plate-btn" data-plate="pq" aria-pressed="true">
-                <span class="plate-code">01 Native Archive</span>
-                <span class="plate-name">Rec.2020 PQ</span>
+                <span class="plate-code">01 The recording</span>
+                <span class="plate-name">HDR original</span>
               </button>
-              <button type="button" class="plate-btn" data-plate="bt2390" aria-pressed="false">
-                <span class="plate-code">02 Default SDR</span>
-                <span class="plate-name">BT.2390</span>
+              <button type="button" class="plate-btn" data-plate="natural" aria-pressed="false">
+                <span class="plate-code">02 For normal screens</span>
+                <span class="plate-name">Natural</span>
               </button>
-              <button type="button" class="plate-btn" data-plate="aces" aria-pressed="false">
-                <span class="plate-code">03 Filmic Roll-Off</span>
-                <span class="plate-name">Filmic</span>
+              <button type="button" class="plate-btn" data-plate="brighter" aria-pressed="false">
+                <span class="plate-code">03 For dark scenes</span>
+                <span class="plate-name">Brighter</span>
               </button>
-              <button type="button" class="plate-btn" data-plate="mobius" aria-pressed="false">
-                <span class="plate-code">04 Linear Match</span>
-                <span class="plate-name">Mobius</span>
+              <button type="button" class="plate-btn" data-plate="vivid" aria-pressed="false">
+                <span class="plate-code">04 Stronger colours</span>
+                <span class="plate-name">Vivid</span>
               </button>
             </div>
 
             <div class="plate-notes">
-              <h3 id="plate-heading">Rec.2020 PQ Native HDR</h3>
-              <p class="muted" id="plate-copy">Preserves 10-bit PQ luminance with GPU 64-bin nit histograms computing p99.9 MaxCLL and MaxFALL for native HDR YouTube Studio uploads.</p>
+              <h3 id="plate-heading">HDR original</h3>
+              <p class="muted" id="plate-copy">The recording keeps its 10-bit HDR10 picture, with the brightness measured on the graphics card while it is made. It goes to YouTube as it is.</p>
             </div>
           </div>
 
           <figure>
             <div class="print-frame">
               <div class="print-crop">
-                <img class="print-img" src="assets/hdr-split.png" alt="LumaClip HDR Lab split-screen comparing original HDR against GPU BT.2390 100-nit SDR tone-mapping">
+                <img class="print-img" src="assets/friends.jpg" alt="The editor of LumaClip showing what friends with a normal screen will see of an HDR clip">
               </div>
             </div>
             <figcaption class="print-caption">
-              <span class="plate-num">Plate 02 — HDR Lab Split (approximate preview; FFmpeg libplacebo renders the export, MaxCLL 622 nits)</span>
+              <span class="plate-num">Plate 02 — What friends see: one key changes between the original and the exact picture of the copy (demo clip)</span>
               <span>HDR capture and color conversion on the GPU</span>
             </figcaption>
           </figure>
@@ -127,26 +128,48 @@
     <section class="section well grained" id="trim">
       <div class="container split-grid">
         <div class="split-copy">
-          <h2>Cut inline, paste in Discord.</h2>
-          <p class="lead">No second editor and no bitrate guesswork. Split dead sections on the timeline, shrink clips in place, export for Shorts/Reels/TikTok or X, or fit to 10, 20, 25, 50, 100 MB (or any custom size) for Discord in one click.</p>
-          <p class="muted">WASAPI Process Loopback captures Game, Voice, Mic, and Other Desktop into separate AAC tracks (Other Desktop also carries voice apps, and Game falls back to system audio when per-app loopback isn't available).</p>
+          <h2>The ten-second editor.</h2>
+          <p class="lead">Keep the last 15 seconds, 30 seconds or a minute, and see at once what that will look like in Discord. Cut out what drags on. Press Ctrl+C.</p>
+          <p class="muted">Or send it to Shorts, TikTok and Reels as an upright video, to YouTube in HDR, or save a file your way. Game, voice chat, microphone and everything else are separate tracks, so you decide afterwards what your friends hear. The recording itself stays as it was.</p>
         </div>
 
         <figure>
           <div class="print-frame">
             <div class="print-crop">
-              <img class="print-img" src="assets/trim-discord.png" alt="LumaClip multi-cut inline timeline editing Path of Exile 2 with Discord Smart Size-Fitter exporting to 20 MB">
+              <img class="print-img" src="assets/editor.jpg" alt="The editor of LumaClip: the last 30 seconds of a clip are kept, and it says what they will look like in Discord">
             </div>
           </div>
           <figcaption class="print-caption">
-            <span class="plate-num">Plate 03 — Multi-cut inline timeline and Discord Smart Size-Fitter</span>
+            <span class="plate-num">Plate 03 — The editor: 30 seconds, 720p, 18 MB, ready to paste (demo clip)</span>
             <span>Ctrl+V straight into chat</span>
           </figcaption>
         </figure>
       </div>
     </section>
 
-    <section class="section" id="sheet">
+    <section class="section" id="night">
+      <div class="container split-grid">
+        <div class="split-copy">
+          <h2>Go through the night.</h2>
+          <p class="lead">After playing, LumaClip shows you the clips of the evening one after the other. Up gives a star, Enter keeps, Down bins.</p>
+          <p class="muted">Nothing is deleted before you finish, a deleted clip can be brought back, and what goes, goes to the Recycle Bin. When the space you allow is used up, the oldest clips without a star go first, and LumaClip says which.</p>
+        </div>
+
+        <figure>
+          <div class="print-frame">
+            <div class="print-crop">
+              <img class="print-img" src="assets/night.jpg" alt="Going through the clips of an evening in LumaClip with three keys: star it, keep, bin">
+            </div>
+          </div>
+          <figcaption class="print-caption">
+            <span class="plate-num">Plate 04 — Going through the clips of an evening (demo clips)</span>
+            <span>Three keys, no mouse</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section well grained" id="sheet">
       <div class="container">
         <div class="section-head">
           <h2>Technical sheet.</h2>
@@ -179,7 +202,7 @@
             <span class="small">Audio Routing</span>
             <div>
               <div class="sheet-value">4-Track WASAPI Process Loopback</div>
-              <p class="sheet-sub">Separate Game, Discord/Voice, Mic, and Other Desktop tracks with mute, solo, gain, and noise reduction (Other Desktop includes voice apps).</p>
+              <p class="sheet-sub">Separate tracks for the game, voice chat, your microphone and everything else, with mute, volume and noise reduction (everything else includes the voice chat).</p>
             </div>
           </div>
           <div class="sheet-row">
@@ -198,7 +221,7 @@
     <div class="container footer-row">
       <div>
         <div class="wordmark">LumaClip</div>
-        <p class="small">Built for RTX 40+ HDR gameplay capture on Windows 11.</p>
+        <p class="small">HDR gameplay clips for Windows 11 and NVIDIA RTX.</p>
       </div>
       <div class="nav-links">
         <a href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub</a>
@@ -212,20 +235,20 @@
     (function () {
       const plates = {
         pq: {
-          heading: 'Rec.2020 PQ Native HDR',
-          copy: 'Preserves 10-bit PQ luminance with GPU 64-bin nit histograms computing p99.9 MaxCLL and MaxFALL for native HDR YouTube Studio uploads.'
+          heading: 'HDR original',
+          copy: 'The recording keeps its 10-bit HDR10 picture, with the brightness measured on the graphics card while it is made. It goes to YouTube as it is.'
         },
-        bt2390: {
-          heading: 'BT.2390 Broadcast Tone-Map',
-          copy: 'Default GPU HDR-to-SDR mapping for Discord exports. Compresses bright specular highlights smoothly without crushing shadow detail.'
+        natural: {
+          heading: 'Natural',
+          copy: 'What copies for Discord look like by themselves: brightness and colours as they were, as far as a normal screen has room for them (BT.2390).'
         },
-        aces: {
-          heading: 'Filmic Roll-Off',
-          copy: 'High-contrast highlight roll-off suited to bright neon HUDs and sunlit scenes when sharing SDR clips with friends.'
+        brighter: {
+          heading: 'Brighter',
+          copy: 'For caves and nights: shadows and the middle come up, bright lights keep their detail.'
         },
-        mobius: {
-          heading: 'Mobius Linear Preservation',
-          copy: 'Keeps mid-tones linear and faithful to SDR reference while gently rolling off peak HDR highlights above display white.'
+        vivid: {
+          heading: 'Vivid',
+          copy: 'Stronger colours and deeper shadows at about the same brightness.'
         }
       };
 
