@@ -386,7 +386,7 @@ impl VideoConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub capture_game_track: bool,
     pub capture_voice_track: bool,

@@ -14,6 +14,8 @@ mod recorder_loop;
 mod recovery;
 mod saves;
 mod shots;
+#[allow(dead_code)] // the loop still opens the tracks by itself
+mod sound;
 
 pub use events::{DaemonUiEvent, SavedReplayInfo};
 pub use handle::{PipelineCommand, RecorderDetails, RecorderHandle};
