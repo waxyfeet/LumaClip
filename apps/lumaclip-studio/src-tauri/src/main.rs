@@ -10,9 +10,10 @@ mod tray;
 use lumaclip_audio::{list_input_devices, AudioDeviceInfo};
 use lumaclip_capture::{probe_system_hardware, HardwareCapabilities};
 use lumaclip_core::{
-    chrono, is_safe_id, resolve_storage_layout, AppConfig, AudioTrackMeta, ClipCatalog, ClipCodec,
-    ClipOverwriteUpdate, ClipQuery, ClipRecord, DaemonTelemetry, DiscordWebhookTarget,
-    HighlightMarker, LumaClipPaths, PerSecondNitSample,
+    chrono, is_safe_id, resolve_storage_layout, unreachable_clips, AppConfig, AudioTrackMeta,
+    ClipCatalog, ClipCodec,
+    ClipOverwriteUpdate, ClipQuery, ClipRecord, ConfirmedDelete, DaemonTelemetry,
+    DiscordWebhookTarget, HighlightMarker, LumaClipPaths, PerSecondNitSample, UnreachablePlace,
 };
 use lumaclip_daemon::{
     list_unsaved_recordings, smoke_test::run_smoke_test, DaemonUiEvent, RecorderHandle,
@@ -119,6 +120,46 @@ struct FfmpegStatus {
 struct StorageStats {
     unstarred_bytes: u64,
     cap_gb: u32,
+}
+
+/// Which clips cannot be reached right now, and whether new clips have somewhere to go.
+/// Asked for apart from the clip list: finding out means asking Windows about drives and
+/// shares, which can take seconds when one is offline, and the list must not wait for it.
+#[derive(Debug, Clone, Serialize)]
+struct OfflineState {
+    /// Clip id to the place its file is in, for the clips that cannot be reached.
+    clips: std::collections::HashMap<String, UnreachablePlace>,
+    /// The drive new clips are saved to, when it is not connected right now.
+    clips_drive_offline: Option<String>,
+}
+
+/// What deleting a clip from the Library did. The interface says which of its two
+/// questions the user answered (`keep_file`), and the answer is carried out only as given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+enum DeleteClipOutcome {
+    /// The entry and the video file are gone.
+    Deleted,
+    /// The entry is gone; the file was left in a place that cannot be reached.
+    EntryRemoved { place: UnreachablePlace },
+    /// Nothing was changed: the clip can be reached again.
+    PlaceIsBack,
+    /// Nothing was changed: the clip's place cannot be reached, so its file cannot be deleted.
+    PlaceIsAway { place: UnreachablePlace },
+    /// The clip was no longer in the Library.
+    NotFound,
+}
+
+impl From<ConfirmedDelete> for DeleteClipOutcome {
+    fn from(done: ConfirmedDelete) -> Self {
+        match done {
+            ConfirmedDelete::Deleted => Self::Deleted,
+            ConfirmedDelete::EntryRemoved(place) => Self::EntryRemoved { place },
+            ConfirmedDelete::PlaceIsBack => Self::PlaceIsBack,
+            ConfirmedDelete::PlaceIsAway(place) => Self::PlaceIsAway { place },
+            ConfirmedDelete::NotFound => Self::NotFound,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -508,6 +549,33 @@ async fn list_clips(
     .map_err(|e| e.to_string())?
 }
 
+/// Which clips of the Library cannot be reached right now (see [`OfflineState`]).
+#[tauri::command]
+async fn get_offline_state(state: State<'_, StudioState>) -> Result<OfflineState, String> {
+    let paths = state.paths.clone();
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || -> Result<OfflineState, String> {
+        let files = {
+            let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+            db.clip_files().map_err(|e| format!("{e:#}"))?
+        };
+        // Outside the lock: nothing else has to wait while Windows is asked about drives.
+        let clips = unreachable_clips(&files);
+        // A clips folder that does not exist yet on a drive that is there is not a
+        // problem: saving creates it. Settings that cannot be read are not this command's
+        // to report.
+        let clips_drive_offline = load_config_for(&paths).ok().and_then(|cfg| {
+            ClipCatalog::offline_drive(&resolve_storage_layout(&cfg.buffer.clips_dir).clips_dir)
+        });
+        Ok(OfflineState {
+            clips,
+            clips_drive_offline,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn reconcile_library(
     state: State<'_, StudioState>,
@@ -577,18 +645,64 @@ async fn rename_clip(state: State<'_, StudioState>, clip_id: String, title: Stri
     .map_err(|e| e.to_string())?
 }
 
+/// Deletes a clip as the user confirmed it. `keep_file` says which question they were
+/// asked: `true` for "remove from the Library; the file stays where it is" (a clip that
+/// could not be reached), absent or `false` for "delete the file". On that first path no
+/// video file is ever deleted, whatever has changed since the question was put.
 #[tauri::command]
-async fn delete_clip(state: State<'_, StudioState>, clip_id: String) -> Result<(), String> {
+async fn delete_clip(
+    state: State<'_, StudioState>,
+    clip_id: String,
+    keep_file: Option<bool>,
+) -> Result<DeleteClipOutcome, String> {
     validate_safe_id(&clip_id, "clip_id")?;
     let db_arc = Arc::clone(&state.db);
     let preview_dir = state.paths.previews_dir.join(&clip_id);
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        {
+    tokio::task::spawn_blocking(move || -> Result<DeleteClipOutcome, String> {
+        let outcome: DeleteClipOutcome = {
             let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
-            db.delete_clip(&clip_id, true).map_err(|e| format!("{e:#}"))?;
+            db.delete_clip_as_confirmed(&clip_id, keep_file.unwrap_or(false))
+                .map_err(|e| format!("{e:#}"))?
+                .into()
+        };
+        // The editor's cache goes with the entry, and only with it.
+        if matches!(
+            outcome,
+            DeleteClipOutcome::Deleted
+                | DeleteClipOutcome::EntryRemoved { .. }
+                | DeleteClipOutcome::NotFound
+        ) {
+            let _ = std::fs::remove_dir_all(preview_dir);
         }
-        let _ = std::fs::remove_dir_all(preview_dir);
-        Ok(())
+        Ok(outcome)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Removes from the Library the clips in `clip_ids` that still cannot be reached, and says
+/// how many went. `clip_ids` are the clips the user was shown and confirmed. Only entries
+/// (and LumaClip's own thumbnails and editor caches) go: no video file is touched.
+#[tauri::command]
+async fn remove_offline_clips(
+    state: State<'_, StudioState>,
+    clip_ids: Vec<String>,
+) -> Result<usize, String> {
+    for id in &clip_ids {
+        validate_safe_id(id, "clip_id")?;
+    }
+    let db_arc = Arc::clone(&state.db);
+    let previews_dir = state.paths.previews_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let removed = {
+            let db = db_arc.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+            db.remove_unreachable_entries(&clip_ids)
+                .map_err(|e| format!("{e:#}"))?
+        };
+        for id in &removed {
+            let _ = std::fs::remove_dir_all(previews_dir.join(id));
+        }
+        Ok(removed.len())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -715,10 +829,20 @@ async fn prepare_clip_editor(
         };
 
         if !clip.file_path.is_file() {
-            return Err(format!(
-                "Clip video file is missing from disk: {}",
-                clip.file_path.display()
-            ));
+            // A drive that is not connected is not a deleted clip: say which, so the next
+            // step (plug it back in) is obvious.
+            return Err(match ClipCatalog::unreachable_location(&clip.file_path) {
+                Some(UnreachablePlace { place, is_drive: true }) => format!(
+                    "this clip is on {place}, which is not connected right now. Reconnect it and try again."
+                ),
+                Some(UnreachablePlace { place, is_drive: false }) => format!(
+                    "this clip's folder was not found: {place}. It may have been moved, renamed or deleted."
+                ),
+                None => format!(
+                    "Clip video file is missing from disk: {}",
+                    clip.file_path.display()
+                ),
+            });
         }
 
         let cache_dir = paths.previews_dir.join(&clip.id);
@@ -2545,6 +2669,8 @@ fn main() {
             star_clip,
             rename_clip,
             delete_clip,
+            remove_offline_clips,
+            get_offline_state,
             get_storage_stats,
             prune_unstarred,
             prepare_clip_editor,
@@ -2820,5 +2946,41 @@ mod tests {
         assert!(!previews.join("deleted-clip").exists());
         assert!(previews.join("loose-file.txt").is_file(), "only folders are swept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The interface reads these two answers by field name.
+    #[test]
+    fn delete_outcomes_and_the_offline_state_have_the_shape_the_interface_reads() {
+        let drive = UnreachablePlace {
+            place: "F:\\".into(),
+            is_drive: true,
+        };
+        let json = |o: DeleteClipOutcome| serde_json::to_value(o).unwrap();
+        assert_eq!(json(ConfirmedDelete::Deleted.into()), serde_json::json!({ "result": "deleted" }));
+        assert_eq!(
+            json(ConfirmedDelete::EntryRemoved(drive.clone()).into()),
+            serde_json::json!({ "result": "entry_removed", "place": { "place": "F:\\", "is_drive": true } })
+        );
+        assert_eq!(
+            json(ConfirmedDelete::PlaceIsBack.into()),
+            serde_json::json!({ "result": "place_is_back" })
+        );
+        assert_eq!(
+            json(ConfirmedDelete::PlaceIsAway(drive.clone()).into()),
+            serde_json::json!({ "result": "place_is_away", "place": { "place": "F:\\", "is_drive": true } })
+        );
+        assert_eq!(json(ConfirmedDelete::NotFound.into()), serde_json::json!({ "result": "not_found" }));
+
+        let state = OfflineState {
+            clips: [("clip-1".to_string(), drive)].into_iter().collect(),
+            clips_drive_offline: Some("F:\\".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(state).unwrap(),
+            serde_json::json!({
+                "clips": { "clip-1": { "place": "F:\\", "is_drive": true } },
+                "clips_drive_offline": "F:\\"
+            })
+        );
     }
 }

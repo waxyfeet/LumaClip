@@ -3,7 +3,7 @@
 //! `lumaclip_capture::frame_grab`) and hands it over.
 
 use crate::pipeline::sanitize_clip_stem;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use lumaclip_core::{AppConfig, ClipCatalog, LumaClipPaths, RawFrame, ScreenshotRecord};
 use lumaclip_export::{generate_image_thumbnail, write_still, ToneMapParams};
@@ -33,8 +33,7 @@ pub(crate) fn save_screenshot(
     let id = Uuid::new_v4().to_string();
     let now = Utc::now();
     let dir = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir).screenshots_dir;
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("could not create the screenshots folder '{}'", dir.display()))?;
+    crate::pipeline::ensure_output_folder(&dir, "screenshots")?;
 
     // Same naming as clips: game, local time, start of the id.
     let stem = format!(

@@ -3927,6 +3927,25 @@ pub(crate) fn sanitize_clip_stem(game_name: &str) -> String {
     }
 }
 
+/// Makes the folder that `what` ("clips", "screenshots") are about to be written to. When
+/// that fails because the drive is not connected (a memory card that was taken out, an
+/// external drive that is switched off), the error says so and what to do, instead of the
+/// bare Windows error ("The system cannot find the path specified").
+pub(crate) fn ensure_output_folder(dir: &Path, what: &str) -> Result<()> {
+    let Err(e) = std::fs::create_dir_all(dir) else {
+        return Ok(());
+    };
+    Err(match ClipCatalog::offline_drive(dir) {
+        Some(drive) => anyhow!(
+            "{drive} is not connected, and that is where your {what} are saved. Reconnect it, or choose another clips folder in Settings"
+        ),
+        None => anyhow!(e).context(format!(
+            "could not create the {what} folder '{}'",
+            dir.display()
+        )),
+    })
+}
+
 fn build_unique_clip_dest(
     clip_id: &str,
     game_name: &str,
@@ -3934,7 +3953,7 @@ fn build_unique_clip_dest(
 ) -> Result<(chrono::DateTime<Utc>, PathBuf)> {
     let now = Utc::now();
     let layout = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir);
-    std::fs::create_dir_all(&layout.clips_dir)?;
+    ensure_output_folder(&layout.clips_dir, "clips")?;
 
     let stem = sanitize_clip_stem(game_name);
     let short_id = &clip_id[..8.min(clip_id.len())];
@@ -5941,6 +5960,149 @@ mod tests {
         assert_eq!(sanitize_clip_stem("   "), "Desktop");
         assert_eq!(sanitize_clip_stem("Path of Exile 2!!"), "Path_of_Exile_2");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every recording quality step, at every picture size, frame rate and codec this GPU
+    /// can encode, has to be a bitrate NVENC accepts: a step it refused would stop the
+    /// recording the moment it was chosen. Opens encoder sessions on the real GPU (skipped
+    /// without an NVIDIA one); no frame is encoded and nothing is written, so this says
+    /// that a session opens, not which level and tier NVENC writes into the stream.
+    ///
+    /// Balanced, whose bitrates are the ones LumaClip has always used, is tried first for
+    /// each size, frame rate and codec. When that does not open, the reason is not the
+    /// bitrate (a size this GPU cannot encode, every encoder session in use by another
+    /// program) and the combination is left out.
+    #[test]
+    fn every_quality_step_opens_an_encoder_session_on_this_gpu() {
+        use lumaclip_core::{QualityTier, VideoCodec, VideoConfig};
+
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipping: no NVIDIA GPU in this session");
+            return;
+        };
+        let Ok(caps) = NvencEncoder::probe_capabilities(&gpu.device) else {
+            eprintln!("skipping: NVENC is not available in this session");
+            return;
+        };
+        let codecs: Vec<VideoCodec> = [
+            (VideoCodec::Av110Bit, caps.supports_av1_10bit),
+            (VideoCodec::Hevc10Bit, caps.supports_hevc_10bit),
+        ]
+        .into_iter()
+        .filter_map(|(codec, supported)| supported.then_some(codec))
+        .collect();
+        if codecs.is_empty() {
+            eprintln!("skipping: this GPU encodes neither 10-bit AV1 nor 10-bit HEVC");
+            return;
+        }
+
+        let mut sessions = 0;
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            let pool = match ColorConvertPipeline::new(gpu.clone(), w, h, true) {
+                Ok(pool) => pool,
+                Err(e) => {
+                    eprintln!("skipping {w}x{h}: no frame pool ({e:#})");
+                    continue;
+                }
+            };
+            for &codec in &codecs {
+                for fps in [60u32, 120] {
+                    let open = |quality_tier: QualityTier| {
+                        let video = VideoConfig {
+                            fps,
+                            codec,
+                            quality_tier,
+                            // The most a custom setting can ask for.
+                            custom_cq: 12,
+                            custom_max_bitrate_mbps: 200,
+                            ..VideoConfig::default()
+                        };
+                        let mut rate_control = video.resolve_encode_params(h);
+                        rate_control.split_frame_encoding &= caps.supports_split_frame;
+                        let mbps = rate_control.max_bitrate_kbps / 1000;
+                        NvencEncoder::new(
+                            &gpu.device,
+                            &pool.pool_textures(),
+                            NvencSessionConfig {
+                                width: w,
+                                height: h,
+                                fps,
+                                codec,
+                                input_format: pool.output_format(),
+                                color_epoch: ColorSpaceEpoch::SdrRec709,
+                                rate_control,
+                            },
+                        )
+                        // The session is closed again here, before the next one opens.
+                        .map(drop)
+                        .map_err(|e| (mbps, e))
+                    };
+
+                    if let Err((_, e)) = open(QualityTier::Balanced) {
+                        eprintln!("skipping {codec:?} {w}x{h}@{fps}: no session even at Balanced ({e:#})");
+                        continue;
+                    }
+                    sessions += 1;
+                    for quality_tier in [
+                        QualityTier::Compact,
+                        QualityTier::Archival,
+                        QualityTier::Maximum,
+                        QualityTier::Custom,
+                    ] {
+                        if let Err((mbps, e)) = open(quality_tier) {
+                            // Balanced opened a moment ago with everything else the same.
+                            panic!(
+                                "NVENC refused {codec:?} {w}x{h}@{fps} {quality_tier:?} (up to {mbps} Mbps): {e:#}"
+                            );
+                        }
+                        sessions += 1;
+                    }
+                }
+            }
+        }
+        if sessions == 0 {
+            eprintln!("skipping: no encoder session could be opened at all in this session");
+        }
+    }
+
+    #[test]
+    fn saving_to_a_drive_that_is_not_connected_says_so_in_plain_words() {
+        // A drive letter nothing is mounted on stands in for a memory card that was taken out.
+        let Some(letter) = ('D'..='Z')
+            .rev()
+            .find(|l| !matches!(Path::new(&format!("{l}:\\")).try_exists(), Ok(true)))
+        else {
+            eprintln!("skipping: every drive letter is in use");
+            return;
+        };
+        let cfg = AppConfig::default_with_clips_dir(PathBuf::from(format!("{letter}:\\Games")));
+        let err = build_unique_clip_dest("12345678-aaaa-bbbb-cccc-000000000000", "Game", &cfg)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with(&format!("{letter}:\\ is not connected")) && msg.ends_with("in Settings"),
+            "{msg}"
+        );
+        let err = ensure_output_folder(
+            &PathBuf::from(format!("{letter}:\\Games\\LumaClip\\Screenshots")),
+            "screenshots",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("where your screenshots are saved"), "{err:#}");
+
+        // A drive that is there: the folder is made, nested or not, and making it twice is fine.
+        let root = std::env::temp_dir().join(format!("lumaclip_out_dir_{}", Uuid::new_v4()));
+        let nested = root.join("a").join("b");
+        ensure_output_folder(&nested, "clips").unwrap();
+        ensure_output_folder(&nested, "clips").unwrap();
+        assert!(nested.is_dir());
+        // Something in the way that is not a missing drive keeps the real reason.
+        let blocker = root.join("file.txt");
+        std::fs::write(&blocker, b"x").unwrap();
+        let err = ensure_output_folder(&blocker.join("sub"), "clips").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("could not create the clips folder") && !msg.contains("not connected"), "{msg}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

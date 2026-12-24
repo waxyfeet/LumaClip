@@ -79,16 +79,28 @@ impl Default for VideoCodec {
 }
 
 /// NVENC CQ-VBR quality tier calibrated for RTX 40-series+ AV1/HEVC 10-bit.
+///
+/// Every tier is a quality target (CQ) with a bitrate limit: the encoder spends what the
+/// target needs and never more than the limit. In a busy game the limit is what decides
+/// the file size, so the tiers are steps of that limit; at 1440p60 AV1 they are 14, 20, 35
+/// and 70 Mbps (see [`VideoConfig::resolve_encode_params`] for the other sizes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QualityTier {
-    /// Smallest file sizes (~70-110 MB / 2 min): CQ 30.
+    /// The smallest files: CQ 30.
     Compact,
-    /// Balanced visual sharpness and compact file sizes (~100-180 MB / 2 min): CQ 26.
+    /// The default, between sharpness and file size: CQ 26.
     #[serde(alias = "sweet_spot")]
     Balanced,
-    /// High-bitrate near-lossless archival quality: CQ 20.
+    /// The step above Balanced, shown as "High": CQ 20. (The name is the one the settings
+    /// file has always used.)
     Archival,
+    /// The top step, about twice the limit of `Archival`: CQ 18. For footage that will be
+    /// edited or re-encoded later (an upload site re-encodes everything), where the extra
+    /// bitrate survives the second encode. A version of LumaClip from before this tier
+    /// (1.0.1 and older) cannot read a settings file that names it: it takes the file for
+    /// damaged, keeps a copy and starts again from the defaults.
+    Maximum,
     /// User-defined CQ and Max Bitrate cap.
     Custom,
 }
@@ -126,12 +138,35 @@ impl Default for RingStorageMode {
     }
 }
 
+/// Reads the quality step, taking Balanced for a name this version does not know (a step
+/// added by a later version, a hand edit). Failing here would make the whole settings file
+/// count as damaged, and every setting in it would be replaced by its default.
+fn quality_tier_or_balanced<'de, D>(deserializer: D) -> Result<QualityTier, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Known(QualityTier),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Lenient::deserialize(deserializer)? {
+        Lenient::Known(tier) => tier,
+        Lenient::Other(_) => {
+            tracing::warn!("The settings name a recording quality this version does not know; using Balanced");
+            QualityTier::Balanced
+        }
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoConfig {
     pub capture_mode: CaptureMode,
     pub resolution: ResolutionPreset,
     pub fps: u32,
     pub codec: VideoCodec,
+    #[serde(deserialize_with = "quality_tier_or_balanced")]
     pub quality_tier: QualityTier,
     pub custom_cq: u8,
     pub custom_max_bitrate_mbps: u32,
@@ -224,6 +259,23 @@ impl VideoConfig {
                     22
                 };
                 (20u8, cap)
+            }
+            QualityTier::Maximum => {
+                // No level or tier is set for the encoder; NVENC chooses. Tried once on
+                // an RTX 4080: AV1 is written as "no level limit" at every bitrate, and
+                // HEVC as High tier, level 5.2, at the largest value here with its 1.3
+                // (182 Mbps). The largest AV1 value stays under 160 Mbps, where AV1's Main
+                // tier ends (level 6.2).
+                let cap = if out_h >= 2000 {
+                    if is_high_fps { 140 } else { 100 }
+                } else if out_h >= 1350 {
+                    if is_high_fps { 100 } else { 70 }
+                } else if is_high_fps {
+                    65
+                } else {
+                    45
+                };
+                (18u8, cap)
             }
             QualityTier::Custom => (
                 self.custom_cq.clamp(12, 40),
@@ -1152,6 +1204,130 @@ mod tests {
         assert_eq!(archival.resolve_encode_params(2160).max_bitrate_kbps, 82_000);
         assert_eq!(archival.resolve_encode_params(1440).max_bitrate_kbps, 52_000);
         assert_eq!(archival.resolve_encode_params(1080).max_bitrate_kbps, 33_000);
+
+        let mut maximum = cfg.clone();
+        maximum.quality_tier = QualityTier::Maximum;
+        assert_eq!(maximum.resolve_encode_params(2160).cq, 18);
+        assert_eq!(maximum.resolve_encode_params(2160).max_bitrate_kbps, 100_000);
+        assert_eq!(maximum.resolve_encode_params(1440).max_bitrate_kbps, 70_000);
+        assert_eq!(maximum.resolve_encode_params(1080).max_bitrate_kbps, 45_000);
+        maximum.fps = 120;
+        assert_eq!(maximum.resolve_encode_params(2160).max_bitrate_kbps, 140_000);
+        assert_eq!(maximum.resolve_encode_params(1440).max_bitrate_kbps, 100_000);
+        assert_eq!(maximum.resolve_encode_params(1080).max_bitrate_kbps, 65_000);
+        maximum.codec = VideoCodec::Hevc10Bit;
+        assert_eq!(maximum.resolve_encode_params(2160).max_bitrate_kbps, 182_000);
+
+        // Each step is above the one before it, at every size and frame rate.
+        for fps in [60, 120] {
+            for out_h in [1080, 1440, 2160] {
+                let caps: Vec<u32> = [
+                    QualityTier::Compact,
+                    QualityTier::Balanced,
+                    QualityTier::Archival,
+                    QualityTier::Maximum,
+                ]
+                .into_iter()
+                .map(|quality_tier| {
+                    let v = VideoConfig { fps, quality_tier, ..cfg.clone() };
+                    v.resolve_encode_params(out_h).max_bitrate_kbps
+                })
+                .collect();
+                assert!(caps.windows(2).all(|w| w[0] < w[1]), "{out_h}p{fps}: {caps:?}");
+            }
+        }
+
+        // The table the interface shows its numbers from is checked against the same file
+        // (apps/lumaclip-studio/tests/types.test.mjs): a change here that is not made
+        // there fails one of the two.
+        #[derive(Deserialize)]
+        struct Row {
+            tier: QualityTier,
+            codec: VideoCodec,
+            height: u32,
+            fps: u32,
+            custom_cq: Option<u8>,
+            custom_max_bitrate_mbps: Option<u32>,
+            cq: u8,
+            max_mbps: u32,
+        }
+        let rows: Vec<Row> =
+            serde_json::from_str(include_str!("../tests/data/recording-bitrates.json")).unwrap();
+        for r in &rows {
+            let v = VideoConfig {
+                fps: r.fps,
+                codec: r.codec,
+                quality_tier: r.tier,
+                custom_cq: r.custom_cq.unwrap_or(cfg.custom_cq),
+                custom_max_bitrate_mbps: r
+                    .custom_max_bitrate_mbps
+                    .unwrap_or(cfg.custom_max_bitrate_mbps),
+                ..cfg.clone()
+            };
+            let got = v.resolve_encode_params(r.height);
+            let what = format!("{:?} {:?} {}p{}", r.tier, r.codec, r.height, r.fps);
+            assert_eq!(got.cq, r.cq, "{what}: quality target");
+            assert_eq!(got.max_bitrate_kbps, r.max_mbps * 1000, "{what}: bitrate limit");
+        }
+        // Every step is in the file at every size, frame rate and codec.
+        for tier in [
+            QualityTier::Compact,
+            QualityTier::Balanced,
+            QualityTier::Archival,
+            QualityTier::Maximum,
+        ] {
+            for codec in [VideoCodec::Av110Bit, VideoCodec::Hevc10Bit] {
+                for height in [1080, 1440, 2160] {
+                    for fps in [60, 120] {
+                        assert!(
+                            rows.iter().any(|r| r.tier == tier
+                                && r.codec == codec
+                                && r.height == height
+                                && r.fps == fps),
+                            "{tier:?} {codec:?} {height}p{fps} is missing from the table file"
+                        );
+                    }
+                }
+            }
+        }
+
+        // A name this version does not know (a step a later version added) is read as
+        // Balanced, and the rest of the settings survive.
+        #[derive(Deserialize)]
+        struct Lenient {
+            #[serde(deserialize_with = "quality_tier_or_balanced")]
+            quality_tier: QualityTier,
+            fps: u32,
+        }
+        let later: Lenient = toml::from_str("quality_tier = \"ultra\"\nfps = 120").unwrap();
+        assert_eq!((later.quality_tier, later.fps), (QualityTier::Balanced, 120));
+        let number: Lenient = toml::from_str("quality_tier = 7\nfps = 60").unwrap();
+        assert_eq!(number.quality_tier, QualityTier::Balanced);
+        for (name, tier) in [
+            ("compact", QualityTier::Compact),
+            ("balanced", QualityTier::Balanced),
+            ("sweet_spot", QualityTier::Balanced),
+            ("archival", QualityTier::Archival),
+            ("maximum", QualityTier::Maximum),
+            ("custom", QualityTier::Custom),
+        ] {
+            let known: Lenient =
+                toml::from_str(&format!("quality_tier = \"{name}\"\nfps = 60")).unwrap();
+            assert_eq!(known.quality_tier, tier, "{name}");
+            let json: Lenient =
+                serde_json::from_str(&format!("{{\"quality_tier\":\"{name}\",\"fps\":60}}")).unwrap();
+            assert_eq!(json.quality_tier, tier, "{name} from the interface");
+        }
+
+        // The settings file names the tiers in lower case; the new one included.
+        #[derive(Serialize, Deserialize)]
+        struct Wrap {
+            quality_tier: QualityTier,
+        }
+        let text = toml::to_string(&Wrap { quality_tier: QualityTier::Maximum }).unwrap();
+        assert_eq!(text.trim(), "quality_tier = \"maximum\"");
+        let back: Wrap = toml::from_str(&text).unwrap();
+        assert_eq!(back.quality_tier, QualityTier::Maximum);
 
         let mut hevc_balanced = cfg.clone();
         hevc_balanced.codec = VideoCodec::Hevc10Bit;
