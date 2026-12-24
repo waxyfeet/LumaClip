@@ -73,6 +73,12 @@ pub(super) fn on_a_found_recording(
     notes.take(MOST_NOTES).collect()
 }
 
+/// Why there is nothing at all in a recording that was started and stopped.
+pub(super) fn why_empty(footage: &Footage) -> String {
+    let longest = footage.gaps.iter().max_by_key(|gap| gap.to - gap.from);
+    longest.map_or("no pictures arrived in that time".into(), |gap| as_a_reason(&gap.reason))
+}
+
 fn unreadable(ms: u64) -> Option<String> {
     (ms > 0).then(|| format!("{} of it could not be read", in_words(ms)))
 }

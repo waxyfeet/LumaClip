@@ -126,6 +126,33 @@ fn a_recording_that_the_library_cannot_take_keeps_its_footage_and_leaves_no_clip
 }
 
 /// The buffer in memory with so many pieces, and what a replay of 30 seconds holds.
+/// Without a word the player would go and look for the clip.
+#[test]
+fn a_recording_without_any_footage_says_why() {
+    let (root, paths, cfg) = temp_paths("empty_recording");
+    let _cleanup = RemoveFolder(root.clone());
+    let hidden = Footage {
+        gaps: vec![gap(60, 50, "Paused"), gap(50, 0, "Hidden while 1Password is on screen")],
+        ..elden_ring()
+    };
+    for (footage, why) in
+        [(elden_ring(), "no pictures arrived in that time"), (hidden, "1Password was on screen")]
+    {
+        let spill = root.join("manual_empty.luma");
+        let recording = SpillWriter::create(&spill).unwrap();
+        let (ui, heard) = listener();
+        let save = spawn_manual_save_job(recording, footage, cfg.clone(), paths.clone(), ui);
+        save.expect("spawn save job").join().unwrap();
+        match save_events(&heard).as_slice() {
+            [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: None, .. }, DaemonUiEvent::NothingToSave { message }] => {
+                assert_eq!(message, &format!("Nothing was recorded: {why}."));
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+        assert!(!spill.exists());
+    }
+}
+
 fn replay_of(pieces: impl IntoIterator<Item = GopChunk>, paths: &LumaClipPaths) -> ReplayOrder {
     let (mut ring, snapshotter) =
         open_split(RingStorageMode::RamOnly, &paths.ring_file, 30, 20_000).unwrap();

@@ -318,7 +318,12 @@ fn save_ended_recording(
     if parts.is_empty() {
         drop(ticket);
         remove_spill_and_notes(&spill_path);
-        return failure.into_iter().for_each(nothing_recorded);
+        return match failure {
+            Some(why) => nothing_recorded(why),
+            None => ui.notify(DaemonUiEvent::NothingToSave {
+                message: format!("Nothing was recorded: {}.", notes::why_empty(footage)),
+            }),
+        };
     }
 
     let about = AboutFootage::now(&footage.game_name, &footage.game_exe);
