@@ -1,6 +1,7 @@
 pub mod mf_aac;
 pub mod process_tree;
 pub mod resampler;
+mod timeline;
 pub mod wasapi;
 
 pub use mf_aac::{MfAacEncoder, AAC_LC_48KHZ_STEREO_ASC};
