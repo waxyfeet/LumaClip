@@ -448,14 +448,6 @@ impl BufferConfig {
             max_unstarred_storage_gb: 50,
         }
     }
-
-    /// Estimates the pre-allocated `ring.luma` footprint in bytes for a given replay duration
-    /// and maximum video bitrate (matching `lumaclip_buffer::ring` capacity sizing).
-    pub fn estimate_ring_bytes(duration_secs: u32, max_bitrate_kbps: u32) -> u64 {
-        let secs = duration_secs.clamp(MIN_REPLAY_DURATION_SECS, MAX_REPLAY_DURATION_SECS) as u64;
-        let est_bytes = secs.saturating_mul((max_bitrate_kbps as u64 + 1024) * 1000 / 8);
-        ((est_bytes.saturating_mul(135)) / 100).max(64 * 1024 * 1024)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1576,27 +1568,6 @@ mod tests {
         let custom_parsed: AppConfig = toml::from_str(&custom_toml).unwrap();
         assert!(!custom_parsed.replay_enabled);
         assert_eq!(custom_parsed.hotkeys.toggle_replay.as_deref(), Some("Alt+F7"));
-    }
-
-    #[test]
-    fn replay_duration_bounds_and_ring_footprint_estimate_match_ring_formula() {
-        assert_eq!(MIN_REPLAY_DURATION_SECS, 15);
-        assert_eq!(MAX_REPLAY_DURATION_SECS, 1200);
-
-        let est_20m_4k = BufferConfig::estimate_ring_bytes(1200, 65_000);
-        let expected = ((1200u64 * ((65_000u64 + 1024) * 1000 / 8)) * 135) / 100;
-        assert_eq!(est_20m_4k, expected);
-        assert_eq!(est_20m_4k, 13_369_860_000);
-
-        // Values above MAX_REPLAY_DURATION_SECS clamp to 1200s
-        assert_eq!(BufferConfig::estimate_ring_bytes(9999, 65_000), est_20m_4k);
-
-        // Very small durations clamp to MIN_REPLAY_DURATION_SECS and respect the 64 MiB floor
-        assert_eq!(BufferConfig::estimate_ring_bytes(1, 500), 64 * 1024 * 1024);
-        assert_eq!(
-            BufferConfig::estimate_ring_bytes(1, 65_000),
-            BufferConfig::estimate_ring_bytes(MIN_REPLAY_DURATION_SECS, 65_000)
-        );
     }
 
     #[test]

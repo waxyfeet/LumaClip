@@ -240,11 +240,16 @@ impl LumaClipPaths {
             "cache",
         )?;
 
-        let default_clips_dir = resolve_writable_dir(
-            primary_clips_dir,
-            data_dir.join("Clips"),
-            "clips",
-        )?;
+        // Only settings that are made new start with this folder. Looking whether it can be
+        // written creates it, and somebody who keeps the clips elsewhere has deleted it.
+        let config_file = config_dir.join("config.toml");
+        let has_settings = std::fs::read_to_string(&config_file)
+            .is_ok_and(|text| toml::from_str::<AppConfig>(&text).is_ok());
+        let default_clips_dir = if has_settings {
+            primary_clips_dir
+        } else {
+            resolve_writable_dir(primary_clips_dir, data_dir.join("Clips"), "clips")?
+        };
 
         let thumbnails_dir = data_dir.join("thumbnails");
         let previews_dir = cache_dir.join("previews");
@@ -253,7 +258,7 @@ impl LumaClipPaths {
         probe_dir_writable(&previews_dir)?;
 
         Ok(Self {
-            config_file: config_dir.join("config.toml"),
+            config_file,
             db_file: data_dir.join("clips.db"),
             ring_file: cache_dir.join("ring.luma"),
             thumbnails_dir,
@@ -345,6 +350,36 @@ mod tests {
         assert!(resolved.thumbnails_dir.is_dir());
         assert!(resolved.previews_dir.is_dir());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_default_clips_folder_is_made_for_new_settings_and_not_at_every_start() {
+        let root = unique_temp_dir("paths_clips");
+        let videos = root.join("Videos");
+        let start = || {
+            let paths = LumaClipPaths::resolve_from_bases(
+                root.join("Roaming"),
+                root.join("LocalData"),
+                root.join("Cache"),
+                videos.clone(),
+            )
+            .unwrap();
+            assert_eq!(paths.default_clips_dir, videos);
+            paths.config_file
+        };
+
+        let config_file = start();
+        assert!(videos.is_dir(), "the first start needs a folder that can be written");
+        AppConfig::default_with_clips_dir(root.join("Elsewhere")).save(&config_file).unwrap();
+        std::fs::remove_dir(&videos).unwrap();
+        start();
+        assert!(!videos.exists(), "the clips are elsewhere");
+
+        // Settings that cannot be read are made new, from the default folder.
+        std::fs::write(&config_file, "damaged [").unwrap();
+        start();
+        assert!(videos.is_dir());
         let _ = std::fs::remove_dir_all(&root);
     }
 
