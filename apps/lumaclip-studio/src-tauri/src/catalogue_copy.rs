@@ -57,18 +57,19 @@ pub(crate) fn open_or_recover(paths: &LumaClipPaths) -> anyhow::Result<(ClipCata
 
 fn recover_at(paths: &LumaClipPaths, now: NaiveDateTime) -> anyhow::Result<(ClipCatalog, Vec<String>)> {
     let copies = copies_in(&paths.catalogue_copies_dir());
+    let mut notes = Vec::new();
     // Where there are copies there was a catalogue. To begin a new one without a word would
     // look as if all clips were deleted.
     let what = if matches!(paths.db_file.try_exists(), Ok(false)) && !copies.is_empty() {
         tracing::error!("The catalogue is not there any more");
         "gone"
     } else {
-        match ClipCatalog::open_checked(&paths.db_file) {
+        match ClipCatalog::open_checked(&paths.db_file, &mut notes) {
             Err(e) if is_damaged(&e) => {
                 tracing::error!("The catalogue is damaged: {e:#}");
                 "damaged"
             }
-            opened => return opened.map(|cat| (cat, Vec::new())),
+            opened => return opened.map(|cat| (cat, notes)),
         }
     };
     let aside = put_aside(&paths.db_file, now)?;
@@ -163,6 +164,17 @@ mod tests {
 
     fn at(text: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn what_an_earlier_version_wrote_is_kept_with_the_copies() {
+        let place = Place::with_copies("earlier", &[(3, "2026-03-13 14:30")]);
+        // The head of the file has the number of its form.
+        let mut file = std::fs::read(&place.0.db_file).unwrap();
+        file[60..64].copy_from_slice(&3u32.to_be_bytes());
+        std::fs::write(&place.0.db_file, file).unwrap();
+        let _ = recover_at(&place.0, at("2026-03-14 20:11"));
+        assert!(place.0.catalogue_copies_dir().join("clips.schema-3.db").is_file());
     }
 
     #[test]

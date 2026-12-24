@@ -7,6 +7,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// The last days that have a copy keep it, however long ago that is.
@@ -24,6 +25,12 @@ const PARTS: [&str; 3] = ["-wal", "-shm", ""];
 /// What Windows says about a place on the disk that cannot be read any more:
 /// ERROR_CRC and ERROR_FILE_CORRUPT.
 const UNREADABLE: [i32; 2] = [23, 1392];
+
+/// The form that this version of LumaClip gives a catalogue.
+static OWN_FORM: LazyLock<i64> = LazyLock::new(|| {
+    let new = ClipCatalog::open_in_memory().and_then(|cat| Ok(version(&cat.conn)?));
+    new.unwrap_or(0)
+});
 
 /// A copy of the catalogue.
 #[derive(Debug, Clone, PartialEq)]
@@ -149,46 +156,80 @@ impl CopyFile {
 
 impl ClipCatalog {
     /// [`Self::open`] after a look at the whole file. What an error means, says
-    /// [`is_damaged`].
-    pub fn open_checked(path: &Path) -> Result<Self> {
+    /// [`is_damaged`]. `notes` gets what the user should know.
+    pub fn open_checked(path: &Path, notes: &mut Vec<String>) -> Result<Self> {
         if let Err(e) = read_ahead(path) {
             if e.raw_os_error().is_some_and(|code| UNREADABLE.contains(&code)) {
                 return Err(e).with_context(|| format!("A part of {} cannot be read", path.display()));
             }
         }
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let as_it_is = Self { conn: Connection::open(path)? };
+        as_it_is.conn.busy_timeout(Duration::from_secs(5))?;
         // What a later version made of the file cannot be judged here.
-        if version(&conn)? > version(&Self::open_in_memory()?.conn)? {
+        if version(&as_it_is.conn)? > *OWN_FORM {
             return Self::open(path).map_err(|e| anyhow!("{e:#}"));
         }
         // Before anything is written: changing the form of a damaged file damages it more.
-        check(&conn)?;
+        check(&as_it_is.conn)?;
+        if let Err(e) = as_it_is.keep_earlier_form(path) {
+            tracing::warn!("Could not keep the catalogue as an earlier version left it: {e:#}");
+            notes.push(
+                "LumaClip could not keep a copy of the list of your clips as it was before this update. Your \
+                 clips are all here. You would only need that copy to go back to the earlier version."
+                    .into(),
+            );
+        }
         Self::open(path)
     }
 
+    /// Keeps a copy of a catalogue that an earlier version of LumaClip wrote, before
+    /// [`Self::open`] gives it the form of this one: for whoever goes back to that version.
+    /// Each form has one, made the first time and never replaced. It lies with the daily
+    /// copies, and is neither listed nor removed with them.
+    pub(crate) fn keep_earlier_form(&self, db_file: &Path) -> Result<()> {
+        let form = version(&self.conn)?;
+        // A new file has the form 0. What `go_back_to` works on is a copy already.
+        if !(1..*OWN_FORM).contains(&form) || db_file.extension() != Some("db".as_ref()) {
+            return Ok(());
+        }
+        let kept = db_file.with_file_name("catalogue-copies").join(format!("clips.schema-{form}.db"));
+        if !kept.exists() {
+            self.write_copy(&kept)?;
+            tracing::info!("Kept the catalogue as an earlier version left it: {}", kept.display());
+        }
+        Ok(())
+    }
+
     /// Writes a copy of the catalogue, as it is at this moment, into `dir`. Others can go on
-    /// reading and writing meanwhile. It gets its name only after it was read again.
+    /// reading and writing meanwhile.
     pub fn copy_to(&self, dir: &Path, now: NaiveDateTime) -> Result<CopyFile> {
-        std::fs::create_dir_all(dir)?;
         let copy = CopyFile::at(dir.join(now.format(COPY_NAME).to_string())).context("No name for the copy")?;
         if copy.path.exists() {
             bail!("There is a copy from this moment already");
         }
-        let unfinished = with_suffix(&copy.path, ".tmp");
+        self.write_copy(&copy.path)?;
+        Ok(copy)
+    }
+
+    /// The new file gets its name only after it was read again.
+    fn write_copy(&self, to: &Path) -> Result<()> {
+        std::fs::create_dir_all(to.parent().context("No folder for the copy")?)?;
+        let unfinished = with_suffix(to, ".tmp");
+        // From an attempt that was cut short.
+        let _ = std::fs::remove_file(&unfinished);
         let written = (|| -> Result<()> {
             self.conn.execute("VACUUM INTO ?1", [unfinished.to_string_lossy()])?;
             let file = Connection::open_with_flags(&unfinished, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             check(&file)?;
             drop(file);
             File::options().write(true).open(&unfinished)?.sync_all()?;
-            std::fs::rename(&unfinished, &copy.path)?;
+            std::fs::rename(&unfinished, to)?;
             Ok(())
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&unfinished);
         }
-        written.map(|()| copy)
+        written
     }
 
     /// Goes back to `copy` on this open connection: every other connection sees it with its
@@ -199,7 +240,7 @@ impl ClipCatalog {
         // version, so that it stays as it is.
         let work = with_suffix(&copy.path, ".tmp");
         std::fs::copy(&copy.path, &work)?;
-        let done = Self::open_checked(&work).and_then(|source| {
+        let done = Self::open_checked(&work, &mut Vec::new()).and_then(|source| {
             self.copy_to(copy.path.parent().unwrap_or(Path::new("")), now)?;
             match Backup::new(&source.conn, &mut self.conn)?.step(-1)? {
                 StepResult::Done => Ok(()),
@@ -394,20 +435,20 @@ mod tests {
     fn a_damaged_catalogue_is_told_from_one_that_works() {
         let place = Place::new("damaged");
         // None yet: that is a new one.
-        assert_eq!(ClipCatalog::open_checked(&place.db_file()).unwrap().clip_count().unwrap(), 0);
-        let cat = ClipCatalog::open_checked(&place.db_file()).unwrap();
+        assert_eq!(ClipCatalog::open_checked(&place.db_file(), &mut Vec::new()).unwrap().clip_count().unwrap(), 0);
+        let cat = ClipCatalog::open_checked(&place.db_file(), &mut Vec::new()).unwrap();
         add_clips(&cat, 0..200);
         drop(cat);
         let size = std::fs::metadata(place.db_file()).unwrap().len();
         assert!(size > 60_000, "{size}");
-        assert_eq!(ClipCatalog::open_checked(&place.db_file()).unwrap().clip_count().unwrap(), 200);
+        assert_eq!(ClipCatalog::open_checked(&place.db_file(), &mut Vec::new()).unwrap().clip_count().unwrap(), 200);
 
         let file = |name: &str| {
             let path = place.0.join(name);
             std::fs::copy(place.db_file(), &path).unwrap();
             path
         };
-        let is_seen = |path: &Path| ClipCatalog::open_checked(path).is_err_and(|e| is_damaged(&e));
+        let is_seen = |path: &Path| ClipCatalog::open_checked(path, &mut Vec::new()).is_err_and(|e| is_damaged(&e));
         // At the very beginning, and somewhere in the middle: that one opens without a word.
         let head = file("head.db");
         damage(&head, 0);
@@ -440,11 +481,56 @@ mod tests {
                 .unwrap();
             let answer: String = cat.conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap();
             assert_ne!(answer, "ok", "{column}");
-            let opened = ClipCatalog::open_checked(&place.db_file()).map_err(|e| format!("{e:#}"));
+            let opened = ClipCatalog::open_checked(&place.db_file(), &mut Vec::new()).map_err(|e| format!("{e:#}"));
             assert_eq!(opened.map(|cat| cat.clip_count().unwrap()), Ok(5), "{answer}");
         }
         // Such a catalogue is copied as well.
         assert_eq!(cat.copy_to(&place.copies(), at("2026-03-14 20:11")).unwrap().clips().unwrap(), 5);
+    }
+
+    #[test]
+    fn what_an_earlier_version_wrote_is_kept_once_as_it_was() {
+        let place = Place::new("earlier_form");
+        let dir = place.0.join("catalogue-copies");
+        let mut notes = Vec::new();
+        // The first start, and one with a catalogue of this version.
+        for _ in 0..2 {
+            ClipCatalog::open_checked(&place.db_file(), &mut notes).unwrap();
+        }
+        assert!(!dir.exists());
+
+        // As much of the form of 1.2.1 as the step to the next one needs.
+        let earlier = |ids: &str| {
+            for part in PARTS {
+                let _ = std::fs::remove_file(with_suffix(&place.db_file(), part));
+            }
+            let sql = format!("CREATE TABLE clips (id TEXT, created_at TEXT); INSERT INTO clips (id) VALUES {ids};");
+            let conn = Connection::open(place.db_file()).unwrap();
+            conn.execute_batch(&format!("{sql} PRAGMA user_version = 3;")).unwrap();
+        };
+        let kept = || Connection::open(dir.join("clips.schema-3.db")).unwrap();
+        earlier("('a'), ('b')");
+        let cat = ClipCatalog::open_checked(&place.db_file(), &mut notes).unwrap();
+        assert_eq!((cat.clip_count().unwrap(), version(&cat.conn).unwrap()), (2, *OWN_FORM));
+        assert_eq!((count_clips(&kept()).unwrap(), version(&kept()).unwrap()), (2, 3));
+        assert!(kept().prepare("SELECT trashed_at FROM clips").is_err(), "that came later");
+        drop(cat);
+
+        // It is no daily copy, and the first one stays.
+        assert_eq!(copies_in(&dir), []);
+        remove_old_copies(&dir);
+        earlier("('c')");
+        ClipCatalog::open_checked(&place.db_file(), &mut notes).unwrap();
+        assert_eq!(place.files(&dir), ["clips.schema-3.db"]);
+        assert_eq!(count_clips(&kept()).unwrap(), 2);
+        assert!(notes.is_empty());
+
+        // LumaClip starts without it as well, and says so.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "no folder").unwrap();
+        earlier("('a'), ('b')");
+        let cat = ClipCatalog::open_checked(&place.db_file(), &mut notes).unwrap();
+        assert_eq!((cat.clip_count().unwrap(), notes.len()), (2, 1));
     }
 
     #[test]
@@ -472,7 +558,7 @@ mod tests {
 
         let place = Place::new("folder");
         std::fs::create_dir_all(place.db_file()).unwrap();
-        assert!(ClipCatalog::open_checked(&place.db_file()).is_err_and(|e| !is_damaged(&e)));
+        assert!(ClipCatalog::open_checked(&place.db_file(), &mut Vec::new()).is_err_and(|e| !is_damaged(&e)));
     }
 
     #[test]
@@ -482,7 +568,7 @@ mod tests {
         add_clips(&cat, 0..5);
         cat.conn.pragma_update(None, "user_version", 999).unwrap();
         drop(cat);
-        assert_eq!(ClipCatalog::open_checked(&place.db_file()).unwrap().clip_count().unwrap(), 5);
+        assert_eq!(ClipCatalog::open_checked(&place.db_file(), &mut Vec::new()).unwrap().clip_count().unwrap(), 5);
         // One that this version cannot read at all.
         let conn = Connection::open(place.db_file()).unwrap();
         conn.execute_batch(
@@ -491,9 +577,9 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let opened = ClipCatalog::open_checked(&place.db_file()).and_then(|cat| cat.clip_count());
+        let opened = ClipCatalog::open_checked(&place.db_file(), &mut Vec::new()).and_then(|cat| cat.clip_count());
         assert!(opened.is_err());
-        if let Err(e) = ClipCatalog::open_checked(&place.db_file()) {
+        if let Err(e) = ClipCatalog::open_checked(&place.db_file(), &mut Vec::new()) {
             assert!(!is_damaged(&e), "{e:#}");
         }
     }
