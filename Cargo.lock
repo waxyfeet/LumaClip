@@ -738,7 +738,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumaclip-audio"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-buffer"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-capture"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-daemon"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-encode"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "libloading",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-export"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "lumaclip-core",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-installer"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-upload"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "keyring",
