@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::recycle::remove_by_the_rule;
+use crate::thumbnails::picture_time;
 use lumaclip_buffer::{ClipGap, MuxResult, SpillPart};
 use lumaclip_core::{automatic_title, ClipOrigin, TidyRules};
+use lumaclip_export::generate_tonemapped_thumbnail;
 
 pub(super) fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
     let mut i = 0;
@@ -33,7 +35,23 @@ pub(super) fn start_save_services(
         let is_game = |exe: &str| exe != "explorer.exe";
         tel.state != RecorderState::Off && tel.active_game_exe.as_deref().is_some_and(is_game)
     };
+    let picture_cfg = Arc::clone(cfg);
+    let make_picture = move |clip: &ClipRecord, picture: &Path| {
+        let ffmpeg = picture_cfg.read().ffmpeg_path.clone();
+        let max_cll = clip.hdr_stats.max_cll;
+        let at_ms = picture_time(clip);
+        generate_tonemapped_thumbnail(&clip.file_path, picture, at_ms, clip.is_hdr, max_cll, ffmpeg.as_deref())
+    };
+    let picture_tx = Mutex::new(ui_tx.clone());
+    let on_ready = move |clip_id, picture: PathBuf| {
+        if let Some(tx) = &*picture_tx.lock() {
+            let thumbnail_path = picture.to_string_lossy().into_owned();
+            let _ = tx.send(DaemonUiEvent::ThumbnailReady { clip_id, thumbnail_path });
+        }
+    };
     let mut ui = UiNotifier::new(ui_tx);
+    ui.thumbnails =
+        ThumbnailQueue::start(paths.clone(), playing.clone(), make_picture, Box::new(on_ready));
     ui.waiting = WaitingRecordings::start(Arc::clone(cfg), paths.clone(), ui.clone(), playing);
     ui
 }
