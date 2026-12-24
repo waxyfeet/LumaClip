@@ -520,7 +520,7 @@ pub(super) fn add_clip_to_library(
             // Whatever crashed above may crash here again; that must not get out either.
             let _ = std::panic::catch_unwind(|| {
                 if let Ok(catalog) = ClipCatalog::open(db_file) {
-                    let _ = catalog.delete_clip(clip_id, false);
+                    let _ = catalog.remove_entry(clip_id);
                 }
             });
             Err(anyhow!("{}", panic_text(payload.as_ref())).context(ClipSaveCrashed))
@@ -528,11 +528,10 @@ pub(super) fn add_clip_to_library(
     }
 }
 
-/// Deletes the oldest unstarred clips when the library is over its storage cap, never the
-/// clip `clip_id` that was just saved, and drops entries whose file is gone. `announce`:
-/// whom to tell when entries went (or may have gone: the tidying stopped half-way), so
-/// that a Library already showing the new clip is read again; `None` when the clip has
-/// not been announced yet.
+/// Applies the storage rule ([`ClipCatalog::tidy`]) after the clip `clip_id` was saved.
+/// `announce`: whom to tell when the library changed (or may have changed: the tidying
+/// stopped half-way), so that a Library already showing the new clip is read again; `None`
+/// when the clip has not been announced yet.
 ///
 /// A courtesy to the clip that was saved: its errors were always ignored, and a crash in it
 /// must not turn a saved clip into a failed save.
@@ -543,19 +542,25 @@ pub(super) fn make_room_after_save(
     announce: Option<&UiNotifier>,
 ) {
     let started = Instant::now();
+    let clips_dir = lumaclip_core::resolve_storage_layout(&cfg.buffer.clips_dir).clips_dir;
     let tidied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ClipCatalog::open(&paths.db_file)?
-            .tidy_to_cap_keeping(cfg.buffer.max_unstarred_storage_gb, Some(clip_id))
+        let rules = lumaclip_core::TidyRules {
+            max_gb: cfg.buffer.max_unstarred_storage_gb,
+            keep: &|id| id == clip_id,
+            clips_dir: &clips_dir,
+            now: Utc::now(),
+        };
+        ClipCatalog::open(&paths.db_file)?.tidy(&rules, &mut crate::recycle::remove_by_the_rule)
     }));
     // How many entries went; 0 for "not known", `None` for "none, nothing to say".
     let removed = match tidied {
-        Ok(Ok(tidied)) if tidied.changed_the_library() => {
+        Ok(Ok(receipt)) if receipt.changed_the_library() => {
             tracing::info!(
-                "After clip {clip_id}: {} old clip(s) deleted for the storage cap, {} entr(ies) without a file dropped",
-                tidied.pruned,
-                tidied.missing
+                "After clip {clip_id}: {} old clip(s) removed for the storage limit, {} without a file hidden",
+                receipt.removed.len(),
+                receipt.missing
             );
-            Some(tidied.missing + tidied.pruned)
+            Some(receipt.missing + receipt.removed.len())
         }
         Ok(Ok(_)) => None,
         // Stopped half-way. Entries whose file is gone may be out of the library already

@@ -1,8 +1,15 @@
 //! Commands for the Library that came with evenings: several clips at once, deleting with
 //! Undo, the moment, what is kept with a clip, the storage rule.
 
-use crate::jobs::NOT_BUILT;
+use crate::tray::RecorderEventPayload;
 use crate::*;
+use anyhow::Context;
+use chrono::Utc;
+use lumaclip_core::{storage_outlook, ClipsInUse, DeletesFinished, CLIP_IS_IN_USE, UNDO_SECS};
+use lumaclip_daemon::recycle;
+use std::collections::HashSet;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// A clip that was not deleted, and why.
 #[derive(Debug, Clone, Serialize)]
@@ -48,50 +55,99 @@ pub(crate) struct StorageOutlook {
     pub(crate) drive_free_bytes: Option<u64>,
 }
 
+/// Runs `work` where it can take its time, away from the threads that answer the window.
+pub(super) async fn in_background<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Runs something short on the program's connection to the catalogue. What asks Windows
+/// about drives or moves files opens a connection of its own, or everything else would have
+/// to wait for it.
+pub(super) async fn with_catalogue<T: Send + 'static>(
+    state: &StudioState,
+    work: impl FnOnce(&ClipCatalog) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    let db = Arc::clone(&state.db);
+    in_background(move || work(&*db.lock().map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?)).await
+}
+
+fn validate_clip_ids(clip_ids: &[String]) -> Result<(), String> {
+    clip_ids.iter().try_for_each(|id| validate_safe_id(id, "clip_id"))
+}
+
+/// Removes what the editor has prepared for a clip that is gone.
+pub(super) fn drop_editor_cache(paths: &LumaClipPaths, clip_id: &str) {
+    if is_safe_id(clip_id) {
+        let _ = std::fs::remove_dir_all(paths.previews_dir.join(clip_id));
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn get_clip(state: State<'_, StudioState>, clip_id: String) -> Result<Option<ClipRecord>, String> {
     validate_safe_id(&clip_id, "clip_id")?;
-    let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
-    db.get_clip(&clip_id).map_err(|e| format!("{e:#}"))
+    with_catalogue(&state, move |db| db.get_clip(&clip_id)).await
 }
 
 #[tauri::command]
 pub(crate) async fn set_clips_starred(
-    _state: State<'_, StudioState>,
+    state: State<'_, StudioState>,
     clip_ids: Vec<String>,
     starred: bool,
 ) -> Result<(), String> {
-    let _ = (clip_ids, starred);
-    Err(NOT_BUILT.into())
+    validate_clip_ids(&clip_ids)?;
+    with_catalogue(&state, move |db| db.set_starred(&clip_ids, starred)).await
 }
 
 /// Sets the moment the clip is about (`null`: back to the one worked out) and makes its
 /// picture again, which is announced with `thumbnail_ready`.
 #[tauri::command]
 pub(crate) async fn set_clip_moment(
-    _state: State<'_, StudioState>,
+    state: State<'_, StudioState>,
     clip_id: String,
     moment_ms: Option<u64>,
 ) -> Result<ClipRecord, String> {
-    let _ = (clip_id, moment_ms);
-    Err(NOT_BUILT.into())
+    validate_safe_id(&clip_id, "clip_id")?;
+    let clip = with_catalogue(&state, move |db| {
+        db.set_moment(&clip_id, moment_ms)?;
+        db.get_clip(&clip_id)?.context("The clip is not in the Library any more.")
+    })
+    .await?;
+    state.recorder.thumbnails.request(&clip.id);
+    Ok(clip)
 }
 
 #[tauri::command]
-pub(crate) async fn mark_clips_reviewed(_state: State<'_, StudioState>, clip_ids: Vec<String>) -> Result<(), String> {
-    let _ = clip_ids;
-    Err(NOT_BUILT.into())
+pub(crate) async fn mark_clips_reviewed(state: State<'_, StudioState>, clip_ids: Vec<String>) -> Result<(), String> {
+    validate_clip_ids(&clip_ids)?;
+    with_catalogue(&state, move |db| db.mark_reviewed(&clip_ids, Utc::now())).await
 }
 
 /// Keeps the editor's work with the clip (`null` forgets it). The recording is not touched.
 #[tauri::command]
 pub(crate) async fn save_clip_edit(
-    _state: State<'_, StudioState>,
+    state: State<'_, StudioState>,
     clip_id: String,
     edit: Option<jobs::ClipEdit>,
 ) -> Result<(), String> {
-    let _ = (clip_id, edit);
-    Err(NOT_BUILT.into())
+    validate_safe_id(&clip_id, "clip_id")?;
+    let edit = edit.map(|e| edit_as_json(&e)).transpose()?;
+    with_catalogue(&state, move |db| db.save_edit(&clip_id, edit.as_ref())).await
+}
+
+/// Every list of clips carries the edits with it, so one must not be of any size.
+const LARGEST_EDIT: usize = 64 * 1024;
+
+fn edit_as_json(edit: &jobs::ClipEdit) -> Result<serde_json::Value, String> {
+    let json = serde_json::to_value(edit).map_err(|e| e.to_string())?;
+    if json.to_string().len() > LARGEST_EDIT {
+        return Err("There is too much in this edit to keep it with the clip.".into());
+    }
+    Ok(json)
 }
 
 /// Which clip is open in the editor (`null`: none): it is not deleted or tidied away.
@@ -108,28 +164,425 @@ pub(crate) fn set_open_clip(state: State<'_, StudioState>, clip_id: Option<Strin
 /// Takes the clips out of the Library now and moves their files to the Recycle Bin when
 /// the time for Undo is over.
 #[tauri::command]
-pub(crate) async fn delete_clips(_state: State<'_, StudioState>, clip_ids: Vec<String>) -> Result<DeleteBatch, String> {
-    let _ = clip_ids;
-    Err(NOT_BUILT.into())
+pub(crate) async fn delete_clips(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    clip_ids: Vec<String>,
+) -> Result<DeleteBatch, String> {
+    validate_clip_ids(&clip_ids)?;
+    let paths = state.paths.clone();
+    let in_use = state.recorder.clips_in_use.clone();
+    in_background(move || {
+        let catalog = ClipCatalog::open(&paths.db_file)?;
+        let batch = begin_delete(&catalog, &clip_ids, &in_use, &recycle::has_recycle_bin)?;
+        if !batch.clip_ids.is_empty() {
+            finish_when_undo_is_over(app, paths, in_use, batch.token.clone());
+        }
+        Ok(batch)
+    })
+    .await
+}
+
+/// Takes clips out of the Library, apart from those that something is working with or whose
+/// place is away. Finds out for each what will become of its file, so that the user can be
+/// told while there is still Undo.
+fn begin_delete(
+    catalog: &ClipCatalog,
+    clip_ids: &[String],
+    in_use: &ClipsInUse,
+    has_recycle_bin: &dyn Fn(&Path) -> bool,
+) -> anyhow::Result<DeleteBatch> {
+    let wanted: HashSet<&String> = clip_ids.iter().collect();
+    let mut clips = catalog.stored_clips()?;
+    clips.retain(|c| wanted.contains(&c.id));
+    let files: Vec<_> = clips.iter().map(|c| (c.id.clone(), c.file_path.clone())).collect();
+    let away = unreachable_clips(&files);
+
+    let mut going = Vec::new();
+    let mut kept = Vec::new();
+    for clip in clips {
+        let hindered = if in_use.contains(&clip.id) {
+            Some(CLIP_IS_IN_USE.to_string())
+        } else {
+            away.get(&clip.id).map(|place| place.in_words())
+        };
+        match hindered {
+            Some(reason) => kept.push(NotDeleted {
+                clip_id: clip.id,
+                title: clip.title,
+                reason,
+            }),
+            None => going.push((clip.id, !has_recycle_bin(&clip.file_path))),
+        }
+    }
+    let token = Uuid::new_v4().to_string();
+    Ok(DeleteBatch {
+        clip_ids: catalog.begin_delete(&token, &going, Utc::now())?,
+        token,
+        undo_secs: UNDO_SECS,
+        to_recycle_bin: going.iter().all(|(_, for_good)| !for_good),
+        kept,
+    })
+}
+
+/// Sees to it that the files of a batch go. When LumaClip is quit before that, or the
+/// catalogue cannot be written, the next start does it ([`spawn_housekeeping`]).
+fn finish_when_undo_is_over(app: AppHandle, paths: LumaClipPaths, in_use: ClipsInUse, token: String) {
+    // The window counts from when it has the answer, and its Undo takes a moment to arrive.
+    const FIRST_TRY: u32 = UNDO_SECS + 2;
+    const LATER_TRIES: [u32; 2] = [30, 300];
+    let finish = move || {
+        for secs in std::iter::once(FIRST_TRY).chain(LATER_TRIES) {
+            std::thread::sleep(Duration::from_secs(secs.into()));
+            let in_use = |id: &str| in_use.contains(id);
+            match finish_deletes(&paths, Some(&token), &in_use, &mut recycle::remove_as_told) {
+                Ok(done) => {
+                    for clip in &done.kept {
+                        let message = format!("\"{}\" was not deleted: {}.", clip.title, clip.reason);
+                        let _ = app.emit("recorder-event", RecorderEventPayload::PipelineError { message });
+                    }
+                    if !done.kept.is_empty() {
+                        // They are in the Library again.
+                        let _ = app.emit("library-reconciled", 0);
+                    }
+                    if done.put_off == 0 {
+                        return;
+                    }
+                }
+                Err(e) => tracing::warn!("Could not finish a delete: {e:#}"),
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("lumaclip-delete".into()).spawn(finish) {
+        tracing::warn!("The files of deleted clips go at the next start: {e}");
+    }
+}
+
+/// [`ClipCatalog::finish_deletes`], and what the editor had prepared for the clips goes too.
+fn finish_deletes(
+    paths: &LumaClipPaths,
+    batch: Option<&str>,
+    in_use: &dyn Fn(&str) -> bool,
+    remove: &mut dyn FnMut(&Path, bool) -> anyhow::Result<bool>,
+) -> anyhow::Result<DeletesFinished> {
+    let done = ClipCatalog::open(&paths.db_file)?.finish_deletes(batch, Utc::now(), in_use, remove)?;
+    for id in &done.gone {
+        drop_editor_cache(paths, id);
+    }
+    Ok(done)
 }
 
 /// Puts back what a [`delete_clips`] took; says how many clips came back.
 #[tauri::command]
-pub(crate) async fn undo_delete(_state: State<'_, StudioState>, token: String) -> Result<u32, String> {
-    let _ = token;
-    Err(NOT_BUILT.into())
+pub(crate) async fn undo_delete(state: State<'_, StudioState>, token: String) -> Result<u32, String> {
+    validate_safe_id(&token, "token")?;
+    with_catalogue(&state, move |db| Ok(db.undo_delete(&token, Utc::now())?.len() as u32)).await
 }
 
 /// `cap_gb`: a limit that is being tried in Settings; `None`: the one that is saved.
 #[tauri::command]
 pub(crate) async fn get_storage_outlook(
-    _state: State<'_, StudioState>,
+    state: State<'_, StudioState>,
     cap_gb: Option<u32>,
 ) -> Result<StorageOutlook, String> {
-    let _ = cap_gb;
-    Err(NOT_BUILT.into())
+    let db_file = state.paths.db_file.clone();
+    let buffer = state.recorder.config.read().buffer.clone();
+    in_background(move || {
+        let clips_dir = resolve_storage_layout(&buffer.clips_dir).clips_dir;
+        let clips = ClipCatalog::open(&db_file)?.stored_clips()?;
+        Ok(outlook(clips, &clips_dir, cap_gb.unwrap_or(buffer.max_unstarred_storage_gb)))
+    })
+    .await
+}
+
+fn outlook(mut clips: Vec<lumaclip_core::StoredClip>, clips_dir: &Path, cap_gb: u32) -> StorageOutlook {
+    let drive = ClipCatalog::drive_name(clips_dir);
+    let files: Vec<_> = clips.iter().map(|c| (c.id.clone(), c.file_path.clone())).collect();
+    let (dir, root) = (clips_dir.to_path_buf(), PathBuf::from(&drive));
+    let answer = ask_windows(DRIVES_ANSWER_WITHIN, move || {
+        // The folder does not exist before the first clip.
+        let free = recycle::free_space_bytes(&dir).or_else(|| recycle::free_space_bytes(&root));
+        (free, unreachable_clips(&files))
+    });
+    // Without an answer everything counts: a drive that sleeps is still there.
+    let (drive_free_bytes, away) = answer.unwrap_or_default();
+    clips.retain(|c| !away.contains_key(&c.id));
+
+    let figures = storage_outlook(&clips, cap_gb, Utc::now());
+    StorageOutlook {
+        used_bytes: figures.used_bytes,
+        starred_bytes: figures.starred_bytes,
+        cap_bytes: figures.cap_bytes,
+        room_for: figures.room_for,
+        next_ids: figures.next_ids,
+        next_bytes: figures.next_bytes,
+        over_count: figures.over_count,
+        over_bytes: figures.over_bytes,
+        drive,
+        drive_free_bytes,
+    }
+}
+
+const DRIVES_ANSWER_WITHIN: Duration = Duration::from_secs(2);
+
+/// Waits only so long for an answer from Windows: about a network drive that sleeps or is
+/// off it can take a minute. While that answer is outstanding nothing more is asked, so
+/// that the questions do not pile up.
+fn ask_windows<T: Send + 'static>(
+    patience: Duration,
+    question: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    static UNANSWERED: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+    let mut unanswered = UNANSWERED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if unanswered.as_ref().is_some_and(|thread| !thread.is_finished()) {
+        return None;
+    }
+    let (tell, hear) = std::sync::mpsc::channel();
+    let asking = std::thread::Builder::new().name("lumaclip-drives".into()).spawn(move || {
+        let _ = tell.send(question());
+    });
+    *unanswered = asking.ok();
+    let answer = hear.recv_timeout(patience).ok();
+    if answer.is_some() {
+        *unanswered = None;
+    }
+    answer
 }
 
 /// A little after start, in the background: finishes deletes whose time for Undo ended
-/// while LumaClip was not running, and forgets clips that have been gone for long.
-pub(crate) fn spawn_housekeeping(_paths: &LumaClipPaths) {}
+/// while LumaClip was not running.
+pub(crate) fn spawn_housekeeping(paths: &LumaClipPaths) {
+    let paths = paths.clone();
+    let _ = std::thread::Builder::new().name("lumaclip-housekeeping".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        // Nothing can be working with a clip that has been out of the Library since before.
+        match finish_deletes(&paths, None, &|_| false, &mut recycle::remove_as_told) {
+            Ok(done) if done == DeletesFinished::default() => {}
+            Ok(done) => tracing::info!(
+                "Deletes from before this start: {} clip(s) gone, {} back in the Library",
+                done.gone.len(),
+                done.kept.len()
+            ),
+            Err(e) => tracing::warn!("Could not finish deletes from before this start: {e:#}"),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything LumaClip keeps, in a folder of its own for one test.
+    struct Home(LumaClipPaths);
+
+    impl Home {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("lumaclip_library_{}", Uuid::new_v4()));
+            for dir in ["clips", "pictures", "previews"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            Self(LumaClipPaths {
+                config_dir: root.clone(),
+                data_dir: root.clone(),
+                cache_dir: root.clone(),
+                default_clips_dir: root.join("clips"),
+                config_file: root.join("config.toml"),
+                db_file: root.join("clips.db"),
+                ring_file: root.join("ring.luma"),
+                thumbnails_dir: root.join("pictures"),
+                previews_dir: root.join("previews"),
+            })
+        }
+
+        fn catalog(&self) -> ClipCatalog {
+            ClipCatalog::open(&self.0.db_file).unwrap()
+        }
+
+        /// A clip in `folder`, with its picture and what the editor has prepared for it. Its
+        /// file is there when the folder is.
+        fn clip(&self, id: &str, folder: &str) -> PathBuf {
+            let file = self.0.data_dir.join(folder).join(format!("{id}.mp4"));
+            let _ = std::fs::write(&file, b"video");
+            std::fs::write(self.picture(id), b"picture").unwrap();
+            std::fs::create_dir_all(self.prepared(id)).unwrap();
+            self.catalog()
+                .insert_clip(&ClipRecord {
+                    id: id.into(),
+                    title: format!("Clip {id}"),
+                    file_path: file.clone(),
+                    thumbnail_path: Some(self.picture(id)),
+                    created_at: Utc::now(),
+                    file_size_bytes: 1000,
+                    ..Default::default()
+                })
+                .unwrap();
+            file
+        }
+
+        fn picture(&self, id: &str) -> PathBuf {
+            self.0.thumbnails_dir.join(format!("{id}.jpg"))
+        }
+
+        fn prepared(&self, id: &str) -> PathBuf {
+            self.0.previews_dir.join(id)
+        }
+
+        fn library(&self) -> Vec<String> {
+            let clips = self.catalog().list_clips(&ClipQuery::default()).unwrap();
+            sorted(clips.into_iter().map(|c| c.id).collect())
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.data_dir);
+        }
+    }
+
+    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+        ids.sort();
+        ids
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_delete_says_of_every_clip_what_will_become_of_it() {
+        let home = Home::new();
+        let plain = home.clip("plain", "clips");
+        home.clip("open", "clips");
+        home.clip("card", "clips");
+        home.clip("away", "folder that is away");
+        let in_use = ClipsInUse::default();
+        let _editor = in_use.hold("open");
+        let has_bin = |file: &Path| !file.ends_with("card.mp4");
+        let delete = |wanted: &[&str]| begin_delete(&home.catalog(), &ids(wanted), &in_use, &has_bin).unwrap();
+
+        let first = delete(&["plain", "open", "away", "unknown"]);
+        assert_eq!(first.clip_ids, ids(&["plain"]));
+        assert!(first.to_recycle_bin);
+        assert_eq!(first.undo_secs, 10);
+        let away = home.0.data_dir.join("folder that is away");
+        let mut kept: Vec<_> = first.kept.iter().map(|k| (k.title.as_str(), k.reason.clone())).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("Clip away", format!("its folder was not found: {}", away.display())),
+                ("Clip open", CLIP_IS_IN_USE.to_string()),
+            ]
+        );
+        assert_eq!(home.library(), ids(&["away", "card", "open"]));
+        assert!(plain.exists(), "nothing happens to a file before the time for Undo is over");
+
+        // One without a Recycle Bin is enough for the warning.
+        home.clip("other", "clips");
+        let second = delete(&["other", "card"]);
+        assert_eq!(sorted(second.clip_ids), ids(&["card", "other"]));
+        assert!(!second.to_recycle_bin);
+        assert_ne!(first.token, second.token);
+        assert_eq!(home.catalog().undo_delete(&second.token, Utc::now()).unwrap().len(), 2);
+        assert_eq!(home.library(), ids(&["away", "card", "open", "other"]));
+    }
+
+    #[test]
+    fn what_was_prepared_for_a_clip_goes_when_its_file_does() {
+        let home = Home::new();
+        let gone = home.clip("gone", "clips");
+        let locked = home.clip("locked", "clips");
+        let batch =
+            begin_delete(&home.catalog(), &ids(&["gone", "locked"]), &ClipsInUse::default(), &|_| true).unwrap();
+        // The Library is looked at in between: Undo still needs all of it.
+        assert_eq!(sweep_orphan_previews(&home.0.previews_dir, &home.catalog()), 0);
+        assert!(home.picture("gone").exists());
+
+        let mut remove = |file: &Path, for_good: bool| {
+            assert!(!for_good);
+            anyhow::ensure!(!file.ends_with("locked.mp4"), "another program has the file open");
+            std::fs::remove_file(file)?;
+            Ok(true)
+        };
+        let done = finish_deletes(&home.0, Some(&batch.token), &|_| false, &mut remove).unwrap();
+        assert_eq!(done.gone, ids(&["gone"]));
+        assert!(!gone.exists() && !home.picture("gone").exists() && !home.prepared("gone").exists());
+        assert_eq!(done.kept.len(), 1);
+        assert_eq!(done.kept[0].reason, "another program has the file open");
+        assert!(locked.exists() && home.picture("locked").exists() && home.prepared("locked").exists());
+        assert_eq!(home.library(), ids(&["locked"]));
+    }
+
+    #[test]
+    fn the_next_start_finishes_what_was_deleted_before_it_and_leaves_what_undo_can_bring_back() {
+        let home = Home::new();
+        let before = home.clip("before", "clips");
+        let just_now = home.clip("just-now", "clips");
+        let a_minute_ago = Utc::now() - chrono::Duration::minutes(1);
+        // LumaClip was quit in between, so nobody has moved the first file.
+        home.catalog().begin_delete("a", &[("before".into(), true)], a_minute_ago).unwrap();
+        home.catalog().begin_delete("b", &[("just-now".into(), false)], Utc::now()).unwrap();
+
+        let mut told = Vec::new();
+        let mut remove = |file: &Path, for_good: bool| {
+            told.push((file.to_path_buf(), for_good));
+            std::fs::remove_file(file)?;
+            Ok(false)
+        };
+        let done = finish_deletes(&home.0, None, &|_| false, &mut remove).unwrap();
+        assert_eq!(done.gone, ids(&["before"]));
+        // As the user was told when it was deleted.
+        assert_eq!(told, [(before, true)]);
+        assert!(!home.prepared("before").exists());
+        assert!(just_now.exists());
+        assert_eq!(home.catalog().undo_delete("b", Utc::now()).unwrap(), ids(&["just-now"]));
+        assert_eq!(home.library(), ids(&["just-now"]));
+    }
+
+    #[test]
+    fn the_storage_figures_do_not_wait_for_a_drive_that_does_not_answer() {
+        let home = Home::new();
+        home.clip("here", "clips");
+        home.clip("away", "folder that is away");
+        let clips_dir = home.0.data_dir.join("not made yet");
+        let figures = || outlook(home.catalog().stored_clips().unwrap(), &clips_dir, 1);
+
+        let now = figures();
+        assert_eq!((now.used_bytes, now.cap_bytes), (1000, 1 << 30));
+        assert!(now.drive_free_bytes.is_some_and(|free| free > 0));
+        assert!(clips_dir.starts_with(&now.drive) && !now.drive.is_empty(), "{}", now.drive);
+
+        // A drive that sleeps: neither this question nor the next one waits for it, and what
+        // is on it is not taken for gone.
+        let (wake_up, sleeping) = std::sync::mpsc::channel::<()>();
+        let begun = Instant::now();
+        assert_eq!(ask_windows(Duration::from_millis(50), move || sleeping.recv().is_ok()), None);
+        let asleep = figures();
+        assert!(begun.elapsed() < DRIVES_ANSWER_WITHIN);
+        assert_eq!((asleep.used_bytes, asleep.drive_free_bytes), (2000, None));
+
+        wake_up.send(()).unwrap();
+        while figures().drive_free_bytes.is_none() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "it is awake again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(figures().used_bytes, 1000);
+    }
+
+    #[test]
+    fn an_edit_is_kept_with_the_clip_unless_it_is_huge() {
+        let edit = |cuts: u64| -> jobs::ClipEdit {
+            let cuts: Vec<_> = (0..cuts).map(|n| serde_json::json!({"start_ms": n * 10, "end_ms": n * 10 + 5})).collect();
+            serde_json::from_value(serde_json::json!({
+                "start_ms": 0, "end_ms": 60_000, "options": {"cut_ranges": cuts}
+            }))
+            .unwrap()
+        };
+        let home = Home::new();
+        home.clip("a", "clips");
+        let json = edit_as_json(&edit(100)).unwrap();
+        home.catalog().save_edit("a", Some(&json)).unwrap();
+        assert_eq!(home.catalog().get_clip("a").unwrap().unwrap().edit, Some(json));
+        assert!(edit_as_json(&edit(5000)).is_err());
+    }
+}
