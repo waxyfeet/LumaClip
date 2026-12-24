@@ -560,7 +560,7 @@ where
         let said = format!("{err:#}");
         tracing::warn!("Export with {route:?} failed: {said}");
         let Some(next) = route.after(&said) else {
-            return Err(known_failure(&said).map_or(err, |why| anyhow!(why)));
+            return Err(route.known_failure(&said).map_or(err, |why| anyhow!(why)));
         };
         if route.card_tonemaps && !next.card_tonemaps {
             fallback_cause = Some(classify_tonemap_failure(&said));
@@ -609,6 +609,12 @@ where
     })?;
     let file_size_bytes = file_len(tmp_output)?;
     wanted.check(&written, file_size_bytes, &segments, speed)?;
+    if let Some(missing) = wanted.missing_pictures(&written) {
+        tracing::warn!("{missing} pictures did not make it into {}", req.output_path.display());
+        if req.replaces_original {
+            return Err(anyhow!(PART_UNREADABLE));
+        }
+    }
     flush_to_drive(tmp_output)?;
 
     // Checking and flushing take a moment, and the caller may be about to replace the
@@ -657,7 +663,7 @@ impl Route {
     /// What to try after a failure: less on the card, as long as that can cure it. An export
     /// that failed for want of disk space would only take three times as long to fail.
     fn after(self, said: &str) -> Option<Self> {
-        if known_failure(said).is_some() {
+        if self.known_failure(said).is_some() {
             return None;
         }
         let said = said.to_ascii_lowercase();
@@ -670,35 +676,39 @@ impl Route {
             None
         }
     }
-}
 
-/// What to tell the user about a failure that would only repeat itself, read from FFmpeg's
-/// own words. `None`: anything else.
-fn known_failure(said: &str) -> Option<&'static str> {
-    let has = |text: &str| said.contains(text);
-    // "[h264_nvenc @ 0x...] ..." starts every line of the encoder. Running out of graphics
-    // memory is not here: doing less on the card can cure that.
-    let encoder_says = |text: &str| said.lines().any(|line| line.contains("nvenc") && line.contains(text));
-    if has("No space left on device") || has("not enough space on the disk") {
-        Some("The drive is full. Free some space and try again. The clip is as it was.")
-    } else if has("Error during demuxing") || has("corrupt input packet") {
-        Some("Part of this clip cannot be read from the drive, so nothing was changed. You can still save the part that plays as a new clip.")
-    } else if has("Permission denied") {
-        Some("Windows did not let LumaClip open a file it needs. Close other programs that use this clip, and check that the folder for the new file is not read-only.")
-    } else if has("No such file or directory") {
-        Some("The clip, or the folder for the new file, is no longer there.")
-    } else if encoder_says("No capable devices found")
-        || encoder_says("unsupported device")
-        || encoder_says("incompatible client key")
-        || encoder_says("Cannot load")
-        || encoder_says("driver")
-        || encoder_says("Driver")
-    {
-        Some("The graphics card's video encoder could not be started. Close other programs that record or stream, or update the NVIDIA driver, and try again.")
-    } else {
-        None
+    /// What to tell the user about a failure that would only repeat itself, read from
+    /// FFmpeg's own words. `None`: anything else.
+    fn known_failure(self, said: &str) -> Option<&'static str> {
+        let has = |text: &str| said.contains(text);
+        // "[h264_nvenc @ 0x...] ..." starts every line of the encoder. Running out of
+        // graphics memory is not here: doing less on the card can cure that.
+        let encoder_says =
+            |text: &str| said.lines().any(|line| line.contains("nvenc") && line.contains(text));
+        if has("No space left on device") || has("not enough space on the disk") {
+            Some("The drive is full. Free some space and try again. The clip is as it was.")
+        } else if has("Error during demuxing")
+            || has("corrupt input packet")
+            // The card's decoder can refuse what the processor's reads.
+            || (has("Error submitting packet to decoder") && !self.card_decodes)
+        {
+            Some(PART_UNREADABLE)
+        } else if has("Permission denied") {
+            Some("Windows did not let LumaClip open a file it needs. Close other programs that use this clip, and check that the folder for the new file is not read-only.")
+        } else if has("No such file or directory") {
+            Some("The clip, or the folder for the new file, is no longer there.")
+        } else if ["No capable devices found", "unsupported device", "incompatible client key", "Cannot load", "driver", "Driver"]
+            .iter()
+            .any(|text| encoder_says(text))
+        {
+            Some("The graphics card's video encoder could not be started. Close other programs that record or stream, or update the NVIDIA driver, and try again.")
+        } else {
+            None
+        }
     }
 }
+
+const PART_UNREADABLE: &str = "Part of this clip cannot be read, so the new file was not kept. The clip is as it was. You can still save the part that plays as a new clip.";
 
 /// The kept ranges (milliseconds) in seconds, moved to the pictures they show: each starts
 /// with the one that is on screen at its first moment and ends where its last one does. So
@@ -747,7 +757,7 @@ struct Wanted {
     sound: Vec<f64>,
     /// The most it can last.
     longest: f64,
-    /// How many pictures it has. `None` when the speed or the frame rate was changed.
+    /// How many pictures it has, if the speed and the frame rate are the recording's.
     pictures: Option<usize>,
 }
 
@@ -819,15 +829,15 @@ impl Wanted {
         if written.ends_at() > self.longest + LENGTH_TOLERANCE_SECS {
             return Err(anyhow!("The new file came out longer than the selection, so it was not kept. The clip is as it was."));
         }
-        let shown = written.video.shown().len();
-        match self.pictures {
-            // One may fall to rounding at the end.
-            Some(wanted) if shown + 1 < wanted => Err(anyhow!(
-                "Part of this clip cannot be read: {} of its {wanted} pictures are missing from the new file, so it was not kept. The clip is as it was.",
-                wanted - shown
-            )),
-            _ => Ok(()),
-        }
+        Ok(())
+    }
+
+    /// How many pictures of the recording are not in `written`. A decoder leaves out what it
+    /// cannot make sense of, and the file is as long as it should be nevertheless.
+    fn missing_pictures(&self, written: &Mp4Index) -> Option<usize> {
+        let missing = self.pictures?.saturating_sub(written.video.shown().len());
+        // One may fall to rounding at the end.
+        (missing > 1).then_some(missing)
     }
 }
 
@@ -2263,6 +2273,80 @@ mod tests {
         assert!(mixed.contains(
             "[0:a:0]volume=1.000[a0];[0:a:1]aresample=async=1:first_pts=0,volume=1.000,apad=whole_dur=8.000[a1];[0:a:2]aresample"
         ), "{mixed}");
+    }
+
+    #[test]
+    fn an_export_is_repeated_only_when_that_can_help() {
+        let both = Route { card_decodes: true, card_tonemaps: true };
+        let tonemapping = Route { card_decodes: false, card_tonemaps: true };
+        let decoding = Route { card_decodes: true, card_tonemaps: false };
+        let neither = Route { card_decodes: false, card_tonemaps: false };
+        // What FFmpeg blames goes first, else the decoding.
+        assert_eq!(both.after("[Parsed_libplacebo_2 @ 01] Failed creating VkInstance"), Some(decoding));
+        assert_eq!(both.after("[AVHWDeviceContext @ 01] Vulkan: no device"), Some(decoding));
+        assert_eq!(both.after("cuvidCreateDecoder(...) failed -> CUDA_ERROR_OUT_OF_MEMORY"), Some(tonemapping));
+        assert_eq!(both.after("[av1_nvenc @ 01] OpenEncodeSessionEx failed: out of memory (10)"), Some(tonemapping));
+        assert_eq!(tonemapping.after("Conversion failed!"), Some(neither));
+        assert_eq!(decoding.after("Conversion failed!"), Some(neither));
+        assert_eq!(neither.after("Conversion failed!"), None);
+        // The rest would only fail again.
+        for hopeless in [
+            "[out#0/mp4 @ 01] Error writing trailer: No space left on device",
+            "Error opening output D:\\Clips\\a.mp4: Permission denied",
+            "Error opening input file D:\\Clips\\a.mp4.\nError opening input files: No such file or directory",
+            "[in#0/mov @ 01] Error during demuxing: I/O error",
+            "[h264_nvenc @ 01] Driver does not support the required nvenc API version. Required: 13.0 Found: 12.1",
+            "[h264_nvenc @ 01] OpenEncodeSessionEx failed: incompatible client key (21): (no details)",
+            "[hevc_nvenc @ 01] No capable devices found",
+        ] {
+            assert_eq!(both.after(hopeless), None, "{hopeless}");
+            assert!(both.known_failure(hopeless).is_some(), "{hopeless}");
+        }
+        // Damage: the processor's decoder has a try, but then it is the clip.
+        let damaged = "[dec:hevc @ 01] Error submitting packet to decoder: Invalid data found when processing input";
+        assert_eq!(both.after(damaged), Some(tonemapping));
+        assert_eq!(tonemapping.after(damaged), None);
+        assert_eq!(tonemapping.known_failure(damaged), Some(PART_UNREADABLE));
+    }
+
+    #[test]
+    fn a_new_file_that_lacks_something_is_not_accepted() {
+        let recording = mp4_index::tests::recording;
+        let source = recording(60, 20, &[(0, 20_000), (0, 9_000)]);
+        let segments = [(4.0, 7.0), (10.0, 13.0)];
+        let mut req = sample_req(ExportMode::LosslessHdr);
+        req.preserve_audio_tracks = true;
+        req.tracks = (0..2)
+            .map(|track_index| TrackMixSetting { track_index, muted: false, gain: 1.0, noise_reduction: false })
+            .collect();
+        let wanted = Wanted::from_recording(&req, Some(&source), &segments, 1.0, &[]);
+        let check = |fps, secs, lanes: &[(u32, u32)]| {
+            let written = recording(fps, secs, lanes);
+            let result = wanted.check(&written, 1 << 30, &segments, 1.0);
+            (result.map_err(|err| err.to_string()), wanted.missing_pictures(&written))
+        };
+        // The second lane has nothing in the second piece, so it may end with the first.
+        assert_eq!(check(60, 6, &[(0, 6_000), (0, 6_000)]), (Ok(()), None));
+        assert_eq!(check(60, 6, &[(0, 5_800), (0, 3_000)]), (Ok(()), None));
+        // Cut short, the picture or a lane. The place is told in the time of the recording.
+        let (short, _) = check(60, 4, &[(0, 4_000), (0, 4_000)]);
+        assert!(short.as_ref().is_err_and(|err| err.contains("only be read up to 0:11.0")), "{short:?}");
+        let (short, _) = check(60, 6, &[(0, 2_000), (0, 6_000)]);
+        assert!(short.as_ref().is_err_and(|err| err.contains("only be read up to 0:06.0")), "{short:?}");
+        assert!(check(60, 6, &[(0, 6_000)]).0.unwrap_err().contains("1 sound tracks"));
+        assert!(check(60, 7, &[(0, 6_000), (0, 6_000)]).0.unwrap_err().contains("longer than"));
+        // Every second picture is gone, though the length is right.
+        assert_eq!(check(30, 6, &[(0, 6_000), (0, 6_000)]), (Ok(()), Some(180)));
+        // The index promises more than there is in the file.
+        let whole = recording(60, 6, &[(0, 6_000), (0, 6_000)]);
+        assert!(wanted.check(&whole, whole.bytes_needed, &segments, 1.0).is_ok());
+        assert!(wanted.check(&whole, whole.bytes_needed - 1, &segments, 1.0).is_err());
+
+        // Twice as fast: half the length, and FFmpeg leaves out pictures by design.
+        req.edits.speed = 2.0;
+        let fast = Wanted::from_recording(&req, Some(&source), &segments, 2.0, &[]);
+        assert!(fast.check(&recording(60, 3, &[(0, 3_000), (0, 3_000)]), 1 << 30, &segments, 2.0).is_ok());
+        assert_eq!(fast.pictures, None);
     }
 
     #[test]

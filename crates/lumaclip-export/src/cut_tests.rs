@@ -9,10 +9,15 @@ const FPS: u32 = 60;
 /// The test clips' key frames: about every three seconds as in a recording, and like there
 /// at times that are not whole milliseconds.
 const KEY_FRAMES: u32 = 181;
+const WIDTH: usize = 256;
+const HEIGHT: usize = 144;
 
 struct Bench {
     dir: PathBuf,
     ffmpeg: PathBuf,
+    /// What the test clips are encoded with: something that needs no graphics card, unless a
+    /// test says otherwise.
+    encoder: &'static [&'static str],
 }
 
 impl Drop for Bench {
@@ -32,7 +37,8 @@ impl Bench {
         let dir = std::env::temp_dir().join(format!("lumaclip_cut_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Some(Self { dir, ffmpeg })
+        let encoder = &["mpeg4", "-q:v", "2", "-sc_threshold", "1000000000", "-enc_time_base", "1:60000"];
+        Some(Self { dir, ffmpeg, encoder })
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -55,8 +61,8 @@ impl Bench {
     fn clip(&self, name: &str, secs: u32, lanes: u32, times: &str) -> PathBuf {
         let path = self.path(name);
         let bars = format!(
-            "nullsrc=size=128x32:rate={FPS}:duration={secs},\
-             geq=lum='16+219*mod(floor(N/pow(2,floor(X/8))),2)':cb=128:cr=128{times}"
+            "nullsrc=size={WIDTH}x{HEIGHT}:rate={FPS}:duration={secs},\
+             geq=lum='16+219*mod(floor(N/pow(2,floor(X/16))),2)':cb=128:cr=128{times}"
         );
         let mut args: Vec<String> = ["-f", "lavfi", "-i", &bars].map(String::from).to_vec();
         for lane in 0..lanes {
@@ -66,11 +72,12 @@ impl Bench {
         for input in 0..=lanes {
             args.extend(["-map".into(), input.to_string()]);
         }
+        args.push("-c:v".into());
+        args.extend(self.encoder.iter().map(|arg| arg.to_string()));
         let keys = KEY_FRAMES.to_string();
         args.extend(
             [
-                "-c:v", "mpeg4", "-q:v", "2", "-g", &keys, "-bf", "0", "-sc_threshold", "1000000000",
-                "-fps_mode", "passthrough", "-enc_time_base", "1:60000", "-video_track_timescale", "90000",
+                "-g", &keys, "-bf", "0", "-fps_mode", "passthrough", "-video_track_timescale", "90000",
                 "-c:a", "aac", "-aac_pns", "0", "-b:a", "192k", "-movflags", "+faststart",
                 &path.to_string_lossy(),
             ]
@@ -84,10 +91,11 @@ impl Bench {
     fn pictures(&self, path: &Path) -> Vec<u32> {
         let grey = self.run(&[
             "-i", &path.to_string_lossy(), "-map", "0:v:0", "-fps_mode", "passthrough",
-            "-vf", "scale=128:32,format=gray", "-f", "rawvideo", "-",
+            "-vf", "format=gray", "-f", "rawvideo", "-",
         ]);
-        grey.chunks_exact(128 * 32)
-            .map(|picture| (0..16).filter(|bar| picture[128 * 16 + bar * 8 + 4] > 125).map(|bar| 1 << bar).sum())
+        let middle = WIDTH * HEIGHT / 2;
+        grey.chunks_exact(WIDTH * HEIGHT)
+            .map(|picture| (0..16).filter(|bar| picture[middle + bar * 16 + 8] > 125).map(|bar| 1 << bar).sum())
             .collect()
     }
 
@@ -106,8 +114,8 @@ impl Bench {
             output_path: self.path(output),
             start_ms: range_ms.0,
             end_ms: range_ms.1,
-            src_width: 128,
-            src_height: 32,
+            src_width: WIDTH as u32,
+            src_height: HEIGHT as u32,
             src_fps: FPS,
             src_is_hdr: false,
             src_max_cll: 0,
@@ -154,6 +162,24 @@ fn picture_at(ms: u64) -> u32 {
 #[test]
 fn a_copied_trim_shows_exactly_the_chosen_pictures_and_plays_exactly_their_sound() {
     let Some(bench) = Bench::new("exact") else { return };
+    copied_trims_are_exact(&bench);
+}
+
+/// The same with the formats of a real recording.
+#[test]
+#[ignore = "uses the graphics card's encoder"]
+fn a_copied_trim_of_hevc_and_av1_is_exact() {
+    for encoder in [HEVC, AV1] {
+        let Some(mut bench) = Bench::new("exact_nvenc") else { return };
+        bench.encoder = encoder;
+        copied_trims_are_exact(&bench);
+    }
+}
+
+const HEVC: &[&str] = &["hevc_nvenc", "-pix_fmt", "p010le", "-tag:v", "hvc1", "-preset", "p4", "-cq", "20"];
+const AV1: &[&str] = &["av1_nvenc", "-pix_fmt", "p010le", "-preset", "p4", "-cq", "20"];
+
+fn copied_trims_are_exact(bench: &Bench) {
     let clip = bench.clip("clip.mp4", 14, 2, "");
     let lanes = [bench.sound(&clip, 0), bench.sound(&clip, 1)];
     // On a key frame, one picture before and after it, far from one, from the very start,
@@ -245,6 +271,93 @@ fn pictures_that_are_not_evenly_spaced_are_cut_exactly_as_well() {
         for (cut, whole) in cut.video.shown().iter().zip(&times[first..]) {
             assert!((cut.at - (whole - times[first])).abs() < 0.0001, "{range:?}");
         }
+    }
+}
+
+/// A picture that cannot be decoded is left out, and FFmpeg calls that a success.
+#[test]
+#[ignore = "uses the graphics card's encoder"]
+fn a_damaged_recording_is_not_replaced_by_what_is_left_of_it() {
+    let Some(mut bench) = Bench::new("damaged") else { return };
+    bench.encoder = HEVC;
+    let clip = bench.clip("clip.mp4", 14, 0, "");
+    let mut bytes = std::fs::read(&clip).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle..middle + 5_000].fill(0x5a);
+    std::fs::write(&clip, &bytes).unwrap();
+    let mut req = bench.request(&clip, "cut.mp4", (1_000, 13_000), 0);
+    req.edits.cut_ranges = vec![CutRangeMs { start_ms: 2_000, end_ms: 3_000 }];
+    // A new clip keeps what there is; in place of the recording it is refused.
+    assert_eq!(run_export(&req, |_| {}).unwrap().duration_ms, 11_000);
+    assert!(bench.pictures(&req.output_path).len() < 650);
+    std::fs::remove_file(&req.output_path).unwrap();
+    req.replaces_original = true;
+    assert_eq!(format!("{:#}", run_export(&req, |_| {}).unwrap_err()), PART_UNREADABLE);
+    bench.holds_only(&["clip.mp4"]);
+}
+
+#[test]
+#[ignore = "uses the graphics card's encoder"]
+fn a_trim_that_is_encoded_again_has_the_same_pictures_at_the_same_times() {
+    let Some(mut bench) = Bench::new("encoded") else { return };
+    bench.encoder = AV1;
+    let clip = bench.clip(
+        "clip.mp4",
+        10,
+        2,
+        ",settb=1/60000,setpts='(N/60+gte(N,200)*0.007+gte(N,300)*0.7)/TB'",
+    );
+    let times: Vec<f64> = Mp4Index::read(&clip).unwrap().video.shown().iter().map(|f| f.at).collect();
+    let whole = bench.sound(&clip, 1);
+    let ms = |picture: usize| (times[picture] * 1000.0) as u64 + 1;
+    let sdr = |use_av1| ExportMode::GpuToneMapSdr { tonemap: ToneMapParams::default(), use_av1 };
+    let discord = ExportMode::DiscordAutoFit {
+        limit_mb: 10,
+        use_av1: false,
+        tonemap: ToneMapParams::default(),
+        copy_to_clipboard: false,
+    };
+    for (name, mode) in [("sdr", sdr(false)), ("av1", sdr(true)), ("discord", discord)] {
+        for (first, last) in [(181, 260), (199, 300), (250, 400), (437, 560)] {
+            let mut req = bench.request(&clip, "cut.mp4", (ms(first), ms(last) + 1), 2);
+            req.mode = mode.clone();
+            req.supports_av1_hw = true;
+            req.replaces_original = true;
+            let result = run_export(&req, |_| {}).unwrap();
+            let shown: Vec<u32> = (first as u32..=last as u32).collect();
+            assert_eq!(bench.pictures(&result.output_path), shown, "{name} {first}");
+            let cut = Mp4Index::read(&result.output_path).unwrap();
+            for (cut, whole) in cut.video.shown().iter().zip(&times[first..]) {
+                assert!((cut.at - (whole - times[first])).abs() < 0.0001, "{name} {first}");
+            }
+            assert_eq!(result.hidden_lead_ms, 0, "{name} {first}");
+            assert!(!result.video_stream_copied);
+            let sound = bench.sound(&result.output_path, 1);
+            let near = (times[first] * 48_000.0).round() as i64;
+            assert_eq!(
+                found_at(&sound[1_024..], &whole, near + 1_024).is_some(),
+                name != "discord",
+                "{name} {first}"
+            );
+        }
+    }
+
+    // Two pieces, then slower and faster.
+    let mut req = bench.request(&clip, "cut.mp4", (ms(20), ms(350) + 1), 2);
+    req.edits.cut_ranges = vec![CutRangeMs { start_ms: ms(100), end_ms: ms(190) }];
+    let pieces: Vec<u32> = (20..100).chain(190..=350).collect();
+    req.replaces_original = true;
+    for (speed, all) in [(1.0, true), (0.5, true), (2.0, false)] {
+        req.edits.speed = speed;
+        let result = run_export(&req, |_| {}).unwrap();
+        let shown = bench.pictures(&result.output_path);
+        if all {
+            assert_eq!(shown, pieces, "{speed}");
+        } else {
+            assert!(shown.iter().all(|n| pieces.contains(n)) && shown.len() * 2 >= pieces.len() - 4, "{speed}: {shown:?}");
+        }
+        let secs = (times[100] - times[20] + times[351] - times[190]) / speed as f64;
+        assert!((result.duration_ms as f64 / 1000.0 - secs).abs() < 0.05, "{speed}: {}", result.duration_ms);
     }
 }
 
