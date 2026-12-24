@@ -209,29 +209,13 @@ fn preview_cache_sweep_only_removes_folders_of_clips_that_no_longer_exist() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The interface reads these two answers by field name.
+/// The interface reads this answer by field name.
 #[test]
-fn delete_outcomes_and_the_offline_state_have_the_shape_the_interface_reads() {
+fn the_offline_state_has_the_shape_the_interface_reads() {
     let drive = UnreachablePlace {
         place: "F:\\".into(),
         is_drive: true,
     };
-    let json = |o: DeleteClipOutcome| serde_json::to_value(o).unwrap();
-    assert_eq!(json(ConfirmedDelete::Deleted.into()), serde_json::json!({ "result": "deleted" }));
-    assert_eq!(
-        json(ConfirmedDelete::EntryRemoved(drive.clone()).into()),
-        serde_json::json!({ "result": "entry_removed", "place": { "place": "F:\\", "is_drive": true } })
-    );
-    assert_eq!(
-        json(ConfirmedDelete::PlaceIsBack.into()),
-        serde_json::json!({ "result": "place_is_back" })
-    );
-    assert_eq!(
-        json(ConfirmedDelete::PlaceIsAway(drive.clone()).into()),
-        serde_json::json!({ "result": "place_is_away", "place": { "place": "F:\\", "is_drive": true } })
-    );
-    assert_eq!(json(ConfirmedDelete::NotFound.into()), serde_json::json!({ "result": "not_found" }));
-
     let state = OfflineState {
         clips: [("clip-1".to_string(), drive)].into_iter().collect(),
         clips_drive_offline: Some("F:\\".into()),

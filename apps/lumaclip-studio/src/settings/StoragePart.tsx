@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getStorageOutlook, pickFolder } from "../api";
+import { getStorageOutlook, openClipsFolder, pickFolder } from "../api";
 import { config } from "../state/config";
 import type { StorageOutlook } from "../types";
 import { count } from "../utils/format";
@@ -107,6 +107,7 @@ function FolderRow({ outlook }: { outlook: StorageOutlook | null }) {
         value={folder}
         onChange={(path) => change((d) => (d.buffer.clips_dir = path))}
         pick={() => pickFolder("Choose the folder for your clips")}
+        open={problem || isOther ? undefined : openClipsFolder}
       />
     </Row>
   );
