@@ -3,6 +3,10 @@
 
 use crate::jobs::NOT_BUILT;
 use crate::*;
+use lumaclip_core::lost::{OwnFileName, UnlistedVideo};
+use lumaclip_core::HdrLightStats;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 /// A video in the clips folder that the Library does not know.
 #[derive(Debug, Clone, Serialize)]
@@ -55,16 +59,262 @@ pub(crate) async fn copy_clip_files(_state: State<'_, StudioState>, clip_ids: Ve
     Err(NOT_BUILT.into())
 }
 
+/// The videos in the clips folder that no clip names, newest first.
 #[tauri::command]
-pub(crate) async fn find_lost_clips(_state: State<'_, StudioState>) -> Result<Vec<LostClip>, String> {
-    Ok(Vec::new())
+pub(crate) async fn find_lost_clips(state: State<'_, StudioState>) -> Result<Vec<LostClip>, String> {
+    let paths = state.paths.clone();
+    let making = is_making_clips(&state);
+    tokio::task::spawn_blocking(move || -> Result<Vec<LostClip>, String> {
+        let mut lost = lost_videos(&paths, making)?.1;
+        lost.sort_by(|a, b| b.modified.cmp(&a.modified));
+        Ok(lost
+            .into_iter()
+            .map(|video| LostClip {
+                path: video.path.to_string_lossy().into_owned(),
+                file_size_bytes: video.file_size_bytes,
+                modified_ms: video.modified.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Adds files that [`find_lost_clips`] found; says how many became clips.
 #[tauri::command]
-pub(crate) async fn add_lost_clips(_state: State<'_, StudioState>, paths: Vec<String>) -> Result<u32, String> {
-    let _ = paths;
-    Err(NOT_BUILT.into())
+pub(crate) async fn add_lost_clips(state: State<'_, StudioState>, paths: Vec<String>) -> Result<u32, String> {
+    let chosen: HashSet<String> = paths.into_iter().collect();
+    let paths = state.paths.clone();
+    let making = is_making_clips(&state);
+    let recorder = Arc::clone(&state.recorder);
+    tokio::task::spawn_blocking(move || -> Result<u32, String> {
+        // A second click waits, and then finds that there is nothing left to add.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Looked for again: only what is in the clips folder and still without a clip can
+        // be added, whatever the window asks for.
+        let (cat, mut videos) = lost_videos(&paths, making)?;
+        videos.retain(|v| chosen.contains(v.path.to_string_lossy().as_ref()));
+        let ffmpeg = load_config_for(&paths)?.ffmpeg_path;
+        let ffmpeg = resolve_ffmpeg_binary(ffmpeg.as_deref()).map_err(|e| format!("{e:#}"))?;
+
+        // First the clips that are in the Library and have lost their file.
+        let mut added = cat.reattach_videos(&videos).map_err(|e| format!("{e:#}"))?;
+        videos.retain(|v| !added.iter().any(|(_, file)| *file == v.path));
+
+        let games = cat.games_by_file_name().map_err(|e| format!("{e:#}"))?;
+        // The Library has the newest entry first.
+        videos.sort_by_key(recorded_at);
+        let mut refused = 0;
+        for video in videos {
+            let Some(facts) = VideoFacts::read(&ffmpeg, &video.path)? else {
+                tracing::info!("Not added to the Library, it cannot be read: {}", video.path.display());
+                refused += 1;
+                continue;
+            };
+            let clip = clip_from_file(&video, facts, &games, chrono::Utc::now());
+            if !cat.is_listed(&video.path).map_err(|e| format!("{e:#}"))? {
+                cat.insert_clip(&clip).map_err(|e| format!("{e:#}"))?;
+                added.push((clip.id, video.path));
+            }
+        }
+        if added.is_empty() && refused > 0 {
+            return Err("LumaClip cannot open these videos. They may be damaged, or in a format that it does not play.".into());
+        }
+        for (id, _) in &added {
+            recorder.thumbnails.request(id);
+        }
+        Ok(added.len() as u32)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// A clip is being saved, trimmed or made right now: its file comes before its entry.
+fn is_making_clips(state: &StudioState) -> bool {
+    !state.recorder.telemetry_snapshot().saves_in_progress.is_empty()
+        || !state.jobs.unfinished().is_empty()
+        || state.active_export_cancel.lock().is_ok_and(|active| active.is_some())
+}
+
+/// With a connection of its own: looking through a large folder on a slow drive must not
+/// keep the Library waiting.
+fn lost_videos(paths: &LumaClipPaths, making: bool) -> Result<(ClipCatalog, Vec<UnlistedVideo>), String> {
+    let cfg = load_config_for(paths)?;
+    let clips_dir = resolve_storage_layout(&cfg.buffer.clips_dir).clips_dir;
+    if let Some(drive) = ClipCatalog::offline_drive(&clips_dir) {
+        return Err(format!(
+            "{drive} is not connected, and that is where your clips are saved. Reconnect it and look again."
+        ));
+    }
+    let cat = ClipCatalog::open(&paths.db_file).map_err(|e| format!("{e:#}"))?;
+    let mut videos = if clips_dir.is_dir() {
+        cat.unlisted_videos(&clips_dir).map_err(|e| format!("{e:#}"))?
+    } else {
+        Vec::new()
+    };
+    let now = SystemTime::now();
+    videos.retain(|v| is_left_alone(now, v.modified, making) && !is_being_written(&v.path));
+    Ok((cat, videos))
+}
+
+/// Nothing has happened to the file for a while. LumaClip makes a file first and adds the
+/// clip a moment later; such a file is not lost.
+fn is_left_alone(now: SystemTime, modified: SystemTime, making: bool) -> bool {
+    let quiet = Duration::from_secs(if making { 120 } else { 30 });
+    // A time that is still to come was written by a clock that is wrong.
+    now.duration_since(modified).map_or(true, |age| age >= quiet)
+}
+
+/// Somebody has it open for writing: Explorer is still copying it, for example.
+fn is_being_written(file: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_DELETE: u32 = 4;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(file)
+        .is_err()
+}
+
+/// What a clip needs to know about its file.
+#[derive(Debug, Clone, PartialEq)]
+struct VideoFacts {
+    duration_ms: u64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: ClipCodec,
+    is_hdr: bool,
+    /// Brightest pixel and brightest average, in nits.
+    light: (u16, u16),
+    /// The names of the sound tracks.
+    tracks: Vec<String>,
+}
+
+impl VideoFacts {
+    /// Asks ffprobe, at below-normal priority. `None`: this is no video that LumaClip can open.
+    fn read(ffmpeg: &Path, file: &Path) -> Result<Option<Self>, String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        let answer = std::process::Command::new(lumaclip_export::ffmpeg::resolve_ffprobe_binary(ffmpeg))
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,color_transfer\
+                 :stream_disposition=attached_pic:stream_tags=handler_name:stream_side_data=max_content,max_average",
+                "-of",
+                "json",
+            ])
+            .arg(file)
+            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+            .output()
+            .map_err(|e| format!("FFmpeg was not found. LumaClip needs it to read these videos ({e})."))?;
+        Ok(serde_json::from_slice(&answer.stdout).ok().as_ref().and_then(Self::from_ffprobe))
+    }
+
+    fn from_ffprobe(answer: &serde_json::Value) -> Option<Self> {
+        let streams = answer["streams"].as_array()?;
+        // A cover picture is a video stream as well.
+        let video = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)?;
+        let secs: f64 = answer["format"]["duration"].as_str()?.parse().ok()?;
+        let side = |name: &str| video[name].as_u64().filter(|v| (1..=16_384).contains(v)).map(|v| v as u32);
+        let rate = video["avg_frame_rate"].as_str().and_then(|rate| {
+            let (frames, secs) = rate.split_once('/')?;
+            Some(frames.parse::<f64>().ok()? / secs.parse::<f64>().ok()?)
+        });
+        let light = |name: &str| {
+            let sides = video["side_data_list"].as_array().into_iter().flatten();
+            sides.filter_map(|side| side[name].as_u64()).max().unwrap_or(0).min(10_000) as u16
+        };
+        let name = |stream: &serde_json::Value| stream["tags"]["handler_name"].as_str().map(str::to_string);
+        // In other files that is the name of the program that wrote them.
+        let ours = name(video).as_deref() == Some("LumaClip Video");
+        Some(Self {
+            duration_ms: (secs.is_finite() && secs > 0.0).then(|| (secs * 1000.0).round() as u64)?,
+            width: side("width")?,
+            height: side("height")?,
+            fps: rate.filter(|fps| (1.0..1000.0).contains(fps)).map_or(60, |fps| fps.round() as u32),
+            codec: ClipCodec::from_ffmpeg_name(video["codec_name"].as_str()?)?,
+            is_hdr: video["color_transfer"] == "smpte2084",
+            light: (light("max_content"), light("max_average")),
+            tracks: streams
+                .iter()
+                .filter(|s| s["codec_type"] == "audio")
+                .enumerate()
+                .map(|(n, s)| name(s).filter(|_| ours).unwrap_or_else(|| format!("Track {}", n + 1)))
+                .collect(),
+        })
+    }
+}
+
+fn own_name(video: &UnlistedVideo) -> Option<OwnFileName> {
+    OwnFileName::read(&video.path.file_stem()?.to_string_lossy())
+}
+
+/// As the name says it, else when the file was last written.
+fn recorded_at(video: &UnlistedVideo) -> chrono::DateTime<chrono::Utc> {
+    own_name(video).map_or_else(|| video.modified.into(), |own| own.recorded_at)
+}
+
+/// `games`: see [`ClipCatalog::games_by_file_name`].
+fn clip_from_file(
+    video: &UnlistedVideo,
+    facts: VideoFacts,
+    games: &HashMap<String, (String, String)>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ClipRecord {
+    let stem = video.path.file_stem().unwrap_or_default().to_string_lossy().trim().to_string();
+    let own = own_name(video);
+    let recorded_at = recorded_at(video);
+    let (game_name, game_exe) = match &own {
+        Some(own) => games
+            .get(&own.game.to_lowercase())
+            .cloned()
+            .unwrap_or_else(|| (own.game.replace('_', " "), "unknown.exe".into())),
+        None => ("Other videos".into(), "unknown.exe".into()),
+    };
+    ClipRecord {
+        id: Uuid::new_v4().to_string(),
+        title: match &own {
+            // The title a saved clip gets.
+            Some(own) if !own.extended => format!(
+                "{game_name} — {}{}",
+                recorded_at.with_timezone(&chrono::Local).format("%b %d %H:%M"),
+                if own.trimmed { " (Trim)" } else { "" }
+            ),
+            _ => stem,
+        },
+        game_name,
+        game_exe,
+        file_path: video.path.clone(),
+        // When the space for clips is used up, the oldest by this time go first and those
+        // of the last days stay. An old video that was only just added is not the first.
+        created_at: now,
+        recorded_at: Some(recorded_at),
+        duration_ms: facts.duration_ms,
+        width: facts.width,
+        height: facts.height,
+        fps: facts.fps,
+        codec: facts.codec,
+        is_hdr: facts.is_hdr,
+        hdr_stats: HdrLightStats { max_cll: facts.light.0, max_fall: facts.light.1 },
+        file_size_bytes: video.file_size_bytes,
+        tracks: facts
+            .tracks
+            .into_iter()
+            .enumerate()
+            .map(|(n, name)| AudioTrackMeta { index: n as u8, name, sample_rate: 48_000, channels: 2 })
+            .collect(),
+        origin: ClipOrigin::Added,
+        ..Default::default()
+    }
 }
 
 #[tauri::command]
@@ -76,4 +326,154 @@ pub(crate) async fn list_catalogue_copies(_state: State<'_, StudioState>) -> Res
 pub(crate) async fn restore_catalogue_copy(_state: State<'_, StudioState>, name: String) -> Result<u32, String> {
     let _ = name;
     Err(NOT_BUILT.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWN_NAME: &str = "Hades_II_2026-03-14_20-11-05_123_1a2b3c4d";
+
+    fn facts() -> VideoFacts {
+        VideoFacts {
+            duration_ms: 60_000,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            codec: ClipCodec::Av110Bit,
+            is_hdr: true,
+            light: (812, 203),
+            tracks: vec!["Game".into(), "Microphone".into()],
+        }
+    }
+
+    fn video(name: &str) -> UnlistedVideo {
+        UnlistedVideo {
+            path: Path::new(r"D:\Clips").join(name),
+            file_size_bytes: 5_000_000,
+            modified: UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        }
+    }
+
+    fn clip(name: &str, games: &HashMap<String, (String, String)>) -> ClipRecord {
+        clip_from_file(&video(name), facts(), games, chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap())
+    }
+
+    #[test]
+    fn a_clip_that_lost_its_entry_gets_the_one_it_would_have_had() {
+        let games = HashMap::from([("hades_ii".to_string(), ("Hades II".to_string(), "Hades2.exe".to_string()))]);
+        let found = clip(&format!("{OWN_NAME}.mp4"), &games);
+        assert_eq!((found.game_name.as_str(), found.game_exe.as_str()), ("Hades II", "Hades2.exe"));
+        assert_eq!(found.title, "Hades II — Mar 14 20:11");
+        assert_eq!(found.origin, ClipOrigin::Added);
+        assert_eq!(found.recorded_at, OwnFileName::read(OWN_NAME).map(|own| own.recorded_at));
+        assert_eq!((found.duration_ms, found.file_size_bytes, found.is_hdr), (60_000, 5_000_000, true));
+        assert_eq!((found.hdr_stats.max_cll, found.hdr_stats.max_fall), (812, 203));
+        let tracks: Vec<_> = found.tracks.iter().map(|t| (t.index, t.name.as_str())).collect();
+        assert_eq!(tracks, [(0, "Game"), (1, "Microphone")]);
+
+        // A game that has no other clip: as well as the file name tells it.
+        let found = clip(&format!("{OWN_NAME}_trim_5e6f7a8b.mp4"), &HashMap::new());
+        assert_eq!((found.game_name.as_str(), found.title.as_str()), ("Hades II", "Hades II — Mar 14 20:11 (Trim)"));
+    }
+
+    #[test]
+    fn an_old_video_that_was_just_added_is_not_the_oldest_clip() {
+        let found = clip("First win.mp4", &HashMap::new());
+        assert_eq!(found.happened_at().timestamp(), 1_800_000_000);
+        assert_eq!(found.created_at.timestamp(), 1_900_000_000);
+    }
+
+    #[test]
+    fn a_name_that_somebody_typed_is_the_title() {
+        let found = clip("First win.mp4", &HashMap::new());
+        assert_eq!((found.title.as_str(), found.game_name.as_str()), ("First win", "Other videos"));
+        let named = format!("{OWN_NAME} first win");
+        let found = clip(&format!("{named}.mp4"), &HashMap::new());
+        assert_eq!((found.title, found.game_name.as_str()), (named, "Hades II"));
+    }
+
+    #[test]
+    fn ffprobe_says_what_a_clip_needs_to_know() {
+        let read = |answer: &str| VideoFacts::from_ffprobe(&serde_json::from_str(answer).unwrap());
+        let own = r#"{ "streams": [
+            { "codec_name": "av1", "codec_type": "video", "width": 2560, "height": 1440,
+              "color_transfer": "smpte2084", "avg_frame_rate": "60/1", "disposition": { "attached_pic": 0 },
+              "tags": { "handler_name": "LumaClip Video" },
+              "side_data_list": [ {}, { "max_content": 812, "max_average": 203 } ] },
+            { "codec_name": "aac", "codec_type": "audio", "avg_frame_rate": "0/0", "tags": { "handler_name": "Game" } },
+            { "codec_name": "aac", "codec_type": "audio", "avg_frame_rate": "0/0", "tags": { "handler_name": "Microphone" } }
+          ], "format": { "duration": "60.000000" } }"#;
+        assert_eq!(read(own), Some(facts()));
+
+        // From another program: a cover picture, an odd rate, names that mean nothing here.
+        let other = r#"{ "streams": [
+            { "codec_name": "mjpeg", "codec_type": "video", "width": 9, "height": 9, "disposition": { "attached_pic": 1 } },
+            { "codec_name": "aac", "codec_type": "audio", "tags": { "handler_name": "SoundHandler" } },
+            { "codec_name": "h264", "codec_type": "video", "width": 1920, "height": 1080, "avg_frame_rate": "60000/1001" }
+          ], "format": { "duration": "1.5" } }"#;
+        let facts = read(other).unwrap();
+        assert_eq!((facts.codec, facts.width, facts.fps, facts.is_hdr), (ClipCodec::H264, 1920, 60, false));
+        assert_eq!((facts.duration_ms, facts.tracks), (1500, vec!["Track 1".to_string()]));
+
+        for no_clip in [
+            r#"{}"#,
+            r#"{ "streams": [], "format": { "duration": "3" } }"#,
+            r#"{ "streams": [ { "codec_type": "audio" } ], "format": { "duration": "3" } }"#,
+            // Not a codec that LumaClip opens.
+            r#"{ "streams": [ { "codec_name": "vp9", "codec_type": "video", "width": 9, "height": 9 } ], "format": { "duration": "3" } }"#,
+            // Broken off before its length was written.
+            r#"{ "streams": [ { "codec_name": "h264", "codec_type": "video", "width": 9, "height": 9 } ], "format": {} }"#,
+        ] {
+            assert_eq!(read(no_clip), None, "{no_clip}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_being_made_is_not_lost() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let ago = |secs| now - Duration::from_secs(secs);
+        assert!(!is_left_alone(now, ago(20), false));
+        assert!(is_left_alone(now, ago(40), false));
+        assert!(!is_left_alone(now, ago(40), true));
+        assert!(is_left_alone(now, ago(200), true));
+        assert!(is_left_alone(now, now + Duration::from_secs(9000), false));
+
+        let file = std::env::temp_dir().join(format!("lumaclip_lost_{}.mp4", Uuid::new_v4()));
+        let writer = std::fs::File::create(&file).unwrap();
+        assert!(is_being_written(&file));
+        drop(writer);
+        // Being watched is no reason to leave it out.
+        let reader = std::fs::File::open(&file).unwrap();
+        assert!(!is_being_written(&file));
+        drop(reader);
+        std::fs::remove_file(&file).unwrap();
+        assert!(is_being_written(&file), "a file that is gone is not offered either");
+    }
+
+    /// A real file, when FFmpeg is on this computer.
+    #[test]
+    fn a_video_is_read_with_ffprobe() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_read_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = resolve_ffmpeg_binary(None).unwrap();
+        let file = dir.join("Größe & 100%.mp4");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc=size=320x180:rate=30:duration=2")
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"])
+            .arg(&file)
+            .status();
+        if made.is_ok_and(|s| s.success()) {
+            let facts = VideoFacts::read(&ffmpeg, &file).unwrap().expect("a video");
+            assert_eq!((facts.width, facts.height, facts.fps, facts.codec), (320, 180, 30, ClipCodec::H264));
+            assert!((1_900..=2_100).contains(&facts.duration_ms), "{}", facts.duration_ms);
+            assert_eq!(facts.tracks, ["Track 1"]);
+            std::fs::write(dir.join("text.mp4"), "no video").unwrap();
+            assert_eq!(VideoFacts::read(&ffmpeg, &dir.join("text.mp4")), Ok(None));
+            assert!(VideoFacts::read(&dir.join("none").join("ffmpeg.exe"), &file).is_ok());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

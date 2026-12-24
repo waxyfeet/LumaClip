@@ -30,6 +30,8 @@ pub struct OwnFileName {
     /// The name of the game, as far as a file name can hold it.
     pub game: String,
     pub recorded_at: DateTime<Utc>,
+    /// A part of a clip.
+    pub trimmed: bool,
     /// Somebody added something to the name.
     pub extended: bool,
 }
@@ -42,7 +44,8 @@ impl OwnFileName {
             let time = stem.get(at + 1..at + 24)?;
             let time = NaiveDateTime::parse_from_str(time, "%Y-%m-%d_%H-%M-%S_%3f").ok()?;
             stem.get(at + 24..at + 33)?.strip_prefix('_').filter(|id| is_id(id))?;
-            let mut rest = &stem[at + 33..];
+            let after = &stem[at + 33..];
+            let mut rest = after;
             while let Some((id, more)) = rest.strip_prefix("_trim_").and_then(|r| r.split_at_checked(8)) {
                 if !is_id(id) {
                     break;
@@ -53,6 +56,7 @@ impl OwnFileName {
                 game: stem[..at].to_string(),
                 // The name has the time of the clock on the wall.
                 recorded_at: Local.from_local_datetime(&time).earliest()?.to_utc(),
+                trimmed: rest.len() < after.len(),
                 extended: !rest.is_empty(),
             })
         })
@@ -636,16 +640,17 @@ mod tests {
             let time = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.3f").unwrap();
             Local.from_local_datetime(&time).earliest().unwrap().to_utc()
         };
-        let own = |stem: &str| OwnFileName::read(stem).map(|own| (own.game, own.recorded_at, own.extended));
-        let at = local("2026-03-14 20:11:05.123");
-        assert_eq!(own(OWN_NAME), Some(("Hades_II".into(), at, false)));
-        assert_eq!(own(&format!("{OWN_NAME}_trim_5e6f7a8b_trim_00000000")), Some(("Hades_II".into(), at, false)));
-        assert_eq!(own(&format!("{OWN_NAME} the boss")), Some(("Hades_II".into(), at, true)));
-        assert_eq!(own(&format!("{OWN_NAME}_trim_5e6f")), Some(("Hades_II".into(), at, true)));
-        assert_eq!(
-            own("ドラゴン_2026-03-14_20-11-05_123_1a2b3c4d").map(|(game, ..)| game),
-            Some("ドラゴン".into())
-        );
+        let recorded_at = local("2026-03-14 20:11:05.123");
+        let named = |game: &str, trimmed, extended| {
+            Some(OwnFileName { game: game.into(), recorded_at, trimmed, extended })
+        };
+        let own = OwnFileName::read;
+        assert_eq!(own(OWN_NAME), named("Hades_II", false, false));
+        assert_eq!(own(&format!("{OWN_NAME}_trim_5e6f7a8b")), named("Hades_II", true, false));
+        assert_eq!(own(&format!("{OWN_NAME}_trim_5e6f7a8b_trim_00000000")), named("Hades_II", true, false));
+        assert_eq!(own(&format!("{OWN_NAME} the boss")), named("Hades_II", false, true));
+        assert_eq!(own(&format!("{OWN_NAME}_trim_5e6f")), named("Hades_II", false, true));
+        assert_eq!(own("ドラゴン_2026-03-14_20-11-05_123_1a2b3c4d"), named("ドラゴン", false, false));
         for other in [
             "",
             "First win",
