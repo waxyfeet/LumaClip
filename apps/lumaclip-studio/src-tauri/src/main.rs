@@ -12,6 +12,7 @@ mod events;
 mod jobs;
 mod keys;
 mod light;
+mod log_file;
 mod main_window;
 mod media_server;
 mod sessions;
@@ -83,8 +84,8 @@ use windows::Win32::UI::Shell::{
     FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
-    HWND_BROADCAST, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_RESTORE, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, MessageBoxW, PostMessageW, RegisterWindowMessageW, ASFW_ANY,
+    HWND_BROADCAST, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL,
 };
 
 fn main() {
@@ -150,9 +151,9 @@ fn main() {
         }
     };
 
-    init_gui_file_logging(&paths);
-    install_panic_hook(paths.data_dir.join("lumaclip.log"));
-    tracing::info!("Starting LumaClip Studio GUI (log={})", paths.data_dir.join("lumaclip.log").display());
+    log_file::start(&paths.data_dir);
+    install_panic_hook(paths.data_dir.join(log_file::LOG));
+    tracing::info!("LumaClip {} starts", env!("CARGO_PKG_VERSION"));
 
     let config = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
     {

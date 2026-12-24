@@ -45,16 +45,14 @@ pub(crate) fn acquire_single_instance_mutex(wake_existing: bool) -> Option<Owned
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(handle);
                     if wake_existing {
+                        // The one that runs opens or shows its window itself. Only the
+                        // program the user has just started may put a window in front, so
+                        // it passes that on.
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
                         let wm_show = RegisterWindowMessageW(tray::WAKE_STUDIO_MSG_NAME);
                         if wm_show != 0 {
                             let _ =
                                 PostMessageW(HWND_BROADCAST, wm_show, WPARAM(0), LPARAM(0));
-                        }
-                        if let Ok(hwnd) = FindWindowW(None, w!("LumaClip")) {
-                            if !hwnd.0.is_null() {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                                let _ = SetForegroundWindow(hwnd);
-                            }
                         }
                     }
                     return None;
@@ -106,36 +104,6 @@ pub(crate) fn spawn_codec_backfill(db_file: PathBuf, ffmpeg_override: Option<Pat
                 Err(e) => tracing::warn!("Could not check Library codec labels: {e:#}"),
             }
         });
-}
-
-pub(crate) fn init_gui_file_logging(paths: &LumaClipPaths) {
-    let log_path = paths.data_dir.join("lumaclip.log");
-    let _ = std::fs::create_dir_all(&paths.data_dir);
-    // Rotate instead of truncating: the previous session's log (including a panic record
-    // written just before a crash) is exactly what a diagnostics export needs.
-    let too_big = std::fs::metadata(&log_path)
-        .map(|m| m.len() > 2 * 1024 * 1024)
-        .unwrap_or(false);
-    if too_big {
-        let prev_path = paths.data_dir.join("lumaclip.prev.log");
-        let _ = std::fs::remove_file(&prev_path);
-        if std::fs::rename(&log_path, &prev_path).is_err() {
-            let _ = std::fs::copy(&log_path, &prev_path);
-            let _ = std::fs::write(&log_path, b"");
-        }
-    }
-    let file_res = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path);
-    if let Ok(file) = file_res {
-        let _ = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
-            .try_init();
-    } else {
-        let _ = tracing_subscriber::fmt().try_init();
-    }
 }
 
 pub(crate) fn install_panic_hook(log_file: PathBuf) {
@@ -216,10 +184,10 @@ pub(crate) fn spawn_ui_stall_watchdog(
                         warned = true;
                         let tel = recorder.telemetry_snapshot();
                         tracing::warn!(
-                            "MAIN_THREAD_STALL elapsed_ms={} state={:?} active_game={:?}",
+                            "MAIN_THREAD_STALL elapsed_ms={} state={:?} in_game={}",
                             elapsed_ms,
                             tel.state,
-                            tel.active_game
+                            tel.active_game.is_some()
                         );
                     }
                 }

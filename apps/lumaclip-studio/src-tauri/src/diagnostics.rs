@@ -1,3 +1,4 @@
+use crate::log_file;
 use anyhow::{Context, Result};
 use flate2::{write::DeflateEncoder, Compression};
 use lumaclip_capture::{probe_system_hardware, HardwareCapabilities};
@@ -452,10 +453,10 @@ pub fn create_sanitized_diagnostics_zip(
         let start = lines.len().saturating_sub(max_lines);
         Some(redact_log_details(&scrub(&lines[start..].join("\n"))))
     };
-    let recent_log = log_tail("lumaclip.log", 500)
+    let recent_log = log_tail(log_file::LOG, 500)
         .unwrap_or_else(|| "No lumaclip.log file recorded yet.".to_string());
     // The rotated log holds the end of the previous session(s), e.g. a crash record.
-    let previous_log = log_tail("lumaclip.prev.log", 300).unwrap_or_default();
+    let previous_log = log_tail(log_file::PREVIOUS_LOG, 300).unwrap_or_default();
 
     let zip_name = format!(
         "lumaclip-diagnostics-{}.zip",
