@@ -3,9 +3,13 @@ use anyhow::{anyhow, Context, Result};
 use lumaclip_core::{ColorSpaceEpoch, EncoderMode, ResolvedEncodeParams, VideoCodec};
 use std::ffi::c_void;
 use std::time::Instant;
-use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::core::{Interface, Owned};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext3, ID3D11Texture2D, D3D11_CONTEXT_TYPE_ALL,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_P010};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 pub const DEFAULT_GOP_SECS: u32 = 3;
 
@@ -98,12 +102,42 @@ pub struct EncodedVideoPacket {
     pub pts_us: i64,
     pub duration_us: i64,
     pub is_keyframe: bool,
+    /// How long the encoder takes for a picture that is ready, measured once a second. The
+    /// packets in between carry the last figure on; 0 until there is one.
     pub encode_time_ms: f32,
 }
 
 struct RegisteredSurface {
     _texture: ID3D11Texture2D,
     registered_ptr: NV_ENC_REGISTERED_PTR,
+}
+
+/// Tells when the graphics card has done what was queued for it, above all the conversion of
+/// the picture that is to be encoded.
+struct PictureReady {
+    context: ID3D11DeviceContext3,
+    event: Owned<HANDLE>,
+}
+
+impl PictureReady {
+    fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
+        unsafe {
+            Ok(Self {
+                context: device.GetImmediateContext()?.cast()?,
+                event: Owned::new(CreateEventW(None, false, false, None)?),
+            })
+        }
+    }
+
+    /// `false` when it took so long that there is something wrong.
+    fn wait(&self) -> bool {
+        unsafe {
+            // An answer that came too late the last time is none for this time.
+            let _ = ResetEvent(*self.event);
+            self.context.Flush1(D3D11_CONTEXT_TYPE_ALL, *self.event);
+            WaitForSingleObject(*self.event, 100) == WAIT_OBJECT_0
+        }
+    }
 }
 
 struct BitstreamLockGuard<'a> {
@@ -134,6 +168,10 @@ pub struct NvencEncoder {
     registered_pool: Vec<RegisteredSurface>,
     config: NvencSessionConfig,
     frame_index: u32,
+    /// `None`: the time the encoder takes cannot be measured, which is no reason not to record.
+    picture_ready: Option<PictureReady>,
+    /// See [`EncodedVideoPacket::encode_time_ms`].
+    encode_time_ms: f32,
 }
 
 unsafe impl Send for NvencEncoder {}
@@ -144,7 +182,8 @@ impl NvencEncoder {
         let api = load_nvenc_api()?;
         let session = open_dx11_session(api, device)?;
 
-        let result = unsafe {
+        // A closure, so that the session is closed after an error too.
+        let result = (|| unsafe {
             let mut guid_count = 0u32;
             let get_count = api.fns.nvEncGetEncodeGUIDCount.context("missing nvEncGetEncodeGUIDCount")?;
             let get_guids = api.fns.nvEncGetEncodeGUIDs.context("missing nvEncGetEncodeGUIDs")?;
@@ -177,7 +216,7 @@ impl NvencEncoder {
                 supports_hevc_10bit,
                 supports_split_frame,
             })
-        };
+        })();
 
         close_session(api, session);
         result
@@ -206,6 +245,8 @@ impl NvencEncoder {
             registered_pool: Vec::with_capacity(pool_textures.len()),
             config,
             frame_index: 0,
+            picture_ready: PictureReady::new(device).ok(),
+            encode_time_ms: 0.0,
         };
 
         unsafe {
@@ -487,6 +528,11 @@ impl NvencEncoder {
         pts_us: i64,
         force_idr: bool,
     ) -> Result<EncodedVideoPacket> {
+        // The encoder cannot begin before the picture is ready, and behind a demanding game
+        // that takes several times as long as the encoding. To know the encoder's own time,
+        // this thread does the waiting itself on one frame a second.
+        let measured = self.frame_index % self.config.fps.max(2) == 1
+            && self.picture_ready.as_ref().is_some_and(PictureReady::wait);
         let t0 = Instant::now();
         let slot = self
             .registered_pool
@@ -580,13 +626,16 @@ impl NvencEncoder {
 
                 drop(lock_guard);
                 self.frame_index = self.frame_index.wrapping_add(1);
+                if measured {
+                    self.encode_time_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                }
 
                 Ok(EncodedVideoPacket {
                     data: bytes,
                     pts_us: out_pts,
                     duration_us: out_dur.max(1_000_000 / self.config.fps.max(1) as i64),
                     is_keyframe,
-                    encode_time_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                    encode_time_ms: self.encode_time_ms,
                 })
             })();
 
@@ -637,10 +686,18 @@ fn open_dx11_session(api: &NvencApi, device: &ID3D11Device) -> Result<*mut c_voi
             .nvEncOpenEncodeSessionEx
             .context("missing nvEncOpenEncodeSessionEx")?;
         let mut encoder: *mut c_void = std::ptr::null_mut();
-        check_nv(
-            open_fn(params_uninit.as_mut_ptr(), &mut encoder),
-            "nvEncOpenEncodeSessionEx",
-        )?;
+        let status = open_fn(params_uninit.as_mut_ptr(), &mut encoder);
+        if status != _NVENCSTATUS::NV_ENC_SUCCESS {
+            // NVIDIA wants what there is of the session closed after a failure as well.
+            close_session(api, encoder);
+        }
+        if status == _NVENCSTATUS::NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY {
+            // The answer when every session the driver allows is taken.
+            return Err(anyhow!(
+                "too many programs are using the graphics card's video encoder at the same time"
+            ));
+        }
+        check_nv(status, "nvEncOpenEncodeSessionEx")?;
         Ok(encoder)
     }
 }
@@ -842,5 +899,136 @@ mod tests {
         assert_eq!(gop_length_frames(60), 180);
         assert_eq!(gop_length_frames(120), 360);
         assert_eq!(gop_length_frames(0), 3);
+    }
+
+    // ---- With the real encoder; skipped where there is none ------------------------
+
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
+
+    fn device_on(adapter: Option<&IDXGIAdapter>, kind: D3D_DRIVER_TYPE) -> Option<ID3D11Device> {
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                kind,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .ok()?;
+        }
+        device
+    }
+
+    fn nvidia_device() -> Option<ID3D11Device> {
+        const NVIDIA: u32 = 0x10DE;
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+        let adapter = (0..)
+            .map_while(|i| unsafe { factory.EnumAdapters(i).ok() })
+            .find(|a| unsafe { a.GetDesc() }.is_ok_and(|desc| desc.VendorId == NVIDIA))?;
+        device_on(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN)
+    }
+
+    fn texture(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.expect("texture");
+        texture.expect("texture")
+    }
+
+    /// A session as the recorder opens it, with its two pictures.
+    fn open_session(device: &ID3D11Device) -> Result<(NvencEncoder, [ID3D11Texture2D; 2])> {
+        let caps = NvencEncoder::probe_capabilities(device)?;
+        let mut config = sample_session_config(EncoderMode::Performance, false);
+        (config.width, config.height) = (1920, 1080);
+        if !caps.supports_av1_10bit {
+            config.codec = VideoCodec::Hevc10Bit;
+        }
+        let size = (config.width, config.height);
+        let pool = [(); 2].map(|()| texture(device, size, DXGI_FORMAT_P010));
+        Ok((NvencEncoder::new(device, &pool, config)?, pool))
+    }
+
+    #[test]
+    fn the_time_of_the_encoder_leaves_out_the_wait_for_the_graphics_card() {
+        let Some(device) = nvidia_device() else {
+            return eprintln!("skipped: no NVIDIA adapter");
+        };
+        let (mut encoder, pool) = match open_session(&device) {
+            Ok(opened) => opened,
+            Err(e) => return eprintln!("skipped: no encoder session here ({e:#})"),
+        };
+        let first = encoder.encode_pool_slot(0, 0, true).expect("encode");
+        assert_eq!(first.encode_time_ms, 0.0, "not measured yet");
+
+        // Ten milliseconds of work for the graphics card before the picture is ready, as
+        // behind a demanding game.
+        let big = [(); 2].map(|()| texture(&device, (3840, 2160), DXGI_FORMAT_R16G16B16A16_FLOAT));
+        unsafe {
+            let context = device.GetImmediateContext().expect("context");
+            for i in 0..150 {
+                context.CopyResource(&big[i % 2], &big[(i + 1) % 2]);
+            }
+            context.CopyResource(&pool[0], &pool[1]);
+        }
+        let started = Instant::now();
+        let second = encoder.encode_pool_slot(0, 16_667, false).expect("encode");
+        let whole_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let encode_ms = second.encode_time_ms;
+        eprintln!("the encoder took {encode_ms:.2} ms of the {whole_ms:.2} ms the call took");
+        assert!(encode_ms > 0.0 && encode_ms < whole_ms / 2.0);
+
+        let third = encoder.encode_pool_slot(0, 33_333, false).expect("encode");
+        assert_eq!(third.encode_time_ms, encode_ms, "measured once a second only");
+    }
+
+    /// After a lost graphics device everything is made anew, maybe many times before it works.
+    /// A driver allows only so many sessions at a time: one that was not closed would be missed.
+    #[test]
+    fn devices_and_sessions_can_be_made_anew_any_number_of_times() {
+        let software = device_on(None, D3D_DRIVER_TYPE_WARP);
+        for round in 0..20 {
+            let Some(device) = nvidia_device() else {
+                return eprintln!("skipped: no NVIDIA adapter");
+            };
+            match open_session(&device) {
+                Ok((mut encoder, _pool)) => {
+                    encoder.encode_pool_slot(0, 0, true).expect("encode");
+                }
+                Err(e) if round == 0 => {
+                    return eprintln!("skipped: no encoder session here ({e:#})");
+                }
+                Err(e) => panic!("round {round}: {e:#}"),
+            }
+            // Refused sessions leave nothing behind either.
+            if let Some(software) = &software {
+                assert!(NvencEncoder::probe_capabilities(software).is_err());
+            }
+        }
     }
 }

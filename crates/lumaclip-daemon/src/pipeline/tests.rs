@@ -2027,11 +2027,13 @@ fn both_encoder_modes_encode_new_and_repeated_frames_on_this_gpu() {
                                 .slot_index
                         };
                         let pts_us = i as i64 * 1_000_000 / i64::from(fps);
+                        let started = Instant::now();
                         let pkt = enc
                             .encode_pool_slot(slot, pts_us, i == 0)
                             .unwrap_or_else(|e| {
                                 panic!("{codec:?} {w}x{h}@{fps} {encoder_mode:?}: frame {i} was not encoded: {e:#}")
                             });
+                        let call_ms = started.elapsed().as_secs_f32() * 1000.0;
                         assert!(
                             !pkt.data.is_empty(),
                             "{codec:?} {w}x{h}@{fps} {encoder_mode:?}: frame {i} came back empty"
@@ -2045,7 +2047,7 @@ fn both_encoder_modes_encode_new_and_repeated_frames_on_this_gpu() {
                             } else {
                                 (&mut new_ms, &mut new_bytes)
                             };
-                            ms.push(pkt.encode_time_ms);
+                            ms.push(call_ms);
                             bytes.push(pkt.data.len() as f32);
                         }
                     }
