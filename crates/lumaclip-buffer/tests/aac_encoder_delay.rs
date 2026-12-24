@@ -157,7 +157,7 @@ fn mf_aac_output_lines_up_with_its_input() {
             delay.abs() <= 2,
             "the Media Foundation AAC encoder's output is {delay} samples late ({bitrate} kbit/s, \
              packets of {packet_frames} frames). The recorder's audio clock assumes 0: \
-             AudioTimelineClock::next_emitted_frame_timing has to subtract this."
+             timeline::frame_times_us in lumaclip-audio has to subtract this."
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

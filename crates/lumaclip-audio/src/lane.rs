@@ -579,6 +579,7 @@ impl Lane {
                 let chosen = chosen.clone();
                 self.open_microphone(chosen.as_deref())
             }
+            // The Voice track has its own way: `follow_voice_programs`.
             LaneKind::Other | LaneKind::Voice => self.open_other(),
         }
     }
@@ -756,18 +757,23 @@ impl Lane {
         } else {
             self.problem.clone()
         };
-        let mut status = self.out.shown.status.lock();
-        if status.source != source || status.problem != problem {
+        let before = {
+            // The recorder's thread may be waiting to read this: nothing slow in here.
+            let mut status = self.out.shown.status.lock();
+            status.recording = source.is_some() && !self.out.is_broken;
+            (
+                std::mem::replace(&mut status.source, source.clone()),
+                std::mem::replace(&mut status.problem, problem.clone()),
+            )
+        };
+        if before.0 != source || before.1 != problem {
             tracing::info!(
-                "Track {}: listening to {}{}",
+                "Track {}: listening to {}. {}",
                 self.out.track_name,
                 source.as_deref().unwrap_or("nothing"),
-                problem.as_deref().map(|p| format!(" ({p})")).unwrap_or_default(),
+                problem.as_deref().unwrap_or_default(),
             );
         }
-        status.recording = source.is_some() && !self.out.is_broken;
-        status.source = source;
-        status.problem = problem;
     }
 
     fn warn(&mut self, message: String) {
@@ -1007,9 +1013,14 @@ impl Output {
     }
 }
 
+/// How loud the louder half of a frame is: 10 ms, so that a single shot counts in full.
 fn loudness_db(pcm: &[i16]) -> f32 {
-    let energy: f64 = pcm.iter().map(|&s| (s as f64 / 32_768.0).powi(2)).sum();
-    let rms = (energy / pcm.len().max(1) as f64).sqrt() as f32;
+    let mut loudest = 0.0_f64;
+    for half in pcm.chunks(pcm.len().div_ceil(2).max(1)) {
+        let energy: f64 = half.iter().map(|&s| (s as f64 / 32_768.0).powi(2)).sum();
+        loudest = loudest.max(energy / half.len() as f64);
+    }
+    let rms = loudest.sqrt() as f32;
     if rms > 1e-6 {
         20.0 * rms.log10()
     } else {
@@ -1112,6 +1123,17 @@ mod tests {
         update_smoothed_peak_db(&atom, -96.0);
         let after_decay = f32::from_bits(atom.load(Ordering::Relaxed));
         assert!(after_decay < settled && after_decay > -30.0, "got {after_decay}");
+    }
+
+    #[test]
+    fn a_short_loud_sound_counts_in_full() {
+        assert_eq!(loudness_db(&[0; 2048]), -96.0);
+        assert_eq!(loudness_db(&[]), -96.0);
+        // Half of full scale is -6 dB, whether it lasts for the whole frame or for half of it.
+        let mut pcm = [16_384i16; 2048];
+        assert!((loudness_db(&pcm) + 6.02).abs() < 0.01);
+        pcm[..1024].fill(0);
+        assert!((loudness_db(&pcm) + 6.02).abs() < 0.01);
     }
 
     #[test]
