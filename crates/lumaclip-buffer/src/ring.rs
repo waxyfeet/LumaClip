@@ -61,11 +61,10 @@ const CRC32_TABLE: [u32; 256] = {
 
 /// The checksum of a GOP record (IEEE 802.3 CRC32, as in zip and PNG).
 ///
-/// Every GOP is checksummed when it is written to the ring and again each time it is read
-/// back, and saving a clip reads the whole replay twice. The table-driven loop this used
-/// to be handles one byte per step, about 250 MB a second: a two-minute replay at 20 Mbps
-/// spent over two of its three seconds here. `crc32fast` computes the same value with the
-/// processor's carry-less multiply, many times faster.
+/// Every GOP is checksummed when it is written and again when it is read back. A loop that
+/// handles one byte per step manages about 250 MB a second: more than a second for a
+/// two-minute replay at 20 Mbps. `crc32fast` computes the same value with the processor's
+/// carry-less multiply, many times faster.
 #[inline]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     crc32fast::hash(data)

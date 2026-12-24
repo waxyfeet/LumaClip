@@ -551,12 +551,9 @@ pub(super) fn finalize_saved_clip(
     drop(add_clip_to_library(&paths.db_file, &clip_id, |catalog| {
         catalog.insert_clip(&record)
     })?);
-    // Where the time of the pass that wrote this file went: reading the footage back,
-    // writing the file, the drive confirming it, the file getting its name (slow only when
-    // a scanner holds the new file), the library. On a slow drive writing and confirming
-    // are nearly all of it. A pass that was thrown away (the footage changes format
-    // part-way, or a first try failed) is not in these figures; it is in the total that
-    // the "Saved replay" line gives.
+    // Where the time went: reading the footage back, writing the file, the drive confirming
+    // it, the file getting its name (slow only when a scanner holds the new file), the
+    // library. On a slow drive writing and confirming are nearly all of it.
     tracing::info!(
         "Clip {clip_id}: {file_mb:.0} MB, {:.1} s of footage; read {} ms, written {} ms, drive flush {} ms, named {} ms, library {} ms",
         duration_ms as f64 / 1000.0,

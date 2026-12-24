@@ -10,6 +10,8 @@ use std::thread::JoinHandle;
 /// How much footage may wait for the drive: ten seconds at 200 Mbit/s.
 const MAX_WAITING_BYTES: u64 = 256 * 1024 * 1024;
 
+const STOPPED_UNEXPECTEDLY: &str = "The recording stopped unexpectedly.";
+
 /// Writes a manual recording without ever making the recorder wait. When the drive fails or
 /// does not keep up, the recording ends there: nothing more is taken, [`Self::failed`] says
 /// why, and everything up to that point can be saved.
@@ -97,7 +99,13 @@ impl SpillWriter {
             return false;
         }
         self.state.waiting_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.pieces.send(gop).is_ok()
+        let taken = self.pieces.send(gop).is_ok();
+        if !taken {
+            // The thread is gone. It has said why, unless it crashed: a recording must not
+            // end without a word then either.
+            let _ = self.state.failure.set(STOPPED_UNEXPECTEDLY.into());
+        }
+        taken
     }
 
     /// Why the recording has ended by itself, in words for the user. Never waits.
@@ -107,16 +115,16 @@ impl SpillWriter {
 
     /// Waits until everything is written and hands over the file. On a slow drive that takes
     /// a while: call it on the thread of the save, not on the one that records.
+    ///
+    /// An error, whose text is for the user, means that there is no file to save from.
     pub fn finish(self) -> Result<FinishedSpill> {
         drop(self.pieces);
-        let file = self
-            .thread
-            .join()
-            .map_err(|_| anyhow!("the thread that writes the recording stopped unexpectedly"))??;
-        Ok(FinishedSpill {
-            file,
-            failure: self.state.failure.get().cloned(),
-        })
+        let written = self.thread.join();
+        let failure = self.state.failure.get().cloned();
+        let file = written
+            .map_err(|_| anyhow!(STOPPED_UNEXPECTEDLY))?
+            .map_err(|e| e.context(failure.clone().unwrap_or_default()))?;
+        Ok(FinishedSpill { file, failure })
     }
 }
 
@@ -241,6 +249,26 @@ mod tests {
         let writer = SpillWriter::create(&folder.file("not a folder/manual_x.luma")).unwrap();
         wait_until("the failure was not noticed", || writer.failed().is_some());
         assert!(!writer.push(piece(0)));
-        assert!(writer.finish().is_err());
+        let why = writer.failed().unwrap().to_string();
+        assert!(why.starts_with(&drive_name(&folder.file("manual_x.luma"))));
+        assert_eq!(writer.finish().err().unwrap().to_string(), why);
+    }
+
+    #[test]
+    fn a_recording_never_ends_without_a_word() {
+        let folder = Folder::new("spill_crash");
+        let path = folder.file("manual_x.luma");
+        let writer = SpillWriter::start(&path, MAX_WAITING_BYTES, |file, gop| {
+            assert_ne!(gop.gop_id, 1, "a mistake in the program, made on purpose here");
+            file.push_gop(gop)
+        })
+        .unwrap();
+        writer.push(piece(0));
+        writer.push(piece(1));
+        wait_until("the end was not noticed", || !writer.push(piece(2)));
+        assert_eq!(writer.failed(), Some(STOPPED_UNEXPECTEDLY));
+        assert_eq!(writer.finish().err().unwrap().to_string(), STOPPED_UNEXPECTEDLY);
+        // What was written is still there, for the next start to find.
+        assert_eq!(ids(&path), [0]);
     }
 }
