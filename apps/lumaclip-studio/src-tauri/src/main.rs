@@ -22,6 +22,7 @@ mod startup;
 mod state;
 mod tray;
 mod tray_menu;
+mod usage;
 
 use autostart::*;
 use startup::*;
@@ -154,7 +155,11 @@ fn main() {
 
     log_file::start(&paths.data_dir);
     install_panic_hook(paths.data_dir.join(log_file::LOG));
-    tracing::info!("LumaClip {} starts", env!("CARGO_PKG_VERSION"));
+    tracing::info!(
+        "LumaClip {} starts (commit: {})",
+        env!("CARGO_PKG_VERSION"),
+        commands::shell::COMMIT.unwrap_or("not known")
+    );
 
     let config = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
     {
@@ -280,6 +285,7 @@ fn main() {
             commands::recorder::get_daemon_telemetry,
             commands::recorder::daemon_save_replay,
             commands::recorder::daemon_set_paused,
+            commands::recorder::take_picture,
             commands::recorder::daemon_drop_marker,
             commands::recorder::daemon_toggle_manual_record,
             commands::recorder::daemon_set_replay_enabled,

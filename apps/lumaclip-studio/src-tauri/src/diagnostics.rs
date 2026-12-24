@@ -30,6 +30,7 @@ struct FfmpegDiagInfo {
 #[derive(Debug, Serialize)]
 struct SystemDiagnostics {
     app_version: &'static str,
+    app_commit: Option<&'static str>,
     generated_at_utc: String,
     windows: WindowsOsInfo,
     hardware: Option<HardwareCapabilities>,
@@ -235,6 +236,7 @@ pub fn create_sanitized_diagnostics_zip(
     let (found, path, version) = probe_ffmpeg_status(cfg.ffmpeg_path.as_deref());
     let system = SystemDiagnostics {
         app_version: env!("CARGO_PKG_VERSION"),
+        app_commit: crate::commands::shell::COMMIT,
         generated_at_utc: Utc::now().to_rfc3339(),
         windows: query_windows_os_info(),
         hardware,
@@ -347,6 +349,7 @@ mod tests {
 
         let system = SystemDiagnostics {
             app_version: "1.2.1",
+            app_commit: Some("49f2e01"),
             generated_at_utc: "2026-12-25T10:00:00+00:00".into(),
             windows: WindowsOsInfo {
                 product_name: Some("Windows 11 Pro".into()),
@@ -423,7 +426,7 @@ mod tests {
             }
         };
         // The same place is shown in the same way everywhere.
-        has("system_info.json", &[r"D:\\[path]\\ffmpeg.exe", "Windows 11 Pro", "ffmpeg version 9.1"]);
+        has("system_info.json", &[r"D:\\[path]\\ffmpeg.exe", "Windows 11 Pro", "ffmpeg version 9.1", "49f2e01"]);
         has("config_redacted.json", &[r"D:\\[path]\\ffmpeg.exe", r#""save_replay": "Alt+F10""#, "av110_bit"]);
         has("config_redacted.json", &[r#""blocked_title_substrings": "[2 hidden]""#, r#""game_profiles": "[1 hidden]""#]);
         has("telemetry.json", &["no_microphone", "chrome.exe", "save-1", "Alt+F10 is taken by another program."]);

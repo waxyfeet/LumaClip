@@ -34,6 +34,13 @@ pub(crate) async fn daemon_set_paused(state: State<'_, StudioState>, paused: boo
         .map_err(|e| e.to_string())?
 }
 
+/// A picture of what is being recorded, as with the key. How it went is told as with the
+/// key too: by an event.
+#[tauri::command]
+pub(crate) fn take_picture(state: State<'_, StudioState>) {
+    state.recorder.send_take_screenshot();
+}
+
 #[tauri::command]
 pub(crate) async fn daemon_drop_marker(state: State<'_, StudioState>, label: Option<String>) -> Result<(), String> {
     let rec = Arc::clone(&state.recorder);
