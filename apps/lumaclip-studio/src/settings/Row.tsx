@@ -36,16 +36,25 @@ function useRows(): Rows {
 /** Whether a row is on the screen right now, apart from rows that have a say of their own. */
 function useIsShown() {
   const { found, asked, isRareOpen } = useRows();
-  const { draft } = useForm();
+  const { draft, changed } = useForm();
   const { card } = useHardware();
-  return (row: SettingsRow) =>
-    found
-      ? found.has(row.id)
-      : row.part !== "rare" || isRareOpen || row.id === asked || isUnusual(row, draft, card);
+  return (row: SettingsRow) => {
+    if (found) return found.has(row.id);
+    if (row.part !== "rare" || isRareOpen || row.id === asked) return true;
+    // One that has just been set back to normal does not vanish under the mouse.
+    return isUnusual(row, draft, card) || changed.some((id) => id === row.id);
+  };
+}
+
+interface PartProps {
+  id: SettingsPart;
+  /** Something that is true of all its rows. */
+  foot?: string;
+  children: ReactNode;
 }
 
 /** A part with its heading; without one of its rows it is not there. */
-export function Part({ id, children }: { id: SettingsPart; children: ReactNode }) {
+export function Part({ id, foot, children }: PartProps) {
   const { found, isRareOpen, setRareOpen } = useRows();
   const isShown = useIsShown();
   const mine = ROWS.filter((row: SettingsRow) => row.part === id);
@@ -63,6 +72,7 @@ export function Part({ id, children }: { id: SettingsPart; children: ReactNode }
         )}
       </h2>
       {children}
+      {foot && !found && <p className="set-foot small dim">{foot}</p>}
     </section>
   );
 }

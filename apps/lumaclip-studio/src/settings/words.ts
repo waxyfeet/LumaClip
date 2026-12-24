@@ -1,10 +1,11 @@
 // Sentences made from the settings: what they add up to, and what happens after Save.
 // They have to be true for every combination, so they are kept apart from the screen and tested.
 import type { AppConfig, RecorderHealth } from "../types";
-import { clock } from "../utils/format";
+import { clock, count } from "../utils/format";
 import { lengthName } from "../utils/recording";
 import { waitsForNextGame } from "../utils/settings";
 import { isSame } from "./normal";
+import type { RowId } from "./rows";
 
 /** A piece of a sentence; the strong ones are what was chosen. */
 export interface Piece {
@@ -103,3 +104,23 @@ export function waitingText(
   const kept = isUnderWay ? "the recording under way stays whole" : `the last ${clock(ready * 1000)} stay`;
   return `${what} from the next game, so that ${kept}.`;
 }
+
+/** The row an error of the program is about, by what it names. Null: none in particular. */
+export function rowOfError(text: string): RowId | null {
+  if (/start with windows/i.test(text)) return "autostart";
+  if (/clips folder/i.test(text)) return "clips-folder";
+  if (/(buffer|replay) folder/i.test(text)) return "replay-place";
+  return /ffmpeg/i.test(text) ? "ffmpeg" : null;
+}
+
+/** "3 changes: Keep ready, Quality and Sounds"; from the fourth on they are only counted. */
+export function changesText(names: readonly string[]): string {
+  const shown = names.length > 3 ? [...names.slice(0, 2), `${names.length - 2} more`] : names;
+  return names.length === 0 ? "" : `${count(names.length, "change")}: ${listed(shown)}`;
+}
+
+/** Whether less room is allowed for clips than before; 0 is no limit. */
+export const isLowerLimit = (before: AppConfig, after: AppConfig): boolean => {
+  const [was, now] = [before, after].map((c) => c.buffer.max_unstarred_storage_gb);
+  return now > 0 && (was === 0 || now < was);
+};

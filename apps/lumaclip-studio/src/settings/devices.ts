@@ -2,7 +2,9 @@
 // the settings only know their ids, and Windows forgets a name when the plug is pulled.
 import { useEffect, useState } from "react";
 import { listMicrophones, listMonitors } from "../api";
-import type { AudioDeviceInfo, MonitorInfo } from "../types";
+import { telemetry } from "../state/recorder";
+import { useStore } from "../state/store";
+import type { AudioDeviceInfo, HealthProblem, MonitorInfo } from "../types";
 
 const KEPT_AT = "device-names";
 const KEPT_AT_MOST = 40;
@@ -62,3 +64,7 @@ function useDevices<T extends Device>(list: () => Promise<T[]>): T[] | null {
 
 export const useScreens = (): MonitorInfo[] | null => useDevices(listMonitors);
 export const useMicrophones = (): AudioDeviceInfo[] | null => useDevices(listMicrophones);
+
+/** What the recorder says is wrong right now with something a row is about. */
+export const useProblem = (isIt: (problem: HealthProblem) => boolean): string | undefined =>
+  useStore(telemetry, (t) => t?.health.problems.find(isIt)?.text);

@@ -53,9 +53,12 @@ export function Popover({
     const size = new ResizeObserver(place);
     if (box.current) size.observe(box.current);
     window.addEventListener("resize", place);
+    // Its button moves away under it when the list around it is scrolled.
+    window.addEventListener("scroll", place, true);
     return () => {
       size.disconnect();
       window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
     };
   }, [anchor, align]);
 
@@ -128,7 +131,8 @@ export function Menu({ anchor, onClose, align, label, items, foot }: MenuProps) 
   useEffect(() => {
     if (ready.current) return;
     ready.current = true;
-    choices()[0]?.focus({ preventScroll: true });
+    const chosen = list.current?.querySelector<HTMLButtonElement>("[aria-checked=true]:not(:disabled)");
+    (chosen ?? choices()[0])?.focus({ preventScroll: true });
   });
 
   useKeys((key) => {

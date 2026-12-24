@@ -2,10 +2,9 @@ import { useState } from "react";
 import { playSound } from "../api";
 import { Switch } from "../kit/controls";
 import { Icon } from "../kit/icons";
-import { useHealth } from "../state/recorder";
 import { toastError } from "../state/toasts";
 import { Choice, type Option } from "./controls";
-import { nameBefore, useMicrophones } from "./devices";
+import { nameBefore, useMicrophones, useProblem } from "./devices";
 import { useField, useForm } from "./form";
 import { ProgramList } from "./ProgramList";
 import { ListButton, namesOf } from "./RecordingPart";
@@ -26,7 +25,6 @@ const SAVED_AFTER_MS = 700;
 
 export function SoundPart() {
   const { draft, change } = useForm();
-  const { problems } = useHealth();
   const [game, setGame] = useField((c) => c.audio.capture_game_track, (d, on: boolean) => (d.audio.capture_game_track = on));
   const [voice, setVoice] = useField((c) => c.audio.capture_voice_track, (d, on: boolean) => (d.audio.capture_voice_track = on));
   const [music, setMusic] = useField(
@@ -40,7 +38,7 @@ export function SoundPart() {
   const [notice, setNotice] = useField((c) => c.show_save_toast, (d, on: boolean) => (d.show_save_toast = on));
   const [isListOpen, setListOpen] = useState(false);
   const programs = draft.audio.voice_app_executables;
-  const voiceProblem = problems.find((p) => p.fix === "sound_settings" && /voice_|discord/i.test(p.code));
+  const voiceProblem = useProblem((p) => p.fix === "sound_settings" && /voice_|discord/i.test(p.code));
 
   return (
     <Part id="sound">
@@ -50,7 +48,7 @@ export function SoundPart() {
       <Row
         id="voice-chat"
         note={voice ? `${namesOf(programs) || "No program"}, on a track of its own` : "Off: your friends are not in the clips"}
-        warning={voice && programs.length === 0 ? "No program is on the list, so nobody is heard" : voiceProblem?.text}
+        warning={voice && programs.length === 0 ? "No program is on the list, so nobody is heard" : voiceProblem}
         below={
           isListOpen && (
             <ProgramList
@@ -93,7 +91,6 @@ export function SoundPart() {
 /** One that is unplugged stays chosen: Windows gives it the same id when it is back. */
 function MicrophoneRow() {
   const { draft, change } = useForm();
-  const { problems } = useHealth();
   const microphones = useMicrophones();
   const { capture_mic_track: on, mic_device_id } = draft.audio;
   const id = mic_device_id || null;
@@ -109,7 +106,7 @@ function MicrophoneRow() {
   if (missing) {
     options.push({ value: missing, name: `${nameBefore(missing) ?? "The one you chose"} (not connected)`, disabled: true });
   }
-  const problem = problems.find((p) => /mic/i.test(p.code));
+  const problem = useProblem((p) => /mic/i.test(p.code));
   const isSilent = missing !== null || (microphones !== null && microphones.length === 0);
   return (
     <Row
@@ -122,7 +119,7 @@ function MicrophoneRow() {
             ? missing
               ? "This microphone is not connected, so your voice is missing"
               : "Windows knows no microphone, so your voice is missing"
-            : problem?.text
+            : problem
       }
     >
       {on && (

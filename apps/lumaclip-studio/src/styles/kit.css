@@ -271,6 +271,10 @@
   padding: 24px;
   background: rgba(5, 6, 8, 0.72);
 }
+/* What was opened from a dialog lies on it, what was open before it stays below. */
+.cover ~ .popover {
+  z-index: 60;
+}
 .dialog {
   display: flex;
   flex-direction: column;

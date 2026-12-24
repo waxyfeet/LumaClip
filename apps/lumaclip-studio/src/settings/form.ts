@@ -18,6 +18,8 @@ export interface Form {
   change: (edit: (draft: AppConfig) => void) => void;
   /** Something that was typed is still being looked at: Save waits for it. */
   isChecking: boolean;
+  /** The last thing that was looked at is not there. */
+  checkFailed: boolean;
   checkWith: <T>(work: Promise<T>) => Promise<T>;
   /** Start with Windows as Windows sees it; null while that is not known. */
   autostart: AutostartState | null;
@@ -36,6 +38,16 @@ export function useForm(): Form {
 export function useField<T>(read: (c: AppConfig) => T, write: (draft: AppConfig, value: T) => void) {
   const { draft, change } = useForm();
   return [read(draft), (value: T) => change((d) => write(d, value))] as const;
+}
+
+/** Without the spaces around what was typed, and without a path where none was typed. */
+function withCleanPaths(draft: AppConfig): AppConfig {
+  const { buffer, ffmpeg_path } = draft;
+  return {
+    ...draft,
+    ffmpeg_path: ffmpeg_path?.trim() || null,
+    buffer: { ...buffer, clips_dir: buffer.clips_dir.trim(), ring_dir: buffer.ring_dir?.trim() || null },
+  };
 }
 
 /**
@@ -85,10 +97,15 @@ export function useSettingsForm() {
     });
   }, []);
 
-  const [checks, setChecks] = useState(0);
+  const [checks, setChecks] = useState({ running: 0, failed: false });
   const checkWith = useCallback(<T,>(work: Promise<T>) => {
-    setChecks((n) => n + 1);
-    return work.finally(() => setChecks((n) => n - 1));
+    setChecks(({ running }) => ({ running: running + 1, failed: false }));
+    const ended = (failed: boolean) => setChecks((c) => ({ running: c.running - 1, failed }));
+    work.then(
+      () => ended(false),
+      () => ended(true)
+    );
+    return work;
   }, []);
 
   const form = useMemo<Form | null>(
@@ -97,7 +114,8 @@ export function useSettingsForm() {
         ...held,
         changed: changedRows(held.saved, held.draft),
         change,
-        isChecking: checks > 0,
+        isChecking: checks.running > 0,
+        checkFailed: checks.failed,
         checkWith,
         autostart,
       },
@@ -115,7 +133,7 @@ export function useSettingsForm() {
     // the base here, so that saving something else never changes it.
     const base = { ...now.saved, start_with_windows: written.start_with_windows };
     try {
-      await saveConfigEdits(base, now.draft);
+      await saveConfigEdits(base, withCleanPaths(now.draft));
     } catch (e) {
       await Promise.all([readConfig().catch(console.error), readAutostart()]);
       throw e;

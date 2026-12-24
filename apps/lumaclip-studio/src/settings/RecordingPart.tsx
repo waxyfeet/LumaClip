@@ -183,7 +183,7 @@ export function RecordingPart() {
         id="autostart"
         note={
           autostart?.blocked_by_windows
-            ? "Switched off in Task Manager, and only you can switch it on there: Startup apps, LumaClip, Enable"
+            ? "Switched off in Task Manager. Only you can switch it on again, there: Startup apps, LumaClip, Enable"
             : draft.start_with_windows
               ? "Quietly, in the tray"
               : "Off: LumaClip only records after you have started it"
@@ -191,7 +191,7 @@ export function RecordingPart() {
       >
         <Switch
           label="Start with Windows"
-          on={draft.start_with_windows}
+          on={draft.start_with_windows && !autostart?.blocked_by_windows}
           disabled={autostart?.blocked_by_windows}
           onChange={(on) => change((d) => (d.start_with_windows = on))}
         />

@@ -33,7 +33,7 @@ export function KeysPart() {
       : hotkeyAction(field).name;
 
   return (
-    <Part id="keys">
+    <Part id="keys" foot="F keys and the number pad also work while you hold Shift or Ctrl in a game.">
       {HOTKEYS.map(({ field }) => {
         const key = draft.hotkeys[field]?.trim() ?? "";
         const isAsSaved = key.toLowerCase() === (saved.hotkeys[field]?.trim() ?? "").toLowerCase();
