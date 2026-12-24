@@ -378,7 +378,15 @@ pub(crate) fn read_uninstall_install_location() -> Option<PathBuf> {
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    location.filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+    registered_folder(&location?)
+}
+
+/// The folder that an entry in Settings > Apps means. Up to 1.2.1 setup wrote `D:LumaClip` into
+/// it when the user had typed `D:`.
+pub(crate) fn registered_folder(location: &str) -> Option<PathBuf> {
+    let location = location.trim();
+    (!location.is_empty())
+        .then(|| std::path::absolute(location).unwrap_or_else(|_| PathBuf::from(location)))
 }
 
 pub(crate) fn delete_uninstall_registry() -> Result<()> {

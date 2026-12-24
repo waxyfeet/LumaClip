@@ -592,7 +592,7 @@ impl Window {
                     if !cfg.install_dir.as_os_str().is_empty() {
                         // A folder that holds other things gets a LumaClip subfolder. The box
                         // shows the folder that is really used.
-                        cfg.install_dir = normalize_install_dir(&cfg.install_dir);
+                        cfg.install_dir = normalize_install_dir(&cfg.install_dir)?;
                         lock(&front.shared).folder = Some(cfg.install_dir.clone());
                     }
                     perform_install(&cfg, &own_exe, &user, &ThisComputer, front)

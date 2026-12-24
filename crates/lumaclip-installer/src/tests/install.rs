@@ -558,6 +558,10 @@ fn no_folder_is_refused() {
     let mut world = World::new("no_folder");
     let error = world.install(Path::new("")).unwrap_err().to_string();
     assert!(error.contains("choose a folder"), "{error}");
+
+    let error = world.install(Path::new("lumaclip-setup-test")).unwrap_err().to_string();
+    assert!(error.contains("with its drive"), "{error}");
+    assert!(!Path::new("lumaclip-setup-test").exists());
 }
 
 /// Files that came out of an archive or a backup often have the attribute.

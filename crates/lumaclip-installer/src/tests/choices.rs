@@ -6,7 +6,8 @@ use crate::folders::{
     InstallPaths,
 };
 use crate::registration::{
-    build_uninstall_entry, program_in_command, quiet_uninstall_command_line, uninstall_command_line,
+    build_uninstall_entry, program_in_command, quiet_uninstall_command_line, registered_folder,
+    uninstall_command_line,
 };
 
 #[test]
@@ -100,27 +101,57 @@ fn lumaclip_gets_a_folder_of_its_own() {
     // A folder that holds other things gets a LumaClip subfolder.
     let games = dir.join("Games");
     write(games.join("other.dll"), "x");
-    assert_eq!(normalize_install_dir(&games), games.join("LumaClip"));
+    let used = |typed: &Path| normalize_install_dir(typed).unwrap();
+    assert_eq!(used(&games), games.join("LumaClip"));
 
     // An empty folder, a new folder, a folder named LumaClip and a previous install are
     // used as they are.
     let empty = dir.join("Empty");
     fs::create_dir_all(&empty).unwrap();
-    assert_eq!(normalize_install_dir(&empty), empty);
-    assert_eq!(normalize_install_dir(&dir.join("New")), dir.join("New"));
+    assert_eq!(used(&empty), empty);
+    assert_eq!(used(&dir.join("New")), dir.join("New"));
     let named = dir.join("LumaClip");
     fs::create_dir_all(named.join("LumaClip")).unwrap(); // app data lives in here
-    assert_eq!(normalize_install_dir(&named), named);
+    assert_eq!(used(&named), named);
     let previous = dir.join("Apps");
     write(previous.join(APP_EXE_NAME), "x");
-    assert_eq!(normalize_install_dir(&previous), previous);
+    assert_eq!(used(&previous), previous);
     // An install from before the rename is upgraded in place, not nested.
     let legacy = dir.join("OldApps");
     write(legacy.join(LEGACY_STUDIO_EXE_NAME), "x");
-    assert_eq!(normalize_install_dir(&legacy), legacy);
+    assert_eq!(used(&legacy), legacy);
+}
 
-    // Relative input becomes absolute.
-    assert!(normalize_install_dir(Path::new("some_relative_dir")).is_absolute());
+/// Without its drive it would be a folder below the one that setup was started from.
+#[test]
+fn a_folder_is_taken_only_with_its_drive() {
+    for (typed, meant) in [
+        ("Z:", r"Z:\"), // to Windows it is the folder that a program used there last
+        (r"Z:\Games", r"Z:\Games"),
+        ("Z:/Games/../LumaClip", r"Z:\LumaClip"),
+        (r"\\server\share\LumaClip", r"\\server\share\LumaClip"),
+    ] {
+        assert_eq!(whole_path(Path::new(typed)).unwrap(), PathBuf::from(meant), "{typed}");
+    }
+    // A drive is never LumaClip's own, not even an empty one.
+    assert_eq!(normalize_install_dir(Path::new("Z:")).unwrap(), PathBuf::from(r"Z:\LumaClip"));
+
+    for typed in ["LumaClip", "Z:LumaClip", r"\LumaClip", r"..\LumaClip", ".", r"%LOCALAPPDATA%\LumaClip"] {
+        let error = normalize_install_dir(Path::new(typed)).unwrap_err().to_string();
+        assert!(error.contains(&format!("\"{typed}\"")) && error.contains("with its drive"), "{error}");
+        assert!(parse_cli_args(["LumaClipSetup.exe", "--dir", typed]).is_err());
+        assert!(parse_cli_args(["LumaClipSetup.exe".into(), format!("--dir={typed}")]).is_err());
+    }
+    let drive = parse_cli_args(["LumaClipSetup.exe", "--dir", "Z:"]).unwrap();
+    assert_eq!(drive.install_dir, Some(PathBuf::from(r"Z:\")));
+}
+
+/// Version 1.2.1 noted the folder as it was typed. An update has to find that LumaClip.
+#[test]
+fn a_folder_noted_without_its_backslash_is_found_again() {
+    assert_eq!(registered_folder("Z:LumaClip"), Some(PathBuf::from(r"Z:\LumaClip")));
+    assert_eq!(registered_folder(r"Z:\Apps\LumaClip"), Some(PathBuf::from(r"Z:\Apps\LumaClip")));
+    assert_eq!(registered_folder("  "), None);
 }
 
 #[test]

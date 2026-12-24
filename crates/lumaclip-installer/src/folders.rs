@@ -136,29 +136,41 @@ pub(crate) fn choose_uninstall_dir(
         .or_else(|| Some(usual).filter(|dir| holds_lumaclip(dir)))
 }
 
+/// A folder that the user typed or passed, with its drive and written out in full. `D:` alone
+/// stands for the drive here; to Windows it is the folder that a program used there last.
+///
+/// Anything else without its drive is refused. It would lead to a folder below the one that
+/// setup was started from, mostly Downloads, and to another one the next time.
+pub(crate) fn whole_path(typed: &Path) -> Result<PathBuf> {
+    let is_drive = matches!(typed.as_os_str().as_encoded_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    let dir = if is_drive { typed.join(r"\") } else { typed.to_path_buf() };
+    if !dir.is_absolute() {
+        bail!(
+            "Please write the folder with its drive, like D:\\LumaClip. Setup does not know where \"{}\" is.",
+            typed.display()
+        );
+    }
+    std::path::absolute(&dir).with_context(|| format!("{} is not a folder", dir.display()))
+}
+
 /// Where to install when the user typed or passed `raw`. The folder is to be LumaClip's own: a
-/// relative path is made absolute, and an existing folder that holds other things (`D:\Games`)
-/// gets a `LumaClip` subfolder instead of being used directly.
-pub(crate) fn normalize_install_dir(raw: &Path) -> PathBuf {
-    let dir = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(raw))
-            .unwrap_or_else(|_| raw.to_path_buf())
-    };
+/// drive, or an existing folder that holds other things (`D:\Games`), gets a `LumaClip`
+/// subfolder instead of being used directly.
+pub(crate) fn normalize_install_dir(raw: &Path) -> Result<PathBuf> {
+    let dir = whole_path(raw)?;
     let named_lumaclip = dir
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case(APP_NAME));
     let is_previous_install = holds_lumaclip(&dir) || dir.join(UNINSTALLER_EXE_NAME).is_file();
+    let is_drive = dir.parent().is_none();
     let has_other_content = fs::read_dir(&dir)
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false);
-    if has_other_content && !named_lumaclip && !is_previous_install {
-        dir.join(APP_NAME)
+    if (is_drive || has_other_content) && !named_lumaclip && !is_previous_install {
+        Ok(dir.join(APP_NAME))
     } else {
-        dir
+        Ok(dir)
     }
 }
 

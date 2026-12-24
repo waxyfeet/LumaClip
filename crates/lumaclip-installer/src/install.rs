@@ -38,7 +38,7 @@ pub(crate) fn perform_install(
     if cfg.install_dir.as_os_str().is_empty() {
         bail!("Please choose a folder for LumaClip");
     }
-    let paths = InstallPaths::new(normalize_install_dir(&cfg.install_dir));
+    let paths = InstallPaths::new(normalize_install_dir(&cfg.install_dir)?);
     // The user picked another folder than the one LumaClip is in now.
     let moved_from = computer.registered_dir().filter(|now| {
         !cfg.portable_test
