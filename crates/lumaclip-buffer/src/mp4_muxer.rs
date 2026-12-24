@@ -1842,8 +1842,8 @@ fn write_hevc_length_prefixed<W: Write>(data: &[u8], w: &mut W) -> Result<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ring::{StoredAudioPacket, StoredVideoPacket};
-    use lumaclip_core::ColorSpaceEpoch;
+    use crate::ring::{open_split, StoredAudioPacket, StoredVideoPacket};
+    use lumaclip_core::{ColorSpaceEpoch, RingStorageMode};
 
     fn find_box<'a>(mut data: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
         while data.len() >= 8 {
@@ -3036,6 +3036,53 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(mux_gop_reader_to_mp4(1, [good()].into_iter(), 192, &path).is_err());
         assert_eq!(folder.names(), ["Game_2026-01-31_20-15-00_123_1a2b3c4d.mp4"]);
+    }
+
+    #[test]
+    fn a_save_that_is_overtaken_by_the_recorder_gives_a_shorter_clip_in_step() {
+        const SEC: i64 = 1_000_000;
+        let folder = Folder::new("overtaken");
+        let path = folder.0.join("clip.mp4");
+        for mode in [RingStorageMode::DiskCircular, RingStorageMode::RamOnly] {
+            let ring_file = folder.0.join("ring.luma");
+            let (mut ring, snapshotter) = open_split(mode, &ring_file, 60, 5_000).unwrap();
+            let piece = |id: i64| {
+                let from = id * 3 * SEC;
+                timed_gop(id as u64, &even_pictures(from, 180), &even_sound(0, from, from + 3 * SEC))
+            };
+            // Four pieces, ten seconds without the desktop, four more.
+            let ids = (0..4).chain(8..12);
+            ids.for_each(|id| ring.push_gop(piece(id)).unwrap());
+            let replay = snapshotter.snapshot(60);
+            assert_eq!(replay.notes.gaps, [ClipGap { at_ms: 12_000, length_ms: 12_000 }]);
+            assert_eq!(replay.notes.footage_ms, 24_000);
+
+            // The first piece and the one after the gap are not what they were any more.
+            let damaged: &[usize] = if mode == RingStorageMode::RamOnly { &[] } else { &[0, 4] };
+            damaged.iter().for_each(|n| replay.damage(&ring_file, *n));
+            let result = mux_replay_to_mp4(&replay, 192, &path).unwrap();
+            let lost = damaged.len() as u64 * 3_000;
+            assert_eq!(result.unreadable_ms, lost);
+            assert_eq!((result.duration_ms, result.gops_muxed), (24_000 - lost, 8 - damaged.len()));
+            assert_eq!(result.end_pts_us, replay.notes.end_pts_us);
+            // The hole is where the gap was: it got longer, and the clip begins later.
+            let gap = ClipGap { at_ms: 12_000 - lost / 2, length_ms: 12_000 + lost / 2 };
+            assert_eq!(result.gaps, [gap]);
+            let (begin, cut) = (lost as i64 / 2 * 1000, gap.length_ms as i64 * 1000);
+            for sample in read_clip(&path).iter().flatten() {
+                let Some(taken) = recorded_us(sample) else { continue };
+                let expected = taken - begin - if taken >= 24 * SEC { cut } else { 0 };
+                assert!((sample.at_us - expected).abs() <= SOUND_TOLERANCE_US);
+            }
+
+            // Nothing left to read is an error, and no empty clip.
+            if mode == RingStorageMode::DiskCircular {
+                std::fs::remove_file(&path).unwrap();
+                (0..8).for_each(|n| replay.damage(&ring_file, n));
+                assert!(mux_replay_to_mp4(&replay, 192, &path).is_err());
+                assert!(!path.exists());
+            }
+        }
     }
 
     #[test]

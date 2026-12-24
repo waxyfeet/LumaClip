@@ -1501,6 +1501,19 @@ pub(crate) mod tests {
         test(writer, snapshotter);
     }
 
+    impl ReplaySnapshot {
+        /// Writes something else over a piece in the ring file, as the recorder does when it
+        /// overtakes a save, or as a failing drive does.
+        pub(crate) fn damage(&self, ring_file: &Path, piece: usize) {
+            let Footage::InFile { offset, .. } = self.pieces[piece].footage else {
+                panic!("a ring in memory has no file");
+            };
+            let mut file = OpenOptions::new().write(true).open(ring_file).unwrap();
+            file.seek(SeekFrom::Start(offset + 900)).unwrap();
+            file.write_all(&[0x5A]).unwrap();
+        }
+    }
+
     fn ids(snapshot: &ReplaySnapshot) -> Vec<u64> {
         snapshot.read().map(|gop| gop.unwrap().gop_id).collect()
     }
@@ -1807,13 +1820,7 @@ pub(crate) mod tests {
             writer.push_gop(make_gop(id, false)).unwrap();
         }
         let snapshot = snapshotter.snapshot(600);
-        let Footage::InFile { offset, .. } = snapshot.pieces[2].footage else {
-            panic!("a ring on the disk");
-        };
-        let mut file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
-        file.seek(SeekFrom::Start(offset + 900)).unwrap();
-        file.write_all(&[0x5A]).unwrap();
-        drop(file);
+        snapshot.damage(&path, 2);
 
         let mut pieces = snapshot.read();
         let read: Vec<u64> = pieces.by_ref().map(|gop| gop.unwrap().gop_id).collect();
