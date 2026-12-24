@@ -357,6 +357,23 @@ fn old_files_that_were_only_left_to_be_deleted_stay_away() {
     assert!(!dir.join(".setup-old").exists());
 }
 
+/// A virus scanner may keep an old file for longer than setup waits.
+#[test]
+fn an_old_file_that_is_kept_by_something_is_deleted_the_next_time() {
+    let mut world = World::new("kept_file");
+    let dir = world.dir.join("LumaClip");
+    world.put_old_lumaclip_in(&dir);
+    let aside = SetAside::new(&dir, &["ffprobe.exe".into(), "ffmpeg.exe".into()]).unwrap();
+    let held = hold_open(&dir.join(r".setup-old\ffprobe.exe"));
+    assert!(!aside.finish());
+    let error = world.install(&dir).unwrap_err().to_string();
+    assert!(error.contains("restart the PC"), "{error}");
+    drop(held);
+    world.install(&dir).unwrap();
+    assert_is_new_lumaclip(&dir);
+    assert!(!dir.join(".setup-old").exists());
+}
+
 #[test]
 fn a_lumaclip_that_does_not_start_is_a_note_and_not_a_failure() {
     let mut world = World::new("no_start");

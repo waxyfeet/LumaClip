@@ -16,6 +16,7 @@ mod window;
 
 use crate::bundle::parse_appended_bundle;
 use crate::computer::{Computer, ThisComputer};
+use crate::files::holds_lumaclip;
 use crate::folders::{
     choose_install_dir, choose_uninstall_dir, default_install_dir, paths_refer_same_file,
     UserFolders,
@@ -338,7 +339,7 @@ fn run(opts: &CliOptions) -> Result<()> {
 
     let Some(bundle) = bundle else { bail!(DAMAGED_DOWNLOAD) };
     let starts_with_windows = !computer.autostart().is_empty();
-    let is_update = registered_dir.is_some();
+    let is_update = registered_dir.as_ref().is_some_and(|dir| holds_lumaclip(dir));
     let cfg = plan_install(opts, registered_dir, starts_with_windows, default_install_dir());
     if opts.silent {
         return perform_install(&cfg, &own_exe, &user, &computer, &mut Silent).map(|_| ());

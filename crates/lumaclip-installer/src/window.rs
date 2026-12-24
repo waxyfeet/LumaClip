@@ -20,7 +20,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW};
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Controls::{
+    CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYPOSTPAINT, NMCUSTOMDRAW, NMHDR,
+    NM_CUSTOMDRAW,
+};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
 };
@@ -29,7 +33,7 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW,
     LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
@@ -40,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDOK, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
     SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_ACTIVATE, WM_APP, WM_CHANGEUISTATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
     WM_SETICON, WM_USER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
@@ -232,9 +236,9 @@ const MARGIN: i32 = 24;
 const INNER: i32 = WIDTH - 2 * MARGIN;
 const CARD_TOP: i32 = 78;
 const LAYOUT_INSTALL: Layout =
-    Layout { card_bottom: 134, folder: 146, ticks: 206, bar: 326, buttons: 450, height: 512 };
+    Layout { card_bottom: 134, folder: 146, ticks: 206, bar: 326, buttons: 468, height: 530 };
 const LAYOUT_UNINSTALL: Layout =
-    Layout { card_bottom: 152, folder: 164, ticks: 0, bar: 230, buttons: 354, height: 416 };
+    Layout { card_bottom: 152, folder: 164, ticks: 0, bar: 230, buttons: 388, height: 450 };
 
 struct Window {
     hwnd: HWND,
@@ -391,7 +395,7 @@ impl Window {
             Task::Install { cfg, .. } => {
                 let dir = cfg.install_dir.to_string_lossy();
                 add(label, "Folder", 0, self.rect(MARGIN, folder, INNER, 18), IDC_LABEL_DIR, self.font_bold);
-                add(edit, &dir, edit_box, self.rect(MARGIN, folder + 20, INNER - 106, 30), IDC_EDIT_DIR, self.font_body);
+                add(edit, &dir, edit_box, self.rect(MARGIN, folder + 23, INNER - 106, 24), IDC_EDIT_DIR, self.font_body);
                 add(button, "Browse...", push_button, self.rect(WIDTH - MARGIN - 96, folder + 20, 96, 30), IDC_BTN_BROWSE, self.font_body);
                 let ticks = [
                     (IDC_CHK_DESKTOP, "Put a shortcut on the desktop", cfg.create_desktop_shortcut),
@@ -412,10 +416,11 @@ impl Window {
             Task::Uninstall { dir } => {
                 let style = WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32 | ES_READONLY as u32;
                 add(label, "Installed in", 0, self.rect(MARGIN, folder, INNER, 18), IDC_LABEL_DIR, self.font_bold);
-                add(edit, &dir.to_string_lossy(), style, self.rect(MARGIN, folder + 20, INNER, 30), IDC_EDIT_DIR, self.font_body);
+                add(edit, &dir.to_string_lossy(), style, self.rect(MARGIN, folder + 23, INNER, 24), IDC_EDIT_DIR, self.font_body);
             }
         }
-        let status = self.rect(MARGIN, self.layout.bar + 20, INNER, 88);
+        let below_bar = self.layout.bar + 20;
+        let status = self.rect(MARGIN, below_bar, INNER, self.layout.buttons - 18 - below_bar);
         add(label, "", SS_NOPREFIX, status, IDC_STATUS, self.font_small);
         let y = self.layout.buttons;
         add(button, "", push_button, self.rect(WIDTH - MARGIN - 268, y, 100, 38), IDC_BTN_CANCEL, self.font_body);
@@ -433,7 +438,7 @@ impl Window {
     fn center(&self) {
         let mut rc = self.rect(0, 0, WIDTH, self.layout.height);
         unsafe {
-            let _ = AdjustWindowRectEx(&mut rc, WINDOW_LOOK, false, WS_EX_APPWINDOW);
+            let _ = AdjustWindowRectExForDpi(&mut rc, WINDOW_LOOK, false, WS_EX_APPWINDOW, self.dpi as u32);
             let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
             let mut work = RECT {
                 left: 0,
@@ -654,18 +659,15 @@ impl Window {
                 self.enter(Phase::Done);
             }
             Some(Err(e)) => {
-                let called_off = e.downcast_ref::<CalledOff>().map(|c| c.to_string());
-                self.failed.set(called_off.is_none());
-                self.show_percent(if called_off.is_some() { 0 } else { 100 });
-                self.say(called_off.as_deref().unwrap_or("That did not work. Nothing was changed."));
+                let failed = !e.is::<CalledOff>();
+                let reason = format!("{e:#}");
+                self.failed.set(failed);
+                self.show_percent(if failed { 100 } else { 0 });
+                self.say(&reason);
                 self.enter(Phase::Ready);
-                if called_off.is_none() {
-                    show_message_box(
-                        Some(self.hwnd),
-                        "LumaClip Setup",
-                        &format!("{e:#}"),
-                        MB_OK.0 | MB_ICONERROR.0,
-                    );
+                if failed {
+                    let flags = MB_OK.0 | MB_ICONERROR.0;
+                    show_message_box(Some(self.hwnd), "LumaClip Setup", &reason, flags);
                 }
             }
             None => {}
@@ -798,16 +800,33 @@ impl Window {
         }
     }
 
+    /// Windows writes the text of a tick in black, whatever the background is. So it is written
+    /// once more on top.
+    fn draw_tick(&self, tick: &NMCUSTOMDRAW) -> u32 {
+        let can_be_changed = unsafe { IsWindowEnabled(tick.hdr.hwndFrom) }.as_bool();
+        if tick.dwDrawStage == CDDS_PREPAINT && can_be_changed {
+            return CDRF_NOTIFYPOSTPAINT;
+        }
+        if tick.dwDrawStage == CDDS_POSTPAINT {
+            let mut rc = tick.rc;
+            rc.left += self.scale(16);
+            let middle = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+            let text = window_text(tick.hdr.hwndFrom);
+            unsafe {
+                SetBkMode(tick.hdc, TRANSPARENT);
+            }
+            draw_text(tick.hdc, &text, rc, self.font_body, COLOR_TEXT_PRIMARY, middle);
+        }
+        CDRF_DODEFAULT
+    }
+
     /// The colours of labels, ticks and the read-only folder box.
     fn color_static(&self, hdc: HDC, control: HWND) -> HBRUSH {
         let is_status = unsafe { GetDlgCtrlID(control) } == IDC_STATUS;
-        let color = match (is_status, self.failed.get(), self.phase.get()) {
-            (false, ..) => COLOR_TEXT_PRIMARY,
-            (true, true, _) => COLOR_DANGER,
-            (true, false, Phase::Done) => COLOR_SUCCESS,
-            // A question: it is to be read.
-            (true, false, Phase::InTheWay(_)) => COLOR_TEXT_PRIMARY,
-            (true, false, _) => COLOR_TEXT_SUBTLE,
+        let color = match (is_status, self.phase.get()) {
+            (true, _) if self.failed.get() => COLOR_DANGER,
+            (true, Phase::Working) => COLOR_TEXT_SUBTLE,
+            _ => COLOR_TEXT_PRIMARY,
         };
         unsafe {
             SetTextColor(hdc, color);
@@ -944,6 +963,12 @@ unsafe extern "system" fn wnd_proc(
         WM_DRAWITEM => {
             window.draw_button(&*(lparam.0 as *const DrawItemStruct));
             LRESULT(1)
+        }
+        WM_NOTIFY => {
+            if (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW {
+                return LRESULT(window.draw_tick(&*(lparam.0 as *const NMCUSTOMDRAW)) as isize);
+            }
+            LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1), // all of it is painted below
         WM_PAINT => {

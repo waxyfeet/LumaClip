@@ -29,20 +29,28 @@ pub(crate) fn perform_uninstall(
 
     let mut closed = None;
     let removed = remove_files(install_dir, own_exe, is_registered, user, computer, front, &mut closed);
-    if let Err(e) = removed {
-        if let Some(app) = closed {
-            let _ = computer.start(&app, &["--minimized"]);
+    let all_gone = match removed {
+        Ok(all_gone) => all_gone,
+        Err(e) => {
+            if let Some(app) = closed {
+                let _ = computer.start(&app, &["--minimized"]);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
 
     front.progress(90, "Tidying up...");
     remove_unpacked_files(install_dir);
-    let notes = if is_registered || registered.is_none() {
-        remove_last_minutes(user)
-    } else {
-        Vec::new()
-    };
+    let mut notes = Vec::new();
+    if !all_gone {
+        notes.push(format!(
+            "Some files are still in use. You can delete this folder yourself after a restart: {}",
+            install_dir.display()
+        ));
+    }
+    if is_registered || registered.is_none() {
+        notes.extend(remove_last_minutes(user));
+    }
     match own_exe.filter(|exe| is_path_inside_dir(exe, install_dir)) {
         Some(exe) => {
             let only_this_is_left = fs::read_dir(install_dir)
@@ -60,6 +68,7 @@ pub(crate) fn perform_uninstall(
     Ok(notes)
 }
 
+/// Returns whether all of them are gone.
 fn remove_files(
     install_dir: &Path,
     own_exe: Option<&Path>,
@@ -68,7 +77,7 @@ fn remove_files(
     computer: &dyn Computer,
     front: &mut dyn Front,
     closed: &mut Option<PathBuf>,
-) -> Result<()> {
+) -> Result<bool> {
     front.progress(10, "Closing LumaClip...");
     make_way(computer, &[install_dir.to_path_buf()], false, front, closed)?;
 
@@ -93,8 +102,7 @@ fn remove_files(
     if is_registered {
         computer.unregister()?;
     }
-    aside.finish();
-    Ok(())
+    Ok(aside.finish())
 }
 
 /// The environment variables the self-delete helper reads its targets from.

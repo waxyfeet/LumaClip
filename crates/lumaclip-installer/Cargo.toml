@@ -8,5 +8,5 @@ anyhow.workspace = true
 crc32fast = "1.5.6"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 toml.workspace = true
-windows = { workspace = true, features = ["Win32_System_SystemInformation"] }
+windows = { workspace = true, features = ["Win32_System_SystemInformation", "Win32_UI_Controls"] }
 windows-core.workspace = true

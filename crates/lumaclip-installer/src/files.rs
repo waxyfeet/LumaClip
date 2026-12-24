@@ -152,7 +152,8 @@ impl NewFiles {
         };
         let _ = fs::remove_dir_all(new.dir());
         let probe = install_dir.join(".setup-test");
-        fs::create_dir_all(new.dir())
+        fs::create_dir_all(install_dir)
+            .and_then(|()| fs::create_dir(new.dir()))
             .and_then(|()| fs::write(&probe, b""))
             .and_then(|()| fs::remove_file(&probe))
             .with_context(|| {
@@ -221,14 +222,15 @@ impl SetAside {
         Ok(())
     }
 
-    /// The step is done: the old files are deleted.
-    pub(crate) fn finish(mut self) {
+    /// The step is done: the old files are deleted. False if some are still in use.
+    pub(crate) fn finish(mut self) -> bool {
         self.finished = true;
         let old = self.install_dir.join(OLD_FILES);
         if old.is_dir() {
             let _ = fs::write(old.join(FINISHED), b"");
             delete_old_files(&old);
         }
+        !old.exists()
     }
 }
 
@@ -270,6 +272,9 @@ pub(crate) fn mend_interrupted_setup(install_dir: &Path) -> Result<()> {
         }
     }
     delete_old_files(&old);
+    if old.exists() {
+        bail!("Files of an earlier setup are still in use. Please restart the PC and try again.");
+    }
     Ok(())
 }
 
