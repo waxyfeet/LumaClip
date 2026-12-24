@@ -16,7 +16,10 @@
 //! the only copy of the recording with it.
 
 use crate::ffmpeg;
+use crate::mp4_index::{Frame, Mp4Index};
+use crate::{flush_to_drive, Route, GOP_SECS, PART_UNREADABLE};
 use anyhow::{anyhow, Context, Result};
+use lumaclip_core::ClipCodec;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,9 +110,6 @@ const CQ_STEPS_PER_HALVING: f64 = 5.0;
 const CEILING_BOUND_SHARE: f64 = 0.85;
 /// Below this average video bitrate there is nothing left to take.
 const MIN_TARGET_KBPS: f64 = 400.0;
-/// The recorder writes a keyframe every 3 seconds; a shrunk recording keeps that, so a
-/// lossless trim of it starts as close to the in-point as before.
-const GOP_SECS: u32 = 3;
 
 /// Frames of the copy may be this far from where the recording has them, once both are
 /// counted from their first frame (a copy may start a few milliseconds earlier or later as
@@ -119,15 +119,18 @@ const MAX_FRAME_SHIFT_SECS: f64 = 0.001;
 const MAX_SYNC_DRIFT_SECS: f64 = 0.005;
 
 /// Whether `copy` shows its frames when `source` does. Both in the order they are shown.
-fn same_frame_times(source: &[f64], copy: &[f64]) -> bool {
-    let (Some(&source_first), Some(&copy_first)) = (source.first(), copy.first()) else {
+fn same_frame_times(source: &[Frame], copy: &[Frame]) -> bool {
+    let (Some(source_first), Some(copy_first)) = (source.first(), copy.first()) else {
         return source.is_empty() && copy.is_empty();
     };
     source.len() == copy.len()
-        && source
-            .iter()
-            .zip(copy)
-            .all(|(s, c)| ((c - copy_first) - (s - source_first)).abs() <= MAX_FRAME_SHIFT_SECS)
+        && source.iter().zip(copy).all(|(s, c)| {
+            ((c.at - copy_first.at) - (s.at - source_first.at)).abs() <= MAX_FRAME_SHIFT_SECS
+        })
+}
+
+fn bytes_of(frames: &[Frame]) -> u64 {
+    frames.iter().map(|frame| frame.bytes as u64).sum()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -230,10 +233,10 @@ fn bit_depth_kept(pix_fmt: &str) -> Option<u32> {
 /// The encoder for a shrunk copy: the codec the recording already has, so that it plays
 /// wherever it played before. AV1 without an AV1 encoder in this GPU, and 10-bit H.264
 /// (which NVENC cannot write), become HEVC.
-fn shrink_encoder(src_codec: &str, ten_bit: bool, supports_av1_hw: bool) -> &'static str {
+fn shrink_encoder(src_codec: Option<ClipCodec>, ten_bit: bool, supports_av1_hw: bool) -> &'static str {
     match src_codec {
-        "av1" if supports_av1_hw => "av1_nvenc",
-        "h264" if !ten_bit => "h264_nvenc",
+        Some(ClipCodec::Av110Bit) if supports_av1_hw => "av1_nvenc",
+        Some(ClipCodec::H264) if !ten_bit => "h264_nvenc",
         _ => "hevc_nvenc",
     }
 }
@@ -250,8 +253,10 @@ fn build_shrink_args(
     maxrate_kbps: u32,
 ) -> Vec<String> {
     let maxrate = format!("{maxrate_kbps}k");
+    // With `-xerror` a part that cannot be read or decoded is an error, and not passed over:
+    // the copy takes the place of the recording.
     let mut args: Vec<String> = [
-        "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-i",
+        "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-xerror", "-i",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -360,28 +365,27 @@ where
     let source_bytes = std::fs::metadata(input)
         .with_context(|| format!("Recording missing: {}", input.display()))?
         .len();
-    let duration_ms = ffmpeg::probe_media_duration_ms(&ffmpeg_bin, input).ok_or_else(unreadable)?;
-    let duration_secs = duration_ms as f64 / 1000.0;
-    let src_packets = ffmpeg::probe_video_packets(&ffmpeg_bin, input).ok_or_else(unreadable)?;
-    let src_times: Vec<f64> = src_packets.iter().map(|&(pts, _)| pts).collect();
-    let src_video_bytes: u64 = src_packets.iter().map(|&(_, size)| size).sum();
-    let src_starts = ffmpeg::probe_stream_starts(&ffmpeg_bin, input).ok_or_else(unreadable)?;
-    let peak_kbps = ffmpeg::probe_busiest_second_kbps(&ffmpeg_bin, input, &[(0.0, duration_secs)])
-        .ok_or_else(unreadable)?;
-    let src_codec =
-        ffmpeg::probe_video_codec_name_now(&ffmpeg_bin, input).ok_or_else(unreadable)?;
+    let source = Mp4Index::read(input).map_err(|err| {
+        tracing::warn!("shrink: {err:#}");
+        unreadable()
+    })?;
+    let duration_secs = source.ends_at();
+    let duration_ms = (duration_secs * 1000.0).round() as u64;
+    let src_video_bytes = bytes_of(source.video.shown());
     let (src_width, src_height, src_pix_fmt) =
         ffmpeg::probe_video_shape(&ffmpeg_bin, input).ok_or_else(unreadable)?;
-    let src_audio_streams = ffmpeg::count_audio_streams(&ffmpeg_bin, input).ok_or_else(unreadable)?;
-    let (video_streams, subtitle_streams) =
-        ffmpeg::count_video_and_subtitle_streams(&ffmpeg_bin, input).ok_or_else(unreadable)?;
-    if duration_ms == 0 || src_times.is_empty() || src_video_bytes == 0 {
+    if duration_ms == 0 || src_video_bytes == 0 {
         return Err(unreadable());
     }
+    if source.bytes_needed > source_bytes {
+        return Err(anyhow!(PART_UNREADABLE));
+    }
+    let peak_kbps =
+        source.video.busiest_second_kbps(&[(0.0, duration_secs)]).ok_or_else(unreadable)?;
 
     let src_bits = bit_depth_kept(&src_pix_fmt);
     let ten_bit = src_bits == Some(10);
-    let encoder = shrink_encoder(&src_codec, ten_bit, req.supports_av1_hw);
+    let encoder = shrink_encoder(source.video.codec(), ten_bit, req.supports_av1_hw);
     let left_alone = |note: String| ShrinkResult {
         written: false,
         note: Some(note),
@@ -392,11 +396,14 @@ where
         encodes: 0,
     };
 
+    // What a trim has hidden before its start is not encoded again. It goes, and does not
+    // count: the footage that is left gives up the same share as in any other clip.
+    let kept_bytes = source_bytes.saturating_sub(source.video.hidden_bytes());
     // Sound and the container are carried over as they are, so the picture has to give up
     // all of what the file is to lose.
     let share = req.strength.size_share();
-    let other_bytes = source_bytes.saturating_sub(src_video_bytes);
-    let target_video_bytes = (share * source_bytes as f64 - other_bytes as f64)
+    let other_bytes = kept_bytes.saturating_sub(src_video_bytes);
+    let target_video_bytes = (share * kept_bytes as f64 - other_bytes as f64)
         .max(0.3 * src_video_bytes as f64) as u64;
     let target_kbps = target_video_bytes as f64 * 8.0 / duration_secs.max(0.1) / 1000.0;
     // Nothing a recording of LumaClip's own has, but a file from elsewhere might: what a
@@ -406,12 +413,12 @@ where
             "This clip's picture format ({src_pix_fmt}) is not one a shrink can keep. The recording was not changed."
         )));
     }
-    if video_streams != 1 || subtitle_streams != 0 {
+    if source.other_tracks != 0 {
         return Ok(left_alone(
             "This file holds more than one picture track, or subtitles, which a shrink would drop. The recording was not changed.".into(),
         ));
     }
-    if (src_video_bytes as f64) < 0.5 * source_bytes as f64 {
+    if (src_video_bytes as f64) < 0.5 * kept_bytes as f64 {
         return Ok(left_alone(
             "The picture is less than half of this file, and the picture is all a shrink makes smaller. The recording was not changed.".into(),
         ));
@@ -430,8 +437,11 @@ where
         .round()
         .max(300.0) as u32;
 
+    let unreadable_copy =
+        || anyhow!("Could not read the shrunk copy back; the recording was not changed");
+    let mut route = Route { card_decodes: true, card_tonemaps: false };
     let mut attempts: Vec<Attempt> = Vec::new();
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<(PathBuf, Mp4Index)> = Vec::new();
     let mut next = Some((req.strength.first_cq(), first_ceiling));
     while let Some((cq, maxrate_kbps)) = next {
         let index = attempts.len();
@@ -455,39 +465,56 @@ where
             2 => (0.8, 0.92),
             _ => (0.92, 0.99),
         };
-        ffmpeg::run_ffmpeg_with_progress_cancellable(
-            &ffmpeg_bin,
-            &args,
-            duration_secs,
-            cancel,
-            &mut |fraction: f32| on_progress(from + (to - from) * fraction.clamp(0.0, 1.0)),
-        )?;
-        let packets = ffmpeg::probe_video_packets(&ffmpeg_bin, &file)
-            .ok_or_else(|| anyhow!("Could not read the shrunk copy back; the recording was not changed"))?;
-        let video_bytes: u64 = packets.iter().map(|&(_, size)| size).sum();
+        loop {
+            let mut limited = ffmpeg::decoding_options(route.card_decodes);
+            limited.extend(args.iter().cloned());
+            let Err(err) = ffmpeg::run_ffmpeg_with_progress_cancellable(
+                &ffmpeg_bin,
+                &limited,
+                duration_secs,
+                cancel,
+                &mut |fraction: f32| on_progress(from + (to - from) * fraction.clamp(0.0, 1.0)),
+            ) else {
+                break;
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(err);
+            }
+            let said = format!("{err:#}");
+            tracing::warn!("Shrinking with {route:?} failed: {said}");
+            route = match route.after(&said) {
+                Some(next) => next,
+                None => return Err(route.known_failure(&said).map_or(err, |why| anyhow!(why))),
+            };
+        }
+        let copy = Mp4Index::read(&file).map_err(|err| {
+            tracing::warn!("shrink: {err:#}");
+            unreadable_copy()
+        })?;
+        let video_bytes = bytes_of(copy.video.shown());
         // Every frame of the recording has to be there, at the time it had.
-        let times: Vec<f64> = packets.iter().map(|&(pts, _)| pts).collect();
-        if times.len() != src_times.len() {
+        let (frames, src_frames) = (copy.video.shown(), source.video.shown());
+        if frames.len() != src_frames.len() {
             return Err(anyhow!(
                 "The shrunk copy has {} frames where the recording has {}; the recording was not changed",
-                times.len(),
-                src_times.len()
+                frames.len(),
+                src_frames.len()
             ));
         }
-        if !same_frame_times(&src_times, &times) {
+        if !same_frame_times(src_frames, frames) {
             return Err(anyhow!(
                 "The shrunk copy does not show its frames at the times the recording does; the recording was not changed"
             ));
         }
         attempts.push(Attempt { cq, maxrate_kbps, video_bytes });
-        files.push(file);
+        files.push((file, copy));
         tracing::info!(
             "shrink: encode {} with {encoder} at cq {cq}, ceiling {maxrate_kbps} kbit/s: {video_bytes} bytes of video (asked for {target_video_bytes})",
             index + 1
         );
         // Only the best so far is kept on disk.
         let best = best_attempt(&attempts, target_video_bytes).unwrap_or(index);
-        for (other, path) in files.iter().enumerate() {
+        for (other, (path, _)) in files.iter().enumerate() {
             if other != best {
                 let _ = std::fs::remove_file(path);
             }
@@ -497,12 +524,12 @@ where
 
     let best = best_attempt(&attempts, target_video_bytes)
         .ok_or_else(|| anyhow!("Nothing was encoded"))?;
-    let best_file = &files[best];
+    let (best_file, copy) = &files[best];
     let file_size_bytes = std::fs::metadata(best_file)
         .with_context(|| format!("Shrunk copy missing: {}", best_file.display()))?
         .len();
     let encodes = attempts.len() as u32;
-    let asked_for = (share * source_bytes as f64) as u64;
+    let asked_for = (share * kept_bytes as f64) as u64;
     if (file_size_bytes as f64) < LEAVE_ALONE_UNDER * asked_for as f64 {
         let mut kept = left_alone(format!(
             "The nearest LumaClip could get to {} was {}, which takes much more out of the picture than was asked for. The recording was not changed.",
@@ -523,31 +550,34 @@ where
     }
 
     // The caller replaces the recording with this file, so it is checked first.
-    let out_duration_ms = ffmpeg::probe_media_duration_ms(&ffmpeg_bin, best_file)
-        .ok_or_else(|| anyhow!("Could not read the shrunk copy back; the recording was not changed"))?;
+    if copy.bytes_needed > file_size_bytes {
+        return Err(unreadable_copy());
+    }
+    let out_duration_ms = (copy.ends_at() * 1000.0).round() as u64;
     if out_duration_ms.abs_diff(duration_ms) > 150 {
         return Err(anyhow!(
             "The shrunk copy is {out_duration_ms} ms long where the recording is {duration_ms} ms; the recording was not changed"
         ));
     }
-    let out_audio_streams = ffmpeg::count_audio_streams(&ffmpeg_bin, best_file);
-    if out_audio_streams != Some(src_audio_streams) {
+    if copy.audio.len() != source.audio.len() {
         return Err(anyhow!(
-            "The shrunk copy does not have the recording's {src_audio_streams} sound track(s); the recording was not changed"
+            "The shrunk copy does not have the recording's {} sound track(s); the recording was not changed",
+            source.audio.len()
         ));
     }
-    let (out_width, out_height, out_pix_fmt) = ffmpeg::probe_video_shape(&ffmpeg_bin, best_file)
-        .ok_or_else(|| anyhow!("Could not read the shrunk copy back; the recording was not changed"))?;
+    let (out_width, out_height, out_pix_fmt) =
+        ffmpeg::probe_video_shape(&ffmpeg_bin, best_file).ok_or_else(unreadable_copy)?;
     if (out_width, out_height) != (src_width, src_height) || bit_depth_kept(&out_pix_fmt) != src_bits {
         return Err(anyhow!(
             "The shrunk copy is {out_width}x{out_height} {out_pix_fmt} where the recording is {src_width}x{src_height} {src_pix_fmt}; the recording was not changed"
         ));
     }
     // Picture and sound have to be as far apart as they were, or lips and gunshots drift.
-    let out_starts = ffmpeg::probe_stream_starts(&ffmpeg_bin, best_file)
-        .ok_or_else(|| anyhow!("Could not read the shrunk copy back; the recording was not changed"))?;
-    if let ((src_video, Some(src_audio)), (out_video, Some(out_audio))) = (src_starts, out_starts) {
-        let drift = (out_video - out_audio) - (src_video - src_audio);
+    let apart = |index: &Mp4Index, lane: usize| {
+        index.video.starts_at() - index.audio[lane].starts_at()
+    };
+    for lane in 0..source.audio.len() {
+        let drift = apart(copy, lane) - apart(&source, lane);
         if drift.abs() > MAX_SYNC_DRIFT_SECS {
             return Err(anyhow!(
                 "The shrunk copy's sound is {:.0} ms out of step with its picture; the recording was not changed",
@@ -555,6 +585,7 @@ where
             ));
         }
     }
+    flush_to_drive(best_file)?;
     // The checks above take a moment, and the caller is about to replace the recording: a
     // cancel that arrived since the last encode still counts.
     if cancel.load(Ordering::Relaxed) {
@@ -603,7 +634,7 @@ mod tests {
             9000,
         );
         let expected: Vec<String> = [
-            "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-i", "in.mp4",
+            "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-xerror", "-i", "in.mp4",
             "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-c:a", "copy",
             "-fps_mode", "passthrough", "-enc_time_base", "demux",
             "-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
@@ -643,12 +674,13 @@ mod tests {
 
     #[test]
     fn a_shrunk_copy_keeps_the_codec_of_the_recording_where_the_gpu_can_write_it() {
-        assert_eq!(shrink_encoder("hevc", true, true), "hevc_nvenc");
-        assert_eq!(shrink_encoder("av1", true, true), "av1_nvenc");
-        assert_eq!(shrink_encoder("av1", true, false), "hevc_nvenc");
-        assert_eq!(shrink_encoder("h264", false, true), "h264_nvenc");
-        assert_eq!(shrink_encoder("h264", true, true), "hevc_nvenc");
-        assert_eq!(shrink_encoder("vp9", false, true), "hevc_nvenc");
+        use ClipCodec::{Av110Bit, Hevc10Bit, H264};
+        assert_eq!(shrink_encoder(Some(Hevc10Bit), true, true), "hevc_nvenc");
+        assert_eq!(shrink_encoder(Some(Av110Bit), true, true), "av1_nvenc");
+        assert_eq!(shrink_encoder(Some(Av110Bit), true, false), "hevc_nvenc");
+        assert_eq!(shrink_encoder(Some(H264), false, true), "h264_nvenc");
+        assert_eq!(shrink_encoder(Some(H264), true, true), "hevc_nvenc");
+        assert_eq!(shrink_encoder(None, false, true), "hevc_nvenc");
     }
 
     /// A stand-in for an encoder: every second of `busy` (the kbit/s the second takes at
@@ -762,12 +794,13 @@ mod tests {
 
     #[test]
     fn a_copy_has_to_show_every_frame_when_the_recording_does() {
-        let source = [0.05, 0.0667, 0.0833, 0.1202];
+        let frames = |times: [f64; 4]| times.map(|at| Frame { at, secs: 0.0167, bytes: 100, key: false });
+        let source = frames([0.05, 0.0667, 0.0833, 0.1202]);
         // The same frames, the whole stream 28.7 ms earlier.
-        let shifted: Vec<f64> = source.iter().map(|t| t - 0.0287).collect();
+        let shifted = source.map(|frame| Frame { at: frame.at - 0.0287, ..frame });
         assert!(same_frame_times(&source, &shifted));
         // The late fourth frame pulled back onto the 60 fps grid.
-        assert!(!same_frame_times(&source, &[0.05, 0.0667, 0.0833, 0.1]));
+        assert!(!same_frame_times(&source, &frames([0.05, 0.0667, 0.0833, 0.1])));
         // One frame short.
         assert!(!same_frame_times(&source, &source[..3]));
         assert!(same_frame_times(&[], &[]));

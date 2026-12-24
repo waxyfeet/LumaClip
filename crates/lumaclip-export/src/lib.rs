@@ -942,13 +942,7 @@ fn codec_of_encoder(encoder: &str) -> ClipCodec {
 /// The busiest second of the `kept` ranges (seconds) of a recording and its codec, or `None`
 /// when the codec is not one LumaClip records or too little is kept to tell.
 fn measure_source_video(video: &Track, kept: &[(f64, f64)]) -> Option<SourceVideo> {
-    let codec = match &video.format {
-        b"avc1" | b"avc3" => ClipCodec::H264,
-        b"hvc1" | b"hev1" => ClipCodec::Hevc10Bit,
-        b"av01" => ClipCodec::Av110Bit,
-        _ => return None,
-    };
-    Some(SourceVideo { peak_kbps: video.busiest_second_kbps(kept)?, codec })
+    Some(SourceVideo { peak_kbps: video.busiest_second_kbps(kept)?, codec: video.codec()? })
 }
 
 /// How long NVENC's opening burst lasts, in seconds of the ceiling's bitrate: measured,
@@ -1166,7 +1160,8 @@ pub(crate) fn build_export_args(
     )
 }
 
-/// Seconds between two key frames in a file that stays in the Library: as in a recording.
+/// Seconds between two key frames in a file that stays in the Library: as in a recording, so
+/// that the next trim of it hides no more than a trim of a recording does.
 const GOP_SECS: u32 = 3;
 
 fn speed_changed(req: &ExportRequest) -> bool {
@@ -1768,6 +1763,7 @@ pub fn replace_file_with_rollback(replacement: &Path, dest: &Path) -> Result<()>
             replacement.display()
         ));
     }
+    flush_to_drive(replacement)?;
     if !dest.exists() {
         return std::fs::rename(replacement, dest)
             .with_context(|| format!("Failed to move file into place: {}", dest.display()));

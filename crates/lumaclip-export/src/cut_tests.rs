@@ -296,6 +296,45 @@ fn a_damaged_recording_is_not_replaced_by_what_is_left_of_it() {
     bench.holds_only(&["clip.mp4"]);
 }
 
+/// The copy has the pictures a player shows of the trim, and not the ones hidden before them.
+#[test]
+#[ignore = "uses the graphics card's encoder"]
+fn a_trim_can_be_shrunk_like_any_other_clip() {
+    use crate::shrink::{run_shrink_cancellable, ShrinkRequest, ShrinkStrength};
+    let Some(mut bench) = Bench::new("shrunk") else { return };
+    for encoder in [HEVC, AV1] {
+        bench.encoder = encoder;
+        // Noise, so that there is something to take away.
+        let clip = bench.clip("clip.mp4", 14, 2, ",noise=alls=40:allf=t");
+        let whole = bench.sound(&clip, 1);
+        let trim = run_export(&bench.request(&clip, "trim.mp4", (5_000, 13_000), 2), |_| {}).unwrap();
+        assert_eq!(trim.hidden_lead_ms, 1_983);
+        let req = ShrinkRequest {
+            input_path: trim.output_path.clone(),
+            output_path: bench.path("small.mp4"),
+            strength: ShrinkStrength::Light,
+            src_is_hdr: false,
+            src_fps: FPS,
+            supports_av1_hw: true,
+            ffmpeg_override: Some(bench.ffmpeg.clone()),
+        };
+        let result = run_shrink_cancellable(&req, &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(result.written, "{:?}", result.note);
+        assert_eq!(result.duration_ms, 8_000);
+        assert_eq!(bench.pictures(&req.output_path), (300..780).collect::<Vec<_>>());
+        let small = Mp4Index::read(&req.output_path).unwrap();
+        assert_eq!((small.video.hidden_lead_secs(), small.audio.len()), (0.0, 2));
+        let sound = bench.sound(&req.output_path, 1);
+        assert_eq!(found_at(&sound[1_024..], &whole, 300 * 800 + 1_024), Some(300 * 800 + 1_024));
+        // It gave up its share of what plays, and what was hidden on top of that.
+        let hidden = Mp4Index::read(&trim.output_path).unwrap().video.hidden_bytes();
+        let share = result.file_size_bytes as f64 / (result.source_bytes - hidden) as f64;
+        assert!(hidden > 100_000 && (0.55..0.8).contains(&share), "{hidden} hidden, {share}");
+        bench.holds_only(&["clip.mp4", "small.mp4", "trim.mp4"]);
+        std::fs::remove_file(&req.output_path).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "uses the graphics card's encoder"]
 fn a_trim_that_is_encoded_again_has_the_same_pictures_at_the_same_times() {

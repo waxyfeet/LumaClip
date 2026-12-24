@@ -6,6 +6,7 @@
 //! recording for the same answers: gigabytes, for a long clip.
 
 use anyhow::{bail, Context, Result};
+use lumaclip_core::ClipCodec;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -73,6 +74,22 @@ impl Track {
     /// How much of the recording lies hidden before the start.
     pub fn hidden_lead_secs(&self) -> f64 {
         self.frames.first().map_or(0.0, |f| (self.from - f.at).max(0.0))
+    }
+
+    /// What the frames take up that are in the file but not shown.
+    pub fn hidden_bytes(&self) -> u64 {
+        let bytes = |frames: &[Frame]| frames.iter().map(|f| f.bytes as u64).sum::<u64>();
+        bytes(&self.frames) - bytes(self.shown())
+    }
+
+    /// `None`: not one that LumaClip records.
+    pub fn codec(&self) -> Option<ClipCodec> {
+        match &self.format {
+            b"avc1" | b"avc3" => Some(ClipCodec::H264),
+            b"hvc1" | b"hev1" => Some(ClipCodec::Hevc10Bit),
+            b"av01" => Some(ClipCodec::Av110Bit),
+            _ => None,
+        }
     }
 
     /// The frame that is on screen at `secs`: before the first one that is the first, after
@@ -474,6 +491,7 @@ pub(crate) mod tests {
         let index = trimmed();
         assert_eq!(times(index.video.shown()), [0, 20, 40]);
         assert_eq!(index.video.hidden_lead_secs(), 0.06);
+        assert_eq!(index.video.hidden_bytes(), 521);
         assert_eq!((index.video.starts_at(), index.video.ends_at()), (0.0, 0.08));
         assert_eq!((index.audio.len(), index.other_tracks), (1, 1));
         assert!((index.audio[0].starts_at() - 0.03).abs() < 1e-9);
