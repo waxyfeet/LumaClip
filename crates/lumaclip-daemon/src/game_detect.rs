@@ -1106,7 +1106,7 @@ pub fn has_desktop_ui_framework(pid: u32, full_path: Option<&str>) -> bool {
 /// How a window sits on its monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// All of the monitor, without a title bar: a game, or a film.
+    /// All of the monitor, with no title bar to be seen: a game, or a film.
     FullScreen,
     /// The way any program fills the screen: with a title bar, through Windows' maximise
     /// button, or only as far as the taskbar.
@@ -1134,8 +1134,12 @@ pub fn placement_of(window: RECT, monitor: RECT, work_area: RECT, style: u32) ->
     let has = |bits: u32| style & bits == bits;
     // A game's window can carry a leftover "maximised" mark: some programs (Minecraft)
     // keep it when a maximised window goes full screen. They lose the frame, though.
-    let is_ordinary = has(WS_CAPTION.0) || has(WS_MAXIMIZE.0 | WS_THICKFRAME.0);
-    if is_ordinary || reaches_only_the_taskbar {
+    let has_a_frame = has(WS_CAPTION.0) || has(WS_MAXIMIZE.0 | WS_THICKFRAME.0);
+    // Older games can keep the frame: Direct3D 9 makes their window exactly as large as the
+    // monitor, draws over all of it and leaves its style alone. A desktop program with a
+    // window of that size has it maximised, and Windows marks it so.
+    let is_drawn_over = window == monitor && !has(WS_MAXIMIZE.0);
+    if (has_a_frame && !is_drawn_over) || reaches_only_the_taskbar {
         Placement::Maximised
     } else {
         Placement::FullScreen
@@ -1844,7 +1848,11 @@ mod tests {
             ("maximised", maximised, with_taskbar, ordinary | WS_MAXIMIZE.0, Placement::Maximised),
             ("maximised, no taskbar", maximised_no_taskbar, no_taskbar, ordinary | WS_MAXIMIZE.0, Placement::Maximised),
             ("maximised, draws its own title bar", maximised_no_taskbar, no_taskbar, WS_THICKFRAME.0 | WS_MAXIMIZE.0, Placement::Maximised),
-            ("a title bar at full size", monitor, no_taskbar, ordinary, Placement::Maximised),
+            ("an old game that keeps its frame (Direct3D 9)", monitor, with_taskbar, ordinary, Placement::FullScreen),
+            ("the same, no taskbar", monitor, no_taskbar, ordinary, Placement::FullScreen),
+            ("maximised to exactly that size", monitor, no_taskbar, ordinary | WS_MAXIMIZE.0, Placement::Maximised),
+            ("a title bar that fills the screen", rect(0, 0, 2560, 1439), no_taskbar, ordinary, Placement::Maximised),
+            ("a window larger than the screen", rect(-8, -31, 2568, 1448), with_taskbar, ordinary, Placement::Maximised),
             ("no title bar, but the taskbar stays free", with_taskbar, with_taskbar, POPUP, Placement::Maximised),
             ("a window", rect(200, 200, 2000, 1300), with_taskbar, ordinary, Placement::InAWindow),
             ("half of the screen", rect(0, 0, 1280, 1392), with_taskbar, ordinary, Placement::InAWindow),
