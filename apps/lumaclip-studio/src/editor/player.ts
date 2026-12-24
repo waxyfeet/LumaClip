@@ -18,6 +18,8 @@ export class Player {
   /** The address of a film that this window could not play. */
   readonly refused = createStore<string | null>(null);
   readonly loop = createStore(true);
+  /** Silent here. What friends hear is not changed by it. */
+  readonly quiet = createStore(false);
 
   private film: HTMLVideoElement | null = null;
   private frame = 0;
