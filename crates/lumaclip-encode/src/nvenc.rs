@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext3, ID3D11Texture2D, D3D11_CONTEXT_TYPE_ALL,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_P010};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 pub const DEFAULT_GOP_SECS: u32 = 3;
@@ -761,10 +762,16 @@ fn apply_rate_control_params(rc: &mut NV_ENC_RC_PARAMS, params: &ResolvedEncodeP
 
 fn check_nv(status: NVENCSTATUS, op: &str) -> Result<()> {
     if status == _NVENCSTATUS::NV_ENC_SUCCESS {
-        Ok(())
-    } else {
-        Err(anyhow!("NVENC {op} failed with NVENCSTATUS={status:?}"))
+        return Ok(());
     }
+    let what = format!("NVENC {op} failed with NVENCSTATUS={status:?}");
+    if status == _NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST {
+        // The graphics device is gone, and another session on it is of no use. The cause is
+        // given in Windows' words: that is where the recorder looks for it after any error.
+        let gone = windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED);
+        return Err(anyhow::Error::from(gone).context(what));
+    }
+    Err(anyhow!(what))
 }
 
 #[cfg(test)]
@@ -899,6 +906,22 @@ mod tests {
         assert_eq!(gop_length_frames(60), 180);
         assert_eq!(gop_length_frames(120), 360);
         assert_eq!(gop_length_frames(0), 3);
+    }
+
+    #[test]
+    fn an_encoder_whose_device_is_gone_says_so_like_windows_does() {
+        let cause = |status| {
+            let e = check_nv(status, "nvEncEncodePicture").expect_err("a failure");
+            assert!(e.to_string().contains("nvEncEncodePicture"), "{e}");
+            e.downcast_ref::<windows::core::Error>().map(|e| e.code())
+        };
+        assert_eq!(
+            cause(_NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST),
+            Some(DXGI_ERROR_DEVICE_REMOVED)
+        );
+        // After any other failure a new session may work.
+        assert_eq!(cause(_NVENCSTATUS::NV_ENC_ERR_GENERIC), None);
+        assert!(check_nv(_NVENCSTATUS::NV_ENC_SUCCESS, "").is_ok());
     }
 
     // ---- With the real encoder; skipped where there is none ------------------------

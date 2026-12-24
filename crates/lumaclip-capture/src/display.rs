@@ -383,7 +383,7 @@ pub(crate) fn refresh_adapter_if_stale(adapter: &IDXGIAdapter1) -> Result<IDXGIA
         factory
             .EnumAdapterByLuid(adapter.GetDesc1()?.AdapterLuid)
             // Not as the cause: "not found" further up means a monitor.
-            .map_err(|e| anyhow!("The NVIDIA adapter is no longer there ({e})"))
+            .map_err(|e| anyhow!("The NVIDIA graphics card is no longer there ({e})"))
     }
 }
 
