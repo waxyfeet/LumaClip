@@ -8,7 +8,7 @@ import { editOf, keptMs } from "../utils/edit";
 import { timeOfDay, whenPlayed } from "../utils/evenings";
 import { clock } from "../utils/format";
 import { awayText, unreachablePlaceOf } from "../utils/offline";
-import { keepOnly, open, pickedClips } from "./actions";
+import { open, pickedClips } from "./actions";
 import { CardButtons } from "./CardButtons";
 import { dragOut, wasDragged } from "./dragOut";
 import { recordingText } from "./MoreMenu";
@@ -25,12 +25,14 @@ interface CardProps {
   below: readonly ClipRecord[];
   /** The place an open pile was opened from, or a clip of it. */
   part?: "head" | "inside";
+  /** Deletes the other clips of the open pile. */
+  onKeep?: () => void;
 }
 
 const UNNAMED = "No name yet";
 
 /** A clip: its moment as a picture, its name, when it was. All it can do is on it. */
-export const Card = memo(function Card({ clip, below, part }: CardProps) {
+export const Card = memo(function Card({ clip, below, part, onKeep }: CardProps) {
   const key = part === "head" ? headKey(clip.id) : clip.id;
   const saves = below.length + 1;
   const isPile = below.length > 0;
@@ -162,8 +164,8 @@ export const Card = memo(function Card({ clip, below, part }: CardProps) {
         {isNew && ", "}
         {isNew && under === UNNAMED ? "no name yet" : under}
       </p>
-      {part === "inside" && (
-        <button type="button" className="btn lib-keep" onClick={() => void keepOnly(clip)}>
+      {onKeep && (
+        <button type="button" className="btn lib-keep" onClick={onKeep}>
           Keep only this one
         </button>
       )}

@@ -98,6 +98,5 @@ export const clipsById = (ids: ReadonlySet<string>): ClipRecord[] =>
   ids.size === 0 ? [] : library.get().clips.filter((c) => ids.has(c.id));
 export const pickedClips = () => clipsById(place.get().picked);
 
-/** Keeps one save of a moment; the others are deleted, with Undo. */
-export const keepOnly = (clip: ClipRecord) =>
-  remove(clipsById(new Set(place.get().pile?.filter((id) => id !== clip.id))));
+/** Keeps one save of a moment; the others on the pile are deleted, with Undo. */
+export const keepOnly = (clip: ClipRecord, pile: readonly ClipRecord[]) => remove(pile.filter((c) => c.id !== clip.id));
