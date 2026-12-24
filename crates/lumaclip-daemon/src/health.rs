@@ -10,6 +10,8 @@
 //! [`judge`] is called by whoever wants to know, never by the recorder's own loop: a loop
 //! that hangs cannot say so.
 
+use lumaclip_audio::LaneStatus;
+use lumaclip_capture::NoPicture;
 use lumaclip_core::{HealthFix, HealthProblem, Lamp, RecorderHealth};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,13 +23,15 @@ pub const NO_FRAME_IS_WRONG_AFTER: Duration = Duration::from_secs(3);
 pub const NO_PIECE_IS_WRONG_AFTER: Duration = Duration::from_secs(15);
 /// The replay is stored in pieces of 3 seconds, so "all of it" is reached a little short.
 const FULL_WITHIN_SECS: u32 = 3;
+/// The one failure that leaves the recording itself alone.
+pub const CLIPS_FOLDER_AWAY: &str = "clips_folder_away";
 
 /// Everything [`judge`] looks at.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     /// Instant Replay is switched on.
     pub enabled: bool,
-    /// The length the user chose.
+    /// How long the replay gets with the settings in use.
     pub target_secs: u32,
     /// Seconds a save would really hold.
     pub ready_secs: u32,
@@ -40,6 +44,11 @@ pub struct Facts {
     pub paused: bool,
     /// The private window that is hiding the recording ("1Password").
     pub private_window: Option<String>,
+    /// Windows shows its lock screen, which no program may record.
+    pub locked: bool,
+    /// The game is minimised, or it is behind other windows and only the whole screen can be
+    /// recorded for it.
+    pub in_background: bool,
     pub recording_secs: Option<u32>,
     /// For how long pictures should have been arriving; `None` while nothing is to be
     /// recorded.
@@ -113,31 +122,26 @@ pub fn judge(f: &Facts) -> RecorderHealth {
     };
 
     // Standing still on purpose comes before everything that is wrong because of it.
-    let hidden = f.paused || f.private_window.is_some();
+    let stands_still = stands_still(f);
     let mut failures = f.failures.clone();
-    if let Some(running) = f.capturing_for.filter(|_| !hidden) {
+    // Who knows the cause need not be told that nothing comes.
+    let is_explained = failures.iter().any(|p| p.code != CLIPS_FOLDER_AWAY);
+    if let Some(running) = f.capturing_for.filter(|_| stands_still.is_none() && !is_explained) {
         let silent = |since: Option<Duration>, limit: Duration| {
             running >= limit && since.map_or(true, |d| d >= limit)
         };
         if silent(f.since_frame, NO_FRAME_IS_WRONG_AFTER) {
-            failures.push(problem(
-                "no_frames",
-                "",
-                "No pictures are arriving.",
-                Some(HealthFix::RestartRecorder),
-            ));
+            let restart = Some(HealthFix::RestartRecorder);
+            failures.insert(0, problem("no_frames", "", "No pictures are arriving.", restart));
         } else if silent(f.since_piece, NO_PIECE_IS_WRONG_AFTER) {
-            failures.push(problem(
-                "nothing_stored",
-                "",
-                "The recording cannot be written to the replay buffer.",
-                Some(HealthFix::RestartRecorder),
-            ));
+            let text = "The recording cannot be written to the replay buffer.";
+            let restart = Some(HealthFix::RestartRecorder);
+            failures.insert(0, problem("nothing_stored", "", text, restart));
         }
     }
     if let Some(worst) = failures.first() {
         // Nothing can be saved, or nothing is recorded: two different things to be told.
-        let title = if worst.code == "clips_folder_away" {
+        let title = if worst.code == CLIPS_FOLDER_AWAY {
             "Clips cannot be saved"
         } else {
             "Not recording"
@@ -148,17 +152,16 @@ pub fn judge(f: &Facts) -> RecorderHealth {
         return health;
     }
 
-    if hidden {
-        let (title, why) = match (&f.private_window, f.paused) {
-            (_, true) => ("Paused".to_string(), "nothing is being recorded".to_string()),
-            (Some(app), false) => (format!("Hidden while {app} is on screen"), "starts again by itself".into()),
-            (None, false) => unreachable!("hidden is one of the two"),
-        };
-        let line = still_there().unwrap_or(why);
+    if let Some((title, what_next)) = stands_still {
+        let line = still_there().unwrap_or_else(|| what_next.into());
         say(Lamp::Hidden, title, line, Vec::new());
         return health;
     }
 
+    if let (None, Some(game)) = (f.capturing_for, &f.game) {
+        say(Lamp::Waiting, game.clone(), "starting".into(), f.missing.clone());
+        return health;
+    }
     if f.capturing_for.is_none() {
         match (&f.closed_game, still_there()) {
             (Some(game), Some(line)) => {
@@ -207,6 +210,108 @@ pub fn judge(f: &Facts) -> RecorderHealth {
     health
 }
 
+/// Why nothing is recorded although nothing is wrong, and what comes next.
+fn stands_still(f: &Facts) -> Option<(String, &'static str)> {
+    const BY_ITSELF: &str = "starts again by itself";
+    if f.paused {
+        return Some(("Paused".into(), "nothing is being recorded"));
+    }
+    if f.locked {
+        return Some(("Windows is locked".into(), BY_ITSELF));
+    }
+    if let Some(app) = &f.private_window {
+        // The gaps of a play session are told from this form: "1Password was on screen".
+        return Some((format!("Hidden while {app} is on screen"), BY_ITSELF));
+    }
+    let game = f.game.as_deref().unwrap_or("The game");
+    f.in_background.then(|| (format!("{game} is in the background"), BY_ITSELF))
+}
+
+/// What is told when there is nothing that a save could hold.
+pub fn nothing_to_save(f: &Facts) -> String {
+    let health = judge(f);
+    match health.lamp {
+        Lamp::Off => "Instant Replay is off.".into(),
+        Lamp::Hidden => format!("{}: nothing from the last {}.", health.title, clock(f.target_secs)),
+        Lamp::Stopped => {
+            let why = health.problems.first().map_or("", |p| p.text.as_str());
+            format!("{}. {why}", health.title)
+        }
+        Lamp::Waiting if f.game.is_none() => {
+            "Nothing recorded yet. LumaClip is waiting for a game.".into()
+        }
+        _ => "Nothing recorded yet.".into(),
+    }
+}
+
+/// Why nothing is being recorded at this moment, as it can stand after "The recording did
+/// not start: ".
+pub fn why_not_now(f: &Facts) -> String {
+    let game = f.game.as_deref().unwrap_or("the game");
+    if !f.enabled {
+        "Instant Replay is off.".into()
+    } else if f.paused {
+        "recording is paused.".into()
+    } else if f.locked {
+        "Windows is locked.".into()
+    } else if let Some(app) = &f.private_window {
+        format!("{app} is on screen, so nothing is recorded.")
+    } else if f.in_background {
+        format!("{game} is in the background.")
+    } else if let Some(failure) = f.failures.iter().find(|p| p.code != CLIPS_FOLDER_AWAY) {
+        failure.text.clone()
+    } else if f.game.is_none() && !f.desktop {
+        "no game is being recorded.".into()
+    } else {
+        "the recorder is only just starting.".into()
+    }
+}
+
+/// Why the recorder could not start, or could not go on.
+pub fn why_not_recording(error: &anyhow::Error) -> HealthProblem {
+    if let Some(why) = error.downcast_ref::<NoPicture>() {
+        let (code, fix) = match why {
+            NoPicture::MonitorGone(_) => ("monitor_gone", Some(HealthFix::PictureSettings)),
+            _ => ("screen_taken", None),
+        };
+        return problem(code, "", why.to_string(), fix);
+    }
+    if error.chain().any(|e| e.to_string() == lumaclip_encode::EVERY_ENCODER_IS_TAKEN) {
+        let text = "Too many programs are using the graphics card's video encoder at the same time.";
+        return problem("encoder_taken", "", text, None);
+    }
+    let text = format!("The picture cannot be recorded ({}).", error.root_cause());
+    problem("capture_failed", "", text, Some(HealthFix::RestartRecorder))
+}
+
+/// What the sound tracks do not have, worst first.
+pub fn missing_sound(lanes: &[LaneStatus]) -> Vec<HealthProblem> {
+    let of = |name: &str| lanes.iter().find(|lane| lane.name == name && lane.problem.is_some());
+    let told = |lane: Option<&LaneStatus>, code: &str, short: &str| {
+        let text = lane?.problem.clone()?;
+        Some(problem(code, short, text, Some(HealthFix::SoundSettings)))
+    };
+    // A track can also have another sound than the one it was meant for.
+    let (game, mic) = (of("Game"), of("Microphone"));
+    [
+        if game.is_some_and(|lane| lane.recording) {
+            told(game, "game_sound_mixed", "with other sound in the game's track")
+        } else {
+            told(game, "no_game_sound", "without the game's sound")
+        },
+        if mic.is_some_and(|lane| lane.recording) {
+            told(mic, "other_microphone", "with another microphone")
+        } else {
+            told(mic, "no_microphone", "without your voice")
+        },
+        told(of("Voice"), "voice_missing", "without voice chat"),
+        told(of("Other"), "no_other_sound", "without music and browser"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// What the recorder's threads leave behind for [`judge`]. One per [`crate::RecorderHandle`],
 /// shared by the capture thread, the ring's writer thread and the sound manager; it
 /// outlives them, so a thread that has died is seen by the time stamp it no longer renews.
@@ -222,13 +327,17 @@ pub struct Vitals {
 }
 
 /// What is known by name rather than by the clock.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Known {
+    /// How long the replay gets, when that is not what the settings say by now.
+    pub target_secs: Option<u32>,
     pub game: Option<String>,
     pub desktop: bool,
     pub closed_game: Option<String>,
     pub paused: bool,
     pub private_window: Option<String>,
+    pub locked: bool,
+    pub in_background: bool,
     pub recording_since: Option<Instant>,
     pub failures: Vec<HealthProblem>,
     pub missing: Vec<HealthProblem>,
@@ -291,13 +400,15 @@ impl Vitals {
         let known = self.known.lock().clone();
         Facts {
             enabled,
-            target_secs,
+            target_secs: known.target_secs.unwrap_or(target_secs),
             ready_secs,
             game: known.game,
             desktop: known.desktop,
             closed_game: known.closed_game,
             paused: known.paused,
             private_window: known.private_window,
+            locked: known.locked,
+            in_background: known.in_background,
             recording_secs: known.recording_since.map(|t| t.elapsed().as_secs() as u32),
             capturing_for: self.since(&self.capturing_since),
             since_frame: self.since(&self.last_frame),
@@ -407,8 +518,98 @@ mod tests {
             is(Lamp::Stopped, "Clips cannot be saved", "Drive D: is not connected")
         );
         // Also with no game running: better now than after the first save.
-        let waiting = Facts { game: None, capturing_for: None, failures: vec![away], ..playing(0) };
+        let waiting = Facts { game: None, capturing_for: None, failures: vec![away.clone()], ..playing(0) };
         assert_eq!(judge(&waiting).lamp, Lamp::Stopped);
+
+        // It is not why no pictures come, so that is told as well, and first. A failure that
+        // is the cause stands alone.
+        let codes = |failures: Vec<HealthProblem>| {
+            let h = judge(&Facts { failures, since_frame: None, ..playing(120) });
+            h.problems.into_iter().map(|p| p.code).collect::<Vec<_>>()
+        };
+        assert_eq!(codes(vec![away.clone()]), ["no_frames", "clips_folder_away"]);
+        let taken = problem("encoder_taken", "", "Too many programs are using it.", None);
+        assert_eq!(codes(vec![taken, away]), ["encoder_taken", "clips_folder_away"]);
+    }
+
+    #[test]
+    fn a_game_whose_recording_has_not_begun_is_not_waited_for() {
+        let found = Facts { capturing_for: None, since_frame: None, since_piece: None, ..playing(0) };
+        assert_eq!(says(&found), is(Lamp::Waiting, "Hades II", "starting"));
+    }
+
+    #[test]
+    fn an_empty_save_says_why() {
+        let quiet = Facts { since_frame: None, since_piece: None, capturing_for: None, ..playing(0) };
+        let waiting = Facts { game: None, ..quiet.clone() };
+        let private = Facts { private_window: Some("1Password".into()), ..quiet.clone() };
+        let hidden = "Hidden while 1Password is on screen: nothing from the last 2:00.";
+        let away = problem("monitor_gone", "", "DELL AW3423DW is switched off or not connected.", None);
+        for (facts, told) in [
+            (Facts { enabled: false, ..quiet.clone() }, "Instant Replay is off."),
+            (quiet.clone(), "Nothing recorded yet."),
+            (waiting, "Nothing recorded yet. LumaClip is waiting for a game."),
+            (private, hidden),
+            (Facts { paused: true, ..quiet.clone() }, "Paused: nothing from the last 2:00."),
+            (
+                Facts { failures: vec![away], ..quiet },
+                "Not recording. DELL AW3423DW is switched off or not connected.",
+            ),
+        ] {
+            assert_eq!(nothing_to_save(&facts), told);
+        }
+    }
+
+    #[test]
+    fn a_key_that_cannot_work_now_is_told_why() {
+        let none = Facts { enabled: true, ..Default::default() };
+        assert_eq!(why_not_now(&none), "no game is being recorded.");
+        assert_eq!(why_not_now(&Facts { paused: true, ..none.clone() }), "recording is paused.");
+        assert_eq!(why_not_now(&Facts { desktop: true, ..none }), "the recorder is only just starting.");
+        assert_eq!(why_not_now(&Facts { locked: true, ..playing(9) }), "Windows is locked.");
+        let behind = Facts { in_background: true, ..playing(9) };
+        assert_eq!(why_not_now(&behind), "Hades II is in the background.");
+    }
+
+    #[test]
+    fn a_start_that_failed_is_told_in_the_users_words() {
+        let gone = anyhow::anyhow!("0x887A0002").context(NoPicture::MonitorGone("DELL AW3423DW".into()));
+        let told = why_not_recording(&gone.context("Failed to start"));
+        assert_eq!(told.code, "monitor_gone");
+        assert_eq!(told.text, "DELL AW3423DW is switched off or not connected.");
+        let taken = anyhow::anyhow!("{}", lumaclip_encode::EVERY_ENCODER_IS_TAKEN);
+        assert_eq!(why_not_recording(&taken).code, "encoder_taken");
+        let other = anyhow::anyhow!("out of memory").context("Failed to create a texture");
+        let told = why_not_recording(&other);
+        assert_eq!(told.code, "capture_failed");
+        assert_eq!(told.text, "The picture cannot be recorded (out of memory).");
+    }
+
+    #[test]
+    fn a_sound_track_that_lacks_something_is_told() {
+        let lane = |name: &str, recording: bool, problem: Option<&str>| LaneStatus {
+            name: name.into(),
+            recording,
+            problem: problem.map(str::to_string),
+            ..Default::default()
+        };
+        let all_well = [
+            lane("Game", true, None),
+            // Nobody is in a call: that is no fault.
+            lane("Voice", false, None),
+            lane("Microphone", true, None),
+        ];
+        assert_eq!(missing_sound(&all_well), []);
+        let told = missing_sound(&[
+            lane("Game", true, Some("The whole PC is recorded instead.")),
+            lane("Voice", false, Some("The sound of Discord cannot be recorded.")),
+            lane("Microphone", false, Some("No microphone is connected.")),
+        ]);
+        let codes: Vec<&str> = told.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, ["game_sound_mixed", "no_microphone", "voice_missing"]);
+        assert_eq!(told[1].text, "No microphone is connected.");
+        let h = judge(&Facts { missing: told[1..].to_vec(), ..playing(120) });
+        assert_eq!((h.lamp, h.line.as_str()), (Lamp::Missing, "last 2:00 ready, without your voice"));
     }
 
     #[test]
@@ -419,8 +620,16 @@ mod tests {
             is(Lamp::Hidden, "Paused", "the last 1:12 can still be saved")
         );
         assert_eq!(
-            says(&Facts { private_window: Some("1Password".into()), ready_secs: 0, ..quiet }),
+            says(&Facts { private_window: Some("1Password".into()), ready_secs: 0, ..quiet.clone() }),
             is(Lamp::Hidden, "Hidden while 1Password is on screen", "starts again by itself")
+        );
+        assert_eq!(
+            says(&Facts { locked: true, ready_secs: 0, ..quiet.clone() }),
+            is(Lamp::Hidden, "Windows is locked", "starts again by itself")
+        );
+        assert_eq!(
+            says(&Facts { in_background: true, ..quiet }),
+            is(Lamp::Hidden, "Hades II is in the background", "the last 1:12 can still be saved")
         );
     }
 

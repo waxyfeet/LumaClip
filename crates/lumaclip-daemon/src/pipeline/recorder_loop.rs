@@ -130,14 +130,6 @@ pub(super) fn remove_stale_ring_file(stale: &Path, active: Option<&Path>) -> boo
     }
 }
 
-pub(super) fn resolve_ring_path(cfg: &AppConfig, paths: &LumaClipPaths) -> PathBuf {
-    cfg.buffer
-        .ring_dir
-        .as_ref()
-        .map(|d| d.join("ring.luma"))
-        .unwrap_or_else(|| paths.ring_file.clone())
-}
-
 pub(super) fn spawn_ring_io_thread(
     mut writer: RingWriter,
     gop_rx: Receiver<Arc<GopChunk>>,

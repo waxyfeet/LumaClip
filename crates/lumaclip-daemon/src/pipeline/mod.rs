@@ -5,6 +5,8 @@
 //! Every module here starts with `use super::*`, so the imports below are shared by all.
 
 mod events;
+#[allow(dead_code)] // the loop still writes the replay by itself
+mod footage;
 mod handle;
 mod recorder_loop;
 mod recovery;
@@ -18,6 +20,7 @@ pub use recovery::{list_unsaved_recordings, UnsavedRecordings, UnsavedRetryOutco
 pub(crate) use saves::{ensure_output_folder, sanitize_clip_stem};
 
 use events::*;
+use footage::*;
 #[cfg(test)]
 use handle::*;
 use recorder_loop::*;
@@ -32,12 +35,13 @@ use crate::game_detect::{
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket, LaneStatus};
 use lumaclip_buffer::{
-    free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split, scan_spill_gops,
-    FinishedSpill, GopChunk, GopSpillIter, ReplayOrder, ReplaySnapshot, RingWriter,
-    SpillReadFailure, SpillScan, SpillWriter, StoredAudioPacket, StoredVideoPacket,
+    drive_name, free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split,
+    scan_spill_gops, why_not_written, FinishedSpill, GopChunk, GopSpillIter, ReplayOrder,
+    ReplaySnapshot, RingSnapshotter, RingWriter, SpillReadFailure, SpillScan, SpillWriter,
+    StoredAudioPacket, StoredVideoPacket,
 };
 use crate::game_detect::{still_looks_like_a_game, GameQualifier};
 use lumaclip_capture::{
