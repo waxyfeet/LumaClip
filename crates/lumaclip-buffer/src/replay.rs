@@ -90,14 +90,14 @@ impl PieceInfo {
             until_us: gop
                 .video_packets
                 .last()
-                .map_or(from_us, |p| p.pts_us + p.duration_us.max(0)),
+                .map_or(from_us, |p| (p.pts_us + p.duration_us).max(from_us)),
             format: StreamFormat::of(gop),
             sdr_white_nits: sdr_white_nits(&gop.color_epoch),
         }
     }
 
     pub fn footage_us(&self) -> i64 {
-        (self.until_us - self.from_us).max(0)
+        self.until_us - self.from_us
     }
 }
 

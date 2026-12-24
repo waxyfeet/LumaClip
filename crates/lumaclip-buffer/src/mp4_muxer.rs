@@ -1,79 +1,30 @@
+use crate::replay::{whole_ms, ClipGap, PieceInfo, StreamFormat, WhiteLevels, CUT_GAP_US};
 use crate::ring::{GopChunk, StoredAudioPacket};
 use anyhow::{anyhow, Context, Result};
 use lumaclip_core::{
     AudioTrackMeta, HdrLightStats, HighlightMarker, MasteringDisplayMetadata, PerSecondNitSample,
     VideoCodec,
 };
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
 const AAC_SAMPLES_PER_FRAME: u32 = 1024;
-const AAC_FRAME_DURATION_US: i64 = (AAC_SAMPLES_PER_FRAME as i64 * 1_000_000) / AUDIO_TIMESCALE as i64; // 21_333 us
 /// Standard ISO 14496-3 AudioSpecificConfig for 48 kHz Stereo AAC-LC.
 const AAC_LC_48KHZ_STEREO_ASC: [u8; 2] = [0x11, 0x90];
 /// Spec-compliant ISO 14496-3 silent raw 48 kHz stereo AAC-LC frame (CPE with max_sfb=0 + ID_END).
 const AAC_SILENT_FRAME: [u8; 7] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E];
-const MAX_SILENCE_PAD_FRAMES_PER_GAP: usize = 28_125; // ~10 minutes safety cap
-/// A jump in the timestamps between two GOPs longer than this is a break in the recording
-/// (Pause, privacy blanking, standby between games, a long capture outage) and is cut out
-/// of the clip. Shorter jumps are kept as a held frame, as before.
-const SPLICE_GAP_US: i64 = 2_000_000;
-
-/// Tracks the time removed by splices. Video used to hold the last frame for at most 60 s
-/// while audio was padded with up to 10 min of silence, so every pause longer than a minute
-/// left the rest of the recording out of sync; shorter pauses became a frozen picture.
-/// Both muxer passes must drive this identically.
-#[derive(Default)]
-struct SpliceClock {
-    prev_end_us: Option<i64>,
-    removed_us: i64,
-}
-
-impl SpliceClock {
-    /// Returns how much to subtract from every timestamp that belongs to `gop`.
-    fn enter_gop(&mut self, gop: &GopChunk) -> i64 {
-        let (Some(first), Some(last)) = (gop.video_packets.first(), gop.video_packets.last())
-        else {
-            return self.removed_us;
-        };
-        if let Some(prev_end) = self.prev_end_us {
-            let gap = first.pts_us - prev_end;
-            if gap > SPLICE_GAP_US {
-                self.removed_us += gap;
-            }
-        }
-        self.prev_end_us = Some(last.pts_us + last.duration_us.max(0));
-        self.removed_us
-    }
-}
-
-/// What a single MP4 video track can describe: one size, one codec, HDR or not, and one
-/// stream header. The rest of the colour epoch (SDR white level, mastering metadata) is
-/// refreshed twice a second while recording and changes when the user moves the Windows
-/// brightness slider; that is still one valid stream and must not end the file (the
-/// encoder writes the same header for it).
-fn same_format(a: &GopChunk, b: &GopChunk) -> bool {
-    a.width == b.width
-        && a.height == b.height
-        && a.codec == b.codec
-        && a.color_epoch.is_hdr() == b.color_epoch.is_hdr()
-        && same_stream_header(&a.sequence_header, &b.sequence_header)
-}
-
-/// The track stores one copy of the encoder's stream header (`av1C` / `hvcC`), taken from
-/// the first GOP, and a player may decode every sample with it. A setting changed while
-/// recording can start an encoder that writes another one: with HEVC the recording
-/// priority and the quality target do, with AV1 the frame rate does. Frames after such a
-/// change belong in a file of their own. A GOP stored without a header continues the
-/// stream before it.
-fn same_stream_header(a: &[u8], b: &[u8]) -> bool {
-    a.is_empty() || b.is_empty() || a == b
-}
+/// How far sound may be from its place in the clip before it is put right. Nobody hears less.
+const SOUND_TOLERANCE_US: i64 = 32_000;
+/// The extended 64-bit header of the `mdat` box.
+const MDAT_HEADER_BYTES: u64 = 16;
+/// What a clip is called until it is complete: its own name and this.
+const UNFINISHED_SUFFIX: &str = ".lumaclip-tmp";
 
 #[derive(Debug, Clone)]
 pub struct MuxResult {
@@ -90,9 +41,15 @@ pub struct MuxResult {
     pub markers: Vec<HighlightMarker>,
     pub nit_timeline: Vec<PerSecondNitSample>,
     /// GOPs written to this file. Fewer than the reader supplied when the recording changed
-    /// resolution, codec or HDR state part-way: the file ends there and the caller can mux
-    /// the remainder as a separate clip.
+    /// its format part-way: the file ends there and the caller can mux the remainder as a
+    /// separate clip.
     pub gops_muxed: usize,
+    /// The breaks in the recording that are cut out of the clip, oldest first.
+    pub gaps: Vec<ClipGap>,
+    /// How bright Windows showed white for most of the clip (HDR only).
+    pub sdr_white_nits: Option<f32>,
+    /// When the clip ends, on the clock of the time stamps.
+    pub end_pts_us: i64,
     pub timings: MuxTimings,
 }
 
@@ -100,9 +57,9 @@ pub struct MuxResult {
 /// says whether it was reading the footage back, writing the file, or the drive.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MuxTimings {
-    /// First pass: every GOP is read and the file is laid out.
-    pub scan: Duration,
-    /// Second pass: every GOP is read again and the file is written.
+    /// Reading the footage back.
+    pub read: Duration,
+    /// Writing the file.
     pub write: Duration,
     /// Waiting for the drive to confirm that the whole file is on it.
     pub flush: Duration,
@@ -111,550 +68,557 @@ pub struct MuxTimings {
     pub rename: Duration,
 }
 
-struct AudioTrackScan {
+/// Whether a file in the clips folder is a clip that never got finished, because the program
+/// or the computer went down while it was being written. A clip that is being written right
+/// now has such a name too, but Windows does not let anyone delete that one.
+///
+/// Earlier versions called theirs `Game_2026-01-31_20-15-00_123_1a2b3c4d.mp4.tmp`.
+pub fn is_unfinished_output(name: &str) -> bool {
+    const CLIP_NAME_END: &[u8] = b"_dddd-dd-dd_dd-dd-dd_ddd_xxxxxxxx";
+    let is_clip_name = |stem: &str| {
+        let end = stem.len().checked_sub(CLIP_NAME_END.len());
+        end.is_some_and(|at| {
+            let found = stem.as_bytes()[at..].iter();
+            found.zip(CLIP_NAME_END).all(|(c, expected)| match expected {
+                b'd' => c.is_ascii_digit(),
+                b'x' => c.is_ascii_hexdigit(),
+                _ => c == expected,
+            })
+        })
+    };
+    name.ends_with(UNFINISHED_SUFFIX) || name.strip_suffix(".mp4.tmp").is_some_and(is_clip_name)
+}
+
+/// The file a clip is written to before it gets its real name. Whatever goes wrong until
+/// then, a panic included, it is removed again.
+struct UnfinishedFile {
+    path: PathBuf,
+}
+
+impl UnfinishedFile {
+    fn beside(output_path: &Path) -> Self {
+        let mut name = output_path.file_name().unwrap_or_default().to_os_string();
+        name.push(UNFINISHED_SUFFIX);
+        Self {
+            path: output_path.with_file_name(name),
+        }
+    }
+
+    fn create(&self) -> Result<File> {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Others may read it, nobody may delete it.
+            const FILE_SHARE_READ: u32 = 1;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        options
+            .open(&self.path)
+            .with_context(|| format!("Failed to create temp MP4 at {}", self.path.display()))
+    }
+
+    /// Gives the file its real name. A scanner or indexer can hold the brand-new file for a
+    /// moment, so this tries a few times before it gives up.
+    fn rename_to(self, output_path: &Path) -> Result<()> {
+        let mut rename_res = std::fs::rename(&self.path, output_path);
+        for attempt in 1..=4u64 {
+            if rename_res.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100 * attempt));
+            rename_res = std::fs::rename(&self.path, output_path);
+        }
+        // Keep the I/O error itself: callers tell "the disk or folder is the problem"
+        // from "the recording is the problem" by it.
+        rename_res.map_err(|e| {
+            anyhow::Error::new(e).context(format!(
+                "Failed to atomically rename {} -> {}",
+                self.path.display(),
+                output_path.display()
+            ))
+        })
+    }
+}
+
+impl Drop for UnfinishedFile {
+    fn drop(&mut self) {
+        // Not there any more when it got its real name.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Where the pieces go in the clip. After a long break (Pause, a private window, an outage)
+/// the next piece follows directly on the last one; a short break keeps its length.
+#[derive(Default)]
+struct ClipClock {
+    /// Taken off every time stamp of the current piece, this gives its place in the clip.
+    shift_us: i64,
+    /// When the last picture so far ends, by the time stamps.
+    end_us: Option<i64>,
+    gaps: Vec<ClipGap>,
+}
+
+impl ClipClock {
+    /// Goes on to the next piece. `true` when it starts anew: it is the first one, or what
+    /// was before it is cut out.
+    fn enter(&mut self, piece: &PieceInfo) -> bool {
+        let Some(end_us) = self.end_us.replace(piece.until_us) else {
+            self.shift_us = piece.from_us;
+            return true;
+        };
+        let gap_us = piece.from_us - end_us;
+        if gap_us <= CUT_GAP_US {
+            return false;
+        }
+        self.gaps.push(ClipGap {
+            at_ms: whole_ms(end_us - self.shift_us),
+            length_ms: whole_ms(gap_us),
+        });
+        self.shift_us += gap_us;
+        true
+    }
+}
+
+/// How long that many frames of sound last.
+fn sound_us(frames: usize) -> i64 {
+    frames as i64 * AAC_SAMPLES_PER_FRAME as i64 * 1_000_000 / AUDIO_TIMESCALE as i64
+}
+
+/// How many whole frames of sound fit into a stretch of time.
+fn sound_frames(us: i64) -> usize {
+    (us.max(0) * AUDIO_TIMESCALE as i64 / (AAC_SAMPLES_PER_FRAME as i64 * 1_000_000)) as usize
+}
+
+/// A track of sound. Its frames all have the same length, so where one is heard follows from
+/// how many there are before it.
+struct SoundTrack {
     name: String,
+    /// Where its first frame begins in the clip. Negative when the first picture was taken
+    /// in the middle of that frame.
+    start_us: i64,
     sizes: Vec<u32>,
     chunks: Vec<(u32, u64)>,
-    expected_next_pts_us: Option<i64>,
-    initial_offset_us: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AudioPacketAction {
-    Drop,
-    Emit { pad_silence_frames: usize },
-}
-
-fn classify_audio_packet(
-    clip_start_us: i64,
-    expected_next_pts_us: &mut Option<i64>,
-    initial_offset_us: Option<&mut Option<i64>>,
-    pts_us: i64,
-) -> AudioPacketAction {
-    if pts_us + AAC_FRAME_DURATION_US <= clip_start_us {
-        return AudioPacketAction::Drop;
-    }
-
-    let pad_silence_frames = match *expected_next_pts_us {
-        Some(expected) => {
-            let gap = pts_us - expected;
-            if gap < -32_000 {
-                return AudioPacketAction::Drop;
-            }
-            if gap > 32_000 {
-                ((gap + AAC_FRAME_DURATION_US / 2) / AAC_FRAME_DURATION_US)
-                    .max(1)
-                    .min(MAX_SILENCE_PAD_FRAMES_PER_GAP as i64) as usize
-            } else {
-                0
-            }
+impl SoundTrack {
+    /// How many frames of silence have to go before the sound that belongs at `at_us`.
+    /// `None`: it is left out, because there is other sound in its place already.
+    fn silence_before(&mut self, at_us: i64) -> Option<usize> {
+        if self.sizes.is_empty() {
+            let frames = sound_frames(at_us);
+            // What is less than a frame goes into the edit list.
+            self.start_us = at_us - sound_us(frames);
+            return Some(frames);
         }
-        None => {
-            let start_gap = pts_us - clip_start_us;
-            if start_gap > 32_000 {
-                let pads = (start_gap / AAC_FRAME_DURATION_US)
-                    .max(1)
-                    .min(MAX_SILENCE_PAD_FRAMES_PER_GAP as i64) as usize;
-                if let Some(init_slot) = initial_offset_us {
-                    let aligned_start = clip_start_us
-                        + (pads as i64 * AAC_SAMPLES_PER_FRAME as i64 * 1_000_000)
-                            / AUDIO_TIMESCALE as i64;
-                    *init_slot = Some(pts_us - aligned_start);
-                }
-                pads
-            } else {
-                if let Some(init_slot) = initial_offset_us {
-                    *init_slot = Some(start_gap);
-                }
-                0
-            }
+        // From the count of all frames, not from the last packet: a difference too small to
+        // matter must not add up over hours.
+        let late_us = at_us - self.start_us - sound_us(self.sizes.len());
+        if late_us < -SOUND_TOLERANCE_US {
+            None
+        } else if late_us > SOUND_TOLERANCE_US {
+            Some(sound_frames(late_us + sound_us(1) / 2))
+        } else {
+            Some(0)
         }
-    };
-
-    *expected_next_pts_us = Some(pts_us + AAC_FRAME_DURATION_US);
-    AudioPacketAction::Emit {
-        pad_silence_frames,
     }
 }
 
-/// 2-pass re-entrant streaming MP4 muxer (`ftyp` -> `moov` -> `mdat`).
-/// Pass 1 scans GOP metadata and packet lengths without retaining frame payloads in RAM,
-/// computes exact `moov` layout (1-second interleaved GOP chunks, PTS-delta `stts`, parsed
-/// `av1C`/`hvcC`, `colr`/`mdcv`/`clli`, audio `edts`/`elst`), writes `ftyp` + `moov` + `mdat`
-/// header to `<output>.tmp`, then Pass 2 re-iterates GOPs streaming payloads directly to disk
-/// and atomically renames `<output>.tmp` -> `output_path`.
-pub fn mux_gop_reader_to_mp4<I, F>(
+/// A clip that is being written. The pieces go to the file one after another; what the
+/// tables at its front have to say about them is collected on the way.
+struct ClipInProgress {
+    format: StreamFormat,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: VideoCodec,
+    is_hdr: bool,
+    mastering_display: Option<MasteringDisplayMetadata>,
+    seq_header: Vec<u8>,
+    pieces: usize,
+    clock: ClipClock,
+    /// Bytes of footage written so far. The tables count from the first one.
+    written: u64,
+    /// When each picture was taken, from the first one on.
+    picture_us: Vec<i64>,
+    last_picture_length_us: i64,
+    picture_sizes: Vec<u32>,
+    keyframes: Vec<u32>,
+    picture_chunks: Vec<(u32, u64)>,
+    sound: BTreeMap<u8, SoundTrack>,
+    /// Sound that was recorded after the last picture of a piece. The next piece shows
+    /// whether the recording went on, or whether this is from a break that is cut out.
+    late_sound: Vec<StoredAudioPacket>,
+    hdr_stats: HdrLightStats,
+    white_levels: WhiteLevels,
+    markers: Vec<HighlightMarker>,
+    nit_timeline: Vec<PerSecondNitSample>,
+}
+
+impl ClipInProgress {
+    fn new(first: &GopChunk) -> Self {
+        Self {
+            format: StreamFormat::of(first),
+            width: first.width,
+            height: first.height,
+            fps: first.fps.max(1),
+            codec: first.codec,
+            is_hdr: first.color_epoch.is_hdr(),
+            mastering_display: first.color_epoch.mastering_display(),
+            seq_header: Vec::new(),
+            pieces: 0,
+            clock: ClipClock::default(),
+            written: 0,
+            picture_us: Vec::new(),
+            last_picture_length_us: 0,
+            picture_sizes: Vec::new(),
+            keyframes: Vec::new(),
+            picture_chunks: Vec::new(),
+            sound: BTreeMap::new(),
+            late_sound: Vec::new(),
+            hdr_stats: HdrLightStats::default(),
+            white_levels: WhiteLevels::default(),
+            markers: Vec::new(),
+            nit_timeline: Vec::new(),
+        }
+    }
+
+    /// Writes one piece. `false`: it cannot be in this file, because the file describes size,
+    /// codec, colour space and stream header once, for all of its pictures.
+    fn add(&mut self, gop: &GopChunk, out: &mut impl Write) -> Result<bool> {
+        let piece = PieceInfo::of(gop);
+        if !self.format.take_in(&piece.format) {
+            return Ok(false);
+        }
+        self.pieces += 1;
+        if gop.video_packets.is_empty() {
+            return Ok(true); // nothing to see, and no place in the clip
+        }
+        let starts_anew = self.clock.enter(&piece);
+        let shift_us = self.clock.shift_us;
+
+        if !has_valid_seq_header(self.codec, &self.seq_header)
+            && has_valid_seq_header(self.codec, &gop.sequence_header)
+        {
+            self.seq_header = gop.sequence_header.clone();
+        }
+        self.hdr_stats.merge(gop.hdr_stats);
+        self.white_levels.add(&piece);
+        self.nit_timeline.push(PerSecondNitSample {
+            sec_offset: (((piece.from_us - shift_us).max(0) + 500_000) / 1_000_000) as u32,
+            peak_nits: gop.hdr_stats.max_cll,
+            avg_nits: gop.hdr_stats.max_fall,
+        });
+        for marker in &gop.markers {
+            // One that was set while nothing was recorded goes to the nearest picture.
+            let set_us = (marker.timestamp_ms as i64 * 1000).clamp(piece.from_us, piece.until_us);
+            self.markers.push(HighlightMarker {
+                timestamp_ms: whole_ms(set_us - shift_us),
+                ..marker.clone()
+            });
+        }
+
+        self.add_pictures(gop, shift_us, out)?;
+        self.add_sound(gop, &piece, starts_anew, out)?;
+        Ok(true)
+    }
+
+    fn add_pictures(&mut self, gop: &GopChunk, shift_us: i64, out: &mut impl Write) -> Result<()> {
+        let count = u32::try_from(gop.video_packets.len()).context("Too many pictures in a GOP")?;
+        self.picture_chunks.push((count, self.written));
+        for packet in &gop.video_packets {
+            if packet.is_keyframe && !has_valid_seq_header(self.codec, &self.seq_header) {
+                let extracted = extract_seq_header_from_packet(self.codec, &packet.data);
+                if has_valid_seq_header(self.codec, &extracted) {
+                    self.seq_header = extracted;
+                }
+            }
+            let size = match self.codec {
+                VideoCodec::Av110Bit => write_av1_stripped(&packet.data, out)?,
+                VideoCodec::Hevc10Bit => write_hevc_length_prefixed(&packet.data, out)?,
+            };
+            self.written += size as u64;
+            self.picture_sizes
+                .push(u32::try_from(size).context("Video sample size exceeds u32::MAX")?);
+            self.picture_us.push(packet.pts_us - shift_us);
+            self.last_picture_length_us = packet.duration_us;
+            if packet.is_keyframe {
+                // The tables count the pictures from 1.
+                self.keyframes.push(
+                    u32::try_from(self.picture_sizes.len())
+                        .context("Video sample count exceeds u32::MAX")?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn add_sound(
+        &mut self,
+        gop: &GopChunk,
+        piece: &PieceInfo,
+        starts_anew: bool,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let mut from_before = std::mem::take(&mut self.late_sound);
+        if starts_anew {
+            from_before.clear();
+        }
+        let mut by_track: BTreeMap<u8, Vec<&StoredAudioPacket>> = BTreeMap::new();
+        for packet in from_before.iter().chain(&gop.audio_packets) {
+            if starts_anew && packet.pts_us + sound_us(1) <= piece.from_us {
+                continue; // over before the first picture
+            }
+            let after_us = packet.pts_us - piece.until_us;
+            if after_us < 0 {
+                by_track.entry(packet.track_index).or_default().push(packet);
+            } else if after_us <= CUT_GAP_US {
+                self.late_sound.push(packet.clone());
+            }
+            // Any later, and it is from a break that is cut out for certain.
+        }
+
+        for (index, packets) in by_track {
+            let track = self.sound.entry(index).or_insert_with(|| SoundTrack {
+                name: packets[0].track_name.clone(),
+                start_us: 0,
+                sizes: Vec::new(),
+                chunks: Vec::new(),
+            });
+            let chunk_start = self.written;
+            let frames_before = track.sizes.len();
+            for packet in packets {
+                let Some(silent) = track.silence_before(packet.pts_us - self.clock.shift_us) else {
+                    continue;
+                };
+                let frames = std::iter::repeat_n(&AAC_SILENT_FRAME[..], silent);
+                for frame in frames.chain([&packet.data[..]]) {
+                    out.write_all(frame)?;
+                    self.written += frame.len() as u64;
+                    track.sizes.push(
+                        u32::try_from(frame.len()).context("Audio sample size exceeds u32::MAX")?,
+                    );
+                }
+            }
+            let count = track.sizes.len() - frames_before;
+            if count > 0 {
+                let count = u32::try_from(count).context("Too much sound in a GOP")?;
+                track.chunks.push((count, chunk_start));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Room to leave at the front of the file for its tables. They come first, so that a clip on
+/// the web plays before all of it is loaded, but they are complete only when all footage is
+/// written. A generous guess: what is left over stays empty, and is not a thousandth of the
+/// clip.
+fn space_for_tables(gop_count_hint: usize, first: &GopChunk) -> u64 {
+    const SECS: usize = 3; // of footage in a GOP
+    const SOUND_TRACKS: usize = 6;
+    let pictures = first.video_packets.len().max(first.fps as usize * SECS);
+    let frames_of_sound = SOUND_TRACKS * (AUDIO_TIMESCALE / AAC_SAMPLES_PER_FRAME + 1) as usize * SECS;
+    // A size per picture and per frame of sound, a length per picture should no two be the
+    // same, and where each track's part of the GOP is.
+    let per_gop = pictures * 12 + frames_of_sound * 4 + (1 + SOUND_TRACKS) * 20;
+    let all = gop_count_hint.max(1).saturating_mul(per_gop) as u64;
+    (16 * 1024 + all).min(1 << 30)
+}
+
+/// Writes the pieces that `gops` yields into an MP4 file that starts to play at once
+/// (`ftyp` -> `moov` -> `mdat`), reading each of them once. It ends where the format of the
+/// recording changes ([`MuxResult::gops_muxed`]).
+///
+/// `gop_count_hint` is how many pieces to expect, for the size of the tables. When there are
+/// far more, the tables go to the end of the file: it is as good, only not for streaming.
+///
+/// Until it is complete the file has another name ([`is_unfinished_output`]), and after an
+/// error nothing of it is left.
+pub fn mux_gop_reader_to_mp4<G: Borrow<GopChunk>>(
     gop_count_hint: usize,
-    mut iter_fn: F,
+    mut gops: impl Iterator<Item = Result<G>>,
     aac_bitrate_kbps: u32,
     output_path: &Path,
-) -> Result<MuxResult>
-where
-    F: FnMut() -> Result<I>,
-    I: Iterator<Item = Result<GopChunk>>,
-{
-    let est_frames = gop_count_hint.saturating_mul(60);
-    let mut video_pts_us: Vec<i64> = Vec::with_capacity(est_frames);
-    let mut video_raw_dur_us: Vec<i64> = Vec::with_capacity(est_frames);
-    let mut video_sizes: Vec<u32> = Vec::with_capacity(est_frames);
-    let mut video_keyframes: Vec<u32> = Vec::with_capacity(gop_count_hint);
-    let mut video_chunks: Vec<(u32, u64)> = Vec::with_capacity(gop_count_hint);
-    let mut audio_map: BTreeMap<u8, AudioTrackScan> = BTreeMap::new();
-
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut fps = 60u32;
-    let mut codec = VideoCodec::Av110Bit;
-    let mut is_hdr = false;
-    let mut mastering_display: Option<MasteringDisplayMetadata> = None;
-    let mut clip_start_us = 0i64;
-    let mut seq_header: Vec<u8> = Vec::new();
-    let mut have_first_gop = false;
-
-    let mut hdr_stats = HdrLightStats::default();
-    let mut markers = Vec::new();
-    let mut nit_timeline = Vec::with_capacity(gop_count_hint);
-    let mut rel_offset = 0u64;
-    let mut gops_muxed = 0usize;
-    let mut first_format: Option<GopChunk> = None;
-    let mut splice = SpliceClock::default();
-
+) -> Result<MuxResult> {
+    let started = Instant::now();
     let mut timings = MuxTimings::default();
-    let scan_started = Instant::now();
-    // Pass 1: Metadata & size scan (zero full-clip payload retention)
-    {
-        let iter = iter_fn()?;
-        for gop_res in iter {
-            let gop = gop_res?;
-            if !have_first_gop {
-                have_first_gop = true;
-                width = gop.width;
-                height = gop.height;
-                fps = gop.fps.max(1);
-                codec = gop.codec;
-                is_hdr = gop.color_epoch.is_hdr();
-                mastering_display = gop.color_epoch.mastering_display();
-                clip_start_us = gop.start_pts_us;
-                first_format = Some(GopChunk {
-                    video_packets: Vec::new(),
-                    audio_packets: Vec::new(),
-                    markers: Vec::new(),
-                    ..gop.clone()
-                });
-            } else if let Some(f) = first_format.as_mut() {
-                if !same_format(f, &gop) {
-                    // One track cannot change size, codec, colour space or stream header:
-                    // the samples after this point would be decoded with the wrong
-                    // headers. End the file here.
-                    break;
-                }
-                if f.sequence_header.is_empty() {
-                    // The first GOPs came without a header: compare the rest with the
-                    // first one that has it.
-                    f.sequence_header = gop.sequence_header.clone();
-                }
-            }
-            gops_muxed += 1;
-            let shift_us = splice.enter_gop(&gop);
-            if !has_valid_seq_header(codec, &seq_header) && !gop.sequence_header.is_empty() {
-                if has_valid_seq_header(codec, &gop.sequence_header) {
-                    seq_header = gop.sequence_header.clone();
-                }
-            }
-
-            hdr_stats.merge(gop.hdr_stats);
-            let sec_offset =
-                (((gop.start_pts_us - shift_us - clip_start_us).max(0) + 500_000) / 1_000_000)
-                    as u32;
-            nit_timeline.push(PerSecondNitSample {
-                sec_offset,
-                peak_nits: gop.hdr_stats.max_cll,
-                avg_nits: gop.hdr_stats.max_fall,
-            });
-
-            for m in &gop.markers {
-                let mut rel = m.clone();
-                rel.timestamp_ms =
-                    ((m.timestamp_ms as i64 * 1000 - shift_us - clip_start_us).max(0) / 1000)
-                        as u64;
-                markers.push(rel);
-            }
-
-            // Video chunk for this GOP
-            let v_chunk_start = rel_offset;
-            let mut v_chunk_count = 0u32;
-            for vp in &gop.video_packets {
-                if !has_valid_seq_header(codec, &seq_header) && vp.is_keyframe {
-                    let extracted = extract_seq_header_from_packet(codec, &vp.data);
-                    if has_valid_seq_header(codec, &extracted) {
-                        seq_header = extracted;
-                    }
-                }
-                let payload_len = match codec {
-                    VideoCodec::Av110Bit => av1_stripped_len(&vp.data)?,
-                    VideoCodec::Hevc10Bit => hevc_length_prefixed_len(&vp.data)?,
-                };
-                let sz_u32 =
-                    u32::try_from(payload_len).context("Video sample size exceeds u32::MAX")?;
-                video_pts_us.push(vp.pts_us - shift_us);
-                video_raw_dur_us.push(vp.duration_us);
-                video_sizes.push(sz_u32);
-                if vp.is_keyframe {
-                    let idx_1based = u32::try_from(video_sizes.len())
-                        .context("Video sample count exceeds u32::MAX")?;
-                    video_keyframes.push(idx_1based);
-                }
-                rel_offset = rel_offset
-                    .checked_add(sz_u32 as u64)
-                    .context("MP4 mdat offset overflow")?;
-                v_chunk_count += 1;
-            }
-            if v_chunk_count > 0 {
-                video_chunks.push((v_chunk_count, v_chunk_start));
-            }
-
-            // Audio chunks for this GOP, grouped deterministically by track_index
-            let mut gop_audio_by_track: BTreeMap<u8, Vec<&StoredAudioPacket>> = BTreeMap::new();
-            for ap in &gop.audio_packets {
-                gop_audio_by_track
-                    .entry(ap.track_index)
-                    .or_default()
-                    .push(ap);
-            }
-            for (track_idx, pkts) in gop_audio_by_track {
-                let scan = audio_map
-                    .entry(track_idx)
-                    .or_insert_with(|| AudioTrackScan {
-                        name: pkts[0].track_name.clone(),
-                        sizes: Vec::with_capacity(gop_count_hint.saturating_mul(48)),
-                        chunks: Vec::with_capacity(gop_count_hint),
-                        expected_next_pts_us: None,
-                        initial_offset_us: None,
-                    });
-                let a_chunk_start = rel_offset;
-                let mut a_chunk_count = 0u32;
-                for ap in pkts {
-                    match classify_audio_packet(
-                        clip_start_us,
-                        &mut scan.expected_next_pts_us,
-                        Some(&mut scan.initial_offset_us),
-                        ap.pts_us - shift_us,
-                    ) {
-                        AudioPacketAction::Drop => continue,
-                        AudioPacketAction::Emit { pad_silence_frames } => {
-                            let silent_sz = AAC_SILENT_FRAME.len() as u32;
-                            for _ in 0..pad_silence_frames {
-                                scan.sizes.push(silent_sz);
-                                rel_offset = rel_offset
-                                    .checked_add(silent_sz as u64)
-                                    .context("MP4 mdat offset overflow")?;
-                                a_chunk_count += 1;
-                            }
-                            let sz_u32 = u32::try_from(ap.data.len())
-                                .context("Audio sample size exceeds u32::MAX")?;
-                            scan.sizes.push(sz_u32);
-                            rel_offset = rel_offset
-                                .checked_add(sz_u32 as u64)
-                                .context("MP4 mdat offset overflow")?;
-                            a_chunk_count += 1;
-                        }
-                    }
-                }
-                if a_chunk_count > 0 {
-                    scan.chunks.push((a_chunk_count, a_chunk_start));
-                }
-            }
-        }
-    }
-
-    timings.scan = scan_started.elapsed();
-    if !have_first_gop {
-        return Err(anyhow!("Cannot mux empty GOP stream"));
-    }
-    if video_sizes.is_empty() {
-        return Err(anyhow!("GOP stream contained zero video samples"));
-    }
-    if seq_header.is_empty() {
-        return Err(anyhow!(
-            "Missing codec sequence header (both GOP sequence_header and first IDR packet were empty)"
-        ));
-    }
-
-    let video_durations = compute_video_sample_durations(&video_pts_us, &video_raw_dur_us, fps);
-    let video_total_ticks: u64 = video_durations.iter().map(|&d| d as u64).sum();
-    let duration_ms = (video_total_ticks * 1000) / VIDEO_TIMESCALE as u64;
-
-    let audio_tracks: Vec<AudioTrackScan> = audio_map
-        .into_values()
-        .filter(|t| !t.sizes.is_empty())
-        .collect();
-    let audio_metas: Vec<AudioTrackMeta> = audio_tracks
-        .iter()
-        .enumerate()
-        .map(|(idx, t)| AudioTrackMeta {
-            index: idx as u8,
-            name: t.name.clone(),
-            sample_rate: AUDIO_TIMESCALE,
-            channels: 2,
-        })
-        .collect();
-
-    let mdat_payload_size = rel_offset;
-    let ftyp = build_ftyp(codec)?;
-
-    // Measure `moov` byte length with offset base 0, then build final `moov` with exact `co64` offsets
-    let moov_pass1 = build_moov(
-        width,
-        height,
-        fps,
-        codec,
-        is_hdr,
-        hdr_stats,
-        mastering_display,
-        &seq_header,
-        &video_durations,
-        &video_sizes,
-        &video_keyframes,
-        &video_chunks,
-        video_total_ticks,
-        &audio_tracks,
-        aac_bitrate_kbps,
-        0,
-    )?;
-
-    let mdat_header_len = 16u64;
-    let mdat_data_start = ftyp.len() as u64 + moov_pass1.len() as u64 + mdat_header_len;
-
-    let moov = build_moov(
-        width,
-        height,
-        fps,
-        codec,
-        is_hdr,
-        hdr_stats,
-        mastering_display,
-        &seq_header,
-        &video_durations,
-        &video_sizes,
-        &video_keyframes,
-        &video_chunks,
-        video_total_ticks,
-        &audio_tracks,
-        aac_bitrate_kbps,
-        mdat_data_start,
-    )?;
-    if moov.len() != moov_pass1.len() {
-        return Err(anyhow!(
-            "Internal MP4 moov size mismatch ({} != {})",
-            moov.len(),
-            moov_pass1.len()
-        ));
-    }
+    let mut read_next = || -> Result<Option<G>> {
+        let read_started = Instant::now();
+        let gop = gops.next().transpose();
+        timings.read += read_started.elapsed();
+        gop
+    };
+    let first = read_next()?.ok_or_else(|| anyhow!("Cannot mux empty GOP stream"))?;
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
+    let mut clip = ClipInProgress::new(first.borrow());
+    let ftyp = build_ftyp(clip.codec)?;
+    let table_space = space_for_tables(gop_count_hint, first.borrow());
+    let footage_start = ftyp.len() as u64 + table_space + MDAT_HEADER_BYTES;
 
-    let tmp_name = format!(
-        "{}.tmp",
-        output_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("clip.mp4")
-    );
-    let tmp_path = output_path.with_file_name(tmp_name);
-    // The error paths below remove the temporary file themselves; this covers a panic
-    // while writing it (caught by the callers' workers), which would otherwise leave a
-    // full-size `.tmp` in the clips folder each time. The file is closed by then.
-    struct RemoveOnPanic<'a>(&'a Path);
-    impl Drop for RemoveOnPanic<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                let _ = std::fs::remove_file(self.0);
-            }
-        }
-    }
-    let _tmp_on_panic = RemoveOnPanic(&tmp_path);
-
-    let write_res = (|| -> Result<(Duration, Duration)> {
-        let write_started = Instant::now();
-        let file = File::create(&tmp_path)
-            .with_context(|| format!("Failed to create temp MP4 at {}", tmp_path.display()))?;
-        let mut w = BufWriter::with_capacity(2 * 1024 * 1024, file);
-
-        w.write_all(&ftyp)?;
-        w.write_all(&moov)?;
-
-        // Extended 64-bit `mdat` box header: size=1, type="mdat", largesize=16+payload
-        w.write_all(&1u32.to_be_bytes())?;
-        w.write_all(b"mdat")?;
-        w.write_all(&(mdat_header_len + mdat_payload_size).to_be_bytes())?;
-
-        // Pass 2: Re-iterate GOPs streaming video & audio payloads directly to disk
-        let mut pass2_written = 0u64;
-        let mut pass2_audio_expected: BTreeMap<u8, Option<i64>> = BTreeMap::new();
-        let mut splice = SpliceClock::default();
-        let iter = iter_fn()?.take(gops_muxed);
-        for gop_res in iter {
-            let gop = gop_res?;
-            let shift_us = splice.enter_gop(&gop);
-            for vp in &gop.video_packets {
-                let n = match codec {
-                    VideoCodec::Av110Bit => write_av1_stripped(&vp.data, &mut w)?,
-                    VideoCodec::Hevc10Bit => write_hevc_length_prefixed(&vp.data, &mut w)?,
-                };
-                pass2_written += n as u64;
-            }
-
-            let mut gop_audio_by_track: BTreeMap<u8, Vec<&StoredAudioPacket>> = BTreeMap::new();
-            for ap in &gop.audio_packets {
-                gop_audio_by_track
-                    .entry(ap.track_index)
-                    .or_default()
-                    .push(ap);
-            }
-            for (track_idx, pkts) in gop_audio_by_track {
-                let exp_slot = pass2_audio_expected.entry(track_idx).or_insert(None);
-                for ap in pkts {
-                    match classify_audio_packet(
-                        clip_start_us,
-                        exp_slot,
-                        None,
-                        ap.pts_us - shift_us,
-                    ) {
-                        AudioPacketAction::Drop => continue,
-                        AudioPacketAction::Emit { pad_silence_frames } => {
-                            for _ in 0..pad_silence_frames {
-                                w.write_all(&AAC_SILENT_FRAME)?;
-                                pass2_written += AAC_SILENT_FRAME.len() as u64;
-                            }
-                            w.write_all(&ap.data)?;
-                            pass2_written += ap.data.len() as u64;
-                        }
-                    }
-                }
-            }
-        }
-
-        if pass2_written != mdat_payload_size {
-            return Err(anyhow!(
-                "Streaming MP4 Pass 2 byte count mismatch ({pass2_written} != {mdat_payload_size})"
-            ));
-        }
-
-        // Make the bytes durable before the file gets its final name and a catalog row:
-        // without this a power loss shortly after a save can leave a catalogued empty clip.
-        let file = w
-            .into_inner()
-            .map_err(|e| anyhow::Error::new(e.into_error()).context("Failed to flush MP4 to disk"))?;
-        let written = write_started.elapsed();
-        let flush_started = Instant::now();
-        file.sync_all()?;
-        Ok((written, flush_started.elapsed()))
-    })();
-
-    match write_res {
-        Ok((write, flush)) => {
-            timings.write = write;
-            timings.flush = flush;
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    }
-
-    // A scanner or indexer can hold the brand-new file for a moment; retry before giving up,
-    // and never leave a full-size `.tmp` behind.
-    let rename_started = Instant::now();
-    let mut rename_res = std::fs::rename(&tmp_path, output_path);
-    for attempt in 1..=4u64 {
-        if rename_res.is_ok() {
+    let unfinished = UnfinishedFile::beside(output_path);
+    let mut out = BufWriter::with_capacity(2 * 1024 * 1024, unfinished.create()?);
+    out.seek(SeekFrom::Start(footage_start))?;
+    let mut next = Some(first);
+    while let Some(gop) = next {
+        if !clip.add(gop.borrow(), &mut out)? {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
-        rename_res = std::fs::rename(&tmp_path, output_path);
+        next = read_next()?;
     }
-    if let Err(e) = rename_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        // Keep the I/O error itself: callers tell "the disk or folder is the problem"
-        // from "the recording is the problem" by it.
-        return Err(anyhow::Error::new(e).context(format!(
-            "Failed to atomically rename {} -> {}",
-            tmp_path.display(),
-            output_path.display()
-        )));
+
+    if clip.picture_us.is_empty() {
+        return Err(anyhow!("GOP stream contained zero video samples"));
     }
+    if clip.seq_header.is_empty() {
+        return Err(anyhow!(
+            "Missing codec sequence header (both GOP sequence_header and first IDR packet were empty)"
+        ));
+    }
+    let video_durations =
+        video_sample_durations(&clip.picture_us, clip.last_picture_length_us, clip.fps);
+    let video_total_ticks: u64 = video_durations.iter().map(|&d| d as u64).sum();
+    let sound: Vec<SoundTrack> = clip
+        .sound
+        .into_values()
+        .filter(|track| !track.sizes.is_empty())
+        .collect();
+    let moov = build_moov(
+        clip.width,
+        clip.height,
+        clip.fps,
+        clip.codec,
+        clip.is_hdr,
+        clip.hdr_stats,
+        clip.mastering_display,
+        &clip.seq_header,
+        &video_durations,
+        &clip.picture_sizes,
+        &clip.keyframes,
+        &clip.picture_chunks,
+        video_total_ticks,
+        &sound,
+        aac_bitrate_kbps,
+        footage_start,
+    )?;
+
+    // What the tables leave free becomes a box of its own, which takes 8 bytes at least.
+    let moov_len = moov.len() as u64;
+    let in_front = moov_len == table_space || moov_len + 8 <= table_space;
+    let mut file_size_bytes = footage_start + clip.written;
+    let mut free_space = table_space;
+    if in_front {
+        free_space -= moov_len;
+    } else {
+        out.write_all(&moov)?;
+        file_size_bytes += moov_len;
+    }
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&ftyp)?;
+    if in_front {
+        out.write_all(&moov)?;
+    }
+    if free_space > 0 {
+        out.write_all(&(free_space as u32).to_be_bytes())?;
+        out.write_all(b"free")?;
+    }
+    out.seek(SeekFrom::Start(footage_start - MDAT_HEADER_BYTES))?;
+    out.write_all(&1u32.to_be_bytes())?;
+    out.write_all(b"mdat")?;
+    out.write_all(&(MDAT_HEADER_BYTES + clip.written).to_be_bytes())?;
+
+    // Make the bytes durable before the file gets its final name and a catalog row:
+    // without this a power loss shortly after a save can leave a catalogued empty clip.
+    let file = out
+        .into_inner()
+        .map_err(|e| anyhow::Error::new(e.into_error()).context("Failed to flush MP4 to disk"))?;
+    timings.write = started.elapsed().saturating_sub(timings.read);
+    let flush_started = Instant::now();
+    file.sync_all()?;
+    drop(file);
+    timings.flush = flush_started.elapsed();
+    let rename_started = Instant::now();
+    unfinished.rename_to(output_path)?;
     timings.rename = rename_started.elapsed();
 
-    let file_size_bytes = mdat_data_start + mdat_payload_size;
-
     Ok(MuxResult {
-        duration_ms,
-        width,
-        height,
-        fps,
-        codec,
-        is_hdr,
-        hdr_stats,
-        mastering_display,
+        duration_ms: (video_total_ticks * 1000) / VIDEO_TIMESCALE as u64,
+        width: clip.width,
+        height: clip.height,
+        fps: clip.fps,
+        codec: clip.codec,
+        is_hdr: clip.is_hdr,
+        hdr_stats: clip.hdr_stats,
+        mastering_display: clip.mastering_display,
         file_size_bytes,
-        tracks: audio_metas,
-        markers,
-        nit_timeline,
-        gops_muxed,
+        tracks: sound
+            .iter()
+            .enumerate()
+            .map(|(index, track)| AudioTrackMeta {
+                index: index as u8,
+                name: track.name.clone(),
+                sample_rate: AUDIO_TIMESCALE,
+                channels: 2,
+            })
+            .collect(),
+        markers: clip.markers,
+        nit_timeline: clip.nit_timeline,
+        gops_muxed: clip.pieces,
+        gaps: clip.clock.gaps,
+        sdr_white_nits: clip.white_levels.longest(),
+        end_pts_us: clip.clock.end_us.unwrap_or_default(),
         timings,
     })
 }
 
-/// Muxes a slice of consistent-epoch `GopChunk`s into a spec-compliant Faststart MP4
-/// (`ftyp` -> `moov` -> `mdat`) delegating to the 2-pass streaming muxer (`192` kbps AAC).
+/// Muxes a slice of GOPs into an MP4 file (`192` kbps AAC).
 pub fn mux_gops_to_mp4(gops: &[GopChunk], output_path: &Path) -> Result<MuxResult> {
-    mux_gop_reader_to_mp4(
-        gops.len(),
-        || Ok(gops.iter().cloned().map(Ok)),
-        192,
-        output_path,
-    )
+    mux_gop_reader_to_mp4(gops.len(), gops.iter().map(Ok), 192, output_path)
 }
 
-/// Computes `VIDEO_TIMESCALE = 90_000` sample durations from consecutive PTS deltas.
-/// CFR deltas within `±1500 us` of nominal `90_000 / fps` snap to exact integer ticks
-/// (`1500` @ 60fps, `750` @ 120fps) while dropped/delayed frame deltas stretch accurately.
-fn compute_video_sample_durations(pts_us: &[i64], raw_dur_us: &[i64], fps: u32) -> Vec<u32> {
-    let n = pts_us.len();
+/// How long each picture is shown, in ticks of [`VIDEO_TIMESCALE`]. `picture_us` says when
+/// they were taken, from the first one on.
+///
+/// Each picture gets its place on the clock instead of a length: what is rounded off or
+/// evened out then never adds up, and the clip is as long as the recording was, also when
+/// the pictures came more slowly than they should. One that is almost where an even frame
+/// rate has it goes exactly there, so an even recording has one length throughout.
+fn video_sample_durations(picture_us: &[i64], last_length_us: i64, fps: u32) -> Vec<u32> {
     let fps = fps.max(1);
-    let nominal_us = 1_000_000.0 / fps as f64;
-    let exact_cfr_grid = (VIDEO_TIMESCALE % fps) == 0;
-    let nominal_ticks = (VIDEO_TIMESCALE / fps).max(1);
+    let even_step = i64::from(VIDEO_TIMESCALE / fps).max(1);
+    let has_even_step = VIDEO_TIMESCALE % fps == 0;
+    let ticks = |us: i64| (us * i64::from(VIDEO_TIMESCALE) + 500_000) / 1_000_000;
 
-    let delta_to_ticks = |delta_us: i64| -> u32 {
-        let d = delta_us.max(1000);
-        if exact_cfr_grid && ((d as f64) - nominal_us).abs() <= 1500.0 {
-            nominal_ticks
-        } else {
-            (((d as i128) * (VIDEO_TIMESCALE as i128) + 500_000) / 1_000_000)
-                .clamp(1, (VIDEO_TIMESCALE as i128) * 60) as u32
-        }
+    let last_length_us = match last_length_us {
+        length @ 1.. => length,
+        _ => 1_000_000 / i64::from(fps),
     };
-
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let delta_us = if i + 1 < n {
-            let d = pts_us[i + 1] - pts_us[i];
-            if d > 0 {
-                d
+    let end_us = picture_us.last().map(|last| last + last_length_us);
+    let mut at = 0i64;
+    picture_us
+        .iter()
+        .skip(1)
+        .copied()
+        .chain(end_us)
+        .map(|next_us| {
+            let taken = ticks(next_us);
+            let even = at + even_step;
+            let next = if has_even_step && (even - taken).abs() <= even_step / 4 {
+                even
             } else {
-                raw_dur_us[i]
-            }
-        } else {
-            raw_dur_us[i]
-        };
-        out.push(delta_to_ticks(delta_us));
-    }
-    out
+                taken.max(at + 1)
+            };
+            let length = next - at;
+            at = next;
+            u32::try_from(length).unwrap_or(u32::MAX)
+        })
+        .collect()
 }
 
 fn mp4_box(tag: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
@@ -710,7 +674,7 @@ fn build_moov(
     video_keyframes: &[u32],
     video_chunks: &[(u32, u64)],
     video_total_ticks: u64,
-    audio_tracks: &[AudioTrackScan],
+    audio_tracks: &[SoundTrack],
     aac_bitrate_kbps: u32,
     mdat_data_start: u64,
 ) -> Result<Vec<u8>> {
@@ -821,7 +785,7 @@ fn build_video_trak(
 
 fn build_audio_trak(
     track_id: u32,
-    track: &AudioTrackScan,
+    track: &SoundTrack,
     movie_duration_ticks: u64,
     aac_bitrate_kbps: u32,
     mdat_data_start: u64,
@@ -832,7 +796,7 @@ fn build_audio_trak(
     trak_p.extend_from_slice(&build_audio_edts(
         movie_duration_ticks,
         audio_dur,
-        track.initial_offset_us.unwrap_or(0),
+        track.start_us,
     )?);
 
     let mut mdia_p = Vec::new();
@@ -1143,17 +1107,6 @@ fn visit_obus<'a>(
         }
     }
     Ok(())
-}
-
-fn av1_stripped_len(data: &[u8]) -> Result<usize> {
-    let mut len = 0usize;
-    visit_obus(data, |obu_type, full, _| {
-        if obu_type != 2 && obu_type != 15 {
-            len += full.len();
-        }
-        Ok(())
-    })?;
-    Ok(len)
 }
 
 fn write_av1_stripped<W: Write>(data: &[u8], w: &mut W) -> Result<usize> {
@@ -1854,21 +1807,6 @@ fn split_annexb_nalus(data: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
-fn hevc_length_prefixed_len(data: &[u8]) -> Result<usize> {
-    let nalus = split_annexb_nalus(data);
-    if nalus.is_empty() {
-        return Ok(data.len());
-    }
-    let mut total = 0usize;
-    for n in nalus {
-        let _ = u32::try_from(n.len()).context("HEVC NALU length exceeds u32::MAX")?;
-        total = total
-            .checked_add(4 + n.len())
-            .context("HEVC sample length overflow")?;
-    }
-    Ok(total)
-}
-
 fn write_hevc_length_prefixed<W: Write>(data: &[u8], w: &mut W) -> Result<usize> {
     let nalus = split_annexb_nalus(data);
     if nalus.is_empty() {
@@ -2091,7 +2029,7 @@ mod tests {
             video_packets: vec![StoredVideoPacket {
                 data: vec![0x12, 0x00, 0x0A, 0x00],
                 pts_us: start_pts_us,
-                duration_us: 16_667,
+                duration_us: 1_000_000,
                 is_keyframe: true,
             }],
             audio_packets,
@@ -2194,28 +2132,22 @@ mod tests {
     #[test]
     fn stts_exact_ticks_for_60fps_120fps_and_dropped_frames() {
         // 60 fps rational alternating 16667/16666 us -> exact 1500 ticks
-        let pts60 = vec![0, 16_667, 33_333, 50_000];
-        let dur60 = vec![16_667, 16_666, 16_667, 16_666];
-        assert_eq!(
-            compute_video_sample_durations(&pts60, &dur60, 60),
-            vec![1500, 1500, 1500, 1500]
-        );
+        let pts60 = [0, 16_667, 33_333, 50_000];
+        assert_eq!(video_sample_durations(&pts60, 16_666, 60), [1500, 1500, 1500, 1500]);
 
         // 120 fps rational alternating 8333/8334 us -> exact 750 ticks
-        let pts120 = vec![0, 8_333, 16_667, 25_000];
-        let dur120 = vec![8_333, 8_334, 8_333, 8_334];
-        assert_eq!(
-            compute_video_sample_durations(&pts120, &dur120, 120),
-            vec![750, 750, 750, 750]
-        );
+        let pts120 = [0, 8_333, 16_667, 25_000];
+        assert_eq!(video_sample_durations(&pts120, 8_334, 120), [750, 750, 750, 750]);
 
-        // Dropped frame at index 1 (delta = 33_333 us > +-1500 us) -> stretched to 3000 ticks
-        let pts_drop = vec![0, 16_667, 50_000, 66_667];
-        let dur_drop = vec![16_667, 16_666, 16_667, 16_666];
-        assert_eq!(
-            compute_video_sample_durations(&pts_drop, &dur_drop, 60),
-            vec![1500, 3000, 1500, 1500]
-        );
+        // Dropped frame at index 1 (delta = 33_333 us) -> stretched to 3000 ticks
+        let pts_drop = [0, 16_667, 50_000, 66_667];
+        assert_eq!(video_sample_durations(&pts_drop, 16_666, 60), [1500, 3000, 1500, 1500]);
+
+        // The last one has nothing after it to end it: as long as the encoder said, or an
+        // even step when it said nothing.
+        assert_eq!(video_sample_durations(&[0], 50_000, 60), [4500]);
+        assert_eq!(video_sample_durations(&[0], 0, 60), [1500]);
+        assert!(video_sample_durations(&[], 16_667, 60).is_empty());
     }
 
     #[test]
@@ -2264,10 +2196,9 @@ mod tests {
         // Annex-B conversion check
         let mut idr_pkt = hdr_8.clone();
         idr_pkt.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB]);
-        let len = hevc_length_prefixed_len(&idr_pkt).unwrap();
         let mut buf = Vec::new();
         let written = write_hevc_length_prefixed(&idr_pkt, &mut buf).unwrap();
-        assert_eq!(len, written);
+        assert_eq!(buf.len(), written);
         assert_eq!(u32::from_be_bytes(buf[0..4].try_into().unwrap()), 4);
 
         // Empty sequence_header fallback from IDR packet succeeds; totally empty errors
@@ -2357,7 +2288,7 @@ mod tests {
 
         let res = mux_gop_reader_to_mp4(
             gops.len(),
-            || Ok(gops.iter().cloned().map(Ok)),
+            gops.iter().map(Ok),
             256,
             &tmp,
         )
@@ -2607,7 +2538,7 @@ mod tests {
             video_packets: vec![StoredVideoPacket {
                 data: vec![0x32, 0x01, 0x00],
                 pts_us: 100_000,
-                duration_us: 16_667,
+                duration_us: 1_000_000,
                 is_keyframe: true,
             }],
             audio_packets: vec![

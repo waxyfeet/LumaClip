@@ -318,17 +318,10 @@ pub(super) fn execute_replay_save_job(
                 mux_newest_run(
                     slots.len(),
                     |start| {
-                        let part = slots[start..].to_vec();
+                        let mut reader = snapshotter.slot_reader()?;
                         mux_gop_reader_to_mp4(
-                            part.len(),
-                            || {
-                                // One open file and one buffer per pass over the replay.
-                                let mut reader = snapshotter.slot_reader()?;
-                                Ok(part
-                                    .clone()
-                                    .into_iter()
-                                    .map(move |slot| reader.read(&slot)))
-                            },
+                            slots.len() - start,
+                            slots[start..].iter().map(|slot| reader.read(slot)),
                             cfg.audio.aac_bitrate_kbps,
                             &mp4_path,
                         )
@@ -363,7 +356,7 @@ pub(super) fn execute_replay_save_job(
                 |start| {
                     mux_gop_reader_to_mp4(
                         gops.len() - start,
-                        || Ok(gops[start..].iter().cloned().map(Ok)),
+                        gops[start..].iter().map(Ok),
                         cfg.audio.aac_bitrate_kbps,
                         &mp4_path,
                     )
@@ -449,13 +442,16 @@ pub(super) fn execute_spill_save_job(
         let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
         // `take`: recovery passes the number of intact records so a spill cut short by a
         // crash still yields everything recorded before the damaged tail.
-        let mux = mux_gop_reader_to_mp4(
-            gop_count - skip,
-            || Ok(GopSpillIter::open_skipping(spill_path, skip)?.take(gop_count - skip)),
-            cfg.audio.aac_bitrate_kbps,
-            &mp4_path,
-        )
-        .context(SpillSaveStage::Mux)?;
+        let mux = GopSpillIter::open_skipping(spill_path, skip)
+            .and_then(|gops| {
+                mux_gop_reader_to_mp4(
+                    gop_count - skip,
+                    gops.take(gop_count - skip),
+                    cfg.audio.aac_bitrate_kbps,
+                    &mp4_path,
+                )
+            })
+            .context(SpillSaveStage::Mux)?;
         let muxed = mux.gops_muxed.max(1);
         let written_mp4 = mp4_path.clone();
         match finalize_saved_clip(
@@ -644,7 +640,7 @@ pub(super) fn finalize_saved_clip(
     tracing::info!(
         "Clip {clip_id}: {file_mb:.0} MB, {:.1} s of footage; read {} ms, written {} ms, drive flush {} ms, named {} ms, library {} ms",
         duration_ms as f64 / 1000.0,
-        timings.scan.as_millis(),
+        timings.read.as_millis(),
         timings.write.as_millis(),
         timings.flush.as_millis(),
         timings.rename.as_millis(),
