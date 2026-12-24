@@ -1177,11 +1177,7 @@ pub(super) fn run_pipeline_thread(
                     // The detector remembers for some seconds whether a program is a
                     // desktop program built on a UI framework. Before a new window
                     // becomes the game, that is asked afresh.
-                    || {
-                        likely.is_some_and(|f| {
-                            !desktop_ui_framework_now(f.pid, f.full_path.as_deref())
-                        })
-                    },
+                    || likely.is_some_and(still_looks_like_a_game),
                 )
             };
 

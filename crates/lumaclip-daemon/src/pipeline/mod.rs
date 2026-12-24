@@ -39,7 +39,7 @@ use lumaclip_buffer::{
     GopSpillIter, RingSnapshotter, RingWriter, SpillReadFailure, SpillScan, StoredAudioPacket,
     StoredVideoPacket,
 };
-use crate::game_detect::{desktop_ui_framework_now, GameQualifier};
+use crate::game_detect::{still_looks_like_a_game, GameQualifier};
 use lumaclip_capture::{
     qpc_now_us, CfrFramePacer, ColorConvertPipeline, DxgiOutputCapturer, GpuDeviceContext,
     WgcWindowCapturer,
