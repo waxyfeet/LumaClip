@@ -87,6 +87,9 @@ test("a clip is marked as new until it has been in front of the user for a while
   const unseen = m.clipsListed(p, new Set(["c1"]), false, 2100);
   same(unseen[0].listedAtMs, 2100);
   is(unseen[0].shownAtMs, null);
+  // Told the same again, it gives back the very list: the window asks after every draw,
+  // and a new list each time would have it draw without end.
+  is(m.clipsListed(unseen, new Set(["c1"]), false, 2200), unseen);
   same([...m.newClipIds(unseen, 2100 + 3_600_000)], ["c1"], "an hour later it is still new");
   // The user comes back to the Library: from then it is marked for a few seconds more.
   const back = 2100 + 3_600_000;
@@ -207,6 +210,14 @@ test("the real end of a save still counts after the window took it to be over", 
   is(m.saveEnded(real, "s1", "c1", 20_200), real);
   is(m.saveEnded(real, "s1", "other", 20_200), real, "the first clip named stands");
   is(m.saveEnded(assumed, "s1", null, 20_050), assumed);
+});
+
+test("a new save can be added and old ones forgotten in one step", () => {
+  // What the window does when a save starts: the status poll, which forgets old saves
+  // otherwise, stands still while the window is minimised.
+  let p = m.saveEnded(m.saveStarted([], replay("old"), 0), "old", null, 1000);
+  const at = 1000 + m.REMEMBER_ENDED_MS;
+  same(ids(m.forgetOldSaves(m.saveStarted(p, replay("next"), at), at)), ["next"]);
 });
 
 test("saves that are over are forgotten once they have nothing left to show", () => {

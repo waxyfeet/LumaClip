@@ -377,7 +377,10 @@ export function App() {
       if (ev.kind === "save_started") {
         // The first sign that the hotkey did something: until now there was none before
         // the clip itself turned up.
-        changePendingSaves((pending) => saveStarted(pending, ev.save, Date.now()));
+        // Old saves are forgotten here as well: the status poll, which does it otherwise,
+        // stands still while the window is minimised, and saves keep coming.
+        const now = Date.now();
+        changePendingSaves((pending) => forgetOldSaves(saveStarted(pending, ev.save, now), now));
         showToast(savingMessage(ev.save.kind));
       } else if (ev.kind === "save_ended") {
         // How it went is said by what follows ("replay_saved", a notice, or the answer
@@ -544,8 +547,9 @@ export function App() {
   // A save whose clip is in the list never gets a card again (the clip may be deleted a
   // moment later), and a clip's "New" mark starts to run out only once the clip has been
   // in front of the user: the Library on screen and the window in use. A clip saved from
-  // inside a game keeps its mark until the user is back. Nothing to remember gives the
-  // same list back, so this ends after one more draw at most.
+  // inside a game, with this window open behind it, keeps its mark until the user is
+  // back. Nothing to remember gives the same list back, so this ends after one more draw
+  // at most.
   const libraryInView = !activeBundle;
   useEffect(() => {
     const inFront = libraryInView && !document.hidden && document.hasFocus();

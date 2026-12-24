@@ -420,9 +420,10 @@ pub fn spawn_tray_thread(
                                     );
                                 }
                                 DaemonUiEvent::ManualRecordToggled { recording } => {
-                                    // The window first here too: "stopped" is followed
-                                    // in the queue by the start of the recording's save,
-                                    // which should not wait for the Windows shell.
+                                    // The window hears "stopped" before the balloon here
+                                    // too. The start of the recording's save, next in
+                                    // the queue, is still handed on only when the balloon
+                                    // call below has returned (normally at once).
                                     let _ = app_handle.emit(
                                         "recorder-event",
                                         RecorderEventPayload::ManualRecordToggled { recording },

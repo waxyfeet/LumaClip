@@ -633,7 +633,7 @@ select,
   min-height: 26px;
 }
 
-/* A clip that was saved a moment ago. */
+/* A clip saved since the user last had the Library in front of them. */
 .clip-card-new {
   border-color: var(--accent-cyan);
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);

@@ -65,10 +65,14 @@ interface ClipLibraryProps {
   search: string;
   /**
    * Saves that get a "Saving..." card at the head of the grid, newest first: under way,
-   * or over with the clip not in `clips` yet. Never one whose clip is listed.
+   * or over with their clip still to appear in `clips`. Never one whose clip is listed
+   * or has been (see `savesToShow`).
    */
   pendingSaves: PendingSave[];
-  /** Clips that have just come in, marked as new for a few seconds. */
+  /**
+   * Clips to mark as new: saved since the Library was last in front of the user, and
+   * for a few seconds once it is. Can be many, and for hours (see `newClipIds`).
+   */
   newClipIds: ReadonlySet<string>;
   /** Unstarred clips that can be reached: what the cap is measured against. */
   unstarredBytes: number;
@@ -853,7 +857,7 @@ export function ClipLibrary({
               const badge = away ? offlineBadge(away) : null;
               // The question that is open for this clip, if one is.
               const asked = confirmDelete?.id === clip.id ? confirmDelete : null;
-              // Saved a moment ago: marked, so it is found at a glance.
+              // Saved since the user last looked: marked, so it is found at a glance.
               const isNew = newClipIds.has(clip.id);
               return (
               <article

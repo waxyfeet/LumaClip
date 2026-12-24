@@ -185,11 +185,12 @@ impl SaveTicket {
 impl Drop for SaveTicket {
     fn drop(&mut self) {
         // The message first, the list second. A status read in between still lists the
-        // save, which the window takes in its stride: it knows by then that the save is
-        // over. The other way round, such a status says "no save under way" before the
-        // message has said which clip the save made. (A status read after both can still
-        // reach the window ahead of the message. The window copes with that as well: see
-        // `saveEnded` in `utils/pendingSaves.ts`.)
+        // save: a window that has not had the message yet keeps showing the save until
+        // it comes, and one that has had it remembers that the save is over. The other
+        // way round, such a status says "no save under way" before the message has said
+        // which clip the save made. (A status read after both can still reach the window
+        // ahead of the message. The window copes with that as well: see `saveEnded` in
+        // `utils/pendingSaves.ts`.)
         self.notifier.notify(DaemonUiEvent::SaveEnded {
             save_id: self.save_id.clone(),
             clip_id: self.clip_id.take(),
@@ -6301,9 +6302,12 @@ mod tests {
     }
 
     /// The order of what a save job says, for a replay kept in memory and for one read
-    /// back from the buffer file. (That the save is announced the moment it is accepted is
-    /// the Save Replay handler's doing, which makes the ticket before anything else; no
-    /// test reaches into the recorder loop for that.)
+    /// back from the buffer file. "Before the library is tidied" is shown for a save by
+    /// hotkey, where the clip and the tidy are announced on one channel. For a save by
+    /// button the answer travels on a channel of its own, so the test sees that it came
+    /// and what was said, not which came first. (That the save is announced the moment
+    /// it is accepted is the Save Replay handler's doing, which makes the ticket before
+    /// anything else; no test reaches into the recorder loop for that.)
     #[test]
     fn a_replay_save_reports_the_clip_before_the_library_is_tidied() {
         for (tag, mode) in [
@@ -6314,10 +6318,31 @@ mod tests {
         }
     }
 
+    /// Removes a test's folder when the test is over, also when an assertion in it failed
+    /// (a buffer file on disk is 64 MB). Made first in a test, so that it goes last.
+    struct RemoveFolder(PathBuf);
+
+    impl Drop for RemoveFolder {
+        fn drop(&mut self) {
+            // A thumbnail still in the making keeps the folder for a moment, and can put
+            // its own folder back after a removal that came too early: look again.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let _ = std::fs::remove_dir_all(&self.0);
+                thread::sleep(Duration::from_millis(250));
+                if !self.0.exists() {
+                    break;
+                }
+            }
+        }
+    }
+
     fn a_replay_save_in_order(tag: &str, mode: RingStorageMode) {
         let (root, paths, mut cfg) = temp_paths(tag);
+        let _cleanup = RemoveFolder(root);
         cfg.buffer.storage_mode = mode;
-        let (mut ring, snapshotter) = open_split(mode, &paths.ring_file, 30, 20_000).unwrap();
+        // Small figures: a buffer file is never smaller than its minimum of 64 MB.
+        let (mut ring, snapshotter) = open_split(mode, &paths.ring_file, 10, 2_000).unwrap();
         for id in 0..3 {
             ring.push_gop(tiny_gop(id)).unwrap();
         }
@@ -6397,21 +6422,14 @@ mod tests {
         }
         assert!(catalog.get_clip("gone").unwrap().is_none());
         assert!(ui.saves_in_progress().is_empty());
-
-        drop(catalog);
-        drop(ring);
-        // A thumbnail still in the making keeps the folder for a moment.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while std::fs::remove_dir_all(&root).is_err() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100));
-        }
     }
 
-    /// A manual recording that saves: its sign comes down naming the clip, then the clip
-    /// is announced, and only then is the recording's own file let go.
+    /// A manual recording that saves: the recording's own file is let go once the clip is
+    /// in the library, the sign comes down naming the clip, and the clip is announced.
     #[test]
     fn a_manual_recording_that_saves_names_its_clip_and_lets_the_spill_go() {
         let (root, paths, cfg) = temp_paths("manual_saved");
+        let _cleanup = RemoveFolder(root.clone());
         let spill_path = root.join("manual_ok.luma");
         let mut spill = GopSpillFile::create(&spill_path).unwrap();
         for id in 0..3 {
@@ -6449,12 +6467,6 @@ mod tests {
         assert!(!spill_path.exists(), "the footage is in the clip now");
         let catalog = ClipCatalog::open(&paths.db_file).unwrap();
         assert!(catalog.get_clip(&clip).unwrap().expect("clip in the library").file_path.is_file());
-
-        drop(catalog);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while std::fs::remove_dir_all(&root).is_err() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100));
-        }
     }
 
     #[test]

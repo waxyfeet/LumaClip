@@ -26,7 +26,9 @@ export interface PendingSave {
   listedAtMs: number | null;
   /**
    * When its clip was first in front of the user: listed, the Library on screen, the
-   * window in use. Null until then. The "New" mark is counted from here.
+   * window in use. Null until then. The "New" mark is counted from here. This is about
+   * the Library as a whole, not the clip's card: a card that a filter or a search leaves
+   * out, or that is scrolled out of view, counts as shown all the same.
    */
   shownAtMs: number | null;
 }
@@ -46,7 +48,9 @@ export const WAIT_FOR_LIST_MS = 15_000;
 export const NEW_CLIP_MS = 12_000;
 /**
  * How long a clip that has not been in front of the user yet stays marked as new. Clips
- * saved from inside a game are looked at when the game is over; a day covers that.
+ * saved from inside a game are looked at when the game is over; a day covers that. All of
+ * this is the memory of a window that was open during the save (behind the game, or
+ * minimised): a window opened afterwards starts with nothing to mark.
  */
 export const UNSEEN_CLIP_MS = 24 * 60 * 60 * 1000;
 /**
@@ -209,7 +213,8 @@ export function savesToShow(
 /**
  * The clips to mark as new: saved a moment ago, or saved while nobody was looking (the
  * window behind a game, minimised, or showing the editor). Such a clip keeps its mark
- * until it has been in front of the user for a few seconds.
+ * until it has been in front of the user for a few seconds. Clips saved while there was
+ * no window (closed to the tray) are not in here: nothing remembers their saves.
  */
 export function newClipIds(pending: readonly PendingSave[], nowMs: number): Set<string> {
   const ids = new Set<string>();
