@@ -200,6 +200,7 @@ pub(crate) async fn export_clip(
             supports_av1_hw: cached_supports_av1_hw(),
             preserve_audio_tracks: false,
             output: payload.output,
+            replaces_original: payload.delete_original,
             src_video: None,
         };
 
@@ -325,6 +326,7 @@ pub(crate) async fn save_trimmed_clip(
         preserve_audio_tracks: true,
         // A clip that stays in the Library is not given the Export tab's choices.
         output: None,
+        replaces_original: false,
         src_video: None,
     };
 
@@ -474,6 +476,7 @@ pub(crate) async fn overwrite_original_clip(
         preserve_audio_tracks: true,
         // A clip that stays in the Library is not given the Export tab's choices.
         output: None,
+        replaces_original: true,
         src_video: None,
     };
 

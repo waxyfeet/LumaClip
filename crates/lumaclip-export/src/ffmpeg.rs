@@ -1,4 +1,5 @@
 use crate::clipboard::copy_png_and_dib_to_clipboard;
+use crate::process;
 use crate::tonemap::ToneMapParams;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -119,72 +120,6 @@ fn resolve_ffprobe_binary_with_exe_dir(exe_dir: Option<&Path>, ffmpeg_bin: &Path
         }
     }
     PathBuf::from("ffprobe.exe")
-}
-
-/// Probes the largest video keyframe PTS `<= target_secs + 0.001` near `target_secs`
-/// so stream-copy Smart-Cut (`LosslessHdr`) can seek video and audio to the exact same `t_kf`.
-pub(crate) fn probe_preceding_keyframe_secs(
-    ffmpeg_bin: &Path,
-    input_path: &Path,
-    target_secs: f64,
-) -> Option<f64> {
-    if target_secs <= 0.001 {
-        return Some(0.0);
-    }
-    let ffprobe = resolve_ffprobe_binary(ffmpeg_bin);
-    let interval = keyframe_probe_interval(target_secs);
-
-    let output = Command::new(&ffprobe)
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-read_intervals",
-            &interval,
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "packet=pts_time,flags",
-            "-of",
-            "csv=p=0",
-            &input_path.to_string_lossy(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut best_kf: Option<f64> = None;
-    for line in text.lines() {
-        let mut parts = line.trim().split(',');
-        let Some(pts_str) = parts.next() else { continue };
-        let Some(flags) = parts.next() else { continue };
-        if !flags.trim().starts_with('K') {
-            continue;
-        }
-        if let Ok(pts) = pts_str.trim().parse::<f64>() {
-            if pts.is_finite() && pts <= target_secs + 0.001 {
-                best_kf = Some(best_kf.map_or(pts, |cur| cur.max(pts)));
-            }
-        }
-    }
-    best_kf
-}
-
-/// `-read_intervals` window used to find the keyframe at/before `target_secs`.
-///
-/// The end MUST be an absolute position. A relative `%+span` end is measured from the point
-/// ffprobe's seek actually lands on (the keyframe before `probe_start`, up to one GOP earlier),
-/// so the window could close before reaching `target_secs` and the nearest keyframe was missed,
-/// snapping "lossless" trims a whole extra GOP early.
-fn keyframe_probe_interval(target_secs: f64) -> String {
-    let probe_start = (target_secs - 5.0).max(0.0);
-    let probe_end = target_secs + 1.0;
-    format!("{probe_start:.3}%{probe_end:.3}")
 }
 
 /// One value per stream of `path` that `streams` selects (ffprobe's stream specifier),
@@ -460,6 +395,20 @@ fn finalize_tmp_file(tmp_path: &Path, dest_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Goes before the input: where the recording is decoded, and on how many threads. The
+/// processor has better things to do while a game runs, so the graphics card's own decoder
+/// is used where it can be; one thread is enough to feed that.
+pub(crate) fn decoding_options(card_decodes: bool) -> Vec<String> {
+    let threads = process::threads().to_string();
+    let mut options = vec!["-filter_complex_threads".into(), threads.clone()];
+    if card_decodes {
+        options.extend(["-hwaccel", "cuda", "-threads", "1"].map(String::from));
+    } else {
+        options.extend(["-threads".into(), threads]);
+    }
+    options
+}
+
 pub fn run_ffmpeg_with_progress<F>(
     ffmpeg_bin: &Path,
     args: &[String],
@@ -487,12 +436,9 @@ where
         return Err(anyhow!("Export cancelled"));
     }
 
-    let mut child = Command::new(ffmpeg_bin)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut command = Command::new(ffmpeg_bin);
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = process::spawn(&mut command)
         .with_context(|| format!("Failed to spawn {}", ffmpeg_bin.display()))?;
 
     let stdout = child.stdout.take();
@@ -574,6 +520,10 @@ where
             status,
             stderr_text.trim()
         ));
+    }
+    if !stderr_text.trim().is_empty() {
+        // It passes over damage in the input and still reports success.
+        tracing::warn!("FFmpeg had complaints but went on: {}", stderr_text.trim());
     }
     Ok(())
 }
@@ -1293,15 +1243,6 @@ pub fn grab_still_frame_to_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn keyframe_probe_window_uses_an_absolute_end_past_the_target() {
-        // A relative "%+span" end is measured from where ffprobe's seek lands, which can be a
-        // whole GOP before `probe_start`, closing the window before the target is reached.
-        assert_eq!(keyframe_probe_interval(10.2), "5.200%11.200");
-        assert_eq!(keyframe_probe_interval(2.0), "0.000%3.000");
-        assert!(!keyframe_probe_interval(42.0).contains("%+"));
-    }
 
     #[test]
     fn resolve_ffmpeg_and_ffprobe_prefer_sibling_binaries_first() {
