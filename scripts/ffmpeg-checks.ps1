@@ -1,4 +1,5 @@
-# Checks on the FFmpeg build that goes into a release. Dot-sourced by build-release.ps1.
+# Checks on the FFmpeg build that goes into a release. Dot-sourced by build-release.ps1 and
+# get-ffmpeg.ps1.
 # Works in Windows PowerShell 5.1 and PowerShell 7.
 
 # The parts of FFmpeg LumaClip uses that a build can be made without (the ones every build
@@ -64,10 +65,19 @@ function Get-FfmpegBuildIdentity {
     return [ordered]@{ version = "$versionLine"; files = $files }
 }
 
+# Returns whether the pin says where to download this build (get-ffmpeg.ps1 needs that). The
+# files themselves do not tell, so it is only known as long as it is the same FFmpeg.
 function Write-FfmpegPin {
     param($Identity, [string]$PinFile)
-    $json = $Identity | ConvertTo-Json -Depth 4
+    $pin = [ordered]@{ version = $Identity.version }
+    if (Test-Path $PinFile) {
+        $before = Get-Content -Raw -Path $PinFile | ConvertFrom-Json
+        if ($before.version -eq $Identity.version -and $before.archive) { $pin["archive"] = $before.archive }
+    }
+    $pin["files"] = $Identity.files
+    $json = $pin | ConvertTo-Json -Depth 4
     [System.IO.File]::WriteAllText($PinFile, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    return $pin.Contains("archive")
 }
 
 # Returns how the build described by $Identity differs from the one pinned in $PinFile.
@@ -92,4 +102,32 @@ function Compare-FfmpegPin {
         if (-not $Identity.files.Contains($name)) { $differences += "$name of the pinned build is missing" }
     }
     return ,$differences
+}
+
+# Unpacks the archive of the pinned FFmpeg into $Destination and checks it. Returns the
+# folder with ffmpeg.exe.
+function Expand-PinnedFfmpeg {
+    param([string]$Archive, [string]$Destination, [string]$PinFile)
+    $pin = Get-Content -Raw -Path $PinFile | ConvertFrom-Json
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash
+    if ($hash -ne $pin.archive.sha256) {
+        throw "'$Archive' is not the pinned FFmpeg: its SHA-256 is $hash, not $($pin.archive.sha256)."
+    }
+    $unpacked = "$Destination.tmp"
+    foreach ($old in @($unpacked, $Destination)) {
+        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($Archive, $unpacked)
+    # Everything in it is in one folder that is named after the version.
+    $inside = @(Get-ChildItem -LiteralPath $unpacked)
+    if ($inside.Count -ne 1) { throw "'$Archive' does not hold one folder but $($inside.Count) things." }
+    Move-Item -LiteralPath $inside[0].FullName -Destination $Destination
+    Remove-Item -LiteralPath $unpacked
+    $binDir = Join-Path $Destination "bin"
+    $differences = Compare-FfmpegPin (Get-FfmpegBuildIdentity $binDir) $PinFile
+    if ($differences.Count -gt 0) {
+        throw "The files in '$Archive' are not the pinned ones: $($differences -join '; ')."
+    }
+    return (Resolve-Path -LiteralPath $binDir).Path
 }
