@@ -65,11 +65,25 @@ export function shelvesOf(
 export const clipsOf = (cell: ClipCell): ClipRecord[] => [cell.clip, ...cell.below];
 
 /** Whether the pile that was opened with these clips is this one. */
-export const isOpen = (cell: Cell, open: readonly string[] | null): cell is ClipCell =>
-  open !== null && !cell.save && cell.below.length > 0 && clipsOf(cell).some((c) => open.includes(c.id));
+export const isOpen = (cell: ClipCell, open: readonly string[] | null): boolean =>
+  open !== null && cell.below.length > 0 && clipsOf(cell).some((c) => open.includes(c.id));
 
 /** The head of an open pile is a place of its own: its clips stand in the row below it. */
 export const headKey = (key: string) => `head-${key}`;
+
+/** How many cards stand next to each other in a list this wide. */
+export const columnsFor = (width: number): number =>
+  1 + [460, 680, 960, 1400, 1800, 2240].filter((from) => width >= from).length;
+
+const ROWS_IN_BLOCK = 4;
+
+/** The cards of an evening in blocks of a few whole rows, which are put on the page together. */
+export function blocksOf(cells: readonly Cell[], columns: number): Cell[][] {
+  const size = columns * ROWS_IN_BLOCK;
+  return Array.from({ length: Math.ceil(cells.length / size) }, (_, i) => cells.slice(i * size, (i + 1) * size));
+}
+
+export const blockId = (evening: string, nr: number) => `${evening}/${nr}`;
 
 /** A row of cards as it stands on the page, by their keys. */
 export interface Row {
@@ -86,7 +100,7 @@ export function rowsOf(shelves: readonly Shelf[], columns: number, open: readonl
   for (const { evening, cells } of shelves) {
     for (let i = 0; i < cells.length; i += columns) {
       const row = cells.slice(i, i + columns);
-      const pile = row.find((c) => isOpen(c, open)) as ClipCell | undefined;
+      const pile = row.find((c): c is ClipCell => !c.save && isOpen(c, open));
       cut(evening, row.map((c) => (c === pile ? headKey(c.key) : c.key)));
       if (pile) cut(evening, clipsOf(pile).map((c) => c.id));
     }

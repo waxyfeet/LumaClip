@@ -127,16 +127,24 @@ export interface TidiedClip {
   game_name: string;
   recorded_at: string;
   file_size_bytes: number;
+  /** It is not in the Recycle Bin: the drive was nearly full, or has none. */
+  for_good: boolean;
 }
 
 /** What the storage rule did after a save. */
 export interface TidyReceipt {
+  /** In the order in which they went. */
   removed: TidiedClip[];
+  /** What no longer counts toward the limit. In the Recycle Bin it still takes room. */
   freed_bytes: number;
-  /** False: deleted for good (the drive was nearly full, or has no Recycle Bin). */
+  /** All of them can be taken back from there. */
   to_recycle_bin: boolean;
   /** Entries whose file had been deleted outside LumaClip. */
   missing: number;
+  /** So much is still over the limit: those clips are too new, or in use. */
+  over_bytes: number;
+  /** Clips that are in the Library again, because their file is. */
+  came_back: string[];
 }
 
 /** A clip that `delete_clips` left alone, and why ("it is open in the editor"). */

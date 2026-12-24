@@ -10,6 +10,7 @@ const line = await loadTs("src/library/nightLine.ts");
 const words = await loadTs("src/library/words.ts");
 const offline = await loadTs("src/utils/offline.ts");
 const evenings = await loadTs("src/utils/evenings.ts");
+const light = await loadTs("src/utils/light.ts");
 const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
 const same = (actual, expected, label) => assert.deepStrictEqual(actual, expected, label);
 
@@ -235,24 +236,34 @@ test("the storage rule is told in one sentence, from what is known", () => {
   eq(words.nextIsNear(outlook()), false);
   eq(words.nextIsNear(outlook({ used_bytes: 40 * GB })), true);
   eq(words.nextIsNear(outlook({ cap_bytes: 0 })), false);
+  eq(words.usedText(outlook({ used_bytes: 30 * GB, starred_bytes: 8 * GB, cap_bytes: 0 })), "38 GB", "without a limit all clips count");
+  const tooNew = outlook({ used_bytes: 51 * GB, room_for: 0, next_ids: [] });
+  eq(words.ruleText(tooNew), "It is full, but these clips are too new to go.");
 });
 
 const tidied = (id, game, when, title = `${game} — made up`) => ({ id, title, game_name: game, recorded_at: at(when).toISOString(), file_size_bytes: 1000 });
 
 test("what the storage rule removed is told until it was read, and never told wrong", () => {
-  const receipt = (removed, to_recycle_bin = true) => ({ removed, freed_bytes: 1000 * removed.length, to_recycle_bin, missing: 0 });
+  const receipt = (removed, forGood = false) => ({
+    removed: removed.map((c) => ({ ...c, for_good: forGood })),
+    freed_bytes: 1000 * removed.length,
+    to_recycle_bin: !forGood,
+    missing: 0,
+    over_bytes: 0,
+    came_back: [],
+  });
   const hopper = tidied("t1", "Cloud Hopper", "2026-10-02 20:00", "Cloud Hopper");
   const boss = tidied("t2", "Hades", "2025-10-03 20:00", "No hits");
   eq(words.receiptText(receipt([hopper]), NOW), "1 clip went to the Recycle Bin to make room: Cloud Hopper, 2 October");
   eq(words.receiptText(receipt([boss, hopper, hopper]), NOW), "3 clips went to the Recycle Bin to make room: No hits, 3 October 2025, and 2 more");
-  eq(words.receiptText(receipt([hopper], false), NOW), "1 clip was deleted for good, because the drive was nearly full: Cloud Hopper, 2 October");
+  eq(words.receiptText(receipt([hopper], true), NOW), "1 clip was deleted for good to make room: Cloud Hopper, 2 October");
 
-  const one = words.withReceipt([], receipt([hopper]));
-  const two = words.withReceipt(one, receipt([boss]));
-  same(two.map((r) => r.removed.map((c) => c.id)), [["t1", "t2"]], "not read yet: told together");
-  const both = words.withReceipt(two, receipt([boss], false));
-  same(both.map((r) => [r.to_recycle_bin, r.removed.length]), [[true, 2], [false, 1]], "deleted for good is another matter");
-  same(words.withReceipt(one, receipt([])), one, "entries without a file are no news");
+  const one = words.withReceipt(null, receipt([hopper]));
+  const both = words.withReceipt(one, receipt([boss, boss], true));
+  same(both.removed.map((c) => c.id), ["t1", "t2", "t2"], "not read yet: told together");
+  eq(words.receiptText(both, NOW), "3 clips were deleted to make room, 2 of them for good: Cloud Hopper, 2 October, and 2 more");
+  eq(both.to_recycle_bin, false, "not all of them are in the Recycle Bin");
+  eq(words.withReceipt(null, receipt([])), null, "entries without a file are no news");
 });
 
 test("recordings that wait are counted with their size", () => {
@@ -311,4 +322,21 @@ test("a heading never shows the date twice", () => {
   same(both("2026-12-23"), ["Wednesday", "23 December"]);
   same(both("2026-12-18"), ["Friday 18 December", ""]);
   same(both("2025-12-18"), ["Thursday 18 December 2025", ""]);
+});
+
+test("a flash that is in the list is on the card, whatever the length of the clip", () => {
+  for (const seconds of [7200, 125, 30, 15]) {
+    // As the program sends them: the brightest second of each of 24 stretches.
+    const stretches = Math.min(24, seconds);
+    for (let flash = 0; flash < stretches; flash++) {
+      const nit_timeline = Array.from({ length: stretches }, (_, i) => ({
+        sec_offset: Math.floor((i * seconds) / stretches),
+        peak_nits: i === flash ? 1500 : 120,
+        avg_nits: 50,
+      }));
+      const bars = light.lightBars({ is_hdr: true, nit_timeline, duration_ms: seconds * 1000, sdr_white_nits: null }, 24);
+      const lit = bars.filter((b) => b.amber > 0).length;
+      eq(lit >= 1 && lit <= 2, true, `${seconds} s, value ${flash}: ${lit}`);
+    }
+  }
 });

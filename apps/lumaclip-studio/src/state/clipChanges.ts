@@ -38,11 +38,12 @@ export async function star(ids: string[], starred: boolean) {
   void readOutlook();
 }
 
-/** An empty name gives the clip its automatic one back. */
+/** For an empty name the program gives the clip its automatic one back. */
 export async function rename(clip: ClipRecord, name: string) {
-  const title = name.trim() || automaticName(clip);
+  const own = name.trim();
+  const title = own || automaticName(clip);
   if (title === clip.title) return;
-  await tryChange([clip.id], { title }, () => renameClip(clip.id, title), "The name was not kept");
+  await tryChange([clip.id], { title }, () => renameClip(clip.id, own), "The name was not kept");
 }
 
 export async function setMoment(clip: ClipRecord, ms: number | null) {
@@ -81,10 +82,8 @@ async function bringBack() {
     for (const { token } of batches) back += await telling(undoDelete(token));
     toast(
       back === 0
-        ? "Too late: already in the Recycle Bin."
-        : back < wanted
-          ? `${back} of ${count(wanted, "clip")} back in the Library. The rest is in the Recycle Bin already.`
-          : `${count(back, "clip")} back in the Library.`,
+        ? "Nothing to bring back."
+        : `${back < wanted ? `${back} of ` : ""}${count(wanted, "clip")} back in the Library.`,
       { key: "delete" }
     );
   } catch (e) {

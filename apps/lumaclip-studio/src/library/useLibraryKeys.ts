@@ -1,0 +1,113 @@
+import { useKeys } from "../kit/keys";
+import { refreshByHand } from "../state/library";
+import type { ClipRecord } from "../types";
+import { clipsById, open, pickedClips, remove, toggleStar } from "./actions";
+import { BAR } from "./Bar";
+import { goToSearch } from "./Find";
+import {
+  cardOf,
+  closePile,
+  focusedCard,
+  isFiltered,
+  memory,
+  move,
+  openPile,
+  pickAll,
+  pickNone,
+  place,
+  showAll,
+  step,
+  togglePicked,
+} from "./place";
+import { togglePreview } from "./preview";
+import type { Step } from "./shelf";
+
+const STEPS: Record<string, Step> = {
+  ArrowLeft: "left",
+  ArrowRight: "right",
+  ArrowUp: "up",
+  ArrowDown: "down",
+  Home: "first",
+  End: "last",
+};
+
+const isHead = (key: string) => key.startsWith("head-");
+/** The card with the keyboard and the clips behind it, the one on top first. */
+function here(): { key: string; clips: ClipRecord[] } | null {
+  const key = focusedCard();
+  const ids = key && memory.clips.get(key);
+  if (!key || !ids) return null;
+  const clips = clipsById(new Set(ids));
+  const top = clips.find((c) => c.id === key);
+  return top ? { key, clips: [top, ...clips.filter((c) => c !== top)] } : null;
+}
+
+/** The arrows belong to the cards unless the keyboard is in another part of the screen. */
+const isAtCards = () => {
+  const at = document.activeElement;
+  return !at || at === document.body || at.closest(".lib-list") !== null;
+};
+
+/** The keys of the Library. What lies on top (menus, dialogs, fields) hears them first. */
+export function useLibraryKeys(showKeys: () => void) {
+  useKeys((key) => {
+    const { picked, pile } = place.get();
+    if (key in STEPS) return isAtCards() && (step(STEPS[key]), true);
+    switch (key) {
+      case "Ctrl+F":
+      case "/":
+        goToSearch();
+        return true;
+      case "?":
+        showKeys();
+        return true;
+      case "F5":
+        void refreshByHand();
+        return true;
+      case "Ctrl+A":
+        pickAll();
+        return true;
+      case "Escape":
+        if (picked.size > 0) pickNone();
+        else if (pile) closePile();
+        else if (isFiltered(place.get())) showAll();
+        else return false;
+        return true;
+    }
+
+    const focused = focusedCard();
+    if (key === "Enter" && focused && isHead(focused)) return closePile(), true;
+    const card = here();
+    // What is selected comes before the card that has the keyboard.
+    const clips = picked.size > 0 ? pickedClips() : (card?.clips ?? []);
+    if (key === "Ctrl+C") {
+      // Text that somebody marked is copied as text.
+      if (clips.length === 0 || window.getSelection()?.toString()) return false;
+      move({ menu: { key: picked.size > 0 ? BAR : card!.key, what: "copy" } });
+      return true;
+    }
+    if (key === "Delete" && clips.length > 0) return void remove(clips), true;
+    if (key === "S" && clips.length > 0) return toggleStar(picked.size > 0 ? clips : clips.slice(0, 1)), true;
+
+    if (!card) return false;
+    const [clip, ...below] = card.clips;
+    switch (key) {
+      case "Enter":
+        if (below.length > 0) openPile({ key: card.key, save: null, clip, below });
+        else open(clip);
+        return true;
+      case "Space": {
+        const stage = cardOf(card.key)?.querySelector<HTMLElement>(".lib-stage");
+        if (stage) togglePreview(clip, stage);
+        return true;
+      }
+      case "F2":
+        move({ naming: card.key });
+        return true;
+      case "X":
+        togglePicked(card.key);
+        return true;
+    }
+    return false;
+  });
+}

@@ -48,8 +48,8 @@ export interface LibraryState {
   saves: PendingSave[];
   /** Clips that came in while the window was open and nobody has looked at yet. */
   fresh: ReadonlySet<string>;
-  /** What the storage rule removed, until the user has read it. */
-  receipts: TidyReceipt[];
+  /** What the storage rule deleted, until somebody has read it. */
+  receipt: TidyReceipt | null;
   /** Recordings that could not be saved and wait for another try; null until asked. */
   unsaved: UnsavedRecordingsInfo | null;
   /** Counts the new pictures of a clip, for its address. */
@@ -68,7 +68,7 @@ export const library = createStore<LibraryState>({
   sessions: [],
   saves: [],
   fresh: new Set(),
-  receipts: [],
+  receipt: null,
   unsaved: null,
   pictures: {},
   mediaBase: "",
@@ -308,9 +308,9 @@ export function seen(ids: readonly string[]) {
 }
 
 export const showReceipt = (receipt: TidyReceipt) =>
-  change({ receipts: withReceipt(library.get().receipts, receipt) });
+  change({ receipt: withReceipt(library.get().receipt, receipt) });
 /** The one on screen has been read; another kind may come after it. */
-export const receiptRead = () => change({ receipts: library.get().receipts.slice(1) });
+export const receiptRead = () => change({ receipt: null });
 
 /** Every change of the saves under way goes through here. */
 export function changeSaves(next: (saves: PendingSave[]) => PendingSave[]) {

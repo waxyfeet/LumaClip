@@ -1,0 +1,328 @@
+/* The Library: the column at the left, the evenings, and the bar of what is selected. */
+.lib-body {
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / 236px minmax(0, 1fr);
+}
+.lib-list {
+  overflow: hidden auto;
+  scrollbar-gutter: stable;
+  padding: 20px 16px 60px 26px;
+  outline: 0;
+  /* Below the picture of a card: strip, name, one line. */
+  --text: 68px;
+  --card: calc(var(--frame) + var(--text));
+}
+
+/* Search */
+.lib-find {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  justify-content: center;
+}
+.lib-find .search {
+  flex: 0 1 440px;
+}
+.lib-found {
+  flex: none;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--soft);
+}
+.lib-find .search button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-right: -6px;
+  border-radius: 6px;
+  color: var(--soft);
+}
+.lib-find .search button:hover {
+  background: var(--lifted);
+  color: var(--ink);
+}
+.lib-settings {
+  position: absolute;
+  top: 44px;
+  width: min(440px, 100%);
+  padding: 6px;
+  list-style: none;
+}
+.lib-settings button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--soft);
+}
+.lib-settings button:hover,
+.lib-settings [aria-selected="true"] button {
+  background: var(--lifted);
+  color: var(--ink);
+}
+
+/* What is different from usual: one line each. */
+.lib-lines {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+.lib-say {
+  display: flex;
+  align-items: center;
+  gap: 6px 18px;
+  min-height: 44px;
+  padding: 8px 16px 8px 12px;
+  border-radius: 8px;
+  background: var(--raised);
+}
+.lib-say > span {
+  display: grid;
+  margin-right: -8px;
+}
+.lib-say p {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.lib-say .link {
+  flex: none;
+  min-height: 28px;
+}
+
+/* Evenings */
+.lib-evening {
+  margin-bottom: 30px;
+}
+.lib-evening > header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  height: 38px;
+  margin-bottom: 14px;
+}
+.lib-evening > header .btn {
+  align-self: center;
+  flex: none;
+}
+.lib-evening h1,
+.lib-empty h1 {
+  font: 600 30px/38px var(--display);
+}
+.lib-evening h2 {
+  font: 600 20px/38px var(--display);
+}
+.lib-evening h1,
+.lib-evening h2 {
+  flex: none;
+}
+
+/* The line of the evening: what was played, when clips were saved, what is missing. */
+.lib-line {
+  margin: 0 0 20px;
+  font-size: 13px;
+  color: var(--dim);
+}
+.lib-stretches {
+  display: flex;
+  height: 30px;
+  gap: 2px;
+}
+.lib-game {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 12px;
+  border-radius: 4px;
+  background: var(--lifted);
+}
+.lib-game img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 4px;
+}
+.lib-game::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 4px;
+  background: rgb(8 9 11 / 0.6);
+}
+.lib-game b {
+  position: absolute;
+  z-index: 2;
+  inset: 0 8px 0 10px;
+  line-height: 30px;
+  font-weight: 600;
+  color: var(--ink);
+  pointer-events: none;
+}
+.lib-gap {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  min-width: 3px;
+  background: repeating-linear-gradient(115deg, var(--ground) 0 4px, #4b515a 4px 6px);
+}
+.lib-mark {
+  position: absolute;
+  z-index: 3;
+  top: -5px;
+  bottom: -5px;
+  width: 11px;
+  margin-left: -5px;
+}
+.lib-mark::before {
+  content: "";
+  position: absolute;
+  inset: 0 4px;
+  border-radius: 1px;
+  background: var(--ink);
+  box-shadow: 0 0 0 1px var(--ground);
+}
+.lib-mark:hover::before {
+  inset: 0 3px;
+}
+.lib-now {
+  position: absolute;
+  z-index: 3;
+  right: 0;
+  top: -5px;
+  bottom: -5px;
+  width: 5px;
+  border-radius: 2px;
+  background: var(--live);
+}
+.lib-break {
+  flex: 1 1 0;
+}
+.lib-break.is-long {
+  flex: 0 0 74px;
+  line-height: 30px;
+  text-align: center;
+  white-space: nowrap;
+}
+.lib-line p {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 9px;
+}
+
+/* Nothing to show */
+.lib-empty {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  padding: 18vh 20px 0;
+  text-align: center;
+}
+.lib-empty h1 {
+  overflow-wrap: anywhere;
+}
+.lib-lost {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin-top: 26px;
+  padding: 20px 28px;
+  border-radius: 8px;
+  background: var(--raised);
+}
+
+/* The bar of what is selected. It has a place of its own below the list. */
+.lib-bar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 64px;
+  padding: 0 20px;
+  background: var(--raised);
+  border-top: 1px solid var(--line);
+}
+.lib-bar p {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  white-space: nowrap;
+}
+.lib-bar b {
+  font-weight: 600;
+}
+body:has(.lib-bar) .toasts {
+  bottom: 84px;
+}
+
+/* Lists of clips in a dialog, and the keys. */
+.lib-next {
+  width: 560px;
+}
+.lib-next > p {
+  padding: 0 24px 14px;
+}
+.lib-next > ul {
+  overflow: auto;
+  padding: 0 24px;
+  list-style: none;
+}
+.lib-next li {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+.lib-next li > span:not(.lib-small) {
+  display: grid;
+  flex: 1;
+}
+.lib-next .lib-small {
+  width: 64px;
+  height: 36px;
+}
+.lib-next .btn {
+  min-width: 92px;
+}
+.lib-next .btn[aria-pressed="true"] {
+  background: none;
+}
+.lib-next > .row {
+  padding: 16px 24px 20px;
+}
+.lib-keys dl {
+  columns: 2;
+  gap: 40px;
+  overflow: auto;
+  padding: 4px 28px 24px 24px;
+}
+.lib-keys dl > div {
+  display: grid;
+  grid-template-columns: 104px 1fr;
+  align-items: center;
+  height: 34px;
+  break-inside: avoid;
+}
+.lib-keys kbd {
+  margin-right: 6px;
+}
+.lib-keys dd {
+  color: var(--soft);
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .lib-body {
+    grid-template-columns: 200px minmax(0, 1fr);
+  }
+  .lib-list {
+    padding-left: 20px;
+  }
+}
