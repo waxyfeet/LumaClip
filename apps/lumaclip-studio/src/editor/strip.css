@@ -20,7 +20,7 @@
   bottom: 0;
   min-width: 2px;
   border-radius: 2px;
-  background: var(--soft);
+  background: var(--ink);
 }
 .ed-bar > b {
   position: absolute;
@@ -112,6 +112,8 @@
 }
 .ed-light em span {
   position: absolute;
+  /* Above the shade over what is not kept. */
+  z-index: 1;
   left: 0;
   bottom: 1px;
   top: auto;
@@ -338,7 +340,7 @@
 .ed-pointed {
   position: absolute;
   z-index: 2;
-  top: -9px;
+  top: 2px;
   padding: 3px 7px;
   border-radius: 5px;
   background: var(--hover);

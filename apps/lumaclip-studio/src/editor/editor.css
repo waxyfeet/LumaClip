@@ -19,25 +19,27 @@
 
 /* --- The bar at the top --- */
 .ed-name {
+  flex: 0 20 auto;
   display: flex;
   align-items: center;
   gap: 8px;
 }
 .ed-name h1 {
+  margin-left: -6px;
   font: 600 16px/1.3 var(--display);
 }
 .ed-name h1 button {
   display: block;
   max-width: 100%;
   padding: 5px 6px;
-  margin-left: -6px;
   border-radius: 6px;
 }
 .ed-name h1 button:hover {
   background: var(--lifted);
 }
-.ed-name > * {
-  flex: 0 1 auto;
+/* When room gets short, game and time go before the name does. */
+.ed-name > span {
+  flex: 0 100 auto;
 }
 .ed-star {
   flex: none;
@@ -102,6 +104,8 @@
 }
 .ed-pill {
   position: absolute;
+  /* Above the dark around a frame. */
+  z-index: 1;
   padding: 6px 10px;
   border-radius: 7px;
   background: rgba(8, 9, 11, 0.84);
@@ -116,8 +120,10 @@
   top: 12px;
 }
 .ed-said b {
-  color: var(--light);
   font-weight: 600;
+}
+.ed-said b.above {
+  color: var(--light);
 }
 .ed-see {
   position: absolute;
@@ -385,14 +391,16 @@
   background: var(--raised);
   border: 1px solid var(--edge);
 }
-.ed-keys {
-  width: 760px;
+.dialog.ed-keys {
+  width: min(860px, 94vw);
+}
+.ed-keys > div {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 16px 28px;
-}
-.ed-keys > header {
-  grid-column: 1 / -1;
+  gap: 28px;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 24px 22px;
 }
 .ed-keys dl > div {
   padding: 9px 0;
@@ -414,6 +422,7 @@
 
 /* --- Small windows: words that a picture says as well go first --- */
 @media (max-width: 1360px) {
+  .ed-pager .ed-wide,
   .ed-tools .ed-wide,
   .ed-tools kbd {
     display: none;
@@ -421,12 +430,25 @@
 }
 @media (max-width: 1180px) {
   .ed-body {
-    grid-template-columns: minmax(0, 1fr) 270px;
+    grid-template-columns: minmax(0, 1fr) 280px;
   }
   .ed-changing {
-    left: calc((100% - 270px) / 2);
+    left: calc((100% - 280px) / 2);
   }
-  .ed-pager .ed-wide,
+  .ed-sound {
+    gap: 5px;
+    padding-right: 32px;
+  }
+  .ed-track button {
+    gap: 6px;
+    padding: 0 2px 0 9px;
+  }
+  .ed-track button + button {
+    width: 24px;
+  }
+  .ed-help {
+    right: 8px;
+  }
   .ed-sound > .ed-wide {
     display: none;
   }
@@ -447,8 +469,11 @@
     min-width: 50px;
     padding: 0 7px;
   }
-  .ed-keys {
-    width: min(760px, 92vw);
+}
+@media (max-width: 1060px) {
+  .ed-name > span,
+  .ed-sound .btn small {
+    display: none;
   }
 }
 @media (max-height: 760px) {

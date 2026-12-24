@@ -28,7 +28,8 @@ function openUp(clip: ClipRecord, natural: ToneMapParams): OpenClip {
   const session = new EditSession(clip, natural);
   const edit = session.now;
   // The film stands where the picture is from that was there before it: nothing jumps.
-  const at = Math.max(edit.start_ms, Math.min(momentOf(clip), edit.end_ms - 1));
+  const moment = momentOf(clip);
+  const at = moment >= edit.start_ms && moment < edit.end_ms ? moment : edit.start_ms;
   return {
     clip,
     session,

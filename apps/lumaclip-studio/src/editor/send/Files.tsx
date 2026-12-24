@@ -148,23 +148,23 @@ const FORMATS = [
 export function AFile() {
   const { clip } = useOpen();
   const hdr = useStore(keepHdr);
+  const keep = clip.is_hdr && (
+    <div className="ed-switchrow">
+      <span>
+        Keep HDR
+        <small>{hdr ? "Only right on HDR screens" : "Normal colours, right on every screen"}</small>
+      </span>
+      <Switch label="Keep HDR" on={hdr} onChange={(on) => keepHdr.set(on)} />
+    </div>
+  );
   return (
     <div className="ed-result">
-      {clip.is_hdr && (
-        <div className="ed-switchrow">
-          <span>
-            Keep HDR
-            <small>{hdr ? "Only right on HDR screens" : "Normal colours, right on every screen"}</small>
-          </span>
-          <Switch label="Keep HDR" on={hdr} onChange={(on) => keepHdr.set(on)} />
-        </div>
-      )}
-      {clip.is_hdr && hdr ? <Recorded /> : <Choices />}
+      {clip.is_hdr && hdr ? <Recorded>{keep}</Recorded> : <Choices>{keep}</Choices>}
     </div>
   );
 }
 
-function Choices() {
+function Choices({ children }: { children: React.ReactNode }) {
   const { clip, session } = useOpen();
   const edit = useStore(session.edit);
   // Drawn again when the remembered choices change.
@@ -195,6 +195,7 @@ function Choices() {
       <Result size={pictureSize(size.width, size.height)} say={`${played(clip, edit.options.speed, now.max_fps)} fps`}>
         {clip.is_hdr && ", in normal colours"}
       </Result>
+      {children}
       <Choice name="Quality">
         <Segmented label="Quality" options={QUALITIES} value={now.quality} onChange={(quality) => choose({ quality })} />
       </Choice>

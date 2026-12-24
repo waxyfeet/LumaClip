@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useKeys } from "../kit/keys";
 import { useStore } from "../state/store";
 import type { ToneMapParams } from "../types";
-import { nitsAt } from "../utils/light";
+import { lightHeight, nitsAt, whiteHeight } from "../utils/light";
 import type { FilmState } from "./film";
 import { useOpen } from "./open";
 import { friendStill } from "./stills";
@@ -62,7 +62,7 @@ function Nits() {
   if (nits === null) return null;
   return (
     <p className="ed-pill ed-said num">
-      up to <b>{nits.toLocaleString("en")} nits</b> here
+      up to <b className={lightHeight(nits) > whiteHeight(clip) ? "above" : undefined}>{nits.toLocaleString("en")} nits</b> here
     </p>
   );
 }

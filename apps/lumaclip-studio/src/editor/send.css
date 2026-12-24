@@ -235,18 +235,21 @@
   background: var(--ground);
   resize: none;
 }
-.ed-smaller {
-  width: 460px;
+.dialog.ed-smaller {
+  width: 480px;
+}
+.ed-smaller > div {
   display: grid;
   gap: 10px;
+  padding: 0 24px 20px;
 }
-.ed-smaller > .btn {
+.ed-smaller > div > .btn {
   height: auto;
   justify-content: space-between;
   padding: 10px 14px;
   text-align: left;
 }
-.ed-smaller > .btn small {
+.ed-smaller > div > .btn small {
   display: block;
   font-size: 13px;
   font-weight: 400;
@@ -268,6 +271,14 @@
   }
   .ed-foot {
     padding: 8px 14px;
+  }
+  .ed-foot .btn.big {
+    gap: 6px;
+    padding: 0 6px;
+    font-size: 15px;
+  }
+  .ed-foot .btn.big.done {
+    font-size: 14px;
   }
   .ed-facts {
     flex-wrap: wrap;

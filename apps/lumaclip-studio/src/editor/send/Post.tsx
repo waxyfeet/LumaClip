@@ -1,6 +1,6 @@
 // Sending the copy to a Discord channel. What is posted, and who will see it, is read
 // before it goes out, and exactly that is sent.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { JobButton } from "../../kit/controls";
 import { useDiscordLimit } from "../../kit/DiscordLimit";
 import { Icon } from "../../kit/icons";
@@ -70,17 +70,21 @@ function PostPanel({ channel }: { channel: DiscordWebhookTarget }) {
   const limit_mb = useDiscordLimit();
   // Never the title of the game's window: it can hold more than the game's name.
   const [caption, setCaption] = useState(() => ownName(clip) ?? clip.game_name);
+  const text = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    text.current?.focus();
+    text.current?.select();
+  }, []);
   return (
     <>
       <h3>Post in {hash(channel)}</h3>
       <label>
         <span className="small soft">This text stands above the clip</span>
         <textarea
+          ref={text}
           rows={3}
           maxLength={LONGEST_TEXT}
           value={caption}
-          autoFocus
-          onFocus={(e) => e.currentTarget.setSelectionRange(caption.length, caption.length)}
           onChange={(e) => setCaption(e.target.value)}
         />
       </label>

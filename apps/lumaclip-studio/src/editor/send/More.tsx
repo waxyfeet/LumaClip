@@ -147,25 +147,27 @@ function Smaller({ onClose }: { onClose: () => void }) {
   };
   return (
     <Dialog title="Make the recording smaller" className="ed-smaller" onClose={onClose}>
-      <p className="soft">
-        All of the recording is encoded again and takes the place of the old file, now {formatBytes(clip.file_size_bytes)}.
-        Length, size of the picture, HDR and all sound tracks stay as they are; what you changed here is not applied. This
-        cannot be undone.
-      </p>
-      {STRENGTHS.map(({ strength, name, share, note }) => (
-        <button key={strength} type="button" className="btn" onClick={() => start(strength)}>
-          <span>
-            {name}
-            <small className="soft">{note}</small>
-          </span>
-          <span className="num soft">about {formatBytes(clip.file_size_bytes * share)}</span>
-        </button>
-      ))}
-      <p className="small soft">If it would hardly get smaller, it stays as it is.</p>
-      <div className="row end">
-        <button type="button" className="btn" data-autofocus onClick={onClose}>
-          Cancel
-        </button>
+      <div>
+        <p className="soft">
+          All of the recording is encoded again and takes the place of the old file, now {formatBytes(clip.file_size_bytes)}.
+          Length, size of the picture, HDR and all sound tracks stay as they are; what you changed here is not applied. This
+          cannot be undone.
+        </p>
+        {STRENGTHS.map(({ strength, name, share, note }) => (
+          <button key={strength} type="button" className="btn" onClick={() => start(strength)}>
+            <span>
+              {name}
+              <small className="soft">{note}</small>
+            </span>
+            <span className="num soft">about {formatBytes(clip.file_size_bytes * share)}</span>
+          </button>
+        ))}
+        <p className="small soft">If it would hardly get smaller, it stays as it is.</p>
+        <div className="row end">
+          <button type="button" className="btn" data-autofocus onClick={onClose}>
+            Cancel
+          </button>
+        </div>
       </div>
     </Dialog>
   );
