@@ -473,7 +473,7 @@ impl RingIndex {
 /// What the writer and the readers of a ring share.
 struct RingShared {
     index: Mutex<RingIndex>,
-    /// Rung whenever a piece was stored or could not be.
+    /// Rung when a piece was stored or could not be, and when the ring was cleared.
     changed: Condvar,
     /// The length of a full replay.
     replay_us: i64,
@@ -831,7 +831,7 @@ impl Drop for RingWriter {
         self.clear();
         self.shared.file_bytes.store(0, Ordering::Relaxed);
         // The snapshotters may live on. They must not keep the file open.
-        self.shared.index.lock().file = None;
+        let _reader = self.shared.index.lock().file.take();
     }
 }
 
@@ -1956,7 +1956,9 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "started by a_recorder_that_is_killed_leaves_no_footage_behind"]
     fn record_and_get_killed() {
-        let path = PathBuf::from(std::env::var_os("LUMACLIP_TEST_RING").unwrap());
+        let Some(path) = std::env::var_os("LUMACLIP_TEST_RING").map(PathBuf::from) else {
+            return;
+        };
         let (mut writer, snapshotter) = small_ring(&path, 1024 * 1024, 600);
         writer.push_gop(make_gop(0, false)).unwrap();
         let _save = snapshotter.snapshot(600);
