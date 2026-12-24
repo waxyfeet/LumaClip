@@ -126,6 +126,8 @@ test("the export size shown is the one the exporter will produce", () => {
   same(m.exportPictureSize(1680, 944, 720, 16 / 9), { width: 1280, height: 720 }, "wide crop");
   same(m.exportPictureSize(1440, 1440, 1080, 1), { width: 1080, height: 1080 }, "square crop");
   same(m.exportPictureSize(4096, 2160, 720), { width: 1364, height: 720 }, "no crop: even below");
+  same(m.exportPictureSize(1214, 2160, 720, 9 / 16), { width: 720, height: 1280 }, "upright: 720 on the short side");
+  same(m.exportPictureSize(608, 1080, 720, 9 / 16), { width: 608, height: 1080 }, "upright and smaller already");
   eq(m.cropApplies(3840, 2160, 9 / 16), true, "a crop that changes the picture");
   eq(m.cropApplies(3840, 2160, 16 / 9), false, "already that shape");
   eq(m.cropApplies(3840, 2160, null), false, "no crop");
@@ -141,6 +143,21 @@ test("a crop is sized as the exporter cuts it", () => {
   same(m.exportCropSize(2560, 1440, 1), { width: 1440, height: 1440 }, "square");
   same(m.exportCropSize(1080, 1920, 16 / 9), { width: 1080, height: 608 }, "wide from upright");
   same(m.exportCropSize(3441, 1441, 16 / 9), { width: 2560, height: 1440 }, "odd source");
+});
+
+test("the frame of a crop lies where the exporter cuts", () => {
+  // compute_crop_rect in crates/lumaclip-export/src/lib.rs
+  const crop = (aspect, pan_x = 0.5, pan_y = 0.5) => ({ aspect, pan_x, pan_y });
+  eq(m.cropBox(3840, 2160, crop("original")), null, "as recorded");
+  eq(m.cropBox(3840, 2160, null), null, "no crop");
+  eq(m.cropBox(3840, 2160, crop("ratio16x9")), null, "already that shape");
+  same(m.cropBox(3840, 2160, crop("ratio9x16")), { x: 1312, y: 0, width: 1214, height: 2160 }, "4K upright, in the middle");
+  same(m.cropBox(1920, 1080, crop("ratio1x1", 0)), { x: 0, y: 0, width: 1080, height: 1080 }, "square, at the left");
+  same(m.cropBox(1920, 1080, crop("ratio1x1", 7)), { x: 840, y: 0, width: 1080, height: 1080 }, "not outside of the picture");
+  const moved = m.cropTo(3840, 2160, crop("ratio9x16"), 2000, 500);
+  same(m.cropBox(3840, 2160, moved), { x: 2000, y: 0, width: 1214, height: 2160 }, "moved");
+  eq(m.cropTo(3840, 2160, crop("ratio9x16"), -40, 0).pan_x, 0, "moved out at the left");
+  eq(m.cropTo(3840, 2160, crop("ratio9x16"), 9999, 0).pan_x, 1, "and at the right");
 });
 
 test("resolutions are offered below the picture's own, and named so they cannot be misread", () => {

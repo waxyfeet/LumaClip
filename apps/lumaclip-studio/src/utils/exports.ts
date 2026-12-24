@@ -1,5 +1,11 @@
 // What an export comes out as: sizes, crops, ready-made choices.
-import type { AspectPreset, ExportCodec, ExportQuality, OutputOptions } from "../types";
+import type {
+  AspectPreset,
+  CropSettings,
+  ExportCodec,
+  ExportQuality,
+  OutputOptions,
+} from "../types";
 import { formatBytes } from "./format";
 
 /** "120.0 MB to 84.2 MB, 30% smaller": what a shrink saved, in the app's own units. */
@@ -27,9 +33,12 @@ export function parseCustomSizeMb(text: string): number | null {
 /** NVENC's H.264 encoder cannot take a picture wider or taller than this many pixels. */
 export const H264_MAX_DIMENSION = 4096;
 
+/** No picture is made smaller than this on its short side. */
+const SMALLEST_SIDE = 720;
+
 /**
  * The size an SDR export of a `width` x `height` picture comes out at under a height limit,
- * as the exporter computes it: never below 720p, never enlarged, even numbers.
+ * as the exporter computes it: the short side never below 720, never enlarged, even numbers.
  *
  * `cropRatio` is the ratio (width over height) of the crop that made this picture, or null
  * when it was not cropped. A cropped picture is scaled to the crop's own shape: the crop
@@ -41,7 +50,9 @@ export function exportPictureSize(
   maxHeight: number | null,
   cropRatio: number | null = null
 ): { width: number; height: number } {
-  const cap = maxHeight === null ? null : Math.max(720, maxHeight);
+  const ratio = cropRatio ?? width / Math.max(1, height);
+  const smallest = ratio < 1 ? Math.ceil(SMALLEST_SIDE / ratio) : SMALLEST_SIDE;
+  const cap = maxHeight === null ? null : Math.max(smallest, maxHeight);
   if (cap === null || height <= cap) return { width, height };
   const h = cap - (cap % 2);
   if (cropRatio !== null) {
@@ -74,6 +85,64 @@ export function exportCropSize(
   }
   const w = Math.max(2, even(width));
   return { width: w, height: Math.min(Math.max(2, even(Math.round(w / ratio))), even(height)) };
+}
+
+/** Width over height of a shape; null for the picture as it was recorded. */
+export function ratioOf(aspect: AspectPreset): number | null {
+  switch (aspect) {
+    case "ratio16x9":
+      return 16 / 9;
+    case "ratio9x16":
+      return 9 / 16;
+    case "ratio1x1":
+      return 1;
+    case "original":
+      return null;
+  }
+}
+
+export interface CropBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * The part of a `width` x `height` picture that a crop keeps, in its pixels, as the
+ * exporter cuts it (`compute_crop_rect`); null when it keeps all of it.
+ */
+export function cropBox(
+  width: number,
+  height: number,
+  crop: CropSettings | null | undefined
+): CropBox | null {
+  const ratio = crop ? ratioOf(crop.aspect) : null;
+  if (!crop || !cropApplies(width, height, ratio)) return null;
+  const size = exportCropSize(width, height, ratio);
+  const place = (room: number, pan: number) => {
+    const at = Math.round(room * Math.min(1, Math.max(0, pan)));
+    return Math.min(at - (at % 2), room);
+  };
+  return {
+    x: place(width - size.width, crop.pan_x),
+    y: place(height - size.height, crop.pan_y),
+    ...size,
+  };
+}
+
+/** The same crop with its box's corner at `x`, `y`, as near as the picture allows. */
+export function cropTo(
+  width: number,
+  height: number,
+  crop: CropSettings,
+  x: number,
+  y: number
+): CropSettings {
+  const box = cropBox(width, height, crop);
+  if (!box) return crop;
+  const pan = (at: number, room: number) => (room > 0 ? Math.min(1, Math.max(0, at / room)) : 0.5);
+  return { ...crop, pan_x: pan(x, width - box.width), pan_y: pan(y, height - box.height) };
 }
 
 /** A resolution an export can be scaled down to: the height limit to send and its name. */
