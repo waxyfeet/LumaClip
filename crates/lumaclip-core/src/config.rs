@@ -325,6 +325,11 @@ pub struct HotkeyConfig {
     pub toggle_manual_record: String,
     #[serde(default)]
     pub toggle_replay: Option<String>,
+    /// Saves a picture of the frame being captured. A settings file written before
+    /// screenshots existed has no entry and gets none: an update must not take a key
+    /// combination the user never chose. New installs start with [`Self::default`].
+    #[serde(default)]
+    pub take_screenshot: Option<String>,
 }
 
 impl Default for HotkeyConfig {
@@ -334,6 +339,24 @@ impl Default for HotkeyConfig {
             drop_marker: "Alt+F9".into(),
             toggle_manual_record: "Alt+F8".into(),
             toggle_replay: None,
+            take_screenshot: Some("Alt+F1".into()),
+        }
+    }
+}
+
+/// How screenshots are saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenshotConfig {
+    /// For a screenshot taken in HDR: also keep the untouched capture as a JPEG XR file
+    /// next to the PNG.
+    pub keep_hdr_original: bool,
+}
+
+impl Default for ScreenshotConfig {
+    fn default() -> Self {
+        Self {
+            keep_hdr_original: true,
         }
     }
 }
@@ -487,6 +510,8 @@ pub struct AppConfig {
     pub audio: AudioConfig,
     pub buffer: BufferConfig,
     pub hotkeys: HotkeyConfig,
+    #[serde(default)]
+    pub screenshots: ScreenshotConfig,
     pub privacy: PrivacyGuardConfig,
     pub upload: UploadConfig,
     /// What the Export tab starts with: the choices last made there by hand.
@@ -538,6 +563,7 @@ impl AppConfig {
             audio: AudioConfig::default(),
             buffer: BufferConfig::with_default_clips_dir(clips_dir),
             hotkeys: HotkeyConfig::default(),
+            screenshots: ScreenshotConfig::default(),
             privacy: PrivacyGuardConfig::default(),
             upload: UploadConfig::default(),
             export_choices: OutputOptions::default(),
@@ -1221,6 +1247,31 @@ mod tests {
         let legacy_parsed: AppConfig = toml::from_str(&legacy_toml).unwrap();
         assert!(legacy_parsed.replay_enabled);
         assert_eq!(legacy_parsed.hotkeys.toggle_replay, None);
+
+        // Screenshots: a new install gets a key, a settings file from before them does not
+        // (an update must not take a key the user never chose), and both get the defaults
+        // for how a screenshot is saved.
+        assert_eq!(def.hotkeys.take_screenshot.as_deref(), Some("Alt+F1"));
+        assert_eq!(def.screenshots, ScreenshotConfig::default());
+        assert!(def.screenshots.keep_hdr_original);
+        assert!(full_toml.contains("take_screenshot") && full_toml.contains("[screenshots]"));
+        let mut in_screenshots = false;
+        let before_screenshots: String = full_toml
+            .lines()
+            .filter(|line| {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    in_screenshots = t == "[screenshots]";
+                }
+                !in_screenshots && !t.starts_with("take_screenshot")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!before_screenshots.contains("screenshot"));
+        let old: AppConfig = toml::from_str(&before_screenshots).unwrap();
+        assert_eq!(old.hotkeys.take_screenshot, None);
+        assert_eq!(old.screenshots, ScreenshotConfig::default());
+        assert_eq!(old.hotkeys.save_replay, "Alt+F10");
 
         let mut custom = AppConfig::default();
         custom.replay_enabled = false;

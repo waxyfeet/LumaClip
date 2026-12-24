@@ -106,6 +106,14 @@ export type RecorderUiEvent =
       duration_ms: number;
     }
   | { kind: "thumbnail_ready"; clip_id: string; thumbnail_path: string }
+  | {
+      kind: "screenshot_saved";
+      screenshot_id: string;
+      file_path: string;
+      game_name: string;
+      is_hdr: boolean;
+    }
+  | { kind: "screenshot_thumbnail_ready"; screenshot_id: string; thumbnail_path: string }
   | { kind: "marker_dropped"; label: string }
   | { kind: "manual_record_toggled"; recording: boolean }
   | { kind: "replay_toggled"; enabled: boolean }
@@ -679,6 +687,12 @@ export interface AppConfig {
     drop_marker: string;
     toggle_manual_record: string;
     toggle_replay?: string | null;
+    /** Saves a picture of the frame being captured; unset on installs from before it existed. */
+    take_screenshot?: string | null;
+  };
+  screenshots?: {
+    /** For a screenshot taken in HDR: also keep the untouched capture as a JPEG XR file. */
+    keep_hdr_original: boolean;
   };
   privacy: {
     enabled: boolean;

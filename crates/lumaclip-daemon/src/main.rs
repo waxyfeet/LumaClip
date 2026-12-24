@@ -198,6 +198,9 @@ fn main() -> Result<()> {
                         let next = !recorder.telemetry_snapshot().replay_enabled;
                         let _ = recorder.set_replay_enabled(next);
                     }
+                    hotkeys::HK_TAKE_SCREENSHOT => {
+                        recorder.send_take_screenshot();
+                    }
                     _ => {}
                 }
             } else if msg.message == WM_APP_UI_EVENT {
@@ -226,6 +229,21 @@ fn main() -> Result<()> {
                                     "{game_name} ({:.1}s) -> {fname}",
                                     (duration_ms as f64) / 1000.0
                                 ),
+                            );
+                        }
+                        DaemonUiEvent::ScreenshotSaved {
+                            file_path,
+                            game_name,
+                            ..
+                        } if show_toast => {
+                            let fname = std::path::Path::new(&file_path)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or(file_path);
+                            show_tray_toast(
+                                tray_hwnd,
+                                "LumaClip — Screenshot Saved",
+                                &format!("{game_name} -> {fname}"),
                             );
                         }
                         DaemonUiEvent::MarkerDropped { label } if show_toast => {
