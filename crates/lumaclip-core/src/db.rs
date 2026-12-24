@@ -1611,8 +1611,12 @@ impl ClipCatalog {
                 Ok(0) => {}
                 Ok(found) => {
                     tracing::info!("Found under another name: the files of {found} clip(s)");
+                    let is_back = format!(
+                        "UPDATE clips SET taken_back_at = ?2 WHERE id = ?1 AND {}",
+                        Self::IN_LIBRARY
+                    );
                     for (id, _) in still_missing {
-                        if self.is_in_library(&id)? {
+                        if self.conn.execute(&is_back, params![id, now.to_rfc3339()])? > 0 {
                             done.came_back.push(id);
                         }
                     }
