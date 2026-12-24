@@ -13,7 +13,7 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ADDRESS: &str = "https://discord.com/api/webhooks/123/top-secret";
 
@@ -171,12 +171,26 @@ struct Bench {
     desk: Arc<Desk>,
     queue: Arc<Queue>,
     told: Receiver<JobInfo>,
+    /// The last one: Windows keeps a folder as long as somebody has the catalogue open.
+    _home: Home,
 }
 
 impl Drop for Bench {
     fn drop(&mut self) {
         self.queue.close();
-        let _ = std::fs::remove_dir_all(&self.paths.data_dir);
+    }
+}
+
+struct Home(PathBuf);
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        // The thread of the queue lets go of the catalogue a moment after its last job.
+        let start = Instant::now();
+        while std::fs::remove_dir_all(&self.0).is_err() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(std::thread::panicking() || !self.0.exists(), "a test leaves its folder behind");
     }
 }
 
@@ -210,7 +224,7 @@ impl Bench {
             let _ = tx.lock().unwrap().send(job.clone());
         });
         std::fs::create_dir_all(resolve_storage_layout(&paths.default_clips_dir).clips_dir).unwrap();
-        Self { paths, world, db, desk, queue, told }
+        Self { paths, world, db, desk, queue, told, _home: Home(root) }
     }
 
     fn clips_dir(&self) -> PathBuf {
