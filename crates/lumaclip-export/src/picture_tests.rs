@@ -103,8 +103,9 @@ fn the_strip_shows_different_pictures_near_their_places() {
     let numbers: Vec<u32> = files.iter().map(|file| bench.pictures(file)[0]).collect();
     for (n, &number) in numbers.iter().enumerate() {
         let off = number as f64 / FPS as f64 - (n as f64 + 0.5) * apart;
-        assert!(off.abs() < apart / 2.0, "{numbers:?}");
+        assert!(off.abs() < apart / 2.0 + 0.001, "{numbers:?}");
     }
+    assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
     assert!(numbers.contains(&181) && numbers.contains(&724), "{numbers:?}");
     // They stay for the next time.
     let made = std::fs::metadata(&files[0]).unwrap().modified().unwrap();

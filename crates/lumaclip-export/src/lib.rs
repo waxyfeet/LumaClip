@@ -1085,7 +1085,12 @@ fn sdr_video_plan(
         .as_ref()
         .filter(|crop| compute_crop_rect(req.src_width, req.src_height, crop).is_some())
         .and_then(|crop| aspect_ratio(crop.aspect));
-    let (out_w, out_h) = match out.max_height.map(|h| h.max(MIN_OUTPUT_HEIGHT)) {
+    // An upright picture must not get narrower than a wide one gets low.
+    let lowest = match eff_h > eff_w {
+        true => (MIN_OUTPUT_HEIGHT as f64 * eff_h as f64 / eff_w.max(1) as f64).round() as u32,
+        false => MIN_OUTPUT_HEIGHT,
+    };
+    let (out_w, out_h) = match out.max_height.map(|h| h.max(lowest)) {
         Some(max_h) if eff_h > max_h => {
             let h = max_h & !1;
             let w = match crop_ratio {
@@ -2594,6 +2599,10 @@ mod tests {
         assert!(vertical.contains("crop=1214:2160:"), "{vertical}");
         assert!(vertical.contains("scale=1080:1920:flags=lanczos,setsar=1"), "{vertical}");
         assert!(vertical.contains("-cq 18 "), "{vertical}");
+        // The smallest there is has 720 lines on its short side, not on its long one.
+        req.output = Some(OutputOptions { max_height: Some(720), ..Default::default() });
+        let smallest = sdr_args(&req);
+        assert!(smallest.contains("scale=720:1280:flags=lanczos"), "{smallest}");
         // The mirror image: a 16:9 crop of a 16:10 picture (1680 x 944) at 720p is 1280 wide.
         let (w, h) = (req.src_width, req.src_height);
         (req.src_width, req.src_height) = (1680, 1050);

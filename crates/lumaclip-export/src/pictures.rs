@@ -149,7 +149,9 @@ pub fn generate_filmstrip_frames(
     Ok(made)
 }
 
-/// Takes the key frame nearest to each place, unless that belongs to the next place already.
+/// Each picture stands for an equal piece of the clip: with the key frame nearest to the
+/// middle of the piece, or, if it has none, with its first picture, which is the one that
+/// needs the least decoded before it.
 fn whole_strip(index: Option<&Mp4Index>, secs: f64, count: usize, cache_dir: &Path) -> Vec<StripShot> {
     let apart = secs / count as f64;
     (0..count)
@@ -163,7 +165,7 @@ fn whole_strip(index: Option<&Mp4Index>, secs: f64, count: usize, cache_dir: &Pa
             });
             StripShot {
                 file: strip_file(cache_dir, n as u64),
-                seek: near.map_or(at, |at| at + 0.001),
+                seek: near.map_or(at - apart / 2.0, |at| at + 0.001),
                 key_frame: near.is_some(),
             }
         })
