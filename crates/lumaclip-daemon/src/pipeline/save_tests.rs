@@ -286,10 +286,10 @@ fn the_film_of_the_last_seconds_is_the_only_one_and_not_in_the_library() {
 #[test]
 fn all_sound_tracks_of_the_last_seconds_are_heard() {
     use lumaclip_export::{count_audio_streams, resolve_ffmpeg_binary};
-    let ffmpeg = resolve_ffmpeg_binary(None).unwrap();
+    let ffmpeg = resolve_ffmpeg_binary(None).unwrap_or_default();
     let run = |args: &[&str]| std::process::Command::new(&ffmpeg).args(args).output();
     if run(&["-version"]).is_err() {
-        eprintln!("skipping: no FFmpeg here");
+        eprintln!("skipping: there is no ffmpeg");
         return;
     }
     let (root, _paths, _cfg) = temp_paths("proof_sound");
