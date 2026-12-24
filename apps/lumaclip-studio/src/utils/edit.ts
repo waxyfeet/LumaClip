@@ -43,12 +43,31 @@ export function newEdit(
   };
 }
 
-/** The edit that is kept with a clip; null when there is none or it was made for another file. */
+/**
+ * Whether this is an edit as this file writes it. The catalogue hands out what it holds as it
+ * is: a later version, or somebody's own hand, may have left something else there, and a
+ * card that cannot be drawn would take the whole Library with it.
+ */
+const isReadable = (edit: ClipEdit): boolean =>
+  edit.v === VERSION &&
+  Number.isFinite(edit.start_ms) &&
+  Number.isFinite(edit.end_ms) &&
+  Array.isArray(edit.options?.cut_ranges) &&
+  edit.options.cut_ranges.every((c) => Number.isFinite(c?.start_ms) && Number.isFinite(c?.end_ms)) &&
+  Number.isFinite(edit.options.speed) &&
+  Array.isArray(edit.tracks) &&
+  edit.tracks.every((t) => Number.isFinite(t?.track_index)) &&
+  Number.isFinite(edit.tone?.target_peak_nits);
+
+/**
+ * The edit that is kept with a clip; null when there is none, when it was made for another
+ * file and when it cannot be read.
+ */
 export function editOf(
   clip: Pick<ClipRecord, "edit" | "file_size_bytes" | "duration_ms">
 ): ClipEdit | null {
   const { edit } = clip;
-  if (!edit?.stamp) return null;
+  if (!edit?.stamp || !isReadable(edit)) return null;
   return edit.stamp.file_size_bytes === clip.file_size_bytes &&
     edit.stamp.duration_ms === clip.duration_ms
     ? edit
