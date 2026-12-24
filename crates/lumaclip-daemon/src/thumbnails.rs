@@ -192,10 +192,11 @@ fn picture_of(
     Ok(Some(picture))
 }
 
-/// Where in the clip its picture is from: a second before its moment, when things are still
-/// happening.
+/// Where in the clip its picture is from. One that was chosen by hand is meant exactly. Else it
+/// is a second before the moment: the key is pressed when the thing has happened.
 pub(crate) fn picture_time(clip: &ClipRecord) -> u64 {
-    clip.moment().saturating_sub(1_000)
+    let before = if clip.moment_ms.is_some() { 0 } else { 1_000 };
+    clip.moment().saturating_sub(before)
 }
 
 #[cfg(test)]
@@ -203,6 +204,7 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use chrono::Utc;
+    use lumaclip_core::{HighlightMarker, MarkerKind};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -351,9 +353,14 @@ mod tests {
     }
 
     #[test]
-    fn the_picture_shows_what_leads_up_to_the_moment() {
-        let clip = |moment_ms| ClipRecord { duration_ms: 60_000, moment_ms, ..Default::default() };
-        assert_eq!(picture_time(&clip(Some(30_000))), 29_000);
-        assert_eq!(picture_time(&clip(Some(400))), 0);
+    fn the_picture_shows_what_led_up_to_a_mark_and_exactly_what_was_chosen_by_hand() {
+        let marked = |timestamp_ms| {
+            let kind = MarkerKind::ManualPin;
+            let mark = HighlightMarker { id: "mark".into(), timestamp_ms, kind, label: None };
+            ClipRecord { duration_ms: 60_000, markers: vec![mark], ..Default::default() }
+        };
+        assert_eq!(picture_time(&marked(30_000)), 29_000);
+        assert_eq!(picture_time(&marked(400)), 0);
+        assert_eq!(picture_time(&ClipRecord { moment_ms: Some(12_000), ..marked(30_000) }), 12_000);
     }
 }
