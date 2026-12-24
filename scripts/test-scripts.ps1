@@ -71,8 +71,8 @@ try {
         Assert-Equal (Get-ReleaseVersion $dir) "2.0.0"
         Assert-Equal (Get-ReleaseVersion $dir @("v2.0.0", "v-latest")) "2.0.0"
         Assert-Fails "*has the tag v2.0.1, but*2.0.0*" { Get-ReleaseVersion $dir @("v2.0.1") }
-        Write-TextFile (Join-Path $dir "docs/index.html") "<a>Download v1.2.1</a>"
-        Assert-Fails "*not the same everywhere*docs/index.html says 1.2.1*" { Get-ReleaseVersion $dir }
+        Write-TextFile (Join-Path $dir "docs/index.html") "<a>Download v2.0.0</a> LumaClipSetup.exe (v1.2.1)"
+        Assert-Fails "*not the same everywhere*docs/index.html says 2.0.0 and 1.2.1*" { Get-ReleaseVersion $dir }
     }
 
     Test-That "a commit is only fit for a release when it is on GitHub and nothing was changed" {

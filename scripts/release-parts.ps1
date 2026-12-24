@@ -11,13 +11,13 @@ function Get-VersionNumbers {
         @("apps/lumaclip-studio/src-tauri/tauri.conf.json", '"version":\s*"([^"]+)"'),
         @("apps/lumaclip-studio/package.json", '"version":\s*"([^"]+)"'),
         @("apps/lumaclip-studio/package-lock.json", '\A\{\s*"name": "[^"]+",\s*"version": "([^"]+)"'),
-        @("docs/index.html", 'Download v(\d[^<\s]*)')
+        @("docs/index.html", '\bv(\d+\.\d+\.\d+)')
     )
     $versions = [ordered]@{}
     foreach ($place in $places) {
-        $found = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $RepoRoot $place[0])), $place[1])
-        if (-not $found.Success) { throw "There is no version in $($place[0])." }
-        $versions[$place[0]] = $found.Groups[1].Value
+        $found = [regex]::Matches([System.IO.File]::ReadAllText((Join-Path $RepoRoot $place[0])), $place[1])
+        if ($found.Count -eq 0) { throw "There is no version in $($place[0])." }
+        $versions[$place[0]] = @($found | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique) -join " and "
     }
     return $versions
 }
