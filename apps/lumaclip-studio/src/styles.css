@@ -594,6 +594,57 @@ select,
   display: flex;
 }
 
+.thumb-overlay-tr {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+}
+
+/* A save that is under way, shown where its clip will be: the card's own shape with a
+   dashed edge, and none of a clip's reactions to the pointer (there is nothing to open). */
+.clip-card-saving {
+  border-style: dashed;
+  border-color: rgba(56, 189, 248, 0.45);
+  cursor: default;
+}
+
+.clip-card-saving:hover,
+.clip-card-saving:focus-within {
+  border-color: rgba(56, 189, 248, 0.45);
+  transform: none;
+  box-shadow: none;
+}
+
+.clip-card-saving .clip-thumb-placeholder {
+  color: var(--accent-cyan);
+}
+
+/* A clip's title sits in a button and is drawn in the browser's font for buttons (Arial
+   here), not the app's. The same font here, or this card would be two pixels taller than
+   the clip that takes its place. If the button is ever given the app's font, drop this. */
+.clip-card-saving .clip-card-title {
+  color: var(--text-secondary);
+  font-family: Arial, sans-serif;
+}
+
+/* The meta row of a clip is as tall as its star and trash buttons. */
+.clip-card-saving .clip-card-meta {
+  min-height: 26px;
+}
+
+/* A clip saved since the user last had the Library in front of them. */
+.clip-card-new {
+  border-color: var(--accent-cyan);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+.pill-new {
+  background: var(--accent-cyan);
+  color: #04121c;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
 .thumb-overlay-bl .pill {
   background: rgba(30, 20, 5, 0.88);
   backdrop-filter: blur(6px);

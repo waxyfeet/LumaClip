@@ -28,7 +28,10 @@ extern "system" {
     ) -> i32;
 }
 
-/// Pure-Rust IEEE 802.3 CRC32 lookup table (polynomial 0xEDB88320).
+/// IEEE 802.3 CRC32 lookup table (polynomial 0xEDB88320), one byte at a time. This is
+/// the definition of the checksum the ring and the recording files carry; the tests hold
+/// [`crc32_ieee`] to it.
+#[cfg(test)]
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
@@ -49,8 +52,21 @@ const CRC32_TABLE: [u32; 256] = {
     table
 };
 
+/// The checksum of a GOP record (IEEE 802.3 CRC32, as in zip and PNG).
+///
+/// Every GOP is checksummed when it is written to the ring and again each time it is read
+/// back, and saving a clip reads the whole replay twice. The table-driven loop this used
+/// to be handles one byte per step, about 250 MB a second: a two-minute replay at 20 Mbps
+/// spent over two of its three seconds here. `crc32fast` computes the same value with the
+/// processor's carry-less multiply, many times faster.
 #[inline]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32fast::hash(data)
+}
+
+/// The checksum as it was first written: one table step per byte.
+#[cfg(test)]
+fn crc32_ieee_bytewise(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         let idx = ((crc ^ b as u32) & 0xFF) as usize;
@@ -782,17 +798,27 @@ impl RingSnapshotter {
     /// Reads and CRC32-verifies one `DiskSlot` from `ring.luma`, also verifying `gop_id == slot.gop_id`
     /// to detect concurrent ring wraparound overwrite.
     pub fn read_gop_slot(&self, slot: &DiskSlot) -> Result<GopChunk> {
+        self.slot_reader()?.read(slot)
+    }
+
+    /// For reading many slots of one snapshot, as a clip save does (every slot, twice, with
+    /// a reader for each of the two passes): a reader opens the ring file once and uses one
+    /// buffer for all the slots it reads, instead of an open and a fresh buffer the size of
+    /// a GOP for each.
+    pub fn slot_reader(&self) -> Result<SlotReader> {
         if self.mode != RingStorageMode::DiskCircular {
             return Err(anyhow!("read_gop_slot is only valid in DiskCircular mode"));
         }
-        let mut reader = File::open(&*self.ring_path).with_context(|| {
+        let file = File::open(&*self.ring_path).with_context(|| {
             format!(
                 "Failed to open ring for slot read: {}",
                 self.ring_path.display()
             )
         })?;
-        let mut scratch = Vec::new();
-        read_gop_slot_with_file(&mut reader, slot, &mut scratch)
+        Ok(SlotReader {
+            file,
+            scratch: Vec::new(),
+        })
     }
 
     /// Reads the last `duration_secs` of GOPs cleanly from the ring (always starting on an IDR keyframe)
@@ -834,6 +860,21 @@ impl RingSnapshotter {
         };
 
         Ok(filter_latest_consistent_epoch(raw_gops))
+    }
+}
+
+/// An open ring file and a buffer, for reading the slots of a snapshot one after another
+/// (see [`RingSnapshotter::slot_reader`]). The recorder keeps writing to the same file
+/// meanwhile; a slot it has overwritten since the snapshot is reported as an error, as
+/// with [`RingSnapshotter::read_gop_slot`].
+pub struct SlotReader {
+    file: File,
+    scratch: Vec<u8>,
+}
+
+impl SlotReader {
+    pub fn read(&mut self, slot: &DiskSlot) -> Result<GopChunk> {
+        read_gop_slot_with_file(&mut self.file, slot, &mut self.scratch)
     }
 }
 
@@ -1424,6 +1465,102 @@ mod tests {
         );
         let _ = std::fs::remove_file(&wrap_tmp);
 
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// The ring and every recording file on disk carry this checksum, so the fast routine
+    /// has to give exactly what the original loop gave, whatever the length and wherever
+    /// the data starts.
+    #[test]
+    fn the_fast_checksum_is_the_one_the_files_carry() {
+        // The published check value of CRC-32 (IEEE 802.3).
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee_bytewise(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0);
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let data: Vec<u8> = (0..(1usize << 20) + 77)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 56) as u8
+            })
+            .collect();
+        // A vectorised checksum handles short inputs, the unaligned head and the tail in
+        // separate code: every small length, a few around block sizes, and a large one.
+        for start in 0..17usize {
+            let lens = (0..300usize).chain([4095, 4096, 4097, 65_536, data.len() - 17]);
+            for len in lens {
+                let part = &data[start..start + len];
+                assert_eq!(
+                    crc32_ieee(part),
+                    crc32_ieee_bytewise(part),
+                    "start {start}, length {len}"
+                );
+            }
+        }
+
+        // A record written with the original loop still reads back.
+        let gop = make_gop(7, true);
+        let mut record = gop.encode_binary().unwrap();
+        let body = record.len() - 4;
+        let old_crc = crc32_ieee_bytewise(&record[..body]);
+        assert_eq!(record[body..], old_crc.to_le_bytes());
+        record[body..].copy_from_slice(&old_crc.to_le_bytes());
+        assert_eq!(GopChunk::decode_binary(&record).unwrap().gop_id, 7);
+    }
+
+    /// Saving a clip reads every slot of a snapshot through one reader, and does so twice
+    /// (a reader per pass). Here one reader is put through both rounds.
+    #[test]
+    fn one_slot_reader_reads_a_whole_snapshot_and_refuses_an_overwritten_slot() {
+        let tmp = std::env::temp_dir().join("lumaclip_test_slot_reader.luma");
+        let _ = std::fs::remove_file(&tmp);
+        let (mut writer, snapshotter) =
+            open_split(RingStorageMode::DiskCircular, &tmp, 30, 5_000).unwrap();
+        // GOPs of very different sizes: the reader's one buffer grows and shrinks with them.
+        let sizes = [4 * 1024 * 1024, 16, 3 * 1024 * 1024, 700_000, 4 * 1024 * 1024];
+        for (id, size) in sizes.iter().enumerate() {
+            writer
+                .push_gop(make_gop_with(id as u64, 3840, 2160, 60, VideoCodec::Av110Bit, false, *size))
+                .unwrap();
+        }
+        let slots = snapshotter.snapshot_slots(30).unwrap();
+        assert_eq!(slots.len(), sizes.len());
+
+        let mut reader = snapshotter.slot_reader().unwrap();
+        // Forwards, then backwards: the order must not matter, nor what was read before.
+        for slot in slots.iter().chain(slots.iter().rev()) {
+            let gop = reader.read(slot).unwrap();
+            assert_eq!(gop.gop_id, slot.gop_id);
+            let video = &gop.video_packets[0].data;
+            assert_eq!(video.len(), sizes[slot.gop_id as usize]);
+            assert!(video.iter().all(|b| *b == slot.gop_id as u8));
+            assert_eq!(gop.audio_packets[0].data, vec![0xAA; 256]);
+            // The same as a read on its own gives.
+            let alone = snapshotter.read_gop_slot(slot).unwrap();
+            assert_eq!(alone.video_packets[0].data, *video);
+        }
+
+        // The recorder writes on. Once it has gone round the ring, the oldest slot of the
+        // snapshot holds other footage, and the reader (opened before that) says so.
+        for id in 5..25u64 {
+            writer
+                .push_gop(make_gop_with(id, 3840, 2160, 60, VideoCodec::Av110Bit, false, 4 * 1024 * 1024))
+                .unwrap();
+        }
+        assert!(reader.read(&slots[0]).is_err());
+        // What is in the ring now is still readable through it.
+        let newest = *snapshotter.snapshot_slots(30).unwrap().last().unwrap();
+        assert_eq!(reader.read(&newest).unwrap().gop_id, 24);
+
+        // A ring kept in memory has no slots on disk.
+        let (_ram_writer, ram) = open_split(RingStorageMode::RamOnly, &tmp, 30, 5_000).unwrap();
+        assert!(ram.slot_reader().is_err());
+
+        drop(reader);
+        drop(writer);
         let _ = std::fs::remove_file(&tmp);
     }
 

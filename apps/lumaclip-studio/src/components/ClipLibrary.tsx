@@ -5,6 +5,7 @@ import {
   Film,
   Flame,
   HardDrive,
+  Loader2,
   Power,
   RefreshCw,
   Settings,
@@ -30,6 +31,11 @@ import {
   type OfflineClips,
   type UnreachablePlace,
 } from "../types";
+import {
+  pendingSaveMatchesView,
+  savingMessage,
+  type PendingSave,
+} from "../utils/pendingSaves";
 
 /**
  * Where the clip grid was scrolled to. The Library is taken off screen while the editor is
@@ -57,6 +63,17 @@ interface ClipLibraryProps {
   togglingReplay: boolean;
   selectedFilter: "all" | "hdr" | "starred" | string;
   search: string;
+  /**
+   * Saves that get a "Saving..." card at the head of the grid, newest first: under way,
+   * or over with their clip still to appear in `clips`. Never one whose clip is listed
+   * or has been (see `savesToShow`).
+   */
+  pendingSaves: PendingSave[];
+  /**
+   * Clips to mark as new: saved since the Library was last in front of the user, and
+   * for a few seconds once it is. Can be many, and for hours (see `newClipIds`).
+   */
+  newClipIds: ReadonlySet<string>;
   /** Unstarred clips that can be reached: what the cap is measured against. */
   unstarredBytes: number;
   /** Clip id to the place its file is in, for the clips that cannot be reached right now. */
@@ -103,6 +120,8 @@ export function ClipLibrary({
   togglingReplay,
   selectedFilter,
   search,
+  pendingSaves,
+  newClipIds,
   unstarredBytes,
   unreachable,
   offline,
@@ -235,6 +254,12 @@ export function ClipLibrary({
 
     return { games: sortedGames, hdrCount: hdr, starredCount: starred, filtered: list };
   }, [clips, selectedFilter, search]);
+
+  // The saves whose card belongs in the grid as it is filtered now. They are not clips
+  // yet: the counts in the sidebar and the toolbar leave them out.
+  const savingCards = pendingSaves.filter((p) =>
+    pendingSaveMatchesView(p, selectedFilter, search)
+  );
 
   // Clips that cannot be reached (a memory card that was taken out, a folder that was
   // moved), and whether the drive new clips go to is away too.
@@ -752,7 +777,7 @@ export function ClipLibrary({
               <div role="status">Loading clips...</div>
             )}
           </div>
-        ) : filtered.length === 0 ? (
+        ) : filtered.length === 0 && savingCards.length === 0 ? (
           <div
             style={{
               flex: 1,
@@ -794,16 +819,50 @@ export function ClipLibrary({
               lastGridScrollTop = e.currentTarget.scrollTop;
             }}
           >
+            {savingCards.map((save) => (
+              // A save that is under way, where its clip will be. Nothing in it can be
+              // clicked or focused, so nothing is lost when the clip takes its place. It
+              // is announced by the notice at the bottom of the window, not from here.
+              <article
+                key={`saving-${save.id}`}
+                className="clip-card clip-card-saving"
+                aria-busy="true"
+              >
+                <div className="clip-thumb-wrap">
+                  <div className="clip-thumb-placeholder">
+                    <Loader2 size={26} className="icon-spin" aria-hidden="true" />
+                    <span className="mono" style={{ fontSize: 10.5 }}>
+                      {savingMessage(save.kind)}
+                    </span>
+                  </div>
+                  <div className="thumb-overlay-tl">
+                    <span className="pill pill-sdr">Saving</span>
+                  </div>
+                </div>
+                <div className="clip-card-body" style={{ paddingBottom: 4 }}>
+                  <div className="clip-card-title">
+                    {save.gameName || (save.kind === "recording" ? "New recording" : "New replay")}
+                  </div>
+                </div>
+                <div className="clip-card-body" style={{ paddingTop: 0 }}>
+                  <div className="clip-card-meta">
+                    <span className="telemetry-truncate">Writing the file to disk</span>
+                  </div>
+                </div>
+              </article>
+            ))}
             {filtered.map((clip) => {
               // Where the clip is when it cannot be reached right now, else null.
               const away = unreachablePlaceOf(unreachable, clip.id);
               const badge = away ? offlineBadge(away) : null;
               // The question that is open for this clip, if one is.
               const asked = confirmDelete?.id === clip.id ? confirmDelete : null;
+              // Saved since the user last looked: marked, so it is found at a glance.
+              const isNew = newClipIds.has(clip.id);
               return (
               <article
                 key={clip.id}
-                className={`clip-card${away ? " clip-card-offline" : ""}`}
+                className={`clip-card${away ? " clip-card-offline" : ""}${isNew ? " clip-card-new" : ""}`}
               >
                 <button
                   type="button"
@@ -853,6 +912,12 @@ export function ClipLibrary({
                         {clip.height}p{clip.fps}
                       </span>
                     </div>
+
+                    {isNew && (
+                      <div className="thumb-overlay-tr">
+                        <span className="pill pill-new">New</span>
+                      </div>
+                    )}
 
                     {badge && (
                       <div className="thumb-overlay-bl">

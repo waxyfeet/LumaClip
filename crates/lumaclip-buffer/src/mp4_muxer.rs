@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
@@ -92,6 +93,22 @@ pub struct MuxResult {
     /// resolution, codec or HDR state part-way: the file ends there and the caller can mux
     /// the remainder as a separate clip.
     pub gops_muxed: usize,
+    pub timings: MuxTimings,
+}
+
+/// How long the parts of writing a clip took, for the log: when a save feels slow this
+/// says whether it was reading the footage back, writing the file, or the drive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuxTimings {
+    /// First pass: every GOP is read and the file is laid out.
+    pub scan: Duration,
+    /// Second pass: every GOP is read again and the file is written.
+    pub write: Duration,
+    /// Waiting for the drive to confirm that the whole file is on it.
+    pub flush: Duration,
+    /// Giving the finished file its name. Next to nothing, unless a scanner or indexer
+    /// holds the new file and the rename has to be tried again.
+    pub rename: Duration,
 }
 
 struct AudioTrackScan {
@@ -202,6 +219,8 @@ where
     let mut first_format: Option<GopChunk> = None;
     let mut splice = SpliceClock::default();
 
+    let mut timings = MuxTimings::default();
+    let scan_started = Instant::now();
     // Pass 1: Metadata & size scan (zero full-clip payload retention)
     {
         let iter = iter_fn()?;
@@ -348,6 +367,7 @@ where
         }
     }
 
+    timings.scan = scan_started.elapsed();
     if !have_first_gop {
         return Err(anyhow!("Cannot mux empty GOP stream"));
     }
@@ -458,7 +478,8 @@ where
     }
     let _tmp_on_panic = RemoveOnPanic(&tmp_path);
 
-    let write_res = (|| -> Result<()> {
+    let write_res = (|| -> Result<(Duration, Duration)> {
+        let write_started = Instant::now();
         let file = File::create(&tmp_path)
             .with_context(|| format!("Failed to create temp MP4 at {}", tmp_path.display()))?;
         let mut w = BufWriter::with_capacity(2 * 1024 * 1024, file);
@@ -528,17 +549,26 @@ where
         let file = w
             .into_inner()
             .map_err(|e| anyhow::Error::new(e.into_error()).context("Failed to flush MP4 to disk"))?;
+        let written = write_started.elapsed();
+        let flush_started = Instant::now();
         file.sync_all()?;
-        Ok(())
+        Ok((written, flush_started.elapsed()))
     })();
 
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+    match write_res {
+        Ok((write, flush)) => {
+            timings.write = write;
+            timings.flush = flush;
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
 
     // A scanner or indexer can hold the brand-new file for a moment; retry before giving up,
     // and never leave a full-size `.tmp` behind.
+    let rename_started = Instant::now();
     let mut rename_res = std::fs::rename(&tmp_path, output_path);
     for attempt in 1..=4u64 {
         if rename_res.is_ok() {
@@ -557,6 +587,7 @@ where
             output_path.display()
         )));
     }
+    timings.rename = rename_started.elapsed();
 
     let file_size_bytes = mdat_data_start + mdat_payload_size;
 
@@ -574,6 +605,7 @@ where
         markers,
         nit_timeline,
         gops_muxed,
+        timings,
     })
 }
 

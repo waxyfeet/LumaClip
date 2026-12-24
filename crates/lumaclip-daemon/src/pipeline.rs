@@ -20,7 +20,7 @@ use lumaclip_capture::{
 use lumaclip_core::{
     AppConfig, CaptureMode, ClipCatalog, ClipRecord, ColorSpaceEpoch, DaemonTelemetry,
     HdrLightStats, HighlightMarker, LumaClipPaths, MarkerKind, RecorderState, ResolutionPreset,
-    RingStorageMode,
+    RingStorageMode, SaveInProgress, SaveKind,
 };
 use lumaclip_encode::{NvencEncoder, NvencSessionConfig, DEFAULT_GOP_SECS};
 use crate::screenshot::{make_screenshot_thumbnail, save_screenshot, ScreenshotMeta};
@@ -89,22 +89,116 @@ pub enum DaemonUiEvent {
     PipelineError {
         message: String,
     },
+    /// A save has been accepted and is under way: the first sign that the key or button
+    /// did something, sent before any footage is read. Always followed by exactly one
+    /// `SaveEnded` with the same id.
+    SaveStarted {
+        save_id: String,
+        kind: SaveKind,
+        game_name: String,
+    },
+    /// The save `save_id` is over. `clip_id` is the clip it made (the first one, when a
+    /// recording was saved in parts); `None` when it made none. Sent before the
+    /// `ReplaySaved` or `PipelineError` that says how it went, where there is one.
+    SaveEnded {
+        save_id: String,
+        clip_id: Option<String>,
+    },
+    /// The library was tidied after a save had already been reported (by `ReplaySaved`, or
+    /// by the answer to the Save Replay button): `removed` entries went, old clips deleted
+    /// to stay under the storage cap and entries whose file is gone. 0 when the tidying
+    /// stopped half-way, so that the number is not known.
+    LibraryChanged {
+        removed: usize,
+    },
 }
 
 #[derive(Clone, Default)]
 struct UiNotifier {
     tx: Option<UiSender<DaemonUiEvent>>,
+    /// The saves under way, oldest first. Shared by every copy of this notifier, and
+    /// read into the telemetry for a window that was not listening when one started.
+    saving: Arc<Mutex<Vec<SaveInProgress>>>,
 }
 
 impl UiNotifier {
     fn new(tx: Option<UiSender<DaemonUiEvent>>) -> Self {
-        Self { tx }
+        Self {
+            tx,
+            saving: Arc::default(),
+        }
     }
 
     fn notify(&self, ev: DaemonUiEvent) {
         if let Some(ref tx) = self.tx {
             let _ = tx.send(ev);
         }
+    }
+
+    /// Says that a save is under way and gives the ticket that says when it is over.
+    fn begin_save(&self, kind: SaveKind, game_name: &str) -> SaveTicket {
+        let accepted = Instant::now();
+        let save_id = Uuid::new_v4().to_string();
+        self.saving.lock().push(SaveInProgress {
+            save_id: save_id.clone(),
+            kind,
+            game_name: game_name.to_string(),
+        });
+        self.notify(DaemonUiEvent::SaveStarted {
+            save_id: save_id.clone(),
+            kind,
+            game_name: game_name.to_string(),
+        });
+        SaveTicket {
+            save_id,
+            clip_id: None,
+            notifier: self.clone(),
+            accepted,
+        }
+    }
+
+    fn saves_in_progress(&self) -> Vec<SaveInProgress> {
+        self.saving.lock().clone()
+    }
+}
+
+/// One save, from the moment it is accepted until it is over. Making one tells the
+/// interface that a save is under way; letting go of it tells it the save is over, however
+/// that comes about: the save worked, failed or crashed, or its thread could not be
+/// started. So the recorder never leaves a save listed as under way. (What the window
+/// makes of the two messages is its own business: `utils/pendingSaves.ts`.)
+struct SaveTicket {
+    save_id: String,
+    clip_id: Option<String>,
+    notifier: UiNotifier,
+    /// When the save was accepted: where the time in the log is counted from.
+    accepted: Instant,
+}
+
+impl SaveTicket {
+    /// The save made the clip `clip_id`, and is over.
+    fn saved(mut self, clip_id: &str) {
+        self.clip_id = Some(clip_id.to_string());
+    }
+}
+
+impl Drop for SaveTicket {
+    fn drop(&mut self) {
+        // The message first, the list second. A status read in between still lists the
+        // save: a window that has not had the message yet keeps showing the save until
+        // it comes, and one that has had it remembers that the save is over. The other
+        // way round, such a status says "no save under way" before the message has said
+        // which clip the save made. (A status read after both can still reach the window
+        // ahead of the message. The window copes with that as well: see `saveEnded` in
+        // `utils/pendingSaves.ts`.)
+        self.notifier.notify(DaemonUiEvent::SaveEnded {
+            save_id: self.save_id.clone(),
+            clip_id: self.clip_id.take(),
+        });
+        self.notifier
+            .saving
+            .lock()
+            .retain(|s| s.save_id != self.save_id);
     }
 }
 
@@ -675,6 +769,8 @@ impl RecorderHandle {
         if tel.state == RecorderState::Off {
             tel.daemon_ram_mb = current_process_ram_mb();
         }
+        // Kept apart from the rest: a save outlives the recorder thread that started it.
+        tel.saves_in_progress = self.ui_notifier.saves_in_progress();
         tel
     }
 
@@ -1299,6 +1395,9 @@ fn run_pipeline_thread(
                     } else {
                         (last_game_name.clone(), last_game_exe.clone())
                     };
+                    // Said now, before the newest footage is even flushed: until the clip
+                    // is in the library this is the only sign that the key did something.
+                    let ticket = ui_notifier.begin_save(SaveKind::Replay, &save_game);
                     // Flush the in-progress GOP first: without this the clip would end at the
                     // last 3-second GOP boundary and miss the 0-3 s right before the hotkey.
                     // The next encoded frame is forced to IDR because `cur_video` is now empty.
@@ -1345,6 +1444,7 @@ fn run_pipeline_thread(
                         notify_event,
                         ui_notifier.clone(),
                         reply,
+                        ticket,
                     );
                     if let Some(h) = handle {
                         save_workers.push(h);
@@ -2701,6 +2801,7 @@ fn run_pipeline_thread(
                     } else {
                         ("Desktop".to_string(), "explorer.exe".to_string())
                     };
+                    let ticket = ui_notifier.begin_save(SaveKind::Replay, &save_game);
                     let handle = spawn_replay_save_job(
                         ring_snapshotter.clone(),
                         None,
@@ -2712,6 +2813,7 @@ fn run_pipeline_thread(
                         false,
                         ui_notifier.clone(),
                         Some(tc.reply),
+                        ticket,
                     );
                     if let Some(h) = handle {
                         save_workers.push(h);
@@ -3298,33 +3400,60 @@ fn spawn_replay_save_job(
     notify_event: bool,
     ui_notifier: UiNotifier,
     reply: Option<Sender<Result<(String, PathBuf)>>>,
+    ticket: SaveTicket,
 ) -> Option<JoinHandle<()>> {
     let reply_on_spawn_err = reply.clone();
+    let ui_on_spawn_err = ui_notifier.clone();
     match thread::Builder::new()
         .name("lumaclip-save-muxer".into())
         .spawn(move || {
-            // The partial GOP flushed by the SaveReplay handler travels through the ring I/O
-            // thread; give it a moment to be committed so the snapshot includes it.
-            if let Some((gop_id, timeout)) = wait_for_gop {
-                if !snapshotter.wait_for_gop(gop_id, timeout) {
-                    tracing::warn!(
-                        "Save Replay: GOP {gop_id} was not committed to the ring within {} ms; saving what is already buffered",
-                        timeout.as_millis()
-                    );
+            // Counted from when the save was accepted, so that flushing the GOP in progress
+            // and getting this thread going are part of it.
+            let requested = ticket.accepted;
+            let mut waited = Duration::ZERO;
+            // A crash in here has to end like any failed save: said out loud, with the
+            // "saving" sign taken down (the ticket does that when it goes).
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // The partial GOP flushed by the SaveReplay handler travels through the ring
+                // I/O thread; give it a moment to be committed so the snapshot includes it.
+                if let Some((gop_id, timeout)) = wait_for_gop {
+                    if !snapshotter.wait_for_gop(gop_id, timeout) {
+                        tracing::warn!(
+                            "Save Replay: GOP {gop_id} was not committed to the ring within {} ms; saving what is already buffered",
+                            timeout.as_millis()
+                        );
+                    }
                 }
-            }
-            let res = execute_replay_save_job(
-                &snapshotter,
-                duration_secs,
-                &game_name,
-                &game_exe,
-                &cfg,
-                &paths,
-                &ui_notifier,
-            );
+                waited = requested.elapsed();
+                execute_replay_save_job(
+                    &snapshotter,
+                    duration_secs,
+                    &game_name,
+                    &game_exe,
+                    &cfg,
+                    &paths,
+                    &ui_notifier,
+                )
+            }));
+            let res = attempt.unwrap_or_else(|payload| {
+                Err(anyhow!(
+                    "the save stopped unexpectedly ({})",
+                    panic_text(payload.as_ref())
+                ))
+            });
             match &res {
                 Ok((id, path, dur_ms)) => {
-                    tracing::info!("Saved replay {id} -> {}", path.display());
+                    // The times before the arrow: the diagnostics export cuts such a line
+                    // off at the path (a clip's file name is a window title).
+                    tracing::info!(
+                        "Saved replay {id} in {} ms ({} ms of it until the newest frames were in the buffer) -> {}",
+                        requested.elapsed().as_millis(),
+                        waited.as_millis(),
+                        path.display()
+                    );
+                    // The "saving" sign comes down first, naming the clip that takes its
+                    // place; then the clip is announced.
+                    ticket.saved(id);
                     if notify_event {
                         ui_notifier.notify(DaemonUiEvent::ReplaySaved {
                             clip_id: id.clone(),
@@ -3335,6 +3464,7 @@ fn spawn_replay_save_job(
                     }
                 }
                 Err(e) => {
+                    drop(ticket);
                     tracing::error!("Failed to save replay: {e:#}");
                     if notify_event {
                         ui_notifier.notify(DaemonUiEvent::PipelineError {
@@ -3343,14 +3473,27 @@ fn spawn_replay_save_job(
                     }
                 }
             }
+            let saved_id = res.as_ref().ok().map(|(id, _, _)| id.clone());
             if let Some(tx) = reply {
                 let _ = tx.send(res.map(|(id, path, _)| (id, path)));
+            }
+            // Last, with everyone told: this looks at every clip's file, and nobody should
+            // have to wait for that to learn that their clip is saved.
+            if let Some(id) = saved_id {
+                make_room_after_save(&cfg, &paths, &id, Some(&ui_notifier));
             }
         }) {
         Ok(h) => Some(h),
         Err(e) => {
+            // The ticket went with the thread that never ran, so the "saving" sign is down
+            // already. What is still owed is the reason.
+            tracing::error!("Could not start the save thread: {e}");
             if let Some(tx) = reply_on_spawn_err {
                 let _ = tx.send(Err(anyhow!("Failed to spawn save muxer worker: {e}")));
+            } else if notify_event {
+                ui_on_spawn_err.notify(DaemonUiEvent::PipelineError {
+                    message: format!("Save replay failed: the save could not be started ({e})"),
+                });
             }
             None
         }
@@ -3366,24 +3509,38 @@ fn spawn_manual_save_job(
     paths: LumaClipPaths,
     ui_notifier: UiNotifier,
 ) -> Option<JoinHandle<()>> {
-    thread::Builder::new()
+    // Said here, on the thread that stopped the recording: its save is on the way.
+    let ticket = ui_notifier.begin_save(SaveKind::Recording, &game_name);
+    let ui_on_spawn_err = ui_notifier.clone();
+    let spill_on_spawn_err = spill_path.clone();
+    let spawned = thread::Builder::new()
         .name("lumaclip-save-muxer".into())
         .spawn(move || {
             let _claim = SpillSaveClaim::try_claim(&spill_path);
-            let res = execute_spill_save_job(
-                &spill_path,
-                gop_count,
-                &game_name,
-                &game_exe,
-                &cfg,
-                &paths,
-                &ui_notifier,
-            );
+            // A crash in here ends like a failed save: said out loud, the footage kept.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_spill_save_job(
+                    &spill_path,
+                    gop_count,
+                    &game_name,
+                    &game_exe,
+                    &cfg,
+                    &paths,
+                    &ui_notifier,
+                )
+            }))
+            .unwrap_or_else(|payload| {
+                Err(anyhow!(
+                    "the save stopped unexpectedly ({})",
+                    panic_text(payload.as_ref())
+                ))
+            });
             match res {
                 Ok((id, path, dur_ms)) => {
                     // Only now is the footage safely in an MP4: the spill can go.
                     remove_spill_and_progress(&spill_path);
                     tracing::info!("Saved manual recording {id} -> {}", path.display());
+                    ticket.saved(&id);
                     ui_notifier.notify(DaemonUiEvent::ReplaySaved {
                         clip_id: id,
                         file_path: path.to_string_lossy().into_owned(),
@@ -3392,6 +3549,7 @@ fn spawn_manual_save_job(
                     });
                 }
                 Err(e) => {
+                    drop(ticket);
                     // The spill file is the ONLY copy of the recording. Keep it so
                     // `recover_orphaned_manual_spills` can retry the next time capture starts.
                     tracing::error!(
@@ -3405,8 +3563,25 @@ fn spawn_manual_save_job(
                     });
                 }
             }
-        })
-        .ok()
+        });
+    match spawned {
+        Ok(h) => Some(h),
+        Err(e) => {
+            // The ticket went with the thread that never ran. The recording is still in
+            // its spill file, which the next start of the recorder picks up; this used to
+            // end without a word.
+            tracing::error!(
+                "Could not start saving the manual recording: {e} (footage kept at {})",
+                spill_on_spawn_err.display()
+            );
+            ui_on_spawn_err.notify(DaemonUiEvent::PipelineError {
+                message: format!(
+                    "Failed to save manual recording: the save could not be started ({e}). Your footage was kept and LumaClip will try to save it again the next time recording starts."
+                ),
+            });
+            None
+        }
+    }
 }
 
 /// Consecutive encoder failures before retries are spaced out / the user is told.
@@ -4096,11 +4271,12 @@ fn execute_replay_save_job(
                         mux_gop_reader_to_mp4(
                             part.len(),
                             || {
-                                let snap = snapshotter.clone();
+                                // One open file and one buffer per pass over the replay.
+                                let mut reader = snapshotter.slot_reader()?;
                                 Ok(part
                                     .clone()
                                     .into_iter()
-                                    .map(move |slot| snap.read_gop_slot(&slot)))
+                                    .map(move |slot| reader.read(&slot)))
                             },
                             cfg.audio.aac_bitrate_kbps,
                             &mp4_path,
@@ -4534,6 +4710,7 @@ fn execute_spill_save_job(
             ui_notifier,
         ) {
             Ok(saved) => {
+                make_room_after_save(cfg, paths, &saved.0, None);
                 saved_gops += muxed;
                 // Also after the last part: if the caller then cannot remove the spill,
                 // the next start sees that everything in it is saved already.
@@ -4591,6 +4768,61 @@ fn add_clip_to_library(
     }
 }
 
+/// Deletes the oldest unstarred clips when the library is over its storage cap, never the
+/// clip `clip_id` that was just saved, and drops entries whose file is gone. `announce`:
+/// whom to tell when entries went (or may have gone: the tidying stopped half-way), so
+/// that a Library already showing the new clip is read again; `None` when the clip has
+/// not been announced yet.
+///
+/// A courtesy to the clip that was saved: its errors were always ignored, and a crash in it
+/// must not turn a saved clip into a failed save.
+fn make_room_after_save(
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    clip_id: &str,
+    announce: Option<&UiNotifier>,
+) {
+    let started = Instant::now();
+    let tidied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ClipCatalog::open(&paths.db_file)?
+            .tidy_to_cap_keeping(cfg.buffer.max_unstarred_storage_gb, Some(clip_id))
+    }));
+    // How many entries went; 0 for "not known", `None` for "none, nothing to say".
+    let removed = match tidied {
+        Ok(Ok(tidied)) if tidied.changed_the_library() => {
+            tracing::info!(
+                "After clip {clip_id}: {} old clip(s) deleted for the storage cap, {} entr(ies) without a file dropped",
+                tidied.pruned,
+                tidied.missing
+            );
+            Some(tidied.missing + tidied.pruned)
+        }
+        Ok(Ok(_)) => None,
+        // Stopped half-way. Entries whose file is gone may be out of the library already
+        // (that step is finished before the storage cap is looked at), so the Library is
+        // still told to read its list again.
+        Ok(Err(e)) => {
+            tracing::warn!("Could not check the storage cap after clip {clip_id}: {e:#}");
+            Some(0)
+        }
+        Err(_) => {
+            tracing::error!("Pruning the library crashed after clip {clip_id} was saved; the clip is kept");
+            Some(0)
+        }
+    };
+    if let (Some(removed), Some(ui)) = (removed, announce) {
+        ui.notify(DaemonUiEvent::LibraryChanged { removed });
+    }
+    // Normally a few milliseconds. Long when a drive that holds clips is slow to answer.
+    let took = started.elapsed();
+    if took >= Duration::from_millis(250) {
+        tracing::info!(
+            "Checking the library against the storage cap took {} ms",
+            took.as_millis()
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_saved_clip(
     clip_id: String,
@@ -4604,6 +4836,9 @@ fn finalize_saved_clip(
     ui_notifier: &UiNotifier,
 ) -> Result<(String, PathBuf, u64)> {
     let duration_ms = mux.duration_ms;
+    let timings = mux.timings;
+    let file_mb = mux.file_size_bytes as f64 / 1_000_000.0;
+    let library_started = Instant::now();
 
     // Optimistic Library insert: persist clip immediately after MP4 muxing without blocking on FFmpeg thumbnail!
     let record = ClipRecord {
@@ -4634,19 +4869,26 @@ fn finalize_saved_clip(
         uploads: Vec::new(),
     };
 
-    let catalog = add_clip_to_library(&paths.db_file, &clip_id, |catalog| {
+    // The clip is saved once it is in the library. Making room for it is the caller's
+    // next step ([`make_room_after_save`]), after it has said so where someone is waiting.
+    drop(add_clip_to_library(&paths.db_file, &clip_id, |catalog| {
         catalog.insert_clip(&record)
-    })?;
-    // The clip is saved. Making room for it is a courtesy whose errors were always
-    // ignored; a crash in it must not turn a saved clip into a failed save either.
-    let tidied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = catalog
-            .prune_unstarred_to_cap_keeping(cfg.buffer.max_unstarred_storage_gb, Some(&clip_id));
-    }));
-    if tidied.is_err() {
-        tracing::error!("Pruning the library crashed after clip {clip_id} was saved; the clip is kept");
-    }
-    drop(catalog);
+    })?);
+    // Where the time of the pass that wrote this file went: reading the footage back,
+    // writing the file, the drive confirming it, the file getting its name (slow only when
+    // a scanner holds the new file), the library. On a slow drive writing and confirming
+    // are nearly all of it. A pass that was thrown away (the footage changes format
+    // part-way, or a first try failed) is not in these figures; it is in the total that
+    // the "Saved replay" line gives.
+    tracing::info!(
+        "Clip {clip_id}: {file_mb:.0} MB, {:.1} s of footage; read {} ms, written {} ms, drive flush {} ms, named {} ms, library {} ms",
+        duration_ms as f64 / 1000.0,
+        timings.scan.as_millis(),
+        timings.write.as_millis(),
+        timings.flush.as_millis(),
+        timings.rename.as_millis(),
+        library_started.elapsed().as_millis()
+    );
 
     // Generate WebP thumbnail asynchronously and emit ThumbnailReady when done.
     let thumb_clip_id = clip_id.clone();
@@ -5908,12 +6150,389 @@ mod tests {
         handle.join().unwrap();
 
         assert!(spill_path.exists(), "failed save must not delete the recording");
+        // The save was announced, then called off, then explained.
+        let save_id = match ui_rx.try_recv().unwrap() {
+            DaemonUiEvent::SaveStarted { save_id, kind, game_name } => {
+                assert_eq!(kind, SaveKind::Recording);
+                assert_eq!(game_name, "Elden Ring");
+                save_id
+            }
+            other => panic!("unexpected event: {other:?}"),
+        };
+        match ui_rx.try_recv().unwrap() {
+            DaemonUiEvent::SaveEnded { save_id: ended, clip_id } => {
+                assert_eq!(ended, save_id);
+                assert_eq!(clip_id, None);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
         match ui_rx.try_recv().unwrap() {
             DaemonUiEvent::PipelineError { message } => {
                 assert!(message.contains("footage was kept"), "{message}");
             }
             other => panic!("unexpected event: {other:?}"),
         }
+        assert!(ui_rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One second of footage the muxer accepts (HEVC, one audio track).
+    fn tiny_gop(id: u64) -> GopChunk {
+        let start = id as i64 * 1_000_000;
+        GopChunk {
+            gop_id: id,
+            start_pts_us: start,
+            end_pts_us: start + 1_000_000,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: lumaclip_core::VideoCodec::Hevc10Bit,
+            color_epoch: ColorSpaceEpoch::SdrRec709,
+            hdr_stats: HdrLightStats::default(),
+            // VPS, SPS, PPS.
+            sequence_header: vec![
+                0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0xC1,
+            ],
+            video_packets: (0..60i64)
+                .map(|f| StoredVideoPacket {
+                    data: vec![0, 0, 0, 1, 0x02, 0x01, 0x55, f as u8 | 1],
+                    pts_us: start + f * 16_667,
+                    duration_us: 16_667,
+                    is_keyframe: f == 0,
+                })
+                .collect(),
+            audio_packets: (0..46i64)
+                .map(|a| StoredAudioPacket {
+                    track_index: 0,
+                    track_name: "Game".into(),
+                    data: vec![0x21, 0x10, a as u8],
+                    pts_us: start + a * 21_333,
+                    duration_us: 21_333,
+                })
+                .collect(),
+            markers: Vec::new(),
+        }
+    }
+
+    /// The events a save sent, without the thumbnail's (it comes whenever FFmpeg is done,
+    /// or not at all where there is no FFmpeg).
+    fn save_events(rx: &std::sync::mpsc::Receiver<DaemonUiEvent>) -> Vec<DaemonUiEvent> {
+        rx.try_iter()
+            .filter(|ev| !matches!(ev, DaemonUiEvent::ThumbnailReady { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn a_save_ticket_says_started_and_ended_once_each_whatever_happens() {
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui = UiNotifier::new(Some(ui_tx));
+        // Any copy of the notifier knows about the save: the recorder thread makes the
+        // ticket, and the telemetry is read through another copy.
+        let other_copy = ui.clone();
+
+        // A save that works.
+        let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
+        let id = match ui_rx.try_recv().unwrap() {
+            DaemonUiEvent::SaveStarted { save_id, kind, game_name } => {
+                assert_eq!((kind, game_name.as_str()), (SaveKind::Replay, "Elden Ring"));
+                save_id
+            }
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert!(ui_rx.try_recv().is_err(), "nothing more until the save is over");
+        assert_eq!(
+            other_copy.saves_in_progress(),
+            vec![SaveInProgress {
+                save_id: id.clone(),
+                kind: SaveKind::Replay,
+                game_name: "Elden Ring".into(),
+            }]
+        );
+        ticket.saved("clip-1");
+        match ui_rx.try_recv().unwrap() {
+            DaemonUiEvent::SaveEnded { save_id, clip_id } => {
+                assert_eq!(save_id, id);
+                assert_eq!(clip_id.as_deref(), Some("clip-1"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(other_copy.saves_in_progress().is_empty());
+        assert!(ui_rx.try_recv().is_err(), "ended once");
+
+        // Two at once, the first one failing (its ticket is simply let go).
+        let first = ui.begin_save(SaveKind::Recording, "A");
+        let second = ui.begin_save(SaveKind::Replay, "B");
+        let ids: Vec<String> = ui.saves_in_progress().into_iter().map(|s| s.save_id).collect();
+        assert_eq!(ids.len(), 2);
+        drop(first);
+        assert_eq!(
+            ui.saves_in_progress().into_iter().map(|s| s.game_name).collect::<Vec<_>>(),
+            vec!["B".to_string()]
+        );
+        let ended: Vec<_> = ui_rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                DaemonUiEvent::SaveEnded { save_id, clip_id } => Some((save_id, clip_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ended, vec![(ids[0].clone(), None)]);
+
+        // A crash while a save is under way still takes the sign down.
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = second;
+            panic!("the save crashed");
+        }));
+        assert!(crashed.is_err());
+        match ui_rx.try_recv().unwrap() {
+            DaemonUiEvent::SaveEnded { save_id, clip_id } => {
+                assert_eq!(save_id, ids[1]);
+                assert_eq!(clip_id, None);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(ui.saves_in_progress().is_empty());
+
+        // A notifier nobody listens to (the recorder run without a window) works the same.
+        let silent = UiNotifier::default();
+        let ticket = silent.begin_save(SaveKind::Replay, "C");
+        assert_eq!(silent.saves_in_progress().len(), 1);
+        drop(ticket);
+        assert!(silent.saves_in_progress().is_empty());
+    }
+
+    /// The order of what a save job says, for a replay kept in memory and for one read
+    /// back from the buffer file. "Before the library is tidied" is shown for a save by
+    /// hotkey, where the clip and the tidy are announced on one channel. For a save by
+    /// button the answer travels on a channel of its own, so the test sees that it came
+    /// and what was said, not which came first. (That the save is announced the moment
+    /// it is accepted is the Save Replay handler's doing, which makes the ticket before
+    /// anything else; no test reaches into the recorder loop for that.)
+    #[test]
+    fn a_replay_save_reports_the_clip_before_the_library_is_tidied() {
+        for (tag, mode) in [
+            ("save_order_ram", RingStorageMode::RamOnly),
+            ("save_order_disk", RingStorageMode::DiskCircular),
+        ] {
+            a_replay_save_in_order(tag, mode);
+        }
+    }
+
+    /// Removes a test's folder when the test is over, also when an assertion in it failed
+    /// (a buffer file on disk is 64 MB). Made first in a test, so that it goes last.
+    struct RemoveFolder(PathBuf);
+
+    impl Drop for RemoveFolder {
+        fn drop(&mut self) {
+            // A thumbnail still in the making keeps the folder for a moment, and can put
+            // its own folder back after a removal that came too early: look again.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let _ = std::fs::remove_dir_all(&self.0);
+                thread::sleep(Duration::from_millis(250));
+                if !self.0.exists() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn a_replay_save_in_order(tag: &str, mode: RingStorageMode) {
+        let (root, paths, mut cfg) = temp_paths(tag);
+        let _cleanup = RemoveFolder(root);
+        cfg.buffer.storage_mode = mode;
+        // Small figures: a buffer file is never smaller than its minimum of 64 MB.
+        let (mut ring, snapshotter) = open_split(mode, &paths.ring_file, 10, 2_000).unwrap();
+        for id in 0..3 {
+            ring.push_gop(tiny_gop(id)).unwrap();
+        }
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui = UiNotifier::new(Some(ui_tx));
+        // By hotkey (`reply` is None: the clip is announced), or by button (the clip goes
+        // to whoever waits for the answer).
+        let save_with = |ui: &UiNotifier, reply: Option<Sender<Result<(String, PathBuf)>>>| {
+            let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
+            spawn_replay_save_job(
+                snapshotter.clone(),
+                None,
+                30,
+                "Elden Ring".into(),
+                "eldenring.exe".into(),
+                cfg.clone(),
+                paths.clone(),
+                reply.is_none(),
+                ui.clone(),
+                reply,
+                ticket,
+            )
+            .expect("spawn save job")
+            .join()
+            .unwrap();
+        };
+        let save = |ui: &UiNotifier| save_with(ui, None);
+
+        // A save with nothing to tidy: started, ended with the clip's id, then the clip.
+        save(&ui);
+        let events = save_events(&ui_rx);
+        let (save_id, first_clip) = match events.as_slice() {
+            [DaemonUiEvent::SaveStarted { save_id, kind: SaveKind::Replay, .. }, DaemonUiEvent::SaveEnded { save_id: ended, clip_id: Some(made) }, DaemonUiEvent::ReplaySaved { clip_id, .. }] =>
+            {
+                assert_eq!(ended, save_id);
+                assert_eq!(made, clip_id);
+                (save_id.clone(), clip_id.clone())
+            }
+            other => panic!("unexpected events: {other:?}"),
+        };
+        assert_ne!(save_id, first_clip, "a save and its clip have ids of their own");
+        assert!(ui.saves_in_progress().is_empty());
+        let catalog = ClipCatalog::open(&paths.db_file).unwrap();
+        let saved = catalog.get_clip(&first_clip).unwrap().expect("clip in the library");
+        assert!(saved.file_path.is_file());
+
+        // An entry whose file is gone. The next save drops it, and says so only after the
+        // new clip has been reported: nobody waits for that check to see their clip.
+        let mut gone = saved.clone();
+        gone.id = "gone".into();
+        gone.file_path = saved.file_path.with_file_name("deleted-by-hand.mp4");
+        catalog.insert_clip(&gone).unwrap();
+        save(&ui);
+        let events = save_events(&ui_rx);
+        let second_clip = match events.as_slice() {
+            [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: Some(_), .. }, DaemonUiEvent::ReplaySaved { clip_id, .. }, DaemonUiEvent::LibraryChanged { removed: 1 }] => {
+                clip_id.clone()
+            }
+            other => panic!("unexpected events: {other:?}"),
+        };
+        assert!(catalog.get_clip("gone").unwrap().is_none());
+        assert!(catalog.get_clip(&first_clip).unwrap().is_some());
+        assert!(catalog.get_clip(&second_clip).unwrap().is_some());
+
+        // By button, again with an entry to drop: the clip comes as the answer and is not
+        // announced a second time, and the Library is still told that entries went.
+        catalog.insert_clip(&gone).unwrap();
+        let (reply_tx, reply_rx) = bounded(1);
+        save_with(&ui, Some(reply_tx));
+        let (third_clip, third_path) = reply_rx.try_recv().unwrap().expect("the save worked");
+        assert!(third_path.is_file());
+        match save_events(&ui_rx).as_slice() {
+            [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: Some(made), .. }, DaemonUiEvent::LibraryChanged { removed: 1 }] => {
+                assert_eq!(made, &third_clip);
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+        assert!(catalog.get_clip("gone").unwrap().is_none());
+        assert!(ui.saves_in_progress().is_empty());
+    }
+
+    /// A manual recording that saves: the recording's own file is let go once the clip is
+    /// in the library, the sign comes down naming the clip, and the clip is announced.
+    #[test]
+    fn a_manual_recording_that_saves_names_its_clip_and_lets_the_spill_go() {
+        let (root, paths, cfg) = temp_paths("manual_saved");
+        let _cleanup = RemoveFolder(root.clone());
+        let spill_path = root.join("manual_ok.luma");
+        let mut spill = GopSpillFile::create(&spill_path).unwrap();
+        for id in 0..3 {
+            spill.push_gop(&tiny_gop(id)).unwrap();
+        }
+        spill.flush().unwrap();
+        drop(spill);
+
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui = UiNotifier::new(Some(ui_tx));
+        spawn_manual_save_job(
+            spill_path.clone(),
+            3,
+            "Elden Ring".into(),
+            "eldenring.exe".into(),
+            cfg,
+            paths.clone(),
+            ui.clone(),
+        )
+        .expect("spawn save job")
+        .join()
+        .unwrap();
+
+        let clip = match save_events(&ui_rx).as_slice() {
+            [DaemonUiEvent::SaveStarted { save_id, kind: SaveKind::Recording, .. }, DaemonUiEvent::SaveEnded { save_id: ended, clip_id: Some(made) }, DaemonUiEvent::ReplaySaved { clip_id, duration_ms, .. }] =>
+            {
+                assert_eq!(ended, save_id);
+                assert_eq!(made, clip_id);
+                assert!(*duration_ms >= 2_900, "three seconds were recorded: {duration_ms}");
+                clip_id.clone()
+            }
+            other => panic!("unexpected events: {other:?}"),
+        };
+        assert!(ui.saves_in_progress().is_empty());
+        assert!(!spill_path.exists(), "the footage is in the clip now");
+        let catalog = ClipCatalog::open(&paths.db_file).unwrap();
+        assert!(catalog.get_clip(&clip).unwrap().expect("clip in the library").file_path.is_file());
+    }
+
+    #[test]
+    fn a_replay_save_that_fails_takes_its_sign_down_and_says_why() {
+        let (root, paths, mut cfg) = temp_paths("save_ticket_fail");
+        cfg.buffer.storage_mode = RingStorageMode::RamOnly;
+        // Nothing buffered yet.
+        let (_ring, snapshotter) =
+            open_split(RingStorageMode::RamOnly, &paths.ring_file, 30, 20_000).unwrap();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui = UiNotifier::new(Some(ui_tx));
+
+        // By hotkey: the reason comes as a notice.
+        let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
+        spawn_replay_save_job(
+            snapshotter.clone(),
+            None,
+            30,
+            "Elden Ring".into(),
+            "eldenring.exe".into(),
+            cfg.clone(),
+            paths.clone(),
+            true,
+            ui.clone(),
+            None,
+            ticket,
+        )
+        .expect("spawn save job")
+        .join()
+        .unwrap();
+        match save_events(&ui_rx).as_slice() {
+            [DaemonUiEvent::SaveStarted { save_id, .. }, DaemonUiEvent::SaveEnded { save_id: ended, clip_id: None }, DaemonUiEvent::PipelineError { message }] =>
+            {
+                assert_eq!(ended, save_id);
+                assert!(message.starts_with("Save replay failed:"), "{message}");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+        assert!(ui.saves_in_progress().is_empty());
+
+        // By button: the reason goes to whoever is waiting for the answer, not out as a
+        // notice, and the sign still comes down.
+        let (reply_tx, reply_rx) = bounded(1);
+        let ticket = ui.begin_save(SaveKind::Replay, "Elden Ring");
+        spawn_replay_save_job(
+            snapshotter,
+            None,
+            30,
+            "Elden Ring".into(),
+            "eldenring.exe".into(),
+            cfg,
+            paths,
+            false,
+            ui.clone(),
+            Some(reply_tx),
+            ticket,
+        )
+        .expect("spawn save job")
+        .join()
+        .unwrap();
+        assert!(reply_rx.try_recv().unwrap().is_err());
+        assert!(matches!(
+            save_events(&ui_rx).as_slice(),
+            [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: None, .. }]
+        ));
+        assert!(ui.saves_in_progress().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

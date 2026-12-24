@@ -27,6 +27,20 @@ import {
   summarizeOfflineClips,
   unreachablePlaceOf,
 } from "./types";
+import {
+  clipsListed,
+  forgetOldSaves,
+  kindOfSavedClip,
+  newClipIds,
+  replaySaveUnderWay,
+  saveEnded,
+  saveStarted,
+  savedMessage,
+  savesSeenInStatus,
+  savesToShow,
+  savingMessage,
+  type PendingSave,
+} from "./utils/pendingSaves";
 
 export function App() {
   const [mediaBaseUrl, setMediaBaseUrl] = useState("");
@@ -71,6 +85,23 @@ export function App() {
   const [filter, setFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [savingReplay, setSavingReplay] = useState(false);
+  // The saves the recorder has under way, and the ones that were over a moment ago: the
+  // "Saving..." card, the busy Save Replay button, the mark on a clip that has just come
+  // in. Kept here and not in the Library, which is off screen while the editor is open.
+  // The ref is the list as it is now, for code that runs outside a render; every change
+  // goes through `changePendingSaves`.
+  const [pendingSaves, setPendingSaves] = useState<PendingSave[]>([]);
+  const pendingSavesRef = useRef<PendingSave[]>([]);
+  const changePendingSaves = useCallback(
+    (change: (pending: PendingSave[]) => PendingSave[]) => {
+      const next = change(pendingSavesRef.current);
+      if (next !== pendingSavesRef.current) {
+        pendingSavesRef.current = next;
+        setPendingSaves(next);
+      }
+    },
+    []
+  );
   const [capturingTest, setCapturingTest] = useState(false);
   const [togglingReplay, setTogglingReplay] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -260,12 +291,25 @@ export function App() {
     if (telemetryInFlightRef.current) return;
     telemetryInFlightRef.current = true;
     invoke<DaemonTelemetry>("get_daemon_telemetry")
-      .then(setTelemetry)
+      .then((tel) => {
+        setTelemetry(tel);
+        // The recorder's own list of saves under way: it puts a save on screen that
+        // started while this window was not listening, and takes one down whose end
+        // never arrived here (that one may have made a clip, so the list is read again).
+        const now = Date.now();
+        let missedEnds = 0;
+        changePendingSaves((pending) => {
+          const seen = savesSeenInStatus(pending, tel.saves_in_progress ?? [], now);
+          missedEnds = seen.missedEnds;
+          return forgetOldSaves(seen.pending, now);
+        });
+        if (missedEnds > 0) void refreshLibrary();
+      })
       .catch((e) => console.error(e))
       .finally(() => {
         telemetryInFlightRef.current = false;
       });
-  }, []);
+  }, [changePendingSaves, refreshLibrary]);
 
   useEffect(() => {
     let mounted = true;
@@ -330,8 +374,21 @@ export function App() {
     });
     const unlistenPromise = listen<RecorderUiEvent>("recorder-event", (event) => {
       const ev = event.payload;
-      if (ev.kind === "replay_saved") {
-        showToast(`Replay saved: ${ev.game_name} (${(ev.duration_ms / 1000).toFixed(1)}s)`);
+      if (ev.kind === "save_started") {
+        // The first sign that the hotkey did something: until now there was none before
+        // the clip itself turned up.
+        // Old saves are forgotten here as well: the status poll, which does it otherwise,
+        // stands still while the window is minimised, and saves keep coming.
+        const now = Date.now();
+        changePendingSaves((pending) => forgetOldSaves(saveStarted(pending, ev.save, now), now));
+        showToast(savingMessage(ev.save.kind));
+      } else if (ev.kind === "save_ended") {
+        // How it went is said by what follows ("replay_saved", a notice, or the answer
+        // to the button); the card stays until the clip is in the list.
+        changePendingSaves((pending) => saveEnded(pending, ev.save_id, ev.clip_id, Date.now()));
+      } else if (ev.kind === "replay_saved") {
+        const kind = kindOfSavedClip(pendingSavesRef.current, ev.clip_id) ?? "replay";
+        showToast(savedMessage(kind, ev.game_name, ev.duration_ms));
         refreshLibrary();
       } else if (ev.kind === "thumbnail_ready") {
         setClips((prev) => {
@@ -351,12 +408,10 @@ export function App() {
         showToast(`Highlight pin dropped: ${ev.label}`);
       } else if (ev.kind === "manual_record_toggled") {
         pollTelemetry(true);
-        if (!ev.recording) {
-          refreshLibrary();
-          showToast("Manual recording finalized!");
-        } else {
-          showToast("Manual recording started.");
-        }
+        // Stopped is all that is true at this point. If anything was recorded, the file is
+        // written next, announced by "save_started", and the clip is listed when
+        // "replay_saved" arrives; a recording with nothing in it is dropped without either.
+        showToast(ev.recording ? "Manual recording started." : "Manual recording stopped.");
       } else if (ev.kind === "replay_toggled") {
         pollTelemetry(true);
         refreshLibrary();
@@ -375,7 +430,7 @@ export function App() {
       unlistenReconcilePromise.then((unlisten) => unlisten());
       unlistenPromise.then((unlisten) => unlisten());
     };
-  }, [pollTelemetry, refreshLibrary, showToast]);
+  }, [changePendingSaves, pollTelemetry, refreshLibrary, showToast]);
 
   const handleToggleReplay = async (enabled: boolean) => {
     setTogglingReplay(true);
@@ -482,11 +537,30 @@ export function App() {
     }
   };
 
+  // Read on every draw: the status is polled about once a second while the window is in
+  // front, which is often enough for a card or a mark to go when its time is up.
+  const nowMs = Date.now();
+  const listedClipIds = useMemo(() => new Set(clips.map((c) => c.id)), [clips]);
+  const savesShown = savesToShow(pendingSaves, listedClipIds, nowMs);
+  const newClips = newClipIds(pendingSaves, nowMs);
+  // After every draw, on purpose: what is remembered here is what that draw put on screen.
+  // A save whose clip is in the list never gets a card again (the clip may be deleted a
+  // moment later), and a clip's "New" mark starts to run out only once the clip has been
+  // in front of the user: the Library on screen and the window in use. A clip saved from
+  // inside a game, with this window open behind it, keeps its mark until the user is
+  // back. Nothing to remember gives the same list back, so this ends after one more draw
+  // at most.
+  const libraryInView = !activeBundle;
+  useEffect(() => {
+    const inFront = libraryInView && !document.hidden && document.hasFocus();
+    changePendingSaves((pending) => clipsListed(pending, listedClipIds, inFront, Date.now()));
+  });
+
   return (
     <div className="app-shell">
       <TopBar
         telemetry={telemetry}
-        savingReplay={savingReplay}
+        savingReplay={savingReplay || replaySaveUnderWay(pendingSaves)}
         togglingReplay={togglingReplay}
         onToggleReplay={handleToggleReplay}
         onSaveReplay={handleSaveReplay}
@@ -540,6 +614,8 @@ export function App() {
           togglingReplay={togglingReplay}
           selectedFilter={filter}
           search={search}
+          pendingSaves={savesShown}
+          newClipIds={newClips}
           unstarredBytes={Math.max(0, storage.unstarred_bytes - offline.unstarredBytes)}
           unreachable={offlineState.clips}
           offline={offline}

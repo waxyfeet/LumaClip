@@ -236,6 +236,30 @@ fn redact_log_line(line: &str) -> String {
     redact_absolute_paths(&line)
 }
 
+/// The recorder's status as it goes into the export. A "game" name is a window title: the
+/// active game's, and that of every save under way (a save keeps the title it was started
+/// under, which may be one the active game no longer shows). The executable is kept for
+/// troubleshooting. Where the game is installed is nobody else's business either.
+fn redact_telemetry(mut tel: serde_json::Value) -> serde_json::Value {
+    fn redact_title(title: &mut serde_json::Value) {
+        if title.as_str().is_some_and(|t| !t.is_empty() && t != "Desktop") {
+            *title = serde_json::Value::String("[title redacted]".into());
+        }
+    }
+    if let Some(title) = tel.get_mut("active_game") {
+        redact_title(title);
+    }
+    if let Some(saves) = tel.get_mut("saves_in_progress").and_then(|s| s.as_array_mut()) {
+        for title in saves.iter_mut().filter_map(|save| save.get_mut("game_name")) {
+            redact_title(title);
+        }
+    }
+    if let Some(obj) = tel.as_object_mut() {
+        obj.remove("active_game_path");
+    }
+    tel
+}
+
 /// Replaces drive and network paths with `X:\[path]` / `\\[path]`. Paths under the user
 /// profile are already `%USERPROFILE%\…` at this point and are left readable, as are the
 /// system folders (they say which FFmpeg or driver file was involved, not who the user is).
@@ -418,17 +442,7 @@ pub fn create_sanitized_diagnostics_zip(
     };
 
     let sys_json = scrub(&serde_json::to_string_pretty(&sys_diag)?);
-    // The active "game" name is a window title; keep the executable for troubleshooting.
-    let mut tel_value = serde_json::to_value(telemetry)?;
-    if let Some(title) = tel_value.get_mut("active_game") {
-        if title.as_str().is_some_and(|t| !t.is_empty() && t != "Desktop") {
-            *title = serde_json::Value::String("[title redacted]".into());
-        }
-    }
-    // Where the game is installed is nobody else's business; the executable name is enough.
-    if let Some(obj) = tel_value.as_object_mut() {
-        obj.remove("active_game_path");
-    }
+    let tel_value = redact_telemetry(serde_json::to_value(telemetry)?);
     let tel_json = scrub(&serde_json::to_string_pretty(&tel_value)?);
     let cfg_json = redact_config_json(cfg, userprofile.as_deref(), username.as_deref());
 
@@ -528,6 +542,8 @@ mod tests {
             "WARN WGC attach failed (access denied), falling back to DXGI monitor capture for 'Tax Return 2026'",
             "INFO Game window 'Tax Return 2026' closed — returning to standby",
             r"INFO Saved replay 1b2c -> D:\Clips\Secret Game.mp4",
+            r"INFO Saved replay 7d in 812 ms (35 ms of it until the newest frames were in the buffer) -> D:\Clips\Secret Game 4.mp4",
+            "INFO Clip 7d: 306 MB, 120.0 s of footage; read 240 ms, written 310 ms, drive flush 190 ms, named 0 ms, library 4 ms",
             r"INFO Saved manual recording 9f -> %USERPROFILE%\Videos\LumaClip\Clips\Secret Game 2.mp4",
             r"INFO Recovered manual recording 9f (12 GOPs) -> \\nas-smith\share\Secret Game 3.mp4",
             r"INFO Started disk-spilled manual recording at E:\Smith Family\buffer\manual_1.spill",
@@ -551,11 +567,50 @@ mod tests {
             "Access is denied. (os error 5)",
             r"C:\Program Files\LumaClip\ffmpeg.exe",
             "1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
+            // How long a save took, and where the time went.
+            "Saved replay 7d in 812 ms (35 ms of it until the newest frames were in the buffer) -> [path]",
+            "read 240 ms, written 310 ms, drive flush 190 ms, named 0 ms, library 4 ms",
             "INFO ok",
         ] {
             assert!(log.contains(kept), "{kept} was lost:\n{log}");
         }
         assert_eq!(log.lines().count(), raw.lines().count());
+    }
+
+    #[test]
+    fn the_status_in_the_export_names_no_window_title() {
+        let mut tel = DaemonTelemetry {
+            active_game: Some("Online Banking - Mine".into()),
+            active_game_exe: Some("chrome.exe".into()),
+            active_game_path: Some(r"D:\Games\Secret Publisher\chrome.exe".into()),
+            ..Default::default()
+        };
+        // A save keeps the title it was started under, also when the active one has changed.
+        tel.saves_in_progress = vec![
+            lumaclip_core::SaveInProgress {
+                save_id: "save-1".into(),
+                kind: lumaclip_core::SaveKind::Recording,
+                game_name: "Tax Return 2026".into(),
+            },
+            lumaclip_core::SaveInProgress {
+                save_id: "save-2".into(),
+                kind: lumaclip_core::SaveKind::Replay,
+                game_name: "Desktop".into(),
+            },
+        ];
+        let out = redact_telemetry(serde_json::to_value(&tel).unwrap());
+        let text = out.to_string();
+        for leaked in ["Banking", "Tax Return", "Secret Publisher"] {
+            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+        }
+        assert_eq!(out["active_game"], "[title redacted]");
+        assert_eq!(out["active_game_exe"], "chrome.exe");
+        assert!(out.get("active_game_path").is_none());
+        // What a save is, and that one is under way, stays readable.
+        assert_eq!(out["saves_in_progress"][0]["game_name"], "[title redacted]");
+        assert_eq!(out["saves_in_progress"][0]["kind"], "recording");
+        assert_eq!(out["saves_in_progress"][0]["save_id"], "save-1");
+        assert_eq!(out["saves_in_progress"][1]["game_name"], "Desktop");
     }
 
     #[test]

@@ -345,6 +345,16 @@ export function removeOfflineMessage(asked: number, removed: number): string {
   return `Removed ${clipCount(removed)} from the Library. No file was deleted.`;
 }
 
+/** What a save in progress is saving: the replay buffer, or a manual recording. */
+export type SaveKind = "replay" | "recording";
+
+/** A save the recorder has accepted and not finished yet. */
+export interface SaveInProgress {
+  save_id: string;
+  kind: SaveKind;
+  game_name: string;
+}
+
 export interface DaemonTelemetry {
   state: RecorderState;
   active_game?: string | null;
@@ -377,6 +387,11 @@ export interface DaemonTelemetry {
   gpu_vram_mb: number;
   /** Recorded frames that were the frame before, encoded again without converting it. */
   repeated_frames: number;
+  /**
+   * The saves under way right now. Each is also announced as it starts and ends
+   * (`save_started`, `save_ended`); this is for a window that was not listening then.
+   */
+  saves_in_progress?: SaveInProgress[];
 }
 
 export type RecorderUiEvent =
@@ -400,7 +415,11 @@ export type RecorderUiEvent =
   | { kind: "manual_record_toggled"; recording: boolean }
   | { kind: "replay_toggled"; enabled: boolean }
   | { kind: "status_changed" }
-  | { kind: "pipeline_error"; message: string };
+  | { kind: "pipeline_error"; message: string }
+  /** A save was accepted. Sent before any footage is read; one `save_ended` follows. */
+  | { kind: "save_started"; save: SaveInProgress }
+  /** That save is over. `clip_id`: the clip it made, null when it made none. */
+  | { kind: "save_ended"; save_id: string; clip_id: string | null };
 
 export interface PreparedAudioLane {
   track_index: number;
