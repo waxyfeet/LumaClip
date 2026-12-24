@@ -16,7 +16,7 @@ import { destination } from "./send/destination";
 
 export function Tools() {
   return (
-    <div className="ed-tools" role="toolbar" aria-label="Playing and cutting">
+    <div className="ed-tools" role="group" aria-label="Playing and cutting">
       <Play />
       <Time />
       <Loop />

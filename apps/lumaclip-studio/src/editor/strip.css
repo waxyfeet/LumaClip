@@ -237,22 +237,34 @@
   top: calc(var(--light-px) + 4px);
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 7px;
   min-height: 24px;
   margin-left: -10px;
-  padding: 0 8px 0 4px;
+  padding: 0 8px 0 6px;
   border-radius: 6px;
   background: rgba(8, 9, 11, 0.84);
   font-size: 12px;
   white-space: nowrap;
 }
 .ed-mark b {
-  font-weight: 400;
+  width: 8px;
+  height: 8px;
+  background: var(--act);
+  transform: rotate(45deg);
+}
+/* Easier to hit than it looks. */
+.ed-mark::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+.ed-mark.bare {
+  padding: 0 6px;
 }
 .ed-mark.flipped {
   flex-direction: row-reverse;
   margin-left: 10px;
-  padding: 0 4px 0 8px;
+  padding: 0 6px 0 8px;
   transform: translateX(-100%);
 }
 .ed-playline {
@@ -324,13 +336,5 @@
   }
   .ed-times {
     margin-top: 3px;
-  }
-}
-@media (max-width: 1180px) {
-  .ed-mark b {
-    display: none;
-  }
-  .ed-mark {
-    padding: 0 4px;
   }
 }

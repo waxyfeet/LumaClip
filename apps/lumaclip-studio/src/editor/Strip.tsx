@@ -13,7 +13,7 @@ import { FilmLane, LightLane, SoundLane } from "./Lanes";
 import { useStripPictures, type Material } from "./material";
 import { useOpen } from "./open";
 import { markName } from "./Overview";
-import { placeIn, timeAt, zoomView } from "./stripView";
+import { placeIn, timeAt, zoomView, type StripView } from "./stripView";
 
 const WHEEL_STEP = 1.2;
 
@@ -79,28 +79,39 @@ export function Strip({ material }: { material: Material }) {
       <KeptFrame width={width} />
       <Cuts width={width} timeOf={timeOf} />
       <MarkedPiece />
-      {clip.markers.map((m) => {
-        const place = placeIn(seen, m.timestamp_ms);
-        if (place < 0 || place > 1) return null;
-        return (
-          <button
-            key={m.id}
-            type="button"
-            className={place > 0.85 ? "ed-mark flipped" : "ed-mark"}
-            style={{ left: `${place * 100}%` }}
-            title={`${fineClock(m.timestamp_ms)}. Go there ( , and . go from mark to mark)`}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={() => player.seek(m.timestamp_ms)}
-          >
-            <b />
-            {markName(m)}
-          </button>
-        );
-      })}
+      <Marks view={seen} width={width} />
       <PlayLine />
       <Pointed box={box} timeOf={timeOf} />
     </div>
   );
+}
+
+/** Closer to the next one than this, a mark is shown without its name. */
+const NAME_PX = 110;
+
+function Marks({ view, width }: { view: StripView; width: number }) {
+  const { clip, player } = useOpen();
+  const places = clip.markers.map((m) => placeIn(view, m.timestamp_ms));
+  return clip.markers.map((m, i) => {
+    const place = places[i];
+    if (place < 0 || place > 1) return null;
+    const bare = places.some((p, k) => k !== i && Math.abs(p - place) * width < NAME_PX);
+    return (
+      <button
+        key={m.id}
+        type="button"
+        className={`ed-mark ${bare ? "bare" : place > 0.85 ? "flipped" : ""}`}
+        style={{ left: `${place * 100}%` }}
+        aria-label={`${markName(m)}, ${fineClock(m.timestamp_ms)}`}
+        title={`${markName(m)}, ${fineClock(m.timestamp_ms)}. Go there ( , and . go from mark to mark)`}
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={() => player.seek(m.timestamp_ms)}
+      >
+        <b />
+        {!bare && markName(m)}
+      </button>
+    );
+  });
 }
 
 function useWidth(box: React.RefObject<HTMLElement | null>): number {
