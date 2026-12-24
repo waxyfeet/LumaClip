@@ -103,12 +103,11 @@ impl KnownFiles {
 
     fn check(&self, file: &str) -> Result<PathBuf, String> {
         let path = Path::new(file);
-        let is_known = self.jobs.has_made(path)
-            || self.db.lock().is_ok_and(|db| db.is_listed(path).unwrap_or(false));
-        if is_known && path.is_file() {
-            return std::fs::canonicalize(path).map_err(|e| format!("File path does not exist ({file}): {e}"));
+        let is_listed = || self.db.lock().is_ok_and(|db| db.is_listed(path).unwrap_or(false));
+        if self.jobs.has_made(path) || is_listed() {
+            return existing_file(file);
         }
-        validate_allowed_file_path(file, None, &load_config_for(&self.paths)?, &self.paths)
+        validate_allowed_file_path(file, &load_config_for(&self.paths)?, &self.paths)
     }
 }
 
@@ -188,4 +187,47 @@ pub(crate) async fn reveal_exported_file(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clip_is_shown_wherever_it_is_and_nothing_else_outside_of_our_folders() {
+        let root = std::env::temp_dir().join(format!("lumaclip_known_{}", Uuid::new_v4()));
+        let paths = LumaClipPaths {
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            cache_dir: root.clone(),
+            default_clips_dir: root.join("LumaClip"),
+            config_file: root.join("config.toml"),
+            db_file: root.join("clips.db"),
+            ring_file: root.join("ring.luma"),
+            thumbnails_dir: root.join("pictures"),
+            previews_dir: root.join("previews"),
+        };
+        let exports = resolve_storage_layout(&paths.default_clips_dir).exports_dir;
+        let earlier_folder = root.join("earlier");
+        for dir in [&exports, &earlier_folder] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let file = |path: PathBuf| {
+            std::fs::write(&path, "video").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (clip, holiday) = (file(earlier_folder.join("clip.mp4")), file(earlier_folder.join("holiday.mp4")));
+        let made = file(exports.join("clip.mp4"));
+        let db = ClipCatalog::open(&paths.db_file).unwrap();
+        db.insert_clip(&ClipRecord { id: "a".into(), file_path: PathBuf::from(&clip), ..Default::default() }).unwrap();
+        let known = KnownFiles { paths, db: Arc::new(Mutex::new(db)), jobs: Arc::default() };
+
+        assert_eq!(known.check(&clip).unwrap(), std::fs::canonicalize(&clip).unwrap());
+        assert_eq!(known.check(&made).unwrap(), std::fs::canonicalize(&made).unwrap());
+        assert!(known.check(&holiday).unwrap_err().ends_with("is not one of LumaClip's files."));
+        std::fs::remove_file(&clip).unwrap();
+        assert!(known.check(&clip).unwrap_err().starts_with("This file is not there any more"));
+        drop(known);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -341,6 +341,10 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
     let title = part::title_of(&request, &clips, channel.as_deref());
     let as_json = serde_json::to_value(&request).map_err(|e| e.to_string())?;
     let kind = as_json["kind"].as_str().unwrap_or_default().to_string();
+    // What is kept with a clip and what is chosen in Settings can have changed since the same
+    // was asked for.
+    let parts: Vec<Option<&ClipEdit>> = asked.iter().map(|asked| asked.part.as_ref().ok()).collect();
+    let as_text = serde_json::json!([as_json, parts, upload.default_discord_limit_mb]).to_string();
 
     let desk = Arc::clone(desk);
     let limit = |limit_mb: Option<u32>| limit_mb.unwrap_or(upload.default_discord_limit_mb);
@@ -356,7 +360,7 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
         ReplaceOriginal { .. } => Box::new(saving::ReplaceOriginal { desk, clip: one()? }),
         Shrink { strength, .. } => Box::new(saving::Shrink { desk, clip_ids: clip_ids.clone(), strength }),
     };
-    Ok(NewJob { kind, clip_ids, title, request: as_json.to_string(), work })
+    Ok(NewJob { kind, clip_ids, title, request: as_text, work })
 }
 
 /// What a balloon at the tray icon says about a job that is over, for when LumaClip's window
@@ -364,7 +368,6 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
 /// setting as for a saved clip). That a copy waits on the clipboard is always worth it.
 fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
     let result = job.result.as_ref();
-    let is_copy = job.kind == "copy_for_discord";
     let title = match (job.state, job.kind.as_str()) {
         (JobState::Failed, "copy_for_discord") => "The copy was not made",
         (JobState::Failed, "post_to_channel") => "It was not posted",
@@ -383,12 +386,8 @@ fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
         (JobState::Done, _) => "Done",
         _ => return None,
     };
-    let body = match (&job.error, result) {
-        (Some(why), _) => format!("{}. {why}", job.title),
-        (None, Some(result)) if is_copy || !result.notes.is_empty() => {
-            std::iter::once(format!("{}.", job.title)).chain(result.notes.clone()).collect::<Vec<_>>().join(" ")
-        }
-        _ => job.title.clone(),
-    };
+    // A balloon has little room, and what is new comes first.
+    let news = job.error.clone().into_iter().chain(result.map(|result| result.notes.join(" ")));
+    let body = news.filter(|news| !news.is_empty()).chain([job.title.clone()]).collect::<Vec<_>>().join("\n");
     Some((title.into(), body))
 }

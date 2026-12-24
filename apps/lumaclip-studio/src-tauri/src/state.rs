@@ -41,17 +41,10 @@ pub(crate) fn validate_safe_id(id: &str, label: &str) -> Result<(), String> {
 
 pub(crate) fn validate_allowed_file_path(
     file_path: &str,
-    clip: Option<&ClipRecord>,
     cfg: &AppConfig,
     paths: &LumaClipPaths,
 ) -> Result<PathBuf, String> {
-    let raw = Path::new(file_path);
-    let canonical = std::fs::canonicalize(raw)
-        .map_err(|e| format!("File path does not exist ({file_path}): {e}"))?;
-    if !canonical.is_file() {
-        return Err("Target path is not a file".into());
-    }
-
+    let canonical = existing_file(file_path)?;
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
     for base in [&cfg.buffer.clips_dir, &paths.default_clips_dir] {
         // Only the LumaClip folders inside the configured location: the location itself can
@@ -63,19 +56,17 @@ pub(crate) fn validate_allowed_file_path(
             }
         }
     }
-    if let Some(c) = clip {
-        if let Some(parent) = c.file_path.parent() {
-            if let Ok(p) = std::fs::canonicalize(parent) {
-                allowed_roots.push(p);
-            }
-        }
-    }
 
     if allowed_roots.iter().any(|root| canonical.starts_with(root)) {
         Ok(canonical)
     } else {
-        Err("Access denied: file path is outside allowed LumaClip clips folders".into())
+        Err(format!("{file_path} is not one of LumaClip's files."))
     }
+}
+
+pub(crate) fn existing_file(file_path: &str) -> Result<PathBuf, String> {
+    let there = std::fs::canonicalize(file_path).ok().filter(|path| path.is_file());
+    there.ok_or_else(|| format!("This file is not there any more: {file_path}"))
 }
 
 /// `dir\name.mp4`, or `dir\name (2).mp4`, `(3)`... when that file already exists, so a second

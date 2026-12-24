@@ -488,6 +488,24 @@ fn a_post_that_failed_is_sent_again_without_making_the_copy_again() {
 }
 
 #[test]
+fn a_double_click_is_one_job_and_a_change_in_between_is_another() {
+    let bench = Bench::new();
+    let mut clip = bench.clip("escape");
+    bench.world.is_slow.store(true, Ordering::Relaxed);
+    let first = bench.ask(copy(&["escape"])).unwrap();
+    assert_eq!(bench.ask(copy(&["escape"])).unwrap(), first);
+    clip.edit = Some(json!(an_edit(&clip)));
+    bench.catalogue().insert_clip(&clip).unwrap();
+    let second = bench.ask(copy(&["escape"])).unwrap();
+    assert_ne!(second, first);
+    bench.world.is_slow.store(false, Ordering::Relaxed);
+    bench.end(&second);
+    let made: Vec<(u64, u64)> =
+        bench.world.copies_made.lock().unwrap().iter().map(|r| (r.start_ms, r.end_ms)).collect();
+    assert_eq!(made, [(0, 10_000), (2_000, 9_000)]);
+}
+
+#[test]
 fn a_dead_address_is_told_before_anything_is_made() {
     let bench = Bench::new();
     bench.clip("escape");
@@ -741,12 +759,13 @@ fn a_balloon_says_how_a_job_ended() {
     let says = |job: &JobInfo, good_news| told_by_balloon(job, good_news).map(|(title, body)| format!("{title} | {body}"));
     let copied = |copied| Some(JobResult { copied, ..Default::default() });
     let copy = job("copy_for_discord", JobState::Done, None, copied(true));
-    let copied_text = "Copied. Press Ctrl+V in Discord | Copy for Discord: Hades II, the last 30 s.";
+    let copied_text = "Copied. Press Ctrl+V in Discord | Copy for Discord: Hades II, the last 30 s";
     assert_eq!(says(&copy, false).unwrap(), copied_text);
     let not_there = says(&job("copy_for_discord", JobState::Done, None, copied(false)), false).unwrap();
     assert!(not_there.starts_with("The copy is ready, but not on the clipboard"));
     let failed = job("copy_for_discord", JobState::Failed, Some("Too long for 20 MB."), None);
-    assert!(says(&failed, false).unwrap().ends_with("the last 30 s. Too long for 20 MB."));
+    let why = "The copy was not made | Too long for 20 MB.\nCopy for Discord: Hades II, the last 30 s";
+    assert_eq!(says(&failed, false).unwrap(), why);
     // Other good news only for those who want to hear when a clip is saved.
     let file = job("save_file", JobState::Done, None, copied(false));
     assert_eq!(says(&file, false), None);
