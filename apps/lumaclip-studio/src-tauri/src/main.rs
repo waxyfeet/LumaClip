@@ -53,10 +53,7 @@ use lumaclip_export::{
     OutputOptions,
     ToneMapParams, TrackMixSetting,
 };
-use lumaclip_upload::{
-    delete_secret, load_secret, save_secret, upload_to_discord_webhook,
-    validate_discord_webhook_url,
-};
+use lumaclip_upload::{delete_secret, save_secret, validate_discord_webhook_url};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -339,7 +336,6 @@ fn main() {
             commands::exports::reveal_exported_file,
             commands::discord::save_discord_webhook,
             commands::discord::delete_discord_webhook,
-            commands::discord::share_to_discord_webhook,
             commands::editor::plan_discord_lengths,
             commands::editor::render_friend_still,
             commands::jobs::start_job,
