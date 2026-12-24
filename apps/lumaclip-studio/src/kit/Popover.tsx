@@ -64,9 +64,7 @@ export function Popover({
   useEffect(() => {
     const button = anchor.current;
     const elsewhere = (e: PointerEvent) => {
-      const target = e.target as Element;
-      // A question that was asked from in here lies on top.
-      if (target.closest(".cover")) return;
+      const target = e.target as Node;
       if (!box.current?.contains(target) && !button?.contains(target)) close.current();
     };
     window.addEventListener("pointerdown", elsewhere, true);

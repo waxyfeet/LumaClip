@@ -4,6 +4,7 @@ import { Icon } from "../kit/icons";
 import { Lamp } from "../kit/Lamp";
 import { Popover } from "../kit/Popover";
 import { useLibrary } from "../state/library";
+import { question } from "../state/question";
 import { isRecording, pause, startRecorderAgain, switchReplay, telemetry, useHealth } from "../state/recorder";
 import { useStore } from "../state/store";
 import { openSettings, showRecorder } from "../state/view";
@@ -46,7 +47,13 @@ function Panel({ report }: { report: RecorderReport | null }) {
     ["LumaClip itself uses", uses],
   ];
   return (
-    <Popover anchor={lamp} className="rec" label="Recorder" onClose={() => showRecorder(false)}>
+    <Popover
+      anchor={lamp}
+      className="rec"
+      label="Recorder"
+      // An answer to a question that was asked from in here is no click elsewhere.
+      onClose={() => question.get() === null && showRecorder(false)}
+    >
       <div ref={box} tabIndex={-1}>
         <header>
           <Lamp health={health} size={44} />

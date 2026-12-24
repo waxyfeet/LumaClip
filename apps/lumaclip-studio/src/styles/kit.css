@@ -101,25 +101,49 @@
   height: 42px;
   padding: 0 12px 0 9px;
   border-radius: 10px;
+  font-variant-numeric: tabular-nums;
 }
 .lampbtn:hover,
 .lampbtn[aria-expanded="true"] {
   background: var(--lifted);
 }
-.lampbtn b {
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  /* The name of a game may be long: the state after it stays whole for longer. */
-  flex: 0 1 auto;
-}
+/* Without room the line gives way first, then the name: both are whole in the title. */
+.lampbtn b,
 .lampbtn span {
-  color: var(--soft);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 0 4 auto;
+}
+.lampbtn b {
+  flex: 0 1 auto;
+  font-weight: 600;
+}
+/* So much more that not even a hair of it falls on the name, which would cut it, too. */
+.lampbtn span {
+  flex: 0 1000000 auto;
+  color: var(--soft);
+}
+.top .btn {
+  flex: none;
+}
+.top .jobsbtn {
+  flex: 0 1 auto;
+  font-variant-numeric: tabular-nums;
+}
+/* Whatever it says, it is as wide as with the length on it. */
+.btn.save > span {
+  display: grid;
+  place-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.btn.save > span > span {
+  grid-area: 1 / 1;
+}
+.btn.save.empty {
+  opacity: 0.45;
+}
+.btn[aria-disabled="true"]:hover:enabled {
+  background: var(--lifted);
 }
 
 .strip {

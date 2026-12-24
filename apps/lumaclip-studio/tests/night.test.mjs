@@ -185,3 +185,13 @@ test("storage, what LumaClip uses, and frames that came late", () => {
   eq(w.proofSecs(4.9), 4);
   eq(w.proofSecs(120), 10);
 });
+
+const lamp = await loadTs("src/utils/lamp.ts");
+
+test("why there is nothing to save", () => {
+  const why = (lampState, title = "", line = "") => lamp.whyNothing({ lamp: lampState, title, line });
+  eq(why("waiting"), "There is nothing to save until a game runs");
+  eq(why("filling"), "Recording has only just started: there is nothing to save yet");
+  eq(why("off", "Instant Replay is off", "nothing is being recorded"), "There is nothing to save. Instant Replay is off: nothing is being recorded");
+  eq(why("stopped", "Not recording"), "There is nothing to save. Not recording");
+});
