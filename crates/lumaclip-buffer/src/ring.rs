@@ -1694,6 +1694,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_snapshot_knows_about_how_large_its_clip_will_be() {
+        let folder = Folder::new("snapshot_size");
+        let piece = make_gop_with(0, 1920, 1080, 60, VideoCodec::Av110Bit, true, 100_000);
+        for mode in [RingStorageMode::RamOnly, RingStorageMode::DiskCircular] {
+            let (mut writer, snapshotter) =
+                open_split(mode, &folder.file("ring.luma"), 30, 5_000).unwrap();
+            assert_eq!(snapshotter.snapshot(30).size_bytes(), 0);
+            for _ in 0..2 {
+                writer.push_gop(piece.clone()).unwrap();
+            }
+            let size = snapshotter.snapshot(30).size_bytes();
+            assert!((200_000..220_000).contains(&size), "{mode:?}: {size}");
+        }
+    }
+
+    #[test]
     fn a_ring_that_goes_round_many_times_keeps_the_newest_pieces() {
         let folder = Folder::new("ring_laps");
         let path = folder.file("ring.luma");
