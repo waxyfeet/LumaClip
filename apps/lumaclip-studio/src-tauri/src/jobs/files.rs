@@ -188,7 +188,7 @@ pub(crate) fn replace<T>(
             }
             ErrorKind::NotFound => "The video of this clip is not there any more.",
             ErrorKind::AlreadyExists => {
-                "An earlier version of this clip still lies beside it. Quit LumaClip and start it again: that puts it right."
+                "An earlier version of this clip still lies beside it, in a file that ends with .lumaclip-old. Quit LumaClip and start it again. If the file is still there then, move it to another folder."
             }
             _ => "Windows did not let LumaClip put the new file in its place. Try again.",
         };

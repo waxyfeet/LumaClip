@@ -10,6 +10,9 @@ use lumaclip_export::{
     ToneMapParams, TrackMixSetting,
 };
 
+/// The version of [`ClipEdit`] that the window of this program writes.
+const EDIT_VERSION: u32 = 1;
+
 pub(crate) fn stamp_of(clip: &ClipRecord) -> EditStamp {
     EditStamp { file_size_bytes: clip.file_size_bytes, duration_ms: clip.duration_ms }
 }
@@ -17,7 +20,7 @@ pub(crate) fn stamp_of(clip: &ClipRecord) -> EditStamp {
 /// The edit that changes nothing: all of the clip, with every track as it was recorded.
 fn whole(clip: &ClipRecord) -> ClipEdit {
     ClipEdit {
-        v: 0,
+        v: EDIT_VERSION,
         start_ms: 0,
         end_ms: clip.duration_ms,
         options: EditOptions::default(),
@@ -38,7 +41,8 @@ fn whole(clip: &ClipRecord) -> ClipEdit {
 ///   on a file that has been replaced since. `fits` tells ([`still_fits`]).
 /// - `last_secs` counts from the end of the recording and leaves a kept edit out. As long
 ///   as the clip or longer, it means all of the recording.
-/// - Else it is the edit that is kept with the clip, if it was made on this file.
+/// - Else it is the edit that is kept with the clip, if it was made on this file and this
+///   program knows its kind ([`kept_edit`]).
 /// - Else it is the whole clip.
 pub(crate) fn part_of(
     clip: &ClipRecord,
@@ -53,7 +57,7 @@ pub(crate) fn part_of(
         (None, Some(secs)) => {
             ClipEdit { start_ms: clip.duration_ms.saturating_sub(u64::from(secs) * 1000), ..whole }
         }
-        (None, None) => kept_edit(clip, fits)?.unwrap_or(whole),
+        (None, None) => kept_edit(clip, fits).unwrap_or(whole),
     };
     if kept_ms(&part) == 0 {
         return Err("Nothing of the clip would be left. Take less of it out.".into());
@@ -75,20 +79,24 @@ pub(crate) fn with_every_track(mut part: ClipEdit, clip: &ClipRecord) -> ClipEdi
 /// What to say about times that were chosen on another file.
 pub(crate) const REPLACED: &str = "The recording of this clip has been replaced since, so the part that was chosen no longer fits it. Open the clip and choose it again.";
 
-fn kept_edit(clip: &ClipRecord, fits: &dyn Fn(EditStamp) -> bool) -> Result<Option<ClipEdit>, String> {
-    let Some(kept) = &clip.edit else {
-        return Ok(None);
+/// The window judges by the same rule (`editOf` in `utils/edit.ts`): a job takes what the
+/// Library shows. No clip is cut by an edit that is only half understood.
+fn kept_edit(clip: &ClipRecord, fits: &dyn Fn(EditStamp) -> bool) -> Option<ClipEdit> {
+    let kept = clip.edit.as_ref()?;
+    // Reading fills in what is missing, and that would be something the user never chose.
+    let parts = ["/options/cut_ranges", "/options/speed", "/tracks", "/tone"];
+    let is_complete = parts.iter().all(|part| kept.pointer(part).is_some());
+    let known = serde_json::from_value(kept.clone()).ok().filter(|edit: &ClipEdit| edit.v == EDIT_VERSION);
+    let Some(mut edit) = known.filter(|_| is_complete) else {
+        tracing::warn!("The edit of clip {} is of a kind that this version does not know, and is left out", clip.id);
+        return None;
     };
-    let made_on: Option<EditStamp> = serde_json::from_value(kept["stamp"].clone()).unwrap_or_default();
-    if !made_on.is_some_and(fits) {
-        return Ok(None);
+    if !edit.stamp.is_some_and(fits) {
+        return None;
     }
-    // Not the whole clip instead: something may have been cut away because nobody is to see it.
-    let mut edit: ClipEdit = serde_json::from_value(kept.clone())
-        .map_err(|_| "What you changed in this clip could not be read. Open it in the editor and look.")?;
     edit.end_ms = edit.end_ms.min(clip.duration_ms);
     // The editor shows such a clip whole.
-    Ok((kept_ms(&edit) > 0).then_some(edit))
+    (kept_ms(&edit) > 0).then_some(edit)
 }
 
 /// How much of the recording an edit keeps.
@@ -291,13 +299,40 @@ mod tests {
         }
     }
 
+    /// The cases are those of the window's own test (`tests/edit.test.mjs`).
     #[test]
-    fn a_kept_edit_that_cannot_be_read_does_not_send_the_whole_clip() {
+    fn no_clip_is_cut_by_an_edit_that_is_only_half_understood() {
         let mut clip = clip(30);
-        clip.edit = Some(kept(&clip, json!({ "options": "from a later version" })));
-        assert!(taken(&clip, None, None).is_err());
-        // Asked for something else, it does not matter.
-        assert_eq!(range(&taken(&clip, None, Some(10)).unwrap()), (20_000, 30_000));
+        let good = kept(&clip, json!({}));
+        let without = |name: &str| {
+            let mut edit = good.clone();
+            edit.as_object_mut().unwrap().remove(name);
+            edit
+        };
+        let options = |options: Value| kept(&clip, json!({ "options": options }));
+        let odd = [
+            ("a later version", kept(&clip, json!({ "v": 2 }))),
+            ("no version", without("v")),
+            ("only the stamp", json!({ "v": 1, "stamp": good["stamp"] })),
+            ("only the stamp and the times", json!({ "v": 1, "stamp": good["stamp"], "start_ms": 5, "end_ms": 10 })),
+            ("no options", without("options")),
+            ("other options", options(json!("from a later version"))),
+            ("no cuts", options(json!({ "speed": 1 }))),
+            ("no speed", options(json!({ "cut_ranges": [] }))),
+            ("cuts of another shape", options(json!({ "speed": 1, "cut_ranges": { "0": [1, 2] } }))),
+            ("an empty cut", options(json!({ "speed": 1, "cut_ranges": [null] }))),
+            ("times as text", kept(&clip, json!({ "start_ms": "0", "end_ms": "100" }))),
+            ("no tracks", without("tracks")),
+            ("no look", without("tone")),
+            ("a word", json!("edit")),
+            ("a list", json!([1, 2])),
+        ];
+        for (what, edit) in odd {
+            clip.edit = Some(edit);
+            assert_eq!(range(&taken(&clip, None, None).unwrap()), (0, 30_000), "{what}");
+        }
+        clip.edit = Some(good);
+        assert_eq!(range(&taken(&clip, None, None).unwrap()), (5_000, 20_000));
     }
 
     #[test]
@@ -351,7 +386,8 @@ mod tests {
     #[test]
     fn nothing_left_is_said_and_a_kept_edit_of_nothing_is_none() {
         let mut clip = clip(30);
-        let nothing = kept(&clip, json!({ "options": { "cut_ranges": [{ "start_ms": 0, "end_ms": 30_000 }] } }));
+        let options = json!({ "cut_ranges": [{ "start_ms": 0, "end_ms": 30_000 }], "speed": 1 });
+        let nothing = kept(&clip, json!({ "options": options }));
         let sent: ClipEdit = serde_json::from_value(nothing.clone()).unwrap();
         assert!(taken(&clip, Some(&sent), None).is_err());
         clip.edit = Some(nothing);

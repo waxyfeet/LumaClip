@@ -221,6 +221,16 @@ impl Bench {
         resolve_storage_layout(&self.paths.default_clips_dir).exports_dir
     }
 
+    /// As if nobody had used the first copy on the list for years. Gives the folder.
+    fn first_copy_is_old(&self) -> PathBuf {
+        let folder = self.exports_dir().join("For Discord");
+        let list = folder.join(".copies.json");
+        let mut copies: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        copies[0]["used_ms"] = json!(1);
+        std::fs::write(&list, copies.to_string()).unwrap();
+        folder
+    }
+
     fn catalogue(&self) -> ClipCatalog {
         ClipCatalog::open(&self.paths.db_file).unwrap()
     }
@@ -740,15 +750,26 @@ fn the_next_start_puts_right_what_was_left_in_the_middle() {
     std::fs::write(bench.clips_dir().join(half), "half").unwrap();
     bench.clip("other");
     bench.done(copy(&["escape", "other"]));
-    let list = bench.exports_dir().join("For Discord").join(".copies.json");
-    let mut copies: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
-    copies[0]["used_ms"] = json!(1);
-    std::fs::write(&list, copies.to_string()).unwrap();
+    let copies = bench.first_copy_is_old();
 
     clear_up(&bench.paths).unwrap();
     assert_eq!(names(&bench.clips_dir()), ["escape.mp4", "other.mp4"]);
     assert_eq!(std::fs::read_to_string(&clip.file_path).unwrap(), "the recording of escape");
-    assert_eq!(names(list.parent().unwrap()), [".copies.json", "The other.mp4"]);
+    assert_eq!(names(&copies), [".copies.json", "The other.mp4"]);
+}
+
+#[test]
+fn old_copies_go_from_an_earlier_clips_folder_too() {
+    let bench = Bench::new();
+    bench.clip("escape");
+    bench.done(copy(&["escape"]));
+    let copies = bench.first_copy_is_old();
+    let paths = LumaClipPaths { default_clips_dir: bench.paths.data_dir.join("elsewhere"), ..bench.paths.clone() };
+    AppConfig::default_with_clips_dir(paths.default_clips_dir.clone()).save(&paths.config_file).unwrap();
+
+    clear_up(&paths).unwrap();
+    assert_eq!(names(&copies), [".copies.json"]);
+    assert_eq!(names(&bench.clips_dir()), ["escape.mp4"]);
 }
 
 #[test]

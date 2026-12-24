@@ -243,11 +243,13 @@ fn clear_up(paths: &LumaClipPaths) -> Result<(), String> {
     let config = load_config_for(paths)?;
     let db = ClipCatalog::open(&paths.db_file).map_err(|e| format!("{e:#}"))?;
     let clips = db.clip_files().map_err(|e| format!("{e:#}"))?;
-    // Recordings are replaced where they are, everything else is made in these folders.
+    // Recordings are replaced where they are. Everything else is made in the folders that go
+    // with a clips folder: the present one, or an earlier one that still has clips.
     let mut folders: HashSet<PathBuf> =
         clips.iter().filter_map(|(_, file)| file.parent().map(Path::to_path_buf)).collect();
-    for base in [&config.buffer.clips_dir, &paths.default_clips_dir] {
-        let layout = resolve_storage_layout(base);
+    let present = [config.buffer.clips_dir, paths.default_clips_dir.clone()];
+    for clips_folder in folders.clone().into_iter().chain(present) {
+        let layout = resolve_storage_layout(&clips_folder);
         let copies = Copies::within(&layout.exports_dir);
         copies.remove_old(copies::now_ms());
         folders.extend([copies.folder().to_path_buf(), layout.clips_dir, layout.exports_dir]);
