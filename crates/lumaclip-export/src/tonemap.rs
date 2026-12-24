@@ -102,8 +102,8 @@ impl ToneMapParams {
 
     /// For the processor: `zscale` and `tonemap`, with the clip's own measured peak
     /// (`MaxCLL`). Used for small pictures and where the graphics card cannot do it. FFmpeg
-    /// has none of the card's curves here, so these are the nearest ones: for the usual look
-    /// measured to be 6 to 8 of 255 steps off.
+    /// has none of the card's curves here, so these are the nearest ones: for the usual look,
+    /// measured, 5 to 8 of 255 steps off on average.
     pub fn build_ffmpeg_filter(&self, measured_max_cll: u16) -> String {
         let white = self.white_nits();
         // `npl` is what becomes 1.0, and `peak` is told in the same unit.

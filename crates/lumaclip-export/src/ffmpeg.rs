@@ -1,5 +1,5 @@
 use crate::mp4_index::Mp4Index;
-use crate::tonemap::ToneMapParams;
+use crate::tonemap::LOOK_NATURAL;
 use crate::{process, Route};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -388,7 +388,7 @@ pub(crate) fn run_by_route(
 
 /// Makes the 1080p H.264 film that the editor plays when the window cannot play the
 /// recording itself. An HDR clip is shown the way an SDR copy with the usual look comes out
-/// ([`ToneMapParams::default`]), whatever look is chosen later, so this is not the original.
+/// ([`LOOK_NATURAL`]), whatever look is chosen later, so this is not the original.
 pub fn generate_preview_proxy(
     mp4_path: &Path,
     proxy_path: &Path,
@@ -408,7 +408,7 @@ pub fn generate_preview_proxy(
     let args = |route: Route| {
         let mut steps = Vec::new();
         if is_hdr {
-            steps.push(ToneMapParams::default().filter(route.card_tonemaps, max_cll));
+            steps.push(LOOK_NATURAL.filter(route.card_tonemaps, max_cll));
         }
         steps.push("scale=-2:'min(1080,ih)':flags=bilinear,format=nv12".into());
         let mut args: Vec<String> = vec!["-i".into(), mp4_path.to_string_lossy().into_owned()];

@@ -7,7 +7,7 @@ use crate::ffmpeg::{
     Turn,
 };
 use crate::mp4_index::{Frame, Mp4Index, Track};
-use crate::tonemap::ToneMapParams;
+use crate::tonemap::{ToneMapParams, LOOK_NATURAL};
 use crate::Route;
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ fn small(width: u32, is_hdr: bool, max_cll: u16) -> String {
     let mut steps = format!("scale={width}:-2:flags=lanczos");
     if is_hdr {
         steps.push(',');
-        steps.push_str(&ToneMapParams::default().filter(false, max_cll));
+        steps.push_str(&LOOK_NATURAL.filter(false, max_cll));
     }
     steps
 }
