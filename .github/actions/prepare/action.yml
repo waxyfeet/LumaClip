@@ -1,0 +1,20 @@
+name: Prepare
+description: Node.js, Rust and the FFmpeg that LumaClip ships, for every job here
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+
+    # One version for tests and releases, so that a new compiler changes nothing by itself.
+    - name: Rust
+      shell: bash
+      run: |
+        rustup toolchain install 1.100.1 --profile minimal --no-self-update
+        rustup default 1.100.1
+
+    - name: FFmpeg
+      shell: pwsh
+      run: scripts/get-ffmpeg.ps1 | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
