@@ -85,17 +85,19 @@ export function Proof({ proof, refused, onDone }: ProofProps) {
             : (clip.notes[0] ??
               (voice === "silent"
                 ? "Your microphone was silent. Say something and press the key again, or choose another microphone above."
-                : isKept
+                : isKept || !clip.isTest
                   ? "It stays in your Library."
                   : "It is thrown away when you go on, unless you keep it."))}
         </p>
       </div>
       {clip ? (
         <>
-          <button type="button" className="btn" aria-pressed={isKept} onClick={() => keep(!isKept)}>
-            {isKept && <Icon name="ok" />}
-            {isKept ? "Kept" : "Keep it"}
-          </button>
+          {clip.isTest && (
+            <button type="button" className="btn" aria-pressed={isKept} onClick={() => keep(!isKept)}>
+              {isKept && <Icon name="ok" />}
+              {isKept ? "Kept" : "Keep it"}
+            </button>
+          )}
           <button type="button" className="btn main big" onClick={onDone}>
             Start playing
           </button>

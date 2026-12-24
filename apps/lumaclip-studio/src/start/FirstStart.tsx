@@ -65,8 +65,9 @@ export function FirstStart() {
   const { refused, running } = useSavedAtOnce(form, save, anew.current);
   const ffmpeg = useFfmpeg(form?.saved.ffmpeg_path ?? null);
 
-  // Said and counted is the format that this card really records.
-  const codec = form?.draft.video.codec;
+  // Said and counted is the format that this card really records. What somebody has set
+  // before stays: they have opened this page again.
+  const codec = form?.saved.onboarding_completed ? undefined : form?.draft.video.codec;
   const change = form?.change;
   useEffect(() => {
     if (!card || card.supports_av1_10bit || !card.supports_hevc_10bit || codec !== "av110_bit") return;

@@ -1,7 +1,7 @@
 // The proof on the page of the first start: LumaClip records the screen, and the player's
 // own key press saves a clip.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { deleteClips, onRecorderEvent, trialRecording } from "../api";
+import { deleteClips, getTelemetry, onRecorderEvent, trialRecording } from "../api";
 import { refreshLibrary } from "../state/library";
 import { sentence } from "../state/toasts";
 
@@ -12,6 +12,8 @@ export interface Made {
   id: string;
   ms: number;
   notes: string[];
+  /** Only the screen was recorded. A clip of a game is a real one, and never thrown away here. */
+  isTest: boolean;
 }
 
 export function useProof(isActive: boolean) {
@@ -33,10 +35,16 @@ export function useProof(isActive: boolean) {
   );
   useEffect(() => {
     if (!isActive) return;
-    void ask();
-    const again = window.setInterval(() => void ask(), ASK_AGAIN_MS);
+    // With its window closed or minimised, LumaClip does not go on recording the screen.
+    const askIfSeen = () => {
+      if (!document.hidden) void ask();
+    };
+    askIfSeen();
+    const again = window.setInterval(askIfSeen, ASK_AGAIN_MS);
+    document.addEventListener("visibilitychange", askIfSeen);
     return () => {
       window.clearInterval(again);
+      document.removeEventListener("visibilitychange", askIfSeen);
       void trialRecording(false).catch(console.error);
     };
   }, [isActive, ask]);
@@ -44,13 +52,17 @@ export function useProof(isActive: boolean) {
   useEffect(() => {
     let isGone = false;
     let stop: (() => void) | undefined;
-    void onRecorderEvent((event) => {
+    void onRecorderEvent(async (event) => {
       if (event.kind === "nothing_to_save") return setNothing(event.message);
       if (event.kind !== "replay_saved") return;
-      made.current.push(event.clip_id);
+      const isTest = await getTelemetry().then(
+        (now) => now.health.game === null,
+        () => false
+      );
+      if (isTest) made.current.push(event.clip_id);
       setNothing(null);
       setKept(false);
-      setClip({ id: event.clip_id, ms: event.duration_ms, notes: event.notes });
+      setClip({ id: event.clip_id, ms: event.duration_ms, notes: event.notes, isTest });
     }).then((unlisten) => (isGone ? unlisten() : (stop = unlisten)));
     return () => {
       isGone = true;
