@@ -23,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use windows::core::{w, PCWSTR};
@@ -209,7 +209,7 @@ pub fn spawn_tray_thread(
                 remove_icon(hwnd);
                 // Stops capture and waits for the recording and running saves to be
                 // written. The window is still there meanwhile: see `TRAY_WINDOW_CLASS`.
-                wind_down(&*ctx);
+                wind_down(&(*ctx).app);
                 show_unfinished_jobs(hwnd, 0);
                 let _ = RemovePropW(hwnd, ACCEPTS_QUIT_PROP);
                 let _ = DestroyWindow(hwnd);
@@ -229,13 +229,19 @@ pub fn spawn_tray_thread(
         .context("Tray thread exited before signaling ready")?
 }
 
-/// Writes what must not be lost, the footage first. Safe to call twice.
-fn wind_down(ctx: &TrayContext) {
-    ctx.recorder.shutdown();
-    crate::sessions::finish();
-    let state = ctx.app.state::<StudioState>();
-    main_window::remember(&state.paths.config_dir);
-    state.jobs.stop_all();
+/// Writes what must not be lost, the footage first. When Windows signs out, this thread and
+/// the window's both come here, in either order, and the window's then ends the program:
+/// whoever is second waits until the first is done.
+pub(crate) fn wind_down(app: &AppHandle) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    let state = app.state::<StudioState>();
+    // Each time: a setting that was changed meanwhile may have started it again.
+    state.recorder.shutdown();
+    DONE.get_or_init(|| {
+        crate::sessions::finish();
+        main_window::remember(&state.paths.config_dir);
+        state.jobs.stop_all();
+    });
 }
 
 fn create_hidden_tray_window() -> Result<HWND> {
@@ -326,7 +332,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 ctx.shutting_down.store(true, Ordering::Release);
                 // Stops capture and waits for the recording to be written and for running
                 // saves to finish. Safe to call again from the normal exit path.
-                wind_down(ctx);
+                wind_down(&ctx.app);
                 // Normally Windows ends the process next. When it does not (an installer's
                 // Restart Manager asks apps to close this way), leave through the normal
                 // exit path instead of staying in the tray with the recorder stopped.

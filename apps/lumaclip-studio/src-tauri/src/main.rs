@@ -375,19 +375,16 @@ fn main() {
         }
     };
 
-    let exit_recorder = Arc::clone(&recorder);
     let exit_flag = Arc::clone(&shutting_down);
-    app.run(move |_app_handle, event| match event {
+    app.run(move |app, event| match event {
         tauri::RunEvent::ExitRequested { api, .. } => {
             if !exit_flag.load(Ordering::Acquire) {
                 // Closing the Studio window destroys WebView2 (0 MB UI RAM) while tray + engine stay alive.
                 api.prevent_exit();
             }
         }
-        tauri::RunEvent::Exit => {
-            exit_recorder.shutdown();
-            sessions::finish();
-        }
+        // Also when Windows signs out, and then before the tray has had its turn.
+        tauri::RunEvent::Exit => tray::wind_down(app),
         _ => {}
     });
 }
