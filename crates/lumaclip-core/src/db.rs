@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +690,8 @@ pub fn unreachable_clips(
 
 /// The version of the catalogue's tables and columns that this program writes.
 const SCHEMA_VERSION: i64 = 4;
+/// How long a connection waits while another one writes.
+const WAIT_FOR_OTHERS: Duration = Duration::from_secs(5);
 
 /// SQLite-backed clip catalog shared by `lumaclip-daemon` and `lumaclip-studio`.
 pub struct ClipCatalog {
@@ -700,11 +702,8 @@ impl ClipCatalog {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite catalog at {}", path.display()))?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
-        let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        if !journal_mode.eq_ignore_ascii_case("wal") {
-            let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-        }
+        conn.busy_timeout(WAIT_FOR_OTHERS)?;
+        Self::use_write_ahead_log(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let catalog = Self { conn };
         catalog.migrate()?;
@@ -713,10 +712,35 @@ impl ClipCatalog {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.busy_timeout(WAIT_FOR_OTHERS)?;
         let catalog = Self { conn };
         catalog.migrate()?;
         Ok(catalog)
+    }
+
+    /// The switch needs the file to itself for a moment. When another thread opens the same
+    /// new catalogue right now, SQLite does not wait for that as it does otherwise but says
+    /// at once that the database is locked.
+    fn use_write_ahead_log(conn: &Connection) -> Result<()> {
+        let begun = Instant::now();
+        loop {
+            let switched = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .and_then(|mode| match mode.eq_ignore_ascii_case("wal") {
+                    true => Ok(mode),
+                    false => conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)),
+                });
+            match switched {
+                Ok(_) => return Ok(()),
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                        && begun.elapsed() < WAIT_FOR_OTHERS =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     fn user_version(&self) -> Result<i64> {
@@ -3859,6 +3883,516 @@ mod tests {
         assert_eq!(level(), NORMAL);
         assert!(db.surely_written(|| -> Result<()> { anyhow::bail!("no") }).is_err());
         assert_eq!(level(), NORMAL, "also after an error");
+    }
+
+    #[test]
+    fn a_file_that_comes_back_brings_its_clip_back_as_it_was() {
+        let dir = TestDir::new("came_back");
+        let db = dir.catalog();
+        for id in ["by-hand", "by-us", "stays"] {
+            let clip = ClipRecord {
+                title: format!("The one with {id}"),
+                starred: true,
+                moment_ms: Some(9_000),
+                edit: Some(serde_json::json!({ "v": 1, "start_ms": 100 })),
+                ..dir.clip(id, 1, GB)
+            };
+            db.insert_clip(&clip).unwrap();
+        }
+        let look = || db.reconcile_missing_files(&dir.clips()).unwrap();
+        // One is deleted in Explorer, one by LumaClip.
+        dir.recycle(&dir.file("by-hand")).unwrap();
+        db.begin_delete("batch", &[("by-us".into(), false)], Utc::now()).unwrap();
+        db.finish_deletes(Some("batch"), Utc::now(), &|_| false, &mut |file, _| dir.recycle(file)).unwrap();
+        assert_eq!(look(), Reconciled { missing: 1, ..Default::default() });
+        assert_eq!(look(), Reconciled::default(), "said once");
+        assert_eq!(listed(&db), ["stays"]);
+
+        // A link that Discord gives while the clip is gone is kept with it.
+        db.add_upload_record("by-hand", "discord", "https://example.com/1").unwrap();
+        for id in ["by-hand", "by-us"] {
+            std::fs::rename(dir.in_bin(id), dir.file(id)).unwrap();
+        }
+        let mut done = look();
+        done.came_back.sort();
+        assert_eq!(done.came_back, ["by-hand", "by-us"]);
+        assert!(done.changed_the_library());
+        for id in ["by-hand", "by-us"] {
+            let clip = db.get_clip(id).unwrap().unwrap();
+            assert_eq!((clip.title, clip.starred), (format!("The one with {id}"), true));
+            assert_eq!((clip.moment_ms, clip.edit.is_some(), clip.markers.len()), (Some(9_000), true, 1));
+        }
+        assert_eq!(db.get_clip("by-hand").unwrap().unwrap().uploads.len(), 1);
+        // The picture of the one that LumaClip deleted went with the file: a new one is due.
+        assert!(db.get_clip("by-us").unwrap().unwrap().thumbnail_path.is_none());
+        assert!(dir.picture("by-hand").exists());
+    }
+
+    #[test]
+    fn a_clip_is_forgotten_after_sixty_days_but_not_while_its_drive_is_away() {
+        let dir = TestDir::new("sixty_days");
+        let db = dir.catalog();
+        for id in ["by-hand", "by-us", "waiting", "stays"] {
+            dir.add_clip(&db, id, 100, GB);
+        }
+        let look = |days: i64| {
+            let now = Utc::now() + ChronoDuration::days(days);
+            db.reconcile_missing_files_asking(&dir.clips(), now, &mut ClipCatalog::is_clip_folder_available)
+                .unwrap();
+            let mut ids: Vec<String> = db.clip_files().unwrap().into_iter().map(|(id, _)| id).collect();
+            ids.sort();
+            ids
+        };
+        std::fs::remove_file(dir.file("by-hand")).unwrap();
+        db.begin_delete("done", &[("by-us".into(), false)], Utc::now()).unwrap();
+        db.finish_deletes(Some("done"), Utc::now(), &|_| false, &mut |file, _| dir.recycle(file)).unwrap();
+        db.begin_delete("waiting", &[("waiting".into(), false)], Utc::now()).unwrap();
+
+        assert_eq!(look(0), ["by-hand", "by-us", "stays", "waiting"]);
+        assert_eq!(look(59).len(), 4);
+        let away = dir.0.join("away");
+        std::fs::rename(dir.clips(), &away).unwrap();
+        assert_eq!(look(200).len(), 4, "the drive is away: nothing is known about its files");
+        std::fs::rename(&away, dir.clips()).unwrap();
+        db.conn.execute("UPDATE clips SET missing_since = 'once' WHERE id = 'by-us'", []).unwrap();
+        assert_eq!(look(61), ["by-us", "stays", "waiting"], "nor about a time that cannot be read");
+        assert!(!dir.picture("by-hand").exists(), "its picture goes with it");
+        assert!(dir.file("waiting").exists() && dir.file("stays").exists());
+    }
+
+    /// Where a hidden clip counts and where it does not.
+    #[test]
+    fn a_hidden_clip_is_in_no_list_and_no_sum() {
+        let dir = TestDir::new("hidden");
+        let db = dir.catalog();
+        for id in ["here", "undo-is-offered", "in-the-bin", "missing"] {
+            dir.add_clip(&db, id, 30, GB);
+        }
+        db.conn.execute("UPDATE clips SET exact_codec = NULL", []).unwrap();
+        db.begin_delete("one", &[("in-the-bin".into(), false)], Utc::now()).unwrap();
+        db.finish_deletes(Some("one"), Utc::now(), &|_| false, &mut |file, _| dir.recycle(file)).unwrap();
+        db.begin_delete("two", &[("undo-is-offered".into(), false)], Utc::now()).unwrap();
+        std::fs::remove_file(dir.file("missing")).unwrap();
+        db.reconcile_missing_files(&dir.clips()).unwrap();
+
+        assert_eq!(listed(&db), ["here"]);
+        let filtered = ClipQuery {
+            game_name: Some("Game".into()),
+            search: Some("i".into()),
+            hdr_only: true,
+            limit: Some(10),
+            ..Default::default()
+        };
+        assert!(db.list_clips(&filtered).unwrap().is_empty(), "\"here\" has no i, the others are hidden");
+        for id in ["undo-is-offered", "in-the-bin", "missing"] {
+            assert!(db.get_clip(id).unwrap().is_none(), "{id}");
+        }
+        assert_eq!(db.unstarred_storage_bytes().unwrap(), GB);
+        assert_eq!(db.library_files().unwrap().len(), 1);
+        assert_eq!(db.stored_clips().unwrap().len(), 1);
+        assert_eq!(db.clips_missing_exact_codec().unwrap().len(), 1);
+        // None of the four is over the limit's gigabyte by itself: nothing goes.
+        let receipt = db
+            .tidy(&rules(&dir.clips(), 1, &|_| false), &mut |file| panic!("{}", file.display()))
+            .unwrap();
+        assert_eq!(receipt, TidyReceipt::default());
+
+        // The editor's cache stays for a clip that can be back at once.
+        let mut cached: Vec<String> = db.all_clip_ids().unwrap().into_iter().collect();
+        cached.sort();
+        assert_eq!(cached, ["here", "undo-is-offered"]);
+        // And the files of all are known, or they would be offered as lost ones.
+        assert_eq!(db.clip_files().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn the_storage_rule_takes_the_oldest_and_says_what_it_took() {
+        let dir = TestDir::new("rule");
+        let db = dir.catalog();
+        let half = GB / 2;
+        for (id, days) in [("b", 40), ("a", 50), ("c", 30), ("d", 20)] {
+            dir.add_clip(&db, id, days, half);
+        }
+        let mut old_star = dir.clip("star", 90, 5 * GB);
+        old_star.starred = true;
+        db.insert_clip(&old_star).unwrap();
+        dir.add_clip(&db, "deleted-by-hand", 60, half);
+        std::fs::remove_file(dir.file("deleted-by-hand")).unwrap();
+
+        // What Settings and the Library say beforehand is what then happens.
+        let figures = storage_outlook(&db.stored_clips().unwrap(), 1, Utc::now());
+        assert_eq!((figures.over_count, figures.over_bytes), (3, 3 * half), "with the missing one, not noticed yet");
+
+        // No limit: nothing is even looked at.
+        let nothing = |_: &str| false;
+        let receipt = db.tidy(&rules(&dir.clips(), 0, &nothing), &mut |file| dir.recycle(file)).unwrap();
+        assert_eq!(receipt, TidyReceipt::default());
+
+        let mut taken = 0;
+        let receipt = db
+            .tidy(&rules(&dir.clips(), 1, &nothing), &mut |file| {
+                taken += 1;
+                // The second drive is nearly full: that file is deleted for good.
+                if taken == 1 {
+                    return dir.recycle(file);
+                }
+                std::fs::remove_file(file)?;
+                Ok(false)
+            })
+            .unwrap();
+        let went: Vec<_> = receipt.removed.iter().map(|c| (c.id.as_str(), c.for_good)).collect();
+        assert_eq!(went, [("a", false), ("b", true)], "the oldest first");
+        assert_eq!(receipt.removed[0].title, "a");
+        assert_eq!((receipt.missing, receipt.freed_bytes, receipt.over_bytes), (1, GB, 0));
+        assert!(!receipt.to_recycle_bin, "not all of them can be taken back");
+        assert_eq!(listed(&db), ["c", "d", "star"]);
+        assert!(!dir.picture("a").exists());
+
+        // Nothing left to do, and the one in the bin can still come back.
+        let again = db.tidy(&rules(&dir.clips(), 1, &nothing), &mut |file| dir.recycle(file)).unwrap();
+        assert_eq!(again, TidyReceipt::default());
+        std::fs::rename(dir.in_bin("a"), dir.file("a")).unwrap();
+        let receipt = db.tidy(&rules(&dir.clips(), 1, &nothing), &mut |file| dir.recycle(file)).unwrap();
+        assert_eq!(receipt.came_back, ["a"]);
+        let went: Vec<_> = receipt.removed.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(went, ["c"], "not the one the user has just put back");
+        assert!(receipt.to_recycle_bin);
+    }
+
+    #[test]
+    fn the_storage_rule_spares_new_clips_and_says_that_the_limit_is_passed() {
+        let dir = TestDir::new("rule_new");
+        let db = dir.catalog();
+        // A recording that was saved in three parts just now, and a week of clips.
+        for (id, days) in [("part1", 0), ("part2", 0), ("part3", 0), ("six-days", 6), ("open", 80)] {
+            dir.add_clip(&db, id, days, GB);
+        }
+        // Dated ahead by a clock that was wrong: as good as new.
+        dir.add_clip(&db, "tomorrow", -1, GB);
+        let keep = |id: &str| id == "part3" || id == "open";
+        let receipt = db
+            .tidy(&rules(&dir.clips(), 2, &keep), &mut |file| panic!("{}", file.display()))
+            .unwrap();
+        assert!(receipt.removed.is_empty() && !receipt.to_recycle_bin);
+        assert_eq!(receipt.over_bytes, 4 * GB);
+        assert_eq!(listed(&db).len(), 6);
+
+        // A week later they are old enough, and only as many go as have to.
+        let clips_dir = dir.clips();
+        let later = TidyRules { now: Utc::now() + ChronoDuration::days(3), ..rules(&clips_dir, 5, &keep) };
+        let receipt = db.tidy(&later, &mut |file| dir.recycle(file)).unwrap();
+        assert_eq!(receipt.removed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["six-days"]);
+        assert_eq!(receipt.over_bytes, 0);
+    }
+
+    #[test]
+    fn a_clip_that_is_starred_or_opened_at_the_last_moment_stays() {
+        let dir = TestDir::new("last_moment");
+        let db = dir.catalog();
+        for (id, days) in [("first", 50), ("starred", 40), ("opened", 30), ("next", 20)] {
+            dir.add_clip(&db, id, days, GB);
+        }
+        // Both happen while the first one is on its way, after the list was made.
+        let window = dir.catalog();
+        let open = std::cell::Cell::new("");
+        let asked = std::cell::Cell::new(0);
+        let keep = |id: &str| {
+            // The editor opens it between the first look and the claim.
+            asked.set(asked.get() + usize::from(id == "opened"));
+            id == "opened" && open.get() == "opened" && asked.get() > 2
+        };
+        let receipt = db
+            .tidy(&rules(&dir.clips(), 2, &keep), &mut |file| {
+                window.set_starred(&["starred".into()], true).unwrap();
+                open.set("opened");
+                dir.recycle(file)
+            })
+            .unwrap();
+        assert_eq!(receipt.removed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["first", "next"]);
+        assert_eq!(listed(&db), ["opened", "starred"]);
+        assert!(dir.file("opened").exists() && dir.file("starred").exists());
+        assert!(dir.picture("opened").exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_removed_keeps_its_clip_and_the_next_one_goes() {
+        let dir = TestDir::new("rule_locked");
+        let db = dir.catalog();
+        for i in 0..14 {
+            dir.add_clip(&db, &format!("c{i:02}"), 60 - i, GB);
+        }
+        let nothing = |_: &str| false;
+        let locked = |file: &Path, up_to: &str| {
+            anyhow::ensure!(file.file_stem().unwrap().to_str().unwrap() > up_to, "it is open somewhere");
+            dir.recycle(file)
+        };
+        let receipt =
+            db.tidy(&rules(&dir.clips(), 12, &nothing), &mut |file| locked(file, "c01")).unwrap();
+        assert_eq!(receipt.removed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c02", "c03"]);
+        assert_eq!((receipt.freed_bytes, receipt.over_bytes), (2 * GB, 0));
+        assert_eq!(listed(&db).len(), 12);
+        assert!(db.get_clip("c00").unwrap().is_some() && dir.file("c00").exists());
+
+        // When nothing can be removed it stops trying, and says how far over the limit is.
+        let mut tries = 0;
+        let receipt = db
+            .tidy(&rules(&dir.clips(), 1, &nothing), &mut |_| {
+                tries += 1;
+                anyhow::bail!("the drive is write-protected")
+            })
+            .unwrap();
+        assert_eq!((tries, receipt.over_bytes), (RULE_GIVES_UP_AFTER, 11 * GB));
+        assert_eq!(listed(&db).len(), 12);
+    }
+
+    #[test]
+    fn two_saves_at_once_do_not_take_more_than_has_to_go() {
+        let dir = TestDir::new("rule_twice");
+        let db = dir.catalog();
+        for i in 0..12 {
+            dir.add_clip(&db, &format!("c{i:02}"), 60 - i, GB);
+        }
+        let start = std::sync::Barrier::new(2);
+        let went: Vec<String> = std::thread::scope(|threads| {
+            let saves = [dir.catalog(), dir.catalog()].map(|db| {
+                let (dir, start) = (&dir, &start);
+                threads.spawn(move || {
+                    start.wait();
+                    let receipt = db
+                        .tidy(&rules(&dir.clips(), 7, &|_| false), &mut |file| {
+                            std::thread::sleep(Duration::from_millis(5));
+                            dir.recycle(file)
+                        })
+                        .unwrap();
+                    assert_eq!(receipt.over_bytes, 0);
+                    receipt.removed.into_iter().map(|c| c.id)
+                })
+            });
+            let mut went: Vec<String> = saves.into_iter().flat_map(|s| s.join().unwrap()).collect();
+            went.sort();
+            went
+        });
+        assert_eq!(went, ["c00", "c01", "c02", "c03", "c04"], "the five oldest, each once");
+        assert_eq!(listed(&db).len(), 7);
+    }
+
+    #[test]
+    fn the_outlook_counts_as_the_rule_does() {
+        let now = Utc::now();
+        let clip = |id: &str, days: i64, bytes: u64| StoredClip {
+            id: id.into(),
+            title: id.into(),
+            game_name: "Game".into(),
+            file_path: PathBuf::from("C:\\a.mp4"),
+            file_size_bytes: bytes,
+            starred: false,
+            created_at: now - ChronoDuration::days(days),
+            recorded_at: now - ChronoDuration::days(days),
+            taken_back_at: None,
+        };
+        let mb = GB / 1024;
+        // Twenty usual clips of 200 MB and, before them, five long recordings.
+        let mut clips: Vec<StoredClip> = (0..20).map(|i| clip(&format!("c{i:02}"), i, 200 * mb)).collect();
+        clips.extend((0..5).map(|i| clip(&format!("long{i}"), 100 + i, 4 * GB)));
+        clips.push(StoredClip { starred: true, ..clip("star", 300, 7 * GB) });
+        clips.push(StoredClip { taken_back_at: Some(now), ..clip("taken-back", 400, 200 * mb) });
+
+        let figures = storage_outlook(&clips, 50, now);
+        assert_eq!(figures.used_bytes, 20 * GB + 21 * 200 * mb);
+        assert_eq!((figures.starred_bytes, figures.cap_bytes), (7 * GB, 50 * GB));
+        assert_eq!(figures.room_for, Some(132), "by the usual size, not by the average");
+        assert_eq!(figures.next_ids.len(), 12);
+        assert_eq!(figures.next_ids[..6], ["long4", "long3", "long2", "long1", "long0", "c19"]);
+        assert_eq!(figures.next_bytes, 20 * GB + 7 * 200 * mb);
+        assert_eq!((figures.over_count, figures.over_bytes), (0, 0));
+
+        // A lower limit that is being tried in Settings: what it would cost.
+        let tried = storage_outlook(&clips, 10, now);
+        assert_eq!((tried.room_for, tried.over_count, tried.over_bytes), (Some(0), 4, 16 * GB));
+        assert_eq!(tried.next_ids, figures.next_ids);
+        // No limit: only what is there.
+        let none = storage_outlook(&clips, 0, now);
+        assert_eq!((none.used_bytes, none.room_for, none.next_ids.len()), (figures.used_bytes, None, 0));
+        // Too few clips to say what is usual.
+        assert_eq!(storage_outlook(&clips[..2], 50, now).room_for, None);
+        assert_eq!(storage_outlook(&[], 50, now), StorageFigures { cap_bytes: 50 * GB, ..Default::default() });
+    }
+
+    /// The recorder, the window and the media server each open the catalogue at the first
+    /// start, at the same moment.
+    #[test]
+    fn a_new_or_an_old_catalogue_can_be_opened_by_several_threads_at_once() {
+        let version = |db: &ClipCatalog| db.user_version().unwrap();
+        for round in 0..15 {
+            let dir = TestDir::new("open");
+            if round % 3 > 0 {
+                let db = dir.catalog();
+                dir.add_clip(&db, "old", 1, GB);
+                db.conn.execute_batch(UNDO_VERSION_4).unwrap();
+                if round % 3 == 2 {
+                    db.conn
+                        .execute_batch(
+                            "DROP TABLE screenshots; ALTER TABLE clips DROP COLUMN exact_codec; PRAGMA user_version = 1;",
+                        )
+                        .unwrap();
+                }
+            }
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|threads| {
+                for i in 0..4 {
+                    let (dir, start) = (&dir, &start);
+                    threads.spawn(move || {
+                        start.wait();
+                        let db = dir.catalog();
+                        assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
+                        dir.add_clip(&db, &format!("new{i}"), 0, GB);
+                    });
+                }
+            });
+            let db = dir.catalog();
+            assert_eq!(version(&db), SCHEMA_VERSION);
+            assert_eq!(listed(&db).len(), 4 + usize::from(round % 3 > 0), "round {round}");
+        }
+    }
+
+    #[test]
+    fn an_upgrade_that_fails_half_way_changes_nothing() {
+        let dir = TestDir::new("half_upgrade");
+        let path = dir.0.join("clips.db");
+        {
+            let db = dir.catalog();
+            dir.add_clip(&db, "old", 1, GB);
+            db.conn.execute_batch(UNDO_VERSION_4).unwrap();
+            // A column that the upgrade wants to add is there already: it fails in the middle.
+            db.conn.execute_batch("ALTER TABLE clips ADD COLUMN trashed_at TEXT").unwrap();
+        }
+        assert!(ClipCatalog::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 3);
+        assert!(conn.prepare("SELECT recorded_at FROM clips").is_err(), "nothing was half done");
+        conn.execute_batch("ALTER TABLE clips DROP COLUMN trashed_at").unwrap();
+        drop(conn);
+        assert_eq!(listed(&dir.catalog()), ["old"]);
+    }
+
+    #[test]
+    fn a_clip_can_be_named_and_its_name_taken_back() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let recorded = Utc::now() - ChronoDuration::days(5);
+        let automatic = automatic_title("Hades II", recorded);
+        let clip = ClipRecord {
+            title: automatic.clone(),
+            recorded_at: Some(recorded),
+            ..make_test_clip("a", "", "Hades II", PathBuf::from("C:\\a.mp4"))
+        };
+        db.insert_clip(&clip).unwrap();
+        let clip = || db.get_clip("a").unwrap().unwrap();
+        assert!(!clip().has_own_name());
+        db.rename_clip("a", "  First win  ").unwrap();
+        assert_eq!(clip().title, "First win");
+        assert!(clip().has_own_name());
+        for empty in ["", "   "] {
+            db.rename_clip("a", empty).unwrap();
+            assert_eq!(clip().title, automatic, "the title that earlier versions show too");
+            assert!(!clip().has_own_name());
+        }
+        // A row from before `recorded_at`: by the time it was made.
+        db.conn.execute("UPDATE clips SET recorded_at = NULL", []).unwrap();
+        db.rename_clip("a", "").unwrap();
+        assert_eq!(clip().title, automatic_title("Hades II", clip().created_at));
+        db.rename_clip("no-such-clip", "").unwrap();
+    }
+
+    #[test]
+    fn a_name_is_the_users_unless_lumaclip_made_it_up() {
+        let game = "Hades II";
+        for automatic in [
+            "Hades II — Dec 25 21:04",
+            "Hades II — Feb 29 00:00",
+            "Hades II — Dec 25 21:04 (Trim)",
+            "Hades II — Dec 25 21:04 (Trim) (Trim)",
+            "Hades II",
+            "",
+            "  ",
+        ] {
+            assert!(is_automatic_title(automatic, game), "{automatic:?}");
+        }
+        for own in [
+            "First win",
+            "First win (Trim)",
+            "Hades II — the first win",
+            "Hades II — Dec 25",
+            "Hades II — Dec 25 21:04 at last",
+            "Hades — Dec 25 21:04",
+            "Hades II Dec 25 21:04",
+        ] {
+            assert!(!is_automatic_title(own, game), "{own:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_user_sets_is_kept_and_nothing_else_changes() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        for id in ["a", "b", "c"] {
+            db.insert_clip(&make_test_clip(id, id, "Game", PathBuf::from(format!("C:\\{id}.mp4")))).unwrap();
+        }
+        let clip = |id: &str| db.get_clip(id).unwrap().unwrap();
+        let some = ["a".to_string(), "b".to_string(), "no-such-clip".to_string()];
+
+        db.set_starred(&some, true).unwrap();
+        assert_eq!([clip("a").starred, clip("b").starred, clip("c").starred], [true, true, false]);
+        db.set_starred(&some[1..], false).unwrap();
+        assert_eq!([clip("a").starred, clip("b").starred], [true, false]);
+
+        let when = Utc::now();
+        db.mark_reviewed(&some, when).unwrap();
+        assert_eq!(clip("b").reviewed_at.map(|t| t.timestamp_millis()), Some(when.timestamp_millis()));
+        assert_eq!(clip("c").reviewed_at, None);
+
+        // The clips are a minute long, with a pin at 42.5 s.
+        for (set, kept, moment) in
+            [(Some(7_000), Some(7_000), 7_000), (Some(u64::MAX), Some(59_999), 59_999), (None, None, 42_500)]
+        {
+            db.set_moment("a", set).unwrap();
+            assert_eq!((clip("a").moment_ms, clip("a").moment()), (kept, moment));
+        }
+
+        let edit = serde_json::json!({ "v": 1, "start_ms": 5, "note": "\u{201e}ä\u{201c} — 'x'" });
+        db.save_edit("a", Some(&edit)).unwrap();
+        assert_eq!(clip("a").edit, Some(edit));
+        assert_eq!(clip("b").edit, None);
+        db.save_edit("a", None).unwrap();
+        assert_eq!(clip("a").edit, None);
+        assert_eq!((clip("a").title, clip("a").duration_ms, clip("a").file_size_bytes), ("a".into(), 60_000, 200_000_000));
+    }
+
+    #[test]
+    fn the_list_has_the_brightness_as_a_card_shows_it() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let second = |s: u32, peak: u16| PerSecondNitSample { sec_offset: s, peak_nits: peak, avg_nits: 50 };
+        let mut long = make_test_clip("long", "Long", "Game", PathBuf::from("C:\\long.mp4"));
+        // Two hours at 200 nits with one bright second in the middle.
+        long.nit_timeline = (0..7200).map(|s| second(s, if s == 3601 { 1000 } else { 200 })).collect();
+        long.edit = Some(serde_json::json!({ "v": 1 }));
+        let mut short = make_test_clip("short", "Short", "Game", PathBuf::from("C:\\short.mp4"));
+        short.nit_timeline = (0..24).map(|s| second(s, 100 + s as u16)).collect();
+        let sdr = ClipRecord { is_hdr: false, ..ClipRecord { id: "sdr".into(), ..long.clone() } };
+        for clip in [&long, &short, &sdr] {
+            db.insert_clip(clip).unwrap();
+        }
+
+        let listed = db.list_clips(&ClipQuery::default()).unwrap();
+        let of = |id: &str| listed.iter().find(|c| c.id == id).unwrap();
+        let light: Vec<(u32, u16)> =
+            of("long").nit_timeline.iter().map(|s| (s.sec_offset, s.peak_nits)).collect();
+        assert_eq!(light.len(), BARS_ON_A_CARD);
+        assert_eq!(light[11..14], [(3300, 200), (3600, 1000), (3900, 200)], "the bright second is not lost");
+        assert_eq!(of("short").nit_timeline.len(), 24);
+        assert!(of("sdr").nit_timeline.is_empty(), "nothing is drawn for it");
+        assert!(of("long").edit.is_some(), "a card says how much of a clip is kept");
+        assert_eq!(db.get_clip("long").unwrap().unwrap().nit_timeline.len(), 7200);
+        assert!(brightness_on_a_card(Vec::new()).is_empty());
     }
 
     fn make_test_screenshot(id: &str, dir: &Path, seconds_ago: i64) -> ScreenshotRecord {
