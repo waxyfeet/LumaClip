@@ -245,7 +245,19 @@ try {
         if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
     }
 
+    $cargoOfflineArgs = @()
+    if ($Offline) {
+        $cargoOfflineArgs = @("--offline")
+    }
+
     Write-Host "[build-release] Collecting the licences of everything LumaClip is made of..."
+    # They are in the sources of the crates. Cargo gets the ones it does not have yet.
+    foreach ($manifest in @("Cargo.toml", "apps\lumaclip-studio\src-tauri\Cargo.toml")) {
+        & cargo fetch --locked --target x86_64-pc-windows-msvc --manifest-path $manifest @cargoOfflineArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo fetch for $manifest failed with exit code $LASTEXITCODE"
+        }
+    }
     Copy-Item -Path "LICENSE" -Destination (Join-Path $distDir "LUMACLIP-LICENSE.txt")
     node "scripts\licenses.mjs" (Join-Path $distDir "THIRD-PARTY-NOTICES.txt")
     if ($LASTEXITCODE -ne 0) {
@@ -260,11 +272,6 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Frontend build failed with exit code $LASTEXITCODE"
         }
-    }
-
-    $cargoOfflineArgs = @()
-    if ($Offline) {
-        $cargoOfflineArgs = @("--offline")
     }
 
     Write-Host "[build-release] Building release LumaClip.exe (custom-protocol enabled)..."

@@ -43,6 +43,7 @@ function New-TestRepo {
     param([string]$Dir)
     $ErrorActionPreference = "Continue"
     git init --quiet $Dir
+    git -C $Dir config core.autocrlf true
     Set-Content -Path (Join-Path $Dir "a.txt") -Value "a"
     git -C $Dir add a.txt 2>$null
     git -C $Dir -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false commit --quiet -m "a" 2>$null
@@ -91,6 +92,11 @@ try {
         $state = Get-CommitState $repo
         Assert-Equal $state.Problems.Count 0
         Assert-Equal ($state.Tags -join "|") "v2.0.0"
+
+        # Written again with other line ends, as builds do with generated files. The content that
+        # git keeps is the same.
+        Write-TextFile (Join-Path $repo "a.txt") "a"
+        Assert-Equal (Get-CommitState $repo).Problems.Count 0
 
         Set-Content -Path (Join-Path $repo "a.txt") -Value "b"
         Set-Content -Path (Join-Path $repo "crates\new.rs") -Value "x"

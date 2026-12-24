@@ -50,11 +50,12 @@ function Get-CommitState {
     $tags = @(git -C $RepoRoot tag --list "v*" --points-at HEAD)
 
     $problems = @()
-    $changed = @(git -C $RepoRoot status --porcelain --untracked-files=no)
+    # Not "git status": it also names files that a build wrote again with the same content.
+    $changed = @(git -C $RepoRoot diff --name-only HEAD 2>$null)
     # Notes lying around in the main folder are nobody's business, a forgotten source file is.
     $new = @(git -C $RepoRoot ls-files --others --exclude-standard -- apps crates scripts)
     if ($changed.Count + $new.Count -gt 0) {
-        $names = @($changed | ForEach-Object { $_.Substring(3) }) + $new
+        $names = $changed + $new
         $more = if ($names.Count -gt 5) { " and $($names.Count - 5) more" } else { "" }
         $problems += "there are changes that are not committed ($(@($names | Select-Object -First 5) -join ', ')$more)"
         $commit = "$commit+"
