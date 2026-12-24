@@ -1,7 +1,7 @@
 //! Commands for the Library that came with evenings: several clips at once, deleting with
 //! Undo, the moment, what is kept with a clip, the storage rule.
 
-use crate::tray::RecorderEventPayload;
+use crate::events::RecorderEventPayload;
 use crate::*;
 use anyhow::Context;
 use chrono::Utc;
