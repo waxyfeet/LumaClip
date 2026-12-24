@@ -47,15 +47,8 @@ pub const MAX_POINTER_SHAPE_BYTES: u32 = MAX_POINTER_SIDE * MAX_POINTER_SIDE * 4
 fn shader_bytecode() -> Result<&'static (Vec<u8>, Vec<u8>)> {
     static CODE: OnceLock<std::result::Result<(Vec<u8>, Vec<u8>), String>> = OnceLock::new();
     CODE.get_or_init(|| {
-        let compile = |entry: &str, target: &str| -> Result<Vec<u8>> {
-            let blob = compile_hlsl(SHADER_SOURCE, entry, target)?;
-            Ok(unsafe {
-                std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-            }
-            .to_vec())
-        };
-        compile("VS_Cursor", "vs_5_0")
-            .and_then(|vs| Ok((vs, compile("PS_Cursor", "ps_5_0")?)))
+        compile_hlsl(SHADER_SOURCE, "VS_Cursor", "vs_5_0")
+            .and_then(|vs| Ok((vs, compile_hlsl(SHADER_SOURCE, "PS_Cursor", "ps_5_0")?)))
             .map_err(|e| format!("{e:#}"))
     })
     .as_ref()
@@ -548,10 +541,34 @@ fn create_composited(device: &ID3D11Device, desktop: &D3D11_TEXTURE2D_DESC) -> R
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
+    use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+
+    /// The software rasteriser that ships with Windows: no graphics card needed.
+    pub(crate) fn software_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .ok()?;
+            Some((device?, context?))
+        }
+    }
 
     /// Reads a texture back as tightly packed rows.
     pub(crate) fn read_back(
@@ -593,13 +610,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::read_back;
+    use super::test_support::{read_back, software_device};
     use super::*;
-    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    };
-    use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 
     #[test]
     fn a_monochrome_shape_becomes_black_white_clear_and_inverting_pixels() {
@@ -660,27 +672,6 @@ mod tests {
     fn both_cursor_shaders_compile() {
         let (vs, ps) = shader_bytecode().unwrap_or_else(|e| panic!("{e:#}"));
         assert!(!vs.is_empty() && !ps.is_empty());
-    }
-
-    /// The software rasteriser that ships with Windows: no graphics card needed.
-    fn software_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-        unsafe {
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
-                D3D_DRIVER_TYPE_WARP,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .ok()?;
-            Some((device?, context?))
-        }
     }
 
     fn texture_with(

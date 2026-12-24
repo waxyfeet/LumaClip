@@ -1972,7 +1972,7 @@ fn both_encoder_modes_encode_new_and_repeated_frames_on_this_gpu() {
         // What this process holds with no encoder session open, once the pictures
         // and both pool slots have been used: what a session's memory is counted from.
         for picture in &pictures {
-            pool.convert(picture, false, false).expect("convert");
+            pool.convert(picture, ColorSpaceEpoch::SdrRec709, false).expect("convert");
         }
         unsafe { gpu.context.Flush() };
         std::thread::sleep(Duration::from_millis(100));
@@ -2022,16 +2022,18 @@ fn both_encoder_modes_encode_new_and_repeated_frames_on_this_gpu() {
                         let slot = if repeated {
                             pool.last_converted_slot().expect("converted on the tick before")
                         } else {
-                            pool.convert(&pictures[(i / 2) % 2], false, false)
+                            pool.convert(&pictures[(i / 2) % 2], ColorSpaceEpoch::SdrRec709, false)
                                 .expect("convert")
                                 .slot_index
                         };
                         let pts_us = i as i64 * 1_000_000 / i64::from(fps);
+                        let started = Instant::now();
                         let pkt = enc
                             .encode_pool_slot(slot, pts_us, i == 0)
                             .unwrap_or_else(|e| {
                                 panic!("{codec:?} {w}x{h}@{fps} {encoder_mode:?}: frame {i} was not encoded: {e:#}")
                             });
+                        let call_ms = started.elapsed().as_secs_f32() * 1000.0;
                         assert!(
                             !pkt.data.is_empty(),
                             "{codec:?} {w}x{h}@{fps} {encoder_mode:?}: frame {i} came back empty"
@@ -2045,7 +2047,7 @@ fn both_encoder_modes_encode_new_and_repeated_frames_on_this_gpu() {
                             } else {
                                 (&mut new_ms, &mut new_bytes)
                             };
-                            ms.push(pkt.encode_time_ms);
+                            ms.push(call_ms);
                             bytes.push(pkt.data.len() as f32);
                         }
                     }

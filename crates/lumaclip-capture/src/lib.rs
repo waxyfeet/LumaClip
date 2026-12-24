@@ -3,6 +3,7 @@ pub mod display;
 pub mod dxgi_capture;
 pub mod frame_grab;
 pub mod gpu_pipeline;
+mod light_meter;
 pub mod pacer;
 pub mod wgc_capture;
 
@@ -10,9 +11,10 @@ pub use display::{
     list_monitors, probe_system_hardware, query_monitor_color_epoch, resolve_monitor, DisplayInfo,
     HardwareCapabilities, MonitorCapabilityInfo, MonitorEntry, NvidiaAdapterInfo,
 };
-pub use dxgi_capture::DxgiOutputCapturer;
+pub use dxgi_capture::{DxgiOutputCapturer, NoPicture};
 pub use frame_grab::PendingFrameGrab;
 pub use gpu_pipeline::{ColorConvertPipeline, ConvertedSurface, GpuDeviceContext};
+pub use light_meter::LightSample;
 pub use pacer::{qpc_now_us, CfrFramePacer};
 pub use wgc_capture::WgcWindowCapturer;
 

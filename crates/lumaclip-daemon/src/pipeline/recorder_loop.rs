@@ -2115,7 +2115,7 @@ pub(super) fn run_pipeline_thread(
                 repeated_frames += 1;
                 (slot, None)
             }
-            None => match sp.convert(&src_tex, ap.current_epoch.is_hdr(), hist_due) {
+            None => match sp.convert(&src_tex, ap.current_epoch, hist_due) {
                 Ok(c) => {
                     ap.converted_serial = Some(frame_serial);
                     ap.hist_owed = false;
@@ -2275,7 +2275,8 @@ pub(super) fn finalize_manual_recording(
             let hdr_stats = if ap.current_epoch.is_hdr() {
                 ap.shader_pipe
                     .as_mut()
-                    .and_then(|sp| sp.drain_hdr_light_stats().ok())
+                    .and_then(|sp| sp.take_light_sample())
+                    .map(|sample| sample.stats)
                     .unwrap_or_default()
             } else {
                 HdrLightStats::default()
@@ -2375,7 +2376,8 @@ pub(super) fn flush_current_gop(
 ) -> HdrLightStats {
     let hdr_stats = if color_epoch.is_hdr() {
         shader_pipe
-            .and_then(|sp| sp.drain_hdr_light_stats().ok())
+            .and_then(|sp| sp.take_light_sample())
+            .map(|sample| sample.stats)
             .unwrap_or_default()
     } else {
         HdrLightStats::default()
