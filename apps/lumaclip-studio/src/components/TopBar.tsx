@@ -13,7 +13,7 @@ import {
   Square,
   Volume2,
 } from "lucide-react";
-import type { DaemonTelemetry, RecorderState } from "../types";
+import type { DaemonTelemetry, RecorderState } from "../old-types";
 
 interface TopBarProps {
   telemetry: DaemonTelemetry | null;

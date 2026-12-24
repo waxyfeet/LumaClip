@@ -1,11 +1,11 @@
 // What the window knows about saves that are under way or were over a moment ago: the
-// "Saving..." card in the Library, the busy Save Replay button, the mark on a clip that
-// has just come in. No imports besides types, and no clock of its own (the time is always
-// passed in), so that tests/pendingSaves.test.mjs can load and run it as it is.
+// "Saving..." card in the Library, the mark on a clip that has just come in. It has no
+// clock of its own: the time is always passed in, so that tests can say what time it is.
 //
 // Every function that changes the list gives back the list it was given when nothing
 // changed, so that a caller can tell by identity.
 import type { SaveInProgress, SaveKind } from "../types";
+import { clock } from "./format";
 
 /** A save the window knows about. */
 export interface PendingSave {
@@ -259,8 +259,8 @@ export function savingMessage(kind: SaveKind): string {
   return kind === "recording" ? "Saving recording..." : "Saving replay...";
 }
 
-/** The notice for a clip that was saved: "Replay saved: Elden Ring (120.0s)". */
+/** The notice for a clip that was saved: "Replay saved: Elden Ring, 2:00". */
 export function savedMessage(kind: SaveKind, gameName: string, durationMs: number): string {
   const what = kind === "recording" ? "Recording saved" : "Replay saved";
-  return `${what}: ${gameName} (${(durationMs / 1000).toFixed(1)}s)`;
+  return `${what}: ${gameName}, ${clock(durationMs)}`;
 }

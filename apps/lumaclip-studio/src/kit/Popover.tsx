@@ -1,0 +1,184 @@
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { Icon, type IconName } from "./icons";
+import { useKeys } from "./keys";
+
+const GAP = 6;
+const EDGE = 10;
+
+interface PopoverProps {
+  /** What it belongs to: it opens under it (over it, when there is no room). */
+  anchor: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  /** Which edges stand above each other. */
+  align?: "left" | "right";
+  className?: string;
+  role?: string;
+  label?: string;
+  children: ReactNode;
+}
+
+/**
+ * A small panel next to a button, always whole inside the window. A click elsewhere and
+ * Escape close it; the button gets the keyboard back.
+ */
+export function Popover({
+  anchor,
+  onClose,
+  align = "left",
+  className = "",
+  role = "dialog",
+  label,
+  children,
+}: PopoverProps) {
+  const box = useRef<HTMLDivElement>(null);
+  const [at, setAt] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const place = () => {
+      if (!box.current || !anchor.current) return;
+      const a = anchor.current.getBoundingClientRect();
+      const { offsetWidth: w, scrollHeight: h } = box.current;
+      const below = window.innerHeight - a.bottom - GAP - EDGE;
+      const above = a.top - GAP - EDGE;
+      const under = h <= below || below >= above;
+      const wanted = align === "left" ? a.left : a.right - w;
+      setAt({
+        left: Math.max(EDGE, Math.min(wanted, window.innerWidth - w - EDGE)),
+        top: under ? a.bottom + GAP : Math.max(EDGE, a.top - GAP - Math.min(h, above)),
+        maxHeight: under ? below : above,
+      });
+    };
+    place();
+    const size = new ResizeObserver(place);
+    if (box.current) size.observe(box.current);
+    window.addEventListener("resize", place);
+    return () => {
+      size.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }, [anchor, align]);
+
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const button = anchor.current;
+    const elsewhere = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (!box.current?.contains(target) && !button?.contains(target)) close.current();
+    };
+    window.addEventListener("pointerdown", elsewhere, true);
+    return () => {
+      window.removeEventListener("pointerdown", elsewhere, true);
+      // Only when the keyboard was in here, or went nowhere with it.
+      if (document.activeElement === document.body) button?.focus();
+    };
+  }, [anchor]);
+
+  useKeys((key) => {
+    if (key !== "Escape") return false;
+    onClose();
+    anchor.current?.focus();
+    return true;
+  });
+
+  return createPortal(
+    <div
+      ref={box}
+      className={`popover ${className}`}
+      role={role}
+      aria-label={label}
+      style={at ?? { visibility: "hidden", left: 0, top: 0 }}
+    >
+      {children}
+    </div>,
+    document.body
+  );
+}
+
+export interface MenuItem {
+  label: string;
+  /** A second line or a result: "720p, 60 fps, good". */
+  note?: string;
+  icon?: IconName;
+  /** "Alt F9" */
+  keys?: string;
+  checked?: boolean;
+  disabled?: boolean;
+  run: () => void;
+}
+
+interface MenuProps {
+  anchor: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  align?: "left" | "right";
+  label: string;
+  /** `null` draws a line between groups. */
+  items: (MenuItem | null)[];
+  /** Under the choices, in small letters. */
+  foot?: ReactNode;
+}
+
+/** A menu: arrow keys, Home and End move in it, Enter chooses. */
+export function Menu({ anchor, onClose, align, label, items, foot }: MenuProps) {
+  const list = useRef<HTMLDivElement>(null);
+  const choices = () =>
+    Array.from(list.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+  const ready = useRef(false);
+  useEffect(() => {
+    if (ready.current) return;
+    ready.current = true;
+    choices()[0]?.focus({ preventScroll: true });
+  });
+
+  useKeys((key) => {
+    const all = choices();
+    const at = all.indexOf(document.activeElement as HTMLButtonElement);
+    const to =
+      key === "ArrowDown"
+        ? (at + 1) % all.length
+        : key === "ArrowUp"
+          ? (at <= 0 ? all.length : at) - 1
+          : key === "Home"
+            ? 0
+            : key === "End"
+              ? all.length - 1
+              : -1;
+    if (to < 0) return key === "Tab" ? (onClose(), false) : false;
+    all[to]?.focus();
+    return true;
+  });
+
+  return (
+    <Popover anchor={anchor} onClose={onClose} align={align} className="menu" role="menu" label={label}>
+      <div ref={list}>
+        {items.map((item, i) =>
+          item === null ? (
+            <hr key={i} />
+          ) : (
+            <button
+              key={item.label}
+              type="button"
+              role={item.checked === undefined ? "menuitem" : "menuitemradio"}
+              aria-checked={item.checked}
+              disabled={item.disabled}
+              onClick={() => {
+                onClose();
+                anchor.current?.focus();
+                item.run();
+              }}
+            >
+              {item.icon ? <Icon name={item.icon} /> : item.checked ? <Icon name="ok" /> : null}
+              <span>
+                {item.label}
+                {item.note && <small>{item.note}</small>}
+              </span>
+              {item.keys && <kbd>{item.keys}</kbd>}
+            </button>
+          )
+        )}
+      </div>
+      {foot && <p>{foot}</p>}
+    </Popover>
+  );
+}

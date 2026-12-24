@@ -1,19 +1,28 @@
 export type VideoCodec = "av110_bit" | "hevc10_bit";
+
 /** A Library clip's codec: a capture codec, or H.264 for a clip made by an SDR export. */
 export type ClipCodec = VideoCodec | "h264";
+
 export type CaptureMode = "wgc_game_window" | "dxgi_monitor";
+
 export type ResolutionPreset = "native" | "p1080" | "p1440" | "p2160";
+
 /** Recording quality. "archival" is the step Settings shows as High. */
 export type QualityTier = "compact" | "balanced" | "archival" | "maximum" | "custom";
+
 /**
  * What the recording favours when the game needs the whole graphics card: the game's
  * frame rate ("performance", shown as Game Performance) or the recording's picture
  * ("quality", shown as Sharper Recording). Neither changes the bitrate limit.
  */
 export type EncoderMode = "performance" | "quality";
+
 export type RingStorageMode = "disk_circular" | "ram_only";
+
 export type ToneMapAlgorithm = "bt2390" | "aces" | "mobius";
+
 export type AspectPreset = "original" | "ratio16x9" | "ratio9x16" | "ratio1x1";
+
 export type RecorderState =
   | "off"
   | "idle"
@@ -54,6 +63,9 @@ export interface UploadRecord {
   uploaded_at: string;
 }
 
+/** Where a clip came from. A clip added from the folder, or edited, has no key press. */
+export type ClipOrigin = "replay" | "recording" | "edit" | "added";
+
 export interface ClipRecord {
   id: string;
   title: string;
@@ -75,6 +87,106 @@ export interface ClipRecord {
   markers: HighlightMarker[];
   nit_timeline: PerSecondNitSample[];
   uploads: UploadRecord[];
+  /** When it was played (the end of the footage). Null in old rows: use `created_at`. */
+  recorded_at: string | null;
+  origin: ClipOrigin;
+  /** The clip an edit was made from; it may be gone by now. */
+  source_id: string | null;
+  /** The moment the clip is about, set by hand; null: worked out (`momentOf`). */
+  moment_ms: number | null;
+  /** When the user looked at it in "Go through the night". */
+  reviewed_at: string | null;
+  /** The editor's work on it. The recording itself is never changed by it. */
+  edit: ClipEdit | null;
+  /** How bright Windows showed ordinary white when an HDR clip was recorded. */
+  sdr_white_nits: number | null;
+}
+
+/** A stretch of a game being played while LumaClip ran. */
+export interface PlaySession {
+  id: string;
+  game_name: string;
+  game_exe: string;
+  started_at: string;
+  ended_at: string;
+  /** Parts of it that nothing was recorded of. */
+  gaps: SessionGap[];
+}
+
+export interface SessionGap {
+  from: string;
+  to: string;
+  /** In the user's words ("Paused"). */
+  reason: string;
+}
+
+/** A clip that the storage rule removed. */
+export interface TidiedClip {
+  id: string;
+  title: string;
+  game_name: string;
+  recorded_at: string;
+  file_size_bytes: number;
+}
+
+/** What the storage rule did after a save. */
+export interface TidyReceipt {
+  removed: TidiedClip[];
+  freed_bytes: number;
+  /** False: deleted for good (the drive was nearly full, or has no Recycle Bin). */
+  to_recycle_bin: boolean;
+  /** Entries whose file had been deleted outside LumaClip. */
+  missing: number;
+}
+
+/** A clip that `delete_clips` left alone, and why ("it is open in the editor"). */
+export interface NotDeleted {
+  clip_id: string;
+  title: string;
+  reason: string;
+}
+
+/** Clips that are gone from the Library and not yet from the disk. */
+export interface DeleteBatch {
+  /** For `undo_delete`. */
+  token: string;
+  clip_ids: string[];
+  undo_secs: number;
+  /** False: at least one is on a drive without a Recycle Bin and will be deleted for good. */
+  to_recycle_bin: boolean;
+  kept: NotDeleted[];
+}
+
+/** The storage rule in figures. */
+export interface StorageOutlook {
+  used_bytes: number;
+  starred_bytes: number;
+  /** 0: no limit. */
+  cap_bytes: number;
+  /** How many more clips of the usual size fit; null: cannot be told, or no limit. */
+  room_for: number | null;
+  /** The clips that go first, in that order (at most 12). */
+  next_ids: string[];
+  next_bytes: number;
+  /** Clips that go at the next save, because the limit is already passed. */
+  over_count: number;
+  over_bytes: number;
+  drive: string;
+  drive_free_bytes: number | null;
+}
+
+/** A video in the clips folder that the Library does not know. */
+export interface LostClip {
+  path: string;
+  file_size_bytes: number;
+  modified_ms: number;
+}
+
+/** One of the daily copies of the catalogue. */
+export interface CatalogueCopy {
+  name: string;
+  made_ms: number;
+  clips: number;
 }
 
 /** The storage figures under the Library's sidebar. */
@@ -118,233 +230,6 @@ export type DeleteClipOutcome =
   | { result: "place_is_away"; place: UnreachablePlace }
   | { result: "not_found" };
 
-/** The listed clips that cannot be reached right now, and where they are. */
-export interface OfflineClips {
-  /** Their ids, in list order. */
-  ids: string[];
-  /** Drives and shares that are away, each once, in the order first seen. */
-  drives: string[];
-  /** Folders that were not found on a drive that is there, each once. */
-  folders: string[];
-  /** How many of the clips are on those drives, and how many in those folders. */
-  onDrives: number;
-  inFolders: number;
-  /** Size of the unstarred ones: the storage cap leaves them out. */
-  unstarredBytes: number;
-}
-
-/** Where the clip `id` is when it cannot be reached right now, else null. */
-export function unreachablePlaceOf(unreachable: OfflineState["clips"], id: string): UnreachablePlace | null {
-  return Object.prototype.hasOwnProperty.call(unreachable, id) ? unreachable[id] : null;
-}
-
-/** Windows does not tell `F:\` from `f:\`: the same place written two ways is one place. */
-const hasPlace = (places: string[], place: string) =>
-  places.some((p) => p.toLowerCase() === place.toLowerCase());
-
-export function summarizeOfflineClips(
-  clips: ReadonlyArray<Pick<ClipRecord, "id" | "starred" | "file_size_bytes">>,
-  unreachable: OfflineState["clips"]
-): OfflineClips {
-  const out: OfflineClips = { ids: [], drives: [], folders: [], onDrives: 0, inFolders: 0, unstarredBytes: 0 };
-  for (const c of clips) {
-    const where = unreachablePlaceOf(unreachable, c.id);
-    if (!where) continue;
-    out.ids.push(c.id);
-    const places = where.is_drive ? out.drives : out.folders;
-    if (!hasPlace(places, where.place)) places.push(where.place);
-    if (where.is_drive) out.onDrives += 1;
-    else out.inFolders += 1;
-    if (!c.starred) out.unstarredBytes += Math.max(0, c.file_size_bytes || 0);
-  }
-  return out;
-}
-
-/** "F:\", "F:\ and G:\", or "3 locations": short enough for a heading. */
-export function describeOfflinePlaces(locations: string[]): string {
-  if (locations.length === 0) return "";
-  if (locations.length === 1) return locations[0];
-  if (locations.length === 2) return `${locations[0]} and ${locations[1]}`;
-  return `${locations.length} locations`;
-}
-
-const clipCount = (n: number) => `${n} clip${n === 1 ? "" : "s"}`;
-
-/**
- * The Library's notice about clips that cannot be reached and about a clips drive that is
- * away: a heading and what it means. Null when there is nothing to say.
- *
- * A drive that is away comes back by itself, and its clips are kept until it does. A
- * folder that is gone from a drive that is there is another matter, and the notice says
- * so: when a folder of that name exists again without the files (LumaClip makes one when
- * it saves a clip there), the clips count as deleted and leave the Library.
- */
-export function offlineNotice(
-  offline: OfflineClips,
-  clipsDriveOffline: string | null | undefined
-): { heading: string; body: string } | null {
-  // One spelling of the drive throughout: the one the clips' own entries use, if any.
-  const sameDrive = clipsDriveOffline
-    ? offline.drives.find((d) => d.toLowerCase() === clipsDriveOffline.toLowerCase())
-    : undefined;
-  const clipsAreOnIt = sameDrive !== undefined;
-  const clipsDrive = sameDrive ?? clipsDriveOffline ?? null;
-  const drives = clipsDrive && !clipsAreOnIt ? [clipsDrive, ...offline.drives] : offline.drives;
-  if (drives.length === 0 && offline.folders.length === 0) return null;
-
-  const onlyDrives = offline.folders.length === 0;
-  const onlyFolders = drives.length === 0;
-  const heading = onlyDrives
-    ? `${describeOfflinePlaces(drives)} ${drives.length === 1 ? "is" : "are"} not connected`
-    : onlyFolders
-      ? offline.folders.length === 1
-        ? `Folder not found: ${offline.folders[0]}`
-        : `${offline.folders.length} clip folders were not found`
-      : "Some clips cannot be reached";
-
-  const parts: string[] = [];
-  if (offline.onDrives > 0) {
-    const one = offline.onDrives === 1;
-    // "there" only when the heading names one drive, and that is the one.
-    const where = onlyDrives && drives.length === 1 ? "there" : `on ${describeOfflinePlaces(offline.drives)}`;
-    parts.push(
-      `${clipCount(offline.onDrives)} ${one ? "is" : "are"} stored ${where}. ${one ? "It stays" : "They stay"} in the Library and ${
-        one ? "opens" : "open"
-      } again once ${offline.drives.length === 1 ? "the drive is" : "the drives are"} back.`
-    );
-  }
-  if (offline.inFolders > 0) {
-    const one = offline.inFolders === 1;
-    parts.push(
-      onlyFolders && offline.folders.length === 1
-        ? `${clipCount(offline.inFolders)} ${one ? "was" : "were"} saved there. The folder may have been moved, renamed or deleted: put it back and ${
-            one ? "the clip opens" : "they open"
-          } again.`
-        : `${clipCount(offline.inFolders)} ${one ? "is" : "are"} in ${
-            offline.folders.length === 1
-              ? `a folder that was not found (${offline.folders[0]})`
-              : `${offline.folders.length} folders that were not found`
-          }: moved, renamed or deleted.`
-    );
-    // What happens next is not safe, and the user cannot see it coming. LumaClip makes
-    // the clips folder itself in more than one place (saving a clip, the folder button,
-    // reading settings that point straight at it), so no single cause is named as the
-    // only one.
-    parts.push(
-      offline.folders.length === 1
-        ? `If a folder of that name appears again without the files, ${
-            one ? "this clip is" : "these clips are"
-          } dropped from the Library. LumaClip can make one itself, for example when it saves a clip or opens the clips folder.`
-        : "If one of those folders appears again without its files, the clips that were in it are dropped from the Library. LumaClip can make a folder itself, for example when it saves a clip or opens the clips folder."
-    );
-  }
-  if (clipsDrive) {
-    parts.push(
-      `New clips are saved to ${clipsDrive}${
-        clipsAreOnIt ? " too" : ""
-      }. Saving a clip will fail until it is reconnected or another clips folder is chosen.`
-    );
-  }
-  return { heading, body: parts.join(" ") };
-}
-
-/** What a clip's card says when its file cannot be reached: a short label and the detail. */
-export function offlineBadge(where: UnreachablePlace): { label: string; detail: string } {
-  return where.is_drive
-    ? { label: "Not connected", detail: `The file is on ${where.place}, which is not connected right now` }
-    : { label: "Folder not found", detail: `The folder was not found: ${where.place}` };
-}
-
-/** The question asked before a clip that cannot be reached is taken out of the Library. */
-export function removeEntryQuestion(where: UnreachablePlace): string {
-  return where.is_drive
-    ? `Remove from Library? The file on ${where.place} is not deleted.`
-    : "Remove from Library? No file is deleted: the folder was not found.";
-}
-
-/**
- * What to say after the user asked for a refresh of the Library. Said every time: a
- * refresh that changes nothing on screen otherwise looks like a button that does nothing.
- * `offline` is null when it could not be found out which clips can be reached.
- */
-export function libraryRefreshMessage(total: number, removed: number, offline: OfflineClips | null): string {
-  const removedPart =
-    removed > 0
-      ? `Removed ${clipCount(removed)} whose ${removed === 1 ? "file was" : "files were"} deleted. `
-      : "";
-  if (!offline) {
-    return `${removedPart}The Library was read again (${clipCount(total)}), but LumaClip could not check which drives are connected.`;
-  }
-  if (offline.ids.length > 0) {
-    const n = clipCount(offline.ids.length);
-    if (offline.folders.length === 0) {
-      const one = offline.drives.length === 1;
-      return `${removedPart}${describeOfflinePlaces(offline.drives)} ${one ? "is" : "are"} not connected: ${n} cannot be opened until ${
-        one ? "it is" : "they are"
-      } back.`;
-    }
-    if (offline.drives.length === 0) {
-      return `${removedPart}${n} cannot be opened: ${
-        offline.folders.length === 1
-          ? `the folder ${offline.folders[0]} was not found`
-          : `${offline.folders.length} folders were not found`
-      }.`;
-    }
-    return `${removedPart}${n} cannot be opened: their drive is not connected or their folder was not found.`;
-  }
-  if (removed > 0) return removedPart.trim();
-  return total === 0 ? "Library is up to date: no clips yet." : `Library is up to date: ${clipCount(total)}.`;
-}
-
-/**
- * The same, when the question about the drives has not been answered after a few seconds
- * (a share that is switched off keeps Windows waiting): the list itself is already read.
- */
-export function libraryRefreshPendingMessage(total: number, removed: number): string {
-  const removedPart =
-    removed > 0
-      ? `Removed ${clipCount(removed)} whose ${removed === 1 ? "file was" : "files were"} deleted. `
-      : "";
-  return `${removedPart}The Library was read again (${clipCount(total)}). LumaClip is still checking which drives are connected.`;
-}
-
-/** What to say after a delete was asked for in the Library. */
-export function deleteClipMessage(title: string, outcome: DeleteClipOutcome): string {
-  switch (outcome.result) {
-    case "deleted":
-      return `Deleted "${title}".`;
-    case "entry_removed":
-      return outcome.place.is_drive
-        ? `Removed "${title}" from the Library. Its file was not deleted: ${outcome.place.place} is not connected.`
-        : `Removed "${title}" from the Library. No file was deleted: its folder was not found.`;
-    case "place_is_back":
-      return `Nothing was removed: the place "${title}" was saved in can be reached again. Use the trash button once more if you want the clip deleted.`;
-    case "place_is_away":
-      return outcome.place.is_drive
-        ? `Nothing was deleted: "${title}" is on ${outcome.place.place}, which is not connected. Use the trash button once more to take it out of the Library only.`
-        : `Nothing was deleted: the folder of "${title}" was not found. Use the trash button once more to take it out of the Library only.`;
-    case "not_found":
-      return `"${title}" was already gone from the Library.`;
-  }
-}
-
-/** What to say after the clips that cannot be reached were taken out of the Library. */
-export function removeOfflineMessage(asked: number, removed: number): string {
-  if (removed <= 0) {
-    return `Nothing was removed: ${
-      asked === 1 ? "that clip" : "those clips"
-    } can be reached again or ${asked === 1 ? "was" : "were"} already gone from the Library.`;
-  }
-  if (removed < asked) {
-    const rest =
-      asked - removed === 1
-        ? "the other can be reached again or was already gone"
-        : "the rest can be reached again or were already gone";
-    return `Removed ${removed} of ${clipCount(asked)} from the Library; ${rest}. No file was deleted.`;
-  }
-  return `Removed ${clipCount(removed)} from the Library. No file was deleted.`;
-}
-
 /** What a save in progress is saving: the replay buffer, or a manual recording. */
 export type SaveKind = "replay" | "recording";
 
@@ -353,6 +238,61 @@ export interface SaveInProgress {
   save_id: string;
   kind: SaveKind;
   game_name: string;
+}
+
+/**
+ * What the status light says. Decided in one place (`health.rs`), for the tray and for
+ * this window alike.
+ */
+export type Lamp =
+  | "off"
+  /** Switched on, no game is running. */
+  | "waiting"
+  /** The game has closed; what it left can still be saved. */
+  | "closed"
+  /** Recording, with less ready than the chosen length. */
+  | "filling"
+  | "recording"
+  /** Recording, and something the user asked for is not in it. */
+  | "missing"
+  /** Paused, or a private window is in front. */
+  | "hidden"
+  /** Something should be recorded and nothing is. */
+  | "stopped";
+
+/** What the button next to a problem does about it. */
+export type HealthFix =
+  | "restart_recorder"
+  | "sound_settings"
+  | "key_settings"
+  | "clips_folder"
+  | "picture_settings"
+  | "privacy_settings";
+
+export interface HealthProblem {
+  code: string;
+  /** What follows "last 2:00 ready, " ("without your voice"); empty: a line of its own. */
+  short: string;
+  /** One sentence. */
+  text: string;
+  fix?: HealthFix | null;
+}
+
+/** The state of the recorder as the user reads it. `title` and `line` are shown as they are. */
+export interface RecorderHealth {
+  lamp: Lamp;
+  /** Seconds a save would really hold right now, of the length the user chose. */
+  ready_secs: number;
+  target_secs: number;
+  /** The game being recorded, or the one that has just closed. */
+  game: string | null;
+  frames_arrive: boolean;
+  /** Length of the manual recording under way. */
+  recording_secs: number | null;
+  /** Worst first. */
+  problems: HealthProblem[];
+  title: string;
+  line: string;
 }
 
 export interface DaemonTelemetry {
@@ -392,6 +332,7 @@ export interface DaemonTelemetry {
    * (`save_started`, `save_ended`); this is for a window that was not listening then.
    */
   saves_in_progress?: SaveInProgress[];
+  health: RecorderHealth;
 }
 
 export type RecorderUiEvent =
@@ -401,7 +342,13 @@ export type RecorderUiEvent =
       file_path: string;
       game_name: string;
       duration_ms: number;
+      /** What the user should know about this clip ("without your voice"). */
+      notes: string[];
     }
+  /** A save was asked for and there was nothing to save; `message` says why. */
+  | { kind: "nothing_to_save"; message: string }
+  /** The storage rule removed clips after a save. */
+  | { kind: "library_tidied"; receipt: TidyReceipt }
   | { kind: "thumbnail_ready"; clip_id: string; thumbnail_path: string }
   | {
       kind: "screenshot_saved";
@@ -456,6 +403,110 @@ export interface EditOptions {
   cut_fade?: boolean;
 }
 
+/** The editor's work on a clip, as it is kept with the clip and sent with a job. */
+export interface ClipEdit {
+  /** Version of this shape. */
+  v: number;
+  /** What is kept, in the recording's own time. */
+  start_ms: number;
+  end_ms: number;
+  options: EditOptions;
+  tracks: TrackMixSetting[];
+  tone: ToneMapParams;
+  /** Which file the edit was made on; an edit for another file is not applied. */
+  stamp: EditStamp | null;
+}
+
+export interface EditStamp {
+  file_size_bytes: number;
+  duration_ms: number;
+}
+
+/**
+ * Work that goes on after the click, also when the window is closed. Without `edit` the
+ * edit kept with the clip counts, or the whole clip when there is none.
+ */
+export type JobRequest =
+  /** A version that fits Discord, on the clipboard. Nothing leaves the PC. */
+  | {
+      kind: "copy_for_discord";
+      clip_ids: string[];
+      /** Only the last seconds of each clip. */
+      last_secs?: number | null;
+      edit?: ClipEdit | null;
+      /** Null: the size in Settings. */
+      limit_mb?: number | null;
+    }
+  /** The same version, sent to a channel. */
+  | {
+      kind: "post_to_channel";
+      clip_ids: string[];
+      last_secs?: number | null;
+      edit?: ClipEdit | null;
+      limit_mb?: number | null;
+      webhook_id: string;
+      /** Exactly what is posted above the clip: the user has seen it. */
+      caption: string;
+    }
+  /** A file in the Exports folder. */
+  | { kind: "save_file"; clip_id: string; edit?: ClipEdit | null; output: OutputOptions; keep_hdr: boolean }
+  /** A clip of its own in the Library. */
+  | { kind: "save_as_clip"; clip_id: string; edit?: ClipEdit | null; keep_hdr: boolean }
+  /** The edit becomes the recording. */
+  | { kind: "replace_original"; clip_id: string; edit: ClipEdit; keep_hdr: boolean }
+  /** The same clip in a smaller file. */
+  | { kind: "shrink"; clip_ids: string[]; strength: ShrinkStrength };
+
+export type JobKind = JobRequest["kind"];
+export type JobState = "waiting" | "running" | "done" | "failed" | "cancelled";
+
+export interface JobResult {
+  paths: string[];
+  file_size_bytes: number;
+  width: number;
+  height: number;
+  fps: number;
+  /** It is on the clipboard now. */
+  copied: boolean;
+  /** The posted message. */
+  link: string | null;
+  /** The clip that was made or changed. */
+  clip: ClipRecord | null;
+  /** What the user should know about it. */
+  notes: string[];
+}
+
+/** One job. Sent whole with every `job-changed` event. */
+export interface JobInfo {
+  id: string;
+  kind: JobKind;
+  clip_ids: string[];
+  title: string;
+  state: JobState;
+  /** What it is doing ("Making the copy", "Sending 4 of 18 MB"). */
+  stage: string;
+  /** 0 to 1; null while that is not known. */
+  progress: number | null;
+  result: JobResult | null;
+  error: string | null;
+  can_retry: boolean;
+  created_ms: number;
+}
+
+/** What a copy of a given length would look like. */
+export interface LengthPlan {
+  secs: number;
+  width: number;
+  height: number;
+  fps: number;
+  estimated_size_bytes: number;
+  fits: boolean;
+  /** It fits, with too few bits to look sharp. */
+  soft: boolean;
+  /** The longest length that still gets the next better picture; null: this is the best. */
+  better: { secs: number; height: number; fps: number } | null;
+}
+
 export interface FfmpegStatus {
   found: boolean;
   path?: string | null;
@@ -477,129 +528,6 @@ export interface TrackMixSetting {
   noise_reduction: boolean;
 }
 
-/**
- * The ignore and "always treat as a game" lists hold either a full path (that one program)
- * or a bare file name (every program called that; what older versions stored).
- */
-export const isExePathEntry = (entry: string): boolean => /[\\/]/.test(entry);
-
-/** File name of a list entry, for display. */
-export const exeEntryFileName = (entry: string): string =>
-  entry.trim().split(/[\\/]/).pop() || entry.trim();
-
-/** Quotes off, backslashes, no `\\?\` prefix, no doubled separators. Keeps the case. */
-function cleanExePath(raw: string): string {
-  let entry = raw.trim().replace(/^"+|"+$/g, "").trim().replace(/\//g, "\\");
-  if (/^\\\\\?\\unc\\/i.test(entry)) entry = "\\\\" + entry.slice(8);
-  else if (entry.startsWith("\\\\?\\")) entry = entry.slice(4);
-  const unc = entry.startsWith("\\\\");
-  return (unc ? "\\\\" : "") + entry.slice(unc ? 2 : 0).replace(/\\{2,}/g, "\\");
-}
-
-/** Canonical form of a list entry for comparing (the recorder compares the same way). */
-export const normalizeExeEntry = (entry: string): string => cleanExePath(entry).toLowerCase();
-
-/**
- * Turns what the user typed or pasted into a list entry: a pasted absolute path is kept
- * (so only that copy of the program is meant), anything else becomes "Name.exe". Returns
- * "" for nothing usable, including the bare name `unknown.exe`: that is what LumaClip calls
- * every program Windows will not identify, so listing it would apply to all of them.
- */
-export function parseExeEntry(raw: string): string {
-  let entry = cleanExePath(raw);
-  if (!entry) return "";
-  const isAbsolute = entry.startsWith("\\\\") || /^[a-z]:\\/i.test(entry);
-  if (!isAbsolute) entry = exeEntryFileName(entry);
-  if (!entry) return "";
-  if (!/\.exe$/i.test(entry)) entry += ".exe";
-  if (!isAbsolute && entry.toLowerCase() === "unknown.exe") return "";
-  return entry;
-}
-
-/** Whether two list entries could name the same program (same path, or same file name when either is a bare name). */
-export function exeEntriesOverlap(a: string, b: string): boolean {
-  const na = normalizeExeEntry(a);
-  const nb = normalizeExeEntry(b);
-  if (isExePathEntry(na) && isExePathEntry(nb)) return na === nb;
-  return exeEntryFileName(na) === exeEntryFileName(nb);
-}
-
-/**
- * `unknown.exe` as a bare name is what LumaClip calls every program Windows will not
- * identify (most games with anti-cheat among them). An entry for it, which older versions
- * could create, applies to all of those programs at once. A real file that happens to be
- * called unknown.exe, listed by its path, is an ordinary entry.
- */
-export const isUnidentifiedExeEntry = (entry: string): boolean =>
-  normalizeExeEntry(entry) === "unknown.exe";
-
-/**
- * Applies the edits made to a list in Settings (`edited`, starting from `base`) on top of
- * the list as it is now (`live`). Settings works on a snapshot taken when it opened; the
- * recorder can change these lists meanwhile, and writing the snapshot back would undo that.
- */
-export function mergeListEdits(base: string[], edited: string[], live: string[]): string[] {
-  const baseKeys = new Set(base.map(normalizeExeEntry));
-  const editedKeys = new Set(edited.map(normalizeExeEntry));
-  // Removed by the user here; anything else that is in `live` stays.
-  const merged = live.filter((e) => {
-    const k = normalizeExeEntry(e);
-    return !(baseKeys.has(k) && !editedKeys.has(k));
-  });
-  const have = new Set(merged.map(normalizeExeEntry));
-  for (const e of edited) {
-    const k = normalizeExeEntry(e);
-    if (!baseKeys.has(k) && !have.has(k)) {
-      merged.push(e);
-      have.add(k);
-    }
-  }
-  return merged;
-}
-
-export interface AppLists {
-  ignored: string[];
-  forced: string[];
-}
-
-/**
- * [`mergeListEdits`] for both app lists, keeping the rule the Settings dialog itself keeps:
- * an app the user has just put on "always treat as a game" is not also ignored. The ignore
- * list wins in the recorder, so an ignore entry that only exists in `live` (added while
- * the dialog was open) would otherwise make the new entry do nothing, without a sign of it.
- */
-export function mergeAppLists(base: AppLists, edited: AppLists, live: AppLists): AppLists {
-  const forced = mergeListEdits(base.forced, edited.forced, live.forced);
-  const baseForced = new Set(base.forced.map(normalizeExeEntry));
-  const addedForced = edited.forced.filter((e) => !baseForced.has(normalizeExeEntry(e)));
-  const ignored = mergeListEdits(base.ignored, edited.ignored, live.ignored).filter(
-    (ig) => !addedForced.some((f) => exeEntriesOverlap(ig, f))
-  );
-  return { ignored, forced };
-}
-
-/** Recordings that could not be saved and were set aside by the recorder. */
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
-/**
- * Three-way merge for settings objects: what was changed in `edited` (relative to `base`,
- * the snapshot the editing started from) is applied on top of `live`, the settings as they
- * are now. Everything that was not touched comes from `live`, so a dialog that worked on
- * an old snapshot does not write the rest of it back. Lists and single values are taken
- * whole.
- */
-export function mergeConfigEdits<T>(base: T, edited: T, live: T): T {
-  if (isPlainObject(base) && isPlainObject(edited) && isPlainObject(live)) {
-    const out: Record<string, unknown> = { ...live };
-    for (const key of Object.keys(edited)) {
-      out[key] = mergeConfigEdits(base[key], edited[key], live[key]);
-    }
-    return out as T;
-  }
-  return JSON.stringify(base) === JSON.stringify(edited) ? live : edited;
-}
-
 /** Answer of the host's `resolve_program_path`. */
 export interface ResolvedProgramPath {
   path: string;
@@ -615,6 +543,7 @@ export interface UnsavedRetryInfo {
   last_error: string | null;
 }
 
+/** Recordings that could not be saved and were set aside by the recorder. */
 export interface UnsavedRecordingsInfo {
   count: number;
   total_bytes: number;
@@ -631,13 +560,6 @@ export interface ShrinkClipOutcome {
   note: string | null;
   before_bytes: number;
   after_bytes: number;
-}
-
-/** "120.0 MB to 84.2 MB, 30% smaller": what a shrink saved, in the app's own units. */
-export function shrinkSaving(beforeBytes: number, afterBytes: number): string {
-  const percent =
-    beforeBytes > 0 ? Math.round(((beforeBytes - afterBytes) / beforeBytes) * 100) : 0;
-  return `${formatBytes(beforeBytes)} to ${formatBytes(afterBytes)}, ${percent}% smaller`;
 }
 
 export interface ExportResult {
@@ -682,20 +604,8 @@ export interface DiscordFitPlan {
   below_sharpness_floor?: boolean;
 }
 
-/** Sizes the size-fitter offers as buttons, in MB; any other size can be typed. */
-export const SIZE_CHOICES_MB = [10, 20, 25, 50, 100];
-/** Range of a typed size, in MB. */
-export const CUSTOM_SIZE_MIN_MB = 5;
-export const CUSTOM_SIZE_MAX_MB = 500;
-
-/** A typed size as a whole number of MB within the allowed range, or null. */
-export function parseCustomSizeMb(text: string): number | null {
-  if (!/^\s*\d+\s*$/.test(text)) return null;
-  const mb = Number(text);
-  return mb >= CUSTOM_SIZE_MIN_MB && mb <= CUSTOM_SIZE_MAX_MB ? mb : null;
-}
-
 export type ExportQuality = "smaller" | "balanced" | "best";
+
 export type ExportCodec = "auto" | "h264" | "hevc" | "av1";
 
 /** The Export tab's choices for an SDR export. */
@@ -706,215 +616,6 @@ export interface OutputOptions {
   max_height: number | null;
   /** Reduce to this frame rate if the clip's is higher; null keeps it. */
   max_fps: number | null;
-}
-
-/** NVENC's H.264 encoder cannot take a picture wider or taller than this many pixels. */
-export const H264_MAX_DIMENSION = 4096;
-
-/**
- * The size an SDR export of a `width` x `height` picture comes out at under a height limit,
- * as the exporter computes it: never below 720p, never enlarged, even numbers.
- *
- * `cropRatio` is the ratio (width over height) of the crop that made this picture, or null
- * when it was not cropped. A cropped picture is scaled to the crop's own shape: the crop
- * box is cut to even numbers and is slightly off it.
- */
-export function exportPictureSize(
-  width: number,
-  height: number,
-  maxHeight: number | null,
-  cropRatio: number | null = null
-): { width: number; height: number } {
-  const cap = maxHeight === null ? null : Math.max(720, maxHeight);
-  if (cap === null || height <= cap) return { width, height };
-  const h = cap - (cap % 2);
-  if (cropRatio !== null) {
-    const nearestEven = Math.round((h * cropRatio) / 2) * 2;
-    return { width: Math.min(Math.max(2, nearestEven), Math.max(2, width)), height: h };
-  }
-  const w = Math.max(2, Math.round((width * h) / Math.max(1, height)));
-  return { width: w - (w % 2), height: h };
-}
-
-/** Whether a crop to `ratio` changes a `width` x `height` picture, as the exporter decides it. */
-export function cropApplies(width: number, height: number, ratio: number | null): boolean {
-  return ratio !== null && width >= 4 && height >= 4 && Math.abs(width / height - ratio) >= 0.01;
-}
-
-/**
- * The size of the picture after a crop to `ratio` (width over height; null for none), as
- * the exporter cuts it: the largest even-sized box of that shape inside the picture.
- */
-export function exportCropSize(
-  width: number,
-  height: number,
-  ratio: number | null
-): { width: number; height: number } {
-  const even = (n: number) => n - (n % 2);
-  if (ratio === null || !cropApplies(width, height, ratio)) return { width, height };
-  if (width / height > ratio) {
-    const h = Math.max(2, even(height));
-    return { width: Math.min(Math.max(2, even(Math.round(h * ratio))), even(width)), height: h };
-  }
-  const w = Math.max(2, even(width));
-  return { width: w, height: Math.min(Math.max(2, even(Math.round(w / ratio))), even(height)) };
-}
-
-/** A resolution an export can be scaled down to: the height limit to send and its name. */
-export interface ResolutionChoice {
-  maxHeight: number;
-  label: string;
-}
-
-/**
- * The resolutions a `width` x `height` picture can be scaled down to. A landscape or square
- * picture is named by its height (1080p); an upright one is limited by its long side and
- * named by its size (1080 x 1920), since "1080p" would be read as its width.
- */
-export function resolutionChoices(
-  width: number,
-  height: number,
-  cropRatio: number | null = null
-): ResolutionChoice[] {
-  const upright = height > width;
-  return smallerChoices(upright ? [2560, 1920, 1280] : [1440, 1080, 720], height).map((h) => {
-    const size = exportPictureSize(width, height, h, cropRatio);
-    return { maxHeight: h, label: upright ? `${size.width} x ${size.height}` : `${h}p` };
-  });
-}
-
-/** A limit that is one of `choices`, or none: a limit that would change nothing is dropped. */
-/** A length for a sentence: "45 s", "2 min 20 s". Whole seconds, never "2 min 60 s". */
-export function formatFitDuration(secs: number): string {
-  const whole = Math.max(1, Math.round(secs));
-  if (whole < 90) return `${whole} s`;
-  return `${Math.floor(whole / 60)} min ${whole % 60} s`;
-}
-
-export function limitAmong(limit: number | null | undefined, choices: number[]): number | null {
-  return limit != null && choices.includes(limit) ? limit : null;
-}
-
-export type ExportPresetId = "vertical" | "x" | "youtube_sdr";
-
-/** A ready-made set of Export tab choices for one place a clip is posted. */
-export interface ExportPreset {
-  id: ExportPresetId;
-  label: string;
-  /** The crop the preset sets. `null` leaves the crop as it is. */
-  crop: AspectPreset | null;
-  quality: ExportQuality;
-  codec: ExportCodec;
-  /** Height limit for a landscape or square picture, and for an upright one. */
-  maxHeight: { landscape: number | null; upright: number | null };
-  maxFps: number | null;
-  /** The longest clip and largest file the target takes, where that is known. */
-  maxSeconds: number | null;
-  maxMb: number | null;
-  /** Offered only for HDR clips. */
-  hdrClipsOnly: boolean;
-  summary: string;
-  /** Said when the selection or the file is over a limit. */
-  limitNote: string;
-}
-
-export const EXPORT_PRESETS: ExportPreset[] = [
-  {
-    id: "vertical",
-    label: "Shorts / Reels / TikTok",
-    crop: "ratio9x16",
-    quality: "best",
-    codec: "auto",
-    maxHeight: { landscape: 1080, upright: 1920 },
-    maxFps: 60,
-    maxSeconds: 180,
-    maxMb: null,
-    hdrClipsOnly: false,
-    summary: "Upright 9:16, up to 1080 x 1920 and 60 fps, H.264, Best quality. Drag the picture to choose what the crop keeps.",
-    limitNote: "YouTube Shorts take up to 3 minutes (checked December 2026); Reels and TikTok have limits of their own.",
-  },
-  {
-    id: "x",
-    label: "X",
-    crop: null,
-    quality: "best",
-    codec: "auto",
-    maxHeight: { landscape: 1080, upright: 1920 },
-    maxFps: 60,
-    maxSeconds: 140,
-    maxMb: 512,
-    hdrClipsOnly: false,
-    summary: "Up to 1080p and 60 fps, H.264, Best quality.",
-    limitNote: "Without Premium, X takes up to 2 min 20 s and 512 MB (checked December 2026).",
-  },
-  {
-    id: "youtube_sdr",
-    label: "YouTube (SDR)",
-    crop: null,
-    quality: "best",
-    codec: "auto",
-    maxHeight: { landscape: null, upright: null },
-    maxFps: null,
-    maxSeconds: null,
-    maxMb: null,
-    hdrClipsOnly: true,
-    summary: "Standard-range picture at the recording's size and frame rate, H.264, Best quality. To upload in HDR, use the YouTube tab instead.",
-    limitNote: "",
-  },
-];
-
-/** The Export tab choices `preset` sets for a picture that is upright or not. */
-export function presetChoices(preset: ExportPreset, upright: boolean): OutputOptions {
-  return {
-    quality: preset.quality,
-    codec: preset.codec,
-    max_height: upright ? preset.maxHeight.upright : preset.maxHeight.landscape,
-    max_fps: preset.maxFps,
-  };
-}
-
-/**
- * Whether what `preset` sets is what is in effect. `crop` is the crop in effect ("original"
- * for none) and `sdr` says whether the export is a standard-range one.
- *
- * Two presets can set the same choices (X and the upright preset, for an upright picture),
- * so this cannot say which preset is meant: the editor keeps the one that was clicked and
- * asks here whether it still holds.
- */
-export function presetInEffect(
-  preset: ExportPreset,
-  choices: OutputOptions,
-  crop: AspectPreset,
-  upright: boolean,
-  sdr: boolean
-): boolean {
-  const want = presetChoices(preset, upright);
-  return (
-    sdr &&
-    (preset.crop === null || preset.crop === crop) &&
-    want.quality === choices.quality &&
-    want.codec === choices.codec &&
-    want.max_height === choices.max_height &&
-    want.max_fps === choices.max_fps
-  );
-}
-
-/** What of `preset`'s limits a selection of `seconds`, or a file of `bytes`, is over. */
-export function presetLimitExceeded(
-  preset: ExportPreset,
-  seconds: number,
-  bytes: number | null
-): "length" | "size" | null {
-  // Half a second of slack: lengths are shown in whole seconds, and "2 min 20 s is over
-  // 2 min 20 s" helps no one. Sizes are counted the way the app shows them (1024 x 1024).
-  if (preset.maxSeconds !== null && seconds >= preset.maxSeconds + 0.5) return "length";
-  if (preset.maxMb !== null && bytes !== null && bytes > preset.maxMb * 1024 * 1024) return "size";
-  return null;
-}
-
-/** Heights (and frame rates) an export can be reduced to: those below the clip's own. */
-export function smallerChoices(choices: number[], own: number): number[] {
-  return choices.filter((c) => c < own);
 }
 
 export interface MonitorCapabilityInfo {
@@ -936,6 +637,64 @@ export interface HardwareCapabilities {
   supports_hevc_10bit: boolean;
   supports_split_frame: boolean;
   monitors: MonitorCapabilityInfo[];
+}
+
+/** Start with Windows, as Windows sees it. */
+export interface AutostartState {
+  on: boolean;
+  /** Switched on here and switched off in Task Manager, which wins. */
+  blocked_by_windows: boolean;
+}
+
+export interface VersionInfo {
+  version: string;
+  /** "2026-12-25" */
+  built: string | null;
+  commit: string | null;
+}
+
+/** The three sounds: the key was pressed, the clip is safe, there was nothing to save. */
+export type SoundKind = "pressed" | "saved" | "nothing";
+
+export interface MonitorInfo {
+  /** `video.monitor_id` */
+  id: string;
+  /** `video.monitor_index` */
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  hz: number;
+  hdr: boolean;
+  primary: boolean;
+}
+
+/** What a sound lane of the recording is doing. */
+export interface SoundLane {
+  name: string;
+  /** "Headset (Realtek)", "Discord, TeamSpeak" */
+  source: string | null;
+  recording: boolean;
+  /** Last loudest value in dB; -96 is silence. */
+  peak_db: number;
+}
+
+/** What a click on the status light shows. */
+export interface RecorderReport {
+  game: string | null;
+  since_ms: number | null;
+  recorded_secs: number;
+  clips_saved: number;
+  gaps: SessionGap[];
+  /** "The game's own window, 3840 x 2160, 60 fps, HDR" */
+  picture: string;
+  lanes: SoundLane[];
+  late_frames: number;
+  frames: number;
+  processor_percent: number | null;
+  video_memory_mb: number | null;
+  memory_mb: number;
+  written_bytes: number;
 }
 
 export interface AudioDeviceInfo {
@@ -962,7 +721,9 @@ export interface AppConfig {
     dual_nvenc_split_frame: boolean;
     ten_bit_sdr: boolean;
     capture_cursor: boolean;
+    /** The monitor's place in Windows' list; only counts without `monitor_id`. */
     monitor_index: number;
+    monitor_id?: string | null;
     allow_desktop_recording: boolean;
     ignored_game_executables?: string[];
     /** Executables always treated as games, bypassing automatic detection. */
@@ -988,11 +749,18 @@ export interface AppConfig {
   };
   hotkeys: {
     save_replay: string;
+    /** Saves the last 30 seconds instead of the whole replay. Nobody has it until they set it. */
+    save_last_30?: string | null;
     drop_marker: string;
     toggle_manual_record: string;
     toggle_replay?: string | null;
     /** Saves a picture of the frame being captured; unset on installs from before it existed. */
     take_screenshot?: string | null;
+  };
+  sounds: {
+    enabled: boolean;
+    /** 0 to 100. */
+    volume: number;
   };
   screenshots?: {
     /** For a screenshot taken in HDR: also keep the untouched capture as a JPEG XR file. */
@@ -1014,172 +782,4 @@ export interface AppConfig {
   replay_enabled: boolean;
   onboarding_completed: boolean;
   game_profiles: Record<string, unknown>;
-}
-
-export function formatTimecode(ms: number): string {
-  const totalSec = Math.max(0, ms / 1000);
-  const mins = Math.floor(totalSec / 60);
-  const secs = Math.floor(totalSec % 60);
-  const cs = Math.floor((totalSec * 100) % 100);
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
-}
-
-export function formatBytes(bytes: number): string {
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${bytes} B`;
-}
-
-export const MIN_REPLAY_DURATION_SECS = 15;
-export const MAX_REPLAY_DURATION_SECS = 1200;
-
-export const REPLAY_DURATION_PRESETS: ReadonlyArray<{ secs: number; label: string }> = [
-  { secs: 30, label: "30s" },
-  { secs: 60, label: "1m" },
-  { secs: 120, label: "2m" },
-  { secs: 300, label: "5m" },
-  { secs: 600, label: "10m" },
-  { secs: 1200, label: "20m" },
-];
-
-/** The recording quality steps that come with a fixed bitrate limit, lowest first. */
-export type QualityStep = Exclude<QualityTier, "custom">;
-
-/**
- * Bitrate limit of each quality step in Mbps for AV1, by picture size (1080p, 1440p, 4K)
- * and frame rate (below 100 fps, 100 fps and up). The same table as
- * `VideoConfig::resolve_encode_params` in crates/lumaclip-core/src/config.rs. Both are
- * tested against crates/lumaclip-core/tests/data/recording-bitrates.json: change all three.
- */
-const QUALITY_STEP_LIMITS_MBPS: Record<QualityStep, [[number, number], [number, number], [number, number]]> = {
-  compact: [[8, 12], [14, 21], [22, 33]],
-  balanced: [[12, 18], [20, 30], [32, 48]],
-  archival: [[22, 33], [35, 52], [55, 82]],
-  maximum: [[45, 65], [70, 100], [100, 140]],
-};
-
-/** The quality steps as Settings names them. "archival" is shown as High. */
-export const QUALITY_STEPS: ReadonlyArray<{ tier: QualityStep; name: string; note?: string }> = [
-  { tier: "compact", name: "Compact" },
-  { tier: "balanced", name: "Balanced", note: "Recommended" },
-  { tier: "archival", name: "High" },
-  { tier: "maximum", name: "Maximum" },
-];
-
-export const MIN_CUSTOM_BITRATE_MBPS = 5;
-export const MAX_CUSTOM_BITRATE_MBPS = 200;
-
-/** The two recording priorities as Settings names them, the default first. */
-export const ENCODER_MODES: ReadonlyArray<{ mode: EncoderMode; name: string; note?: string }> = [
-  { mode: "performance", name: "Game Performance", note: "Recommended" },
-  { mode: "quality", name: "Sharper Recording" },
-];
-
-/**
- * The priority these video settings ask for. Settings saved by a version without the
- * setting have none, and a later version may know more names: the recorder then uses
- * Game Performance (`encoder_mode_or_default` in crates/lumaclip-core/src/config.rs),
- * and so does this.
- */
-export function encoderModeOf(video: { encoder_mode?: string | null }): EncoderMode {
-  return video.encoder_mode === "quality" ? "quality" : "performance";
-}
-
-/** A priority as a choice in a list: "Game Performance (Recommended)". */
-export function encoderModeLabel(mode: { name: string; note?: string }): string {
-  return `${mode.name}${mode.note ? ` (${mode.note})` : ""}`;
-}
-
-/**
- * What the chosen priority does to the game and to the recording. Says in both cases
- * that the bitrate limit is not what it changes: that is the setting above it. (Below the
- * limit the two do not spend exactly the same bits, so it promises the limit only.)
- */
-export function describeEncoderMode(video: { encoder_mode?: string | null }): string {
-  return encoderModeOf(video) === "quality"
-    ? "Sharper Recording: every frame is analysed twice and its detail redistributed, for a slightly sharper picture within the same bitrate limit. That work runs on the part of the graphics card your game renders with and needs more video memory, so a game that already uses the whole card can lose frames."
-    : "Game Performance: every frame is encoded once, on the graphics card's dedicated video encoder, which your game does not use. Same bitrate limit; fast scenes are very slightly softer than with Sharper Recording.";
-}
-
-/**
- * The picture height a recording is expected to have: the chosen size, never more than
- * the monitor. With "Native" it is the monitor's height (4K when the monitor is not known).
- */
-export function expectedRecordingHeight(
-  config: AppConfig,
-  hardware: HardwareCapabilities | null
-): number {
-  const monH =
-    hardware?.monitors.find((m) => m.monitor_index === config.video.monitor_index)?.height ?? 2160;
-  if (config.video.resolution === "p1080") return Math.min(monH, 1080);
-  if (config.video.resolution === "p1440") return Math.min(monH, 1440);
-  if (config.video.resolution === "p2160") return Math.min(monH, 2160);
-  return monH;
-}
-
-/**
- * The most a recording may use, in Mbps, with these video settings at picture height
- * `outH`; `tier` asks about another quality step than the chosen one. HEVC gets 30 % more
- * than AV1 for the same picture, also in Custom, so with HEVC this is more than was typed.
- */
-export function recordingBitrateLimitMbps(
-  video: AppConfig["video"],
-  outH: number,
-  tier: QualityTier = video.quality_tier
-): number {
-  const hevcMult = video.codec === "hevc10_bit" ? 1.3 : 1.0;
-  // A name that is not in the table (only Custom, unless the settings come from another
-  // version) is worked out the way Custom is.
-  const limits = tier === "custom" ? undefined : QUALITY_STEP_LIMITS_MBPS[tier];
-  const baseMaxMbps = limits
-    ? limits[outH >= 2000 ? 2 : outH >= 1350 ? 1 : 0][video.fps >= 100 ? 1 : 0]
-    : Math.min(MAX_CUSTOM_BITRATE_MBPS, Math.max(MIN_CUSTOM_BITRATE_MBPS, video.custom_max_bitrate_mbps));
-  return Math.round(Math.fround(baseMaxMbps * Math.fround(hevcMult)));
-}
-
-/** A quality step as a choice in a list: "Balanced · 20 Mbps (Recommended)". */
-export function qualityStepLabel(step: { name: string; note?: string }, mbps: number): string {
-  return `${step.name} · ${mbps} Mbps${step.note ? ` (${step.note})` : ""}`;
-}
-
-/**
- * One sentence on what the chosen quality costs: the bitrate limit, what it was worked
- * out for, and the most a minute of recording can weigh.
- */
-export function describeRecordingBitrate(config: AppConfig, hardware: HardwareCapabilities | null): string {
-  const outH = expectedRecordingHeight(config, hardware);
-  const mbps = recordingBitrateLimitMbps(config.video, outH);
-  const codec = config.video.codec === "hevc10_bit" ? "HEVC" : "AV1";
-  const size =
-    config.video.quality_tier === "custom"
-      ? codec
-      : `${recordingSizeLabel(outH)} ${config.video.fps} FPS ${codec}`;
-  return `Up to ${mbps} Mbps (${size}): at most about ${formatBytes(
-    bytesPerMinuteAtMbps(mbps)
-  )} per minute. Busy scenes use the whole limit, calm ones less.`;
-}
-
-/** "1080p", "1440p", "1600p", "4K": a picture height as it is usually named. */
-export function recordingSizeLabel(outH: number): string {
-  return outH === 2160 ? "4K" : `${outH}p`;
-}
-
-/** The largest size one minute of recording can have at `mbps`, in bytes (video only). */
-export function bytesPerMinuteAtMbps(mbps: number): number {
-  return (mbps * 1_000_000 * 60) / 8;
-}
-
-export function estimateRingFootprintBytes(
-  config: AppConfig,
-  hardware: HardwareCapabilities | null
-): number {
-  const maxBitrateKbps =
-    recordingBitrateLimitMbps(config.video, expectedRecordingHeight(config, hardware)) * 1000;
-  const durationSecs = Math.min(
-    MAX_REPLAY_DURATION_SECS,
-    Math.max(MIN_REPLAY_DURATION_SECS, config.buffer.replay_duration_secs || 120)
-  );
-  const estBytes = durationSecs * (((maxBitrateKbps + 1024) * 1000) / 8);
-  return Math.max(64 * 1024 * 1024, Math.floor((estBytes * 135) / 100));
 }

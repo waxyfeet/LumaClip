@@ -28,7 +28,7 @@ import {
   type ResolutionPreset,
   type VideoCodec,
   mergeConfigEdits,
-} from "../types";
+} from "../old-types";
 import {
   assignExclusiveHotkey,
   findDuplicateHotkeys,

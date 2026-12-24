@@ -51,7 +51,7 @@ import {
   isExePathEntry,
   normalizeExeEntry,
   parseExeEntry,
-} from "../types";
+} from "../old-types";
 import {
   assignExclusiveHotkey,
   findDuplicateHotkeys,

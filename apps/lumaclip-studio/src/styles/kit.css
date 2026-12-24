@@ -1,0 +1,395 @@
+/* The controls from src/kit. */
+
+/* A screen: a top bar and what is below it. */
+.app {
+  display: grid;
+  grid-template-rows: 58px minmax(0, 1fr);
+  height: 100%;
+}
+.top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--line);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: var(--lifted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn:hover:enabled {
+  background: var(--hover);
+}
+.btn.plain {
+  background: none;
+}
+.btn.plain:hover:enabled {
+  background: var(--lifted);
+}
+.btn.main {
+  background: var(--act);
+  color: var(--act-ink);
+  font-weight: 600;
+}
+.btn.main:hover:enabled {
+  background: #fff;
+}
+.btn.main kbd {
+  color: #4a4d52;
+  border-color: #c3c2bd;
+}
+.btn.danger {
+  background: var(--bad);
+  color: var(--bad-ink);
+  font-weight: 600;
+}
+.btn.danger:hover:enabled {
+  background: #ff9489;
+}
+.btn.big {
+  height: 50px;
+  font-size: 16px;
+  border-radius: 10px;
+}
+.btn.square {
+  width: 38px;
+  padding: 0;
+}
+
+/* A button whose work goes on after the click: it fills, then says what to do next. */
+.btn.job {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+.btn.job.working::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: var(--fill);
+  background: var(--edge);
+}
+.btn.main.job.working::before {
+  background: #c9c8c2;
+}
+.btn.job.done {
+  background: var(--live);
+  color: var(--live-ink);
+}
+.btn.job.failed {
+  box-shadow: inset 0 0 0 2px var(--bad);
+}
+
+/* The status light and the button it stands on. */
+.lamp {
+  flex: none;
+}
+.lampbtn {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 42px;
+  padding: 0 12px 0 9px;
+  border-radius: 10px;
+}
+.lampbtn:hover,
+.lampbtn[aria-expanded="true"] {
+  background: var(--lifted);
+}
+.lampbtn b {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* The name of a game may be long: the state after it stays whole for longer. */
+  flex: 0 1 auto;
+}
+.lampbtn span {
+  color: var(--soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 4 auto;
+}
+
+.strip {
+  display: block;
+  width: 100%;
+}
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 12px;
+  width: 440px;
+  flex: 0 1 auto;
+  border-radius: 8px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  color: var(--dim);
+}
+.search:focus-within {
+  border-color: var(--dim);
+}
+.search input {
+  flex: 1;
+  background: none;
+  border: 0;
+  outline: 0;
+  color: var(--ink);
+}
+.search input::placeholder {
+  color: var(--dim);
+}
+.search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.seg {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.seg button {
+  flex: 1;
+  min-height: 36px;
+  padding: 0 13px;
+  text-align: center;
+  color: var(--soft);
+  white-space: nowrap;
+}
+.seg button + button {
+  border-left: 1px solid var(--line);
+}
+.seg button:hover:enabled {
+  background: var(--lifted);
+  color: var(--ink);
+}
+.seg button[aria-pressed="true"],
+.seg button[aria-pressed="true"]:hover {
+  background: #dfe3e6;
+  color: var(--act-ink);
+}
+.seg button:focus-visible {
+  outline-offset: -3px;
+}
+.seg small {
+  display: block;
+  font-size: 12px;
+}
+
+.switch {
+  flex: none;
+  width: 38px;
+  height: 22px;
+  border-radius: 11px;
+  background: var(--edge);
+  position: relative;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #aab0b8;
+  transition: left 0.12s;
+}
+.switch[aria-checked="true"] {
+  background: var(--live);
+}
+.switch[aria-checked="true"]::after {
+  left: 19px;
+  background: #fff;
+}
+
+.popover {
+  position: fixed;
+  z-index: 40;
+  overflow: auto;
+  border-radius: 12px;
+  background: var(--raised);
+  border: 1px solid var(--edge);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+}
+.menu {
+  min-width: 220px;
+  padding: 6px;
+}
+.menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 7px;
+}
+.menu button:hover:enabled,
+.menu button:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+.menu button > span {
+  flex: 1;
+}
+.menu small {
+  display: block;
+  font-size: 13px;
+  color: var(--soft);
+}
+.menu hr {
+  margin: 6px 0;
+}
+.menu p {
+  padding: 8px 10px 6px;
+  font-size: 13px;
+  color: var(--dim);
+}
+
+.cover {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(5, 6, 8, 0.72);
+}
+.dialog {
+  display: flex;
+  flex-direction: column;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 14px;
+  background: var(--raised);
+  border: 1px solid var(--edge);
+  box-shadow: 0 30px 90px #000;
+}
+.dialog:focus-visible {
+  border-radius: 14px;
+}
+.dialog > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 14px 10px 24px;
+}
+.question {
+  width: 460px;
+  padding-bottom: 20px;
+}
+.question > p {
+  padding: 0 24px 20px;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.question > .row {
+  padding: 0 24px;
+}
+
+.toasts {
+  position: fixed;
+  z-index: 80;
+  left: 0;
+  right: 0;
+  bottom: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 0 24px;
+  pointer-events: none;
+}
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 720px;
+  padding: 10px 10px 10px 16px;
+  border-radius: 9px;
+  background: var(--act);
+  color: var(--act-ink);
+  font-weight: 500;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
+  pointer-events: auto;
+}
+.toast.bad {
+  border-left: 5px solid var(--bad);
+}
+.toast span {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.toast button {
+  flex: none;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.toast .away {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: #6b6f75;
+}
+.toast .away:hover {
+  background: #dddcd6;
+  color: inherit;
+}
+
+/* The list behind the button for work under way. */
+.jobs {
+  width: 380px;
+  padding: 8px;
+}
+.jobs li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  align-items: center;
+  padding: 8px 10px;
+}
+.jobs li + li {
+  border-top: 1px solid var(--line);
+}
+.jobs .meter {
+  grid-column: 1 / -1;
+  margin-top: 6px;
+}
+.meter {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--lifted);
+  overflow: hidden;
+}
+.meter i {
+  display: block;
+  height: 100%;
+  background: var(--soft);
+}
+
+@media (max-width: 1180px) {
+  .search kbd,
+  .top .btn kbd {
+    display: none;
+  }
+}

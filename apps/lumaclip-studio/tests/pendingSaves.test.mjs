@@ -264,6 +264,6 @@ test("a save's card follows the Library's filter and search", () => {
 test("the wording names what is being saved", () => {
   is(m.savingMessage("replay"), "Saving replay...");
   is(m.savingMessage("recording"), "Saving recording...");
-  is(m.savedMessage("replay", "Elden Ring", 120_000), "Replay saved: Elden Ring (120.0s)");
-  is(m.savedMessage("recording", "Hades", 61_540), "Recording saved: Hades (61.5s)");
+  is(m.savedMessage("replay", "Elden Ring", 120_000), "Replay saved: Elden Ring, 2:00");
+  is(m.savedMessage("recording", "Hades", 61_540), "Recording saved: Hades, 1:01");
 });

@@ -30,7 +30,7 @@ import {
   type HardwareCapabilities,
   type OfflineClips,
   type UnreachablePlace,
-} from "../types";
+} from "../old-types";
 import {
   pendingSaveMatchesView,
   savingMessage,

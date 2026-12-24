@@ -74,7 +74,7 @@ import {
   type ToneMapAlgorithm,
   type ToneMapParams,
   type TrackMixSetting,
-} from "../types";
+} from "../old-types";
 import { HelpTip } from "./HelpTip";
 
 const SHRINK_HELP =

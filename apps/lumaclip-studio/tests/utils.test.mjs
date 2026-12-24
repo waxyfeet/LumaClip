@@ -1,10 +1,13 @@
-// Tests of the pure helpers in src/types.ts. Run with `npm test`.
+// Tests of the helpers in src/utils that only calculate. Run with `npm test`.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { loadTs } from "./load-ts.mjs";
 
-const m = await loadTs("src/types.ts");
+const m = {};
+for (const part of ["exports", "format", "offline", "recording", "settings"]) {
+  Object.assign(m, await loadTs(`src/utils/${part}.ts`));
+}
 const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
 const same = (actual, expected, label) => assert.deepStrictEqual(actual, expected, label);
 const ok = (value, label) => assert.ok(value, label);
