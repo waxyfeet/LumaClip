@@ -1619,12 +1619,8 @@ impl ClipCatalog {
                 Ok(0) => {}
                 Ok(found) => {
                     tracing::info!("Found under another name: the files of {found} clip(s)");
-                    let is_back = format!(
-                        "UPDATE clips SET taken_back_at = ?2 WHERE id = ?1 AND {}",
-                        Self::IN_LIBRARY
-                    );
                     for (id, _) in still_missing {
-                        if self.conn.execute(&is_back, params![id, now.to_rfc3339()])? > 0 {
+                        if self.is_in_library(&id)? {
                             done.came_back.push(id);
                         }
                     }
@@ -1721,15 +1717,18 @@ impl ClipCatalog {
         })
     }
 
-    /// Calls off every delete that is not finished, for a catalogue that was put back from a
-    /// copy: what was being deleted when the copy was made has been deleted or taken back
-    /// since. Returns how many clips are in the library again.
-    pub fn call_off_deletes(&self) -> Result<usize> {
+    /// For a catalogue that was put back from a copy. What was being deleted when the copy
+    /// was made has been deleted or taken back since: those deletes are called off. And the
+    /// storage rule spares every clip as if it had just come back, because the stars that
+    /// were given since then are not in the copy.
+    pub fn settle_after_copy(&self, now: DateTime<Utc>) -> Result<()> {
         self.surely_written(|| {
-            Ok(self.conn.execute(
-                &format!("UPDATE clips SET {} WHERE trash_batch IS NOT NULL", Self::SHOW_AGAIN),
-                [],
-            )?)
+            let tx = ImmediateTxGuard::begin(&self.conn)?;
+            let deletes = format!("UPDATE clips SET {} WHERE trash_batch IS NOT NULL", Self::SHOW_AGAIN);
+            self.conn.execute(&deletes, [])?;
+            let spared = format!("UPDATE clips SET taken_back_at = ?1 WHERE {}", Self::IN_LIBRARY);
+            self.conn.execute(&spared, params![now.to_rfc3339()])?;
+            tx.commit()
         })
     }
 
@@ -3883,7 +3882,7 @@ mod tests {
         let copy = after_a_crash(&dir);
         assert_eq!(db.undo_delete("batch", Utc::now()).unwrap(), ["a"]);
 
-        assert_eq!(copy.call_off_deletes().unwrap(), 1);
+        copy.settle_after_copy(Utc::now()).unwrap();
         next_start(&copy, &dir, 60 * 24, &mut |file, _| panic!("{}", file.display()));
         assert_eq!(listed(&copy), ["a"]);
     }

@@ -3,7 +3,7 @@
 use crate::db::SCHEMA_VERSION;
 use crate::ClipCatalog;
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Utc};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use std::fs::File;
@@ -141,7 +141,7 @@ impl CopyFile {
         std::fs::copy(&self.path, &unfinished)?;
         std::fs::rename(&unfinished, db_file)?;
         let catalog = ClipCatalog::open(db_file)?;
-        catalog.call_off_deletes()?;
+        catalog.settle_after_copy(Utc::now())?;
         Ok(catalog)
     }
 
@@ -237,7 +237,7 @@ impl ClipCatalog {
         let work = with_suffix(&copy.path, ".tmp");
         std::fs::copy(&copy.path, &work)?;
         let done = Self::open_checked(&work, &mut Vec::new()).and_then(|source| {
-            source.call_off_deletes()?;
+            source.settle_after_copy(Utc::now())?;
             self.copy_to(copy.path.parent().unwrap_or(Path::new("")), now)?;
             match Backup::new(&source.conn, &mut self.conn)?.step(-1)? {
                 StepResult::Done => Ok(()),
@@ -295,7 +295,7 @@ fn read_ahead(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ClipRecord;
+    use crate::{ClipRecord, TidyRules};
     use std::io::{Seek, SeekFrom, Write};
 
     /// A folder of its own with a catalogue and copies.
@@ -673,6 +673,39 @@ mod tests {
         put_aside(&place.db_file(), at("2026-03-15 08:00")).unwrap();
         let cat = copy.put_in_place(&place.db_file()).unwrap();
         assert_eq!((waiting(&cat), cat.clip_count().unwrap()), (0, 5));
+    }
+
+    #[test]
+    fn going_back_to_a_copy_does_not_cost_the_clips_that_got_a_star_since() {
+        let place = Place::new("stars");
+        let mut cat = ClipCatalog::open(&place.db_file()).unwrap();
+        let now = Utc::now();
+        for (id, days) in [("starred-since", 40), ("just-saved", 0)] {
+            let file = place.0.join(format!("{id}.mp4"));
+            std::fs::write(&file, "video").unwrap();
+            let clip = ClipRecord {
+                id: id.into(),
+                file_path: file,
+                file_size_bytes: 700 << 20,
+                created_at: now - chrono::TimeDelta::days(days),
+                ..Default::default()
+            };
+            cat.insert_clip(&clip).unwrap();
+        }
+        let copy = cat.copy_to(&place.copies(), at("2026-03-13 20:11")).unwrap();
+        cat.set_starred(&["starred-since".into()], true).unwrap();
+        let next_save = |cat: &ClipCatalog| {
+            let rules = TidyRules { max_gb: 1, keep: &|id| id == "just-saved", clips_dir: &place.0, now };
+            cat.tidy(&rules, &mut |file| panic!("{}", file.display())).unwrap().over_bytes
+        };
+        assert_eq!(next_save(&cat), 0);
+        cat.go_back_to(&copy, at("2026-03-14 20:11")).unwrap();
+        assert!(next_save(&cat) > 0, "over the limit, and still nothing goes");
+
+        // And when the copy takes the place of a catalogue that was damaged.
+        drop(cat);
+        put_aside(&place.db_file(), at("2026-03-15 08:00")).unwrap();
+        assert!(next_save(&copy.put_in_place(&place.db_file()).unwrap()) > 0);
     }
 
     #[test]
