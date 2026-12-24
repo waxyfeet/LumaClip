@@ -26,12 +26,33 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter1, IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+};
 
 const SHADER_SOURCE: &str = include_str!("shaders/color_convert.hlsl");
-pub const OUTPUT_POOL_SIZE: usize = 3;
-const MAX_SRV_CACHE_ENTRIES: usize = 8;
+/// Converted frames kept for the encoder. A conversion writes the slot that was not
+/// written last, and the recorder hands the slot written last to the encoder again while
+/// the game shows nothing new. The encoder has taken a frame in by the time
+/// `encode_pool_slot` returns, so one slot would do for that; the second is a margin, so
+/// that the picture the encoder had last is never the one being overwritten. (There were
+/// 3 up to 1.1.0. Each holds a frame of video memory, 11 MB at 1440p.)
+pub const OUTPUT_POOL_SIZE: usize = 2;
+/// Views of the textures conversion reads from: the two buffers of a game-window capture,
+/// or the desktop image and its copy with the mouse pointer, and room for one change-over.
+const MAX_SRV_CACHE_ENTRIES: usize = 4;
+/// A view not used for this many conversions belongs to a capture that has ended (another
+/// game, a resized window, a switch to Full Monitor). It is dropped, because it keeps a
+/// whole frame of video memory alive: 29 MB for a 1440p HDR frame.
+const SRV_IDLE_CONVERSIONS: u64 = 16;
 type SrvCacheKey = (usize, u32, u32, i32);
+
+struct CachedSrv {
+    key: SrvCacheKey,
+    srv: ID3D11ShaderResourceView,
+    /// The conversion (counted in `ColorConvertPipeline::conversions`) that last used it.
+    last_used: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -107,6 +128,20 @@ impl GpuDeviceContext {
     pub fn is_device_lost(&self) -> bool {
         unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
+
+    /// The video memory this process holds on the graphics card right now, in MiB, as
+    /// Windows counts it: every texture made on this device, the encoder's own frames and
+    /// whatever the driver adds for them. `None` where Windows cannot tell.
+    pub fn process_video_memory_mb(&self) -> Option<f32> {
+        let adapter: IDXGIAdapter3 = self.adapter.cast().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .ok()?;
+        }
+        Some(info.CurrentUsage as f32 / (1024.0 * 1024.0))
+    }
 }
 
 struct OutputSlot {
@@ -124,7 +159,7 @@ pub struct ConvertedSurface {
     pub shader_time_ms: f32,
 }
 
-/// Manages the 4 compiled HLSL compute shaders, 3-surface P010/NV12 pool, and 64-bin GPU nit histogram.
+/// Manages the 4 compiled HLSL compute shaders, the P010/NV12 output pool, and 64-bin GPU nit histogram.
 pub struct ColorConvertPipeline {
     gpu: GpuDeviceContext,
     cs_scrgb_to_p010: ID3D11ComputeShader,
@@ -135,12 +170,16 @@ pub struct ColorConvertPipeline {
     hist_buffer: ID3D11Buffer,
     hist_uav: ID3D11UnorderedAccessView,
     hist_staging: ID3D11Buffer,
-    srv_cache: Vec<(SrvCacheKey, ID3D11ShaderResourceView)>,
+    srv_cache: Vec<CachedSrv>,
+    /// Counts calls of `convert`; the clock for dropping unused source views.
+    conversions: u64,
     pool: Vec<OutputSlot>,
     out_width: u32,
     out_height: u32,
     out_format: DXGI_FORMAT,
     next_slot: usize,
+    /// See [`Self::last_converted_slot`].
+    last_slot: Option<usize>,
 }
 
 impl ColorConvertPipeline {
@@ -229,19 +268,28 @@ impl ColorConvertPipeline {
             hist_uav,
             hist_staging,
             srv_cache: Vec::with_capacity(MAX_SRV_CACHE_ENTRIES),
+            conversions: 0,
             pool,
             out_width,
             out_height,
             out_format,
             next_slot: 0,
+            last_slot: None,
         };
         pipe.clear_histogram();
         Ok(pipe)
     }
 
-    /// Exposes the 3 pre-allocated output textures so `NvencEncoder` can pre-register them once.
+    /// Exposes the pre-allocated output textures so `NvencEncoder` can pre-register them once.
     pub fn pool_textures(&self) -> Vec<ID3D11Texture2D> {
         self.pool.iter().map(|s| s.texture.clone()).collect()
+    }
+
+    /// The pool slot the last successful [`Self::convert`] wrote, which still holds that
+    /// frame: nothing writes to it before the next conversion. `None` before the first
+    /// conversion and after the pool was rebuilt for another size or format.
+    pub fn last_converted_slot(&self) -> Option<usize> {
+        self.last_slot
     }
 
     pub fn output_dimensions(&self) -> (u32, u32) {
@@ -262,6 +310,8 @@ impl ColorConvertPipeline {
         if self.out_width == out_width && self.out_height == out_height && self.out_format == fmt {
             return Ok(());
         }
+        // The old frames go with the old pool, also if the new one cannot be made.
+        self.last_slot = None;
         self.pool = create_output_pool(&self.gpu.device, out_width, out_height, fmt)?;
         self.srv_cache.clear();
         self.out_width = out_width;
@@ -283,8 +333,13 @@ impl ColorConvertPipeline {
             src_desc.Height,
             src_desc.Format.0,
         );
-        if let Some((_, existing)) = self.srv_cache.iter().find(|(k, _)| *k == key) {
-            return Ok(existing.clone());
+        self.conversions += 1;
+        let now = self.conversions;
+        self.srv_cache
+            .retain(|cached| now - cached.last_used <= SRV_IDLE_CONVERSIONS);
+        if let Some(cached) = self.srv_cache.iter_mut().find(|cached| cached.key == key) {
+            cached.last_used = now;
+            return Ok(cached.srv.clone());
         }
 
         let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
@@ -311,9 +366,18 @@ impl ColorConvertPipeline {
         }
         let srv = srv.context("CreateShaderResourceView returned null")?;
         if self.srv_cache.len() >= MAX_SRV_CACHE_ENTRIES {
-            self.srv_cache.remove(0);
+            // Full: the one unused for longest makes room.
+            if let Some(oldest) = (0..self.srv_cache.len())
+                .min_by_key(|&i| self.srv_cache[i].last_used)
+            {
+                self.srv_cache.remove(oldest);
+            }
         }
-        self.srv_cache.push((key, srv.clone()));
+        self.srv_cache.push(CachedSrv {
+            key,
+            srv: srv.clone(),
+            last_used: now,
+        });
         Ok(srv)
     }
 
@@ -406,6 +470,7 @@ impl ColorConvertPipeline {
             let null_uavs = [None, None, None];
             ctx.CSSetUnorderedAccessViews(0, 3, Some(null_uavs.as_ptr()), None);
 
+            self.last_slot = Some(slot_idx);
             Ok(ConvertedSurface {
                 slot_index: slot_idx,
                 texture: slot.texture.clone(),
@@ -723,6 +788,132 @@ mod tests {
         let cb10 = (512.0 + 896.0 * cb).clamp(64.0, 960.0).round() as u16;
         let cr10 = (512.0 + 896.0 * cr).clamp(64.0, 960.0).round() as u16;
         (y10, cb10, cr10)
+    }
+
+    fn solid_bgra_texture(gpu: &GpuDeviceContext, width: u32, height: u32) -> ID3D11Texture2D {
+        use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        let pixels = vec![0x80u8; (width * height * 4) as usize];
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr() as *const _,
+                SysMemPitch: width * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            gpu.device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                .expect("CreateTexture2D");
+            tex.expect("texture null")
+        }
+    }
+
+    /// Runs where the recorder itself can run (an NVIDIA adapter).
+    #[test]
+    fn the_frame_before_stays_in_its_slot_until_the_next_conversion() {
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return;
+        };
+        let mut pipe = ColorConvertPipeline::new(gpu.clone(), 64, 64, true).expect("pipeline");
+        assert_eq!(pipe.pool_textures().len(), OUTPUT_POOL_SIZE);
+        assert_eq!(OUTPUT_POOL_SIZE, 2);
+        assert_eq!(pipe.last_converted_slot(), None, "nothing converted yet");
+
+        let src = solid_bgra_texture(&gpu, 64, 64);
+        let first = pipe.convert(&src, false, false).expect("convert");
+        assert_eq!(pipe.last_converted_slot(), Some(first.slot_index));
+        let second = pipe.convert(&src, false, false).expect("convert");
+        assert_ne!(second.slot_index, first.slot_index, "the frame before must not be overwritten");
+        assert_eq!(pipe.last_converted_slot(), Some(second.slot_index));
+
+        // Same size and format: the pool and its frames are kept.
+        pipe.reconfigure(64, 64, true).expect("reconfigure to the same");
+        assert_eq!(pipe.last_converted_slot(), Some(second.slot_index));
+        // Another size: a new pool, nothing in it yet.
+        pipe.reconfigure(128, 64, true).expect("reconfigure");
+        assert_eq!(pipe.last_converted_slot(), None);
+        assert_eq!(pipe.pool_textures().len(), OUTPUT_POOL_SIZE);
+    }
+
+    /// Runs where the recorder itself can run (an NVIDIA adapter).
+    #[test]
+    fn views_of_textures_no_longer_captured_are_let_go() {
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return;
+        };
+        let mut pipe = ColorConvertPipeline::new(gpu.clone(), 64, 64, true).expect("pipeline");
+
+        // A capture that alternates between two buffers keeps exactly their two views.
+        let a = solid_bgra_texture(&gpu, 64, 64);
+        let b = solid_bgra_texture(&gpu, 64, 64);
+        for _ in 0..40 {
+            pipe.convert(&a, false, false).expect("convert a");
+            pipe.convert(&b, false, false).expect("convert b");
+        }
+        assert_eq!(pipe.srv_cache.len(), 2);
+
+        // The capture changes to other textures: the old views go once they have been
+        // idle long enough, and with them the last references to the old textures.
+        let c = solid_bgra_texture(&gpu, 64, 64);
+        pipe.convert(&c, false, false).expect("convert c");
+        assert_eq!(pipe.srv_cache.len(), 3, "the old views are still inside their grace period");
+        for _ in 0..SRV_IDLE_CONVERSIONS {
+            pipe.convert(&c, false, false).expect("convert c");
+        }
+        assert_eq!(pipe.srv_cache.len(), 1);
+        let a_raw = a.as_raw() as usize;
+        assert!(pipe.srv_cache.iter().all(|cached| cached.key.0 != a_raw));
+
+        // Never more than the cap, however many textures pass through in a row.
+        let many: Vec<_> = (0..MAX_SRV_CACHE_ENTRIES + 3)
+            .map(|_| solid_bgra_texture(&gpu, 64, 64))
+            .collect();
+        for tex in &many {
+            pipe.convert(tex, false, false).expect("convert");
+            assert!(pipe.srv_cache.len() <= MAX_SRV_CACHE_ENTRIES);
+        }
+        let newest = many.last().expect("made above").as_raw() as usize;
+        assert!(pipe.srv_cache.iter().any(|cached| cached.key.0 == newest));
+    }
+
+    /// Runs where the recorder itself can run (an NVIDIA adapter).
+    #[test]
+    fn windows_reports_this_process_video_memory() {
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return;
+        };
+        let Some(before) = gpu.process_video_memory_mb() else {
+            eprintln!("skipped: Windows does not report video memory for this adapter");
+            return;
+        };
+        assert!(before.is_finite() && before >= 0.0);
+        // 64 MiB of textures made here have to be in the figure while they are alive.
+        // (Not "64 more than before": the figure is the whole process's, and other tests
+        // make and free textures at the same time.)
+        let textures: Vec<_> = (0..4).map(|_| solid_bgra_texture(&gpu, 2048, 2048)).collect();
+        unsafe { gpu.context.Flush() };
+        let with_textures = gpu.process_video_memory_mb().expect("reported a moment ago");
+        assert!(
+            with_textures >= 48.0,
+            "the process holds four 16 MiB textures and Windows reports {with_textures:.1} MiB"
+        );
+        drop(textures);
     }
 
     #[test]

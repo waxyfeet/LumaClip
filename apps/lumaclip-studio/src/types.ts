@@ -5,6 +5,12 @@ export type CaptureMode = "wgc_game_window" | "dxgi_monitor";
 export type ResolutionPreset = "native" | "p1080" | "p1440" | "p2160";
 /** Recording quality. "archival" is the step Settings shows as High. */
 export type QualityTier = "compact" | "balanced" | "archival" | "maximum" | "custom";
+/**
+ * What the recording favours when the game needs the whole graphics card: the game's
+ * frame rate ("performance", shown as Game Performance) or the recording's picture
+ * ("quality", shown as Sharper Recording). Neither changes the bitrate limit.
+ */
+export type EncoderMode = "performance" | "quality";
 export type RingStorageMode = "disk_circular" | "ram_only";
 export type ToneMapAlgorithm = "bt2390" | "aces" | "mobius";
 export type AspectPreset = "original" | "ratio16x9" | "ratio9x16" | "ratio1x1";
@@ -364,6 +370,13 @@ export interface DaemonTelemetry {
   dropped_gops: number;
   replay_enabled: boolean;
   audio_peak_db: number;
+  /**
+   * Video memory the recorder holds on the graphics card, in MiB (0 when Windows cannot
+   * say). This window's own video memory belongs to other processes and is not in it.
+   */
+  gpu_vram_mb: number;
+  /** Recorded frames that were the frame before, encoded again without converting it. */
+  repeated_frames: number;
 }
 
 export type RecorderUiEvent =
@@ -923,6 +936,9 @@ export interface AppConfig {
     quality_tier: QualityTier;
     custom_cq: number;
     custom_max_bitrate_mbps: number;
+    /** "Priority" in Settings. Settings saved before the setting existed have none. */
+    encoder_mode?: EncoderMode;
+    /** `false` turns Temporal AQ on; it only has an effect with `encoder_mode` "quality". */
     zero_cuda_contention: boolean;
     dual_nvenc_split_frame: boolean;
     ten_bit_sdr: boolean;
@@ -1034,6 +1050,38 @@ export const QUALITY_STEPS: ReadonlyArray<{ tier: QualityStep; name: string; not
 
 export const MIN_CUSTOM_BITRATE_MBPS = 5;
 export const MAX_CUSTOM_BITRATE_MBPS = 200;
+
+/** The two recording priorities as Settings names them, the default first. */
+export const ENCODER_MODES: ReadonlyArray<{ mode: EncoderMode; name: string; note?: string }> = [
+  { mode: "performance", name: "Game Performance", note: "Recommended" },
+  { mode: "quality", name: "Sharper Recording" },
+];
+
+/**
+ * The priority these video settings ask for. Settings saved by a version without the
+ * setting have none, and a later version may know more names: the recorder then uses
+ * Game Performance (`encoder_mode_or_default` in crates/lumaclip-core/src/config.rs),
+ * and so does this.
+ */
+export function encoderModeOf(video: { encoder_mode?: string | null }): EncoderMode {
+  return video.encoder_mode === "quality" ? "quality" : "performance";
+}
+
+/** A priority as a choice in a list: "Game Performance (Recommended)". */
+export function encoderModeLabel(mode: { name: string; note?: string }): string {
+  return `${mode.name}${mode.note ? ` (${mode.note})` : ""}`;
+}
+
+/**
+ * What the chosen priority does to the game and to the recording. Says in both cases
+ * that the bitrate limit is not what it changes: that is the setting above it. (Below the
+ * limit the two do not spend exactly the same bits, so it promises the limit only.)
+ */
+export function describeEncoderMode(video: { encoder_mode?: string | null }): string {
+  return encoderModeOf(video) === "quality"
+    ? "Sharper Recording: every frame is analysed twice and its detail redistributed, for a slightly sharper picture within the same bitrate limit. That work runs on the part of the graphics card your game renders with and needs more video memory, so a game that already uses the whole card can lose frames."
+    : "Game Performance: every frame is encoded once, on the graphics card's dedicated video encoder, which your game does not use. Same bitrate limit; fast scenes are very slightly softer than with Sharper Recording.";
+}
 
 /**
  * The picture height a recording is expected to have: the chosen size, never more than

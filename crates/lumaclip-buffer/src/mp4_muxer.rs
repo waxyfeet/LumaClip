@@ -51,15 +51,27 @@ impl SpliceClock {
     }
 }
 
-/// What a single MP4 video track can describe: one size, one codec, HDR or not. The rest of
-/// the colour epoch (SDR white level, mastering metadata) is refreshed twice a second while
-/// recording and changes when the user moves the Windows brightness slider; that is still
-/// one valid stream and must not end the file.
+/// What a single MP4 video track can describe: one size, one codec, HDR or not, and one
+/// stream header. The rest of the colour epoch (SDR white level, mastering metadata) is
+/// refreshed twice a second while recording and changes when the user moves the Windows
+/// brightness slider; that is still one valid stream and must not end the file (the
+/// encoder writes the same header for it).
 fn same_format(a: &GopChunk, b: &GopChunk) -> bool {
     a.width == b.width
         && a.height == b.height
         && a.codec == b.codec
         && a.color_epoch.is_hdr() == b.color_epoch.is_hdr()
+        && same_stream_header(&a.sequence_header, &b.sequence_header)
+}
+
+/// The track stores one copy of the encoder's stream header (`av1C` / `hvcC`), taken from
+/// the first GOP, and a player may decode every sample with it. A setting changed while
+/// recording can start an encoder that writes another one: with HEVC the recording
+/// priority and the quality target do, with AV1 the frame rate does. Frames after such a
+/// change belong in a file of their own. A GOP stored without a header continues the
+/// stream before it.
+fn same_stream_header(a: &[u8], b: &[u8]) -> bool {
+    a.is_empty() || b.is_empty() || a == b
 }
 
 #[derive(Debug, Clone)]
@@ -208,13 +220,20 @@ where
                     video_packets: Vec::new(),
                     audio_packets: Vec::new(),
                     markers: Vec::new(),
-                    sequence_header: Vec::new(),
                     ..gop.clone()
                 });
-            } else if first_format.as_ref().is_some_and(|f| !same_format(f, &gop)) {
-                // One track cannot change size, codec or colour space: the samples after
-                // this point would be decoded with the wrong headers. End the file here.
-                break;
+            } else if let Some(f) = first_format.as_mut() {
+                if !same_format(f, &gop) {
+                    // One track cannot change size, codec, colour space or stream header:
+                    // the samples after this point would be decoded with the wrong
+                    // headers. End the file here.
+                    break;
+                }
+                if f.sequence_header.is_empty() {
+                    // The first GOPs came without a header: compare the rest with the
+                    // first one that has it.
+                    f.sequence_header = gop.sequence_header.clone();
+                }
             }
             gops_muxed += 1;
             let shift_us = splice.enter_gop(&gop);
@@ -2467,6 +2486,46 @@ mod tests {
         let rest = mux_gops_to_mp4(&gops[first.gops_muxed..], &tmp).unwrap();
         assert_eq!(rest.gops_muxed, 2);
         assert_eq!(rest.width, 2560);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// With HEVC, another recording priority or quality target makes the encoder write
+    /// another stream header at the same size. The track holds one header, so the file
+    /// ends there; a GOP that came without a header, or with the same one, continues it.
+    #[test]
+    fn the_file_ends_where_the_encoder_writes_another_stream_header() {
+        let tmp = std::env::temp_dir().join("lumaclip_test_stream_header.mp4");
+        let _ = std::fs::remove_file(&tmp);
+        let with_header = |id: u64, header: Vec<u8>| GopChunk {
+            sequence_header: header,
+            ..test_gop(id, id as i64 * 1_000_000, 1920, None)
+        };
+        let first = make_synthetic_av1_seq_obu(0, 9, 0, 0, 1);
+        let other = make_synthetic_av1_seq_obu(0, 13, 0, 0, 1);
+        assert_ne!(first, other);
+
+        let gops = vec![
+            with_header(0, first.clone()),
+            with_header(1, first.clone()),
+            with_header(2, other.clone()),
+            with_header(3, other.clone()),
+            with_header(4, other.clone()),
+        ];
+        let before = mux_gops_to_mp4(&gops, &tmp).unwrap();
+        assert_eq!(before.gops_muxed, 2);
+        let after = mux_gops_to_mp4(&gops[before.gops_muxed..], &tmp).unwrap();
+        assert_eq!(after.gops_muxed, 3);
+
+        // No header on a GOP: it continues the stream, and the next one that has a header
+        // is compared with the first header seen, also when the first GOP had none.
+        let gaps = vec![
+            with_header(0, Vec::new()),
+            with_header(1, first.clone()),
+            with_header(2, Vec::new()),
+            with_header(3, first.clone()),
+            with_header(4, other),
+        ];
+        assert_eq!(mux_gops_to_mp4(&gaps, &tmp).unwrap().gops_muxed, 4);
         let _ = std::fs::remove_file(&tmp);
     }
 

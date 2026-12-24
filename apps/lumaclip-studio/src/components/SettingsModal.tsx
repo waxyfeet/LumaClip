@@ -18,9 +18,13 @@ import {
   MAX_CUSTOM_BITRATE_MBPS,
   MIN_CUSTOM_BITRATE_MBPS,
   MIN_REPLAY_DURATION_SECS,
+  ENCODER_MODES,
   QUALITY_STEPS,
   REPLAY_DURATION_PRESETS,
+  describeEncoderMode,
   describeRecordingBitrate,
+  encoderModeLabel,
+  encoderModeOf,
   expectedRecordingHeight,
   qualityStepLabel,
   recordingBitrateLimitMbps,
@@ -28,6 +32,7 @@ import {
   type AudioDeviceInfo,
   type CaptureMode,
   type DiscordWebhookTarget,
+  type EncoderMode,
   type FfmpegStatus,
   type HardwareCapabilities,
   type QualityTier,
@@ -767,6 +772,44 @@ export function SettingsModal({
                     )}
                 </div>
 
+                {/* Each of the two dials has its sentence directly under it: Quality (how
+                    large a clip may be) above, Priority (how hard the card works) here. */}
+                <label className="field-row" style={{ gridColumn: "1 / -1" }}>
+                  <span className="field-label-with-tip">
+                    Priority
+                    <HelpTip
+                      text="What the recording favours when your game needs the whole graphics card. This is not the bitrate: Quality sets how large a clip may be, Priority sets how much work the card does on every frame to fill it."
+                      recommendation="Game Performance. Before choosing Sharper Recording, move the Quality setting above up one step (more Mbps): that gains more, and costs your game next to nothing."
+                    />
+                  </span>
+                  <select
+                    value={encoderModeOf(draft.video)}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: { ...draft.video, encoder_mode: e.target.value as EncoderMode },
+                      })
+                    }
+                  >
+                    {ENCODER_MODES.map((choice) => (
+                      <option key={choice.mode} value={choice.mode}>
+                        {encoderModeLabel(choice)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div
+                  style={{
+                    gridColumn: "1 / -1",
+                    fontSize: 11.5,
+                    lineHeight: 1.45,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {describeEncoderMode(draft.video)}
+                </div>
+
                 <label className="field-row">
                   <span className="field-label-with-tip">
                     Capture Mouse Cursor
@@ -868,31 +911,33 @@ export function SettingsModal({
                     </select>
                   </label>
 
-                  <label className="field-row">
-                    <span className="field-label-with-tip">
-                      Zero-CUDA Contention
-                      <HelpTip
-                        text="Keeps encoding strictly on dedicated NVENC media silicon so your in-game FPS is untouched."
-                        recommendation="ON."
+                  {encoderModeOf(draft.video) === "quality" && (
+                    <label className="field-row">
+                      <span className="field-label-with-tip">
+                        Temporal AQ
+                        <HelpTip
+                          text="With the Sharper Recording priority: also moves detail towards the parts of the picture that stay still from frame to frame. A little sharper in slow scenes, and more work on the part of the graphics card your game renders with."
+                          recommendation="OFF."
+                        />
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={!draft.video.zero_cuda_contention}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            video: { ...draft.video, zero_cuda_contention: !e.target.checked },
+                          })
+                        }
                       />
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={draft.video.zero_cuda_contention}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          video: { ...draft.video, zero_cuda_contention: e.target.checked },
-                        })
-                      }
-                    />
-                  </label>
+                    </label>
+                  )}
 
                   <label className="field-row">
                     <span className="field-label-with-tip">
                       Dual-NVENC Split-Frame
                       <HelpTip
-                        text="Uses both hardware encoder engines on RTX 4070 Ti / 4080 / 4090 / 5080 / 5090 for faster 1440p/4K encoding."
+                        text="Lets the two hardware encoders of an RTX 4070 Ti / 4080 / 4090 / 5080 / 5090 share each frame. With the Game Performance priority that happens only where one encoder cannot keep up, such as 4K at 120 FPS; with Sharper Recording, from 1440p up. A split frame is a little less sharp, and a second encoder takes more video memory."
                         recommendation="ON."
                       />
                     </span>

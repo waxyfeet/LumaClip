@@ -67,6 +67,11 @@ pub struct DxgiOutputCapturer {
     /// `false` on a rotated display: the pointer position is reported in the rotated
     /// desktop's coordinates while the image is not rotated, so it would land elsewhere.
     pointer_drawable: bool,
+    /// See [`Self::frame_serial`].
+    frame_serial: u64,
+    /// The texture handed out last (its address; `0` for none), to notice a change
+    /// between the plain desktop image and the copy with the pointer on it.
+    last_handed_out: usize,
 }
 
 /// Backoff between attempts to re-create the desktop duplication: 250 ms doubling to 2 s.
@@ -112,6 +117,8 @@ impl DxgiOutputCapturer {
             last_color_poll: Instant::now(),
             cursor: None,
             pointer_drawable: true,
+            frame_serial: 0,
+            last_handed_out: 0,
         };
         cap.recreate_duplication()?;
         // After the duplication: creating a capturer is retried several times a second
@@ -142,6 +149,14 @@ impl DxgiOutputCapturer {
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// A number that changes whenever [`Self::acquire_latest_texture`] hands out another
+    /// picture than the time before (a new desktop image, the mouse pointer redrawn, the
+    /// pointer gone), and stays the same while nothing on the display changed. Never equal
+    /// to a number from another capturer.
+    pub fn frame_serial(&self) -> u64 {
+        self.frame_serial
     }
 
     pub fn recreate_duplication(&mut self) -> Result<()> {
@@ -298,12 +313,14 @@ impl DxgiOutputCapturer {
                         && frame_info.AccumulatedFrames == 0
                         && self.last_texture.is_some());
                     let mut update_res = Ok(());
+                    let mut new_image = false;
                     if should_copy {
                         if let Some(res) = resource {
                             if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
                                 // Copy to our persistent VRAM texture so we can ReleaseFrame immediately
                                 // and never stall DWM presentation!
                                 update_res = self.update_cached_texture(&tex);
+                                new_image = update_res.is_ok();
                             }
                         }
                     }
@@ -312,11 +329,11 @@ impl DxgiOutputCapturer {
                     // Always release the DXGI frame on every Ok(()) path before propagating errors
                     let _ = dupl.ReleaseFrame();
                     update_res?;
-                    Ok(self.frame_with_pointer())
+                    Ok(self.hand_out(new_image))
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     // Screen didn't change since last tick; reuse latest cached VRAM frame (CFR smooth!)
-                    Ok(self.frame_with_pointer())
+                    Ok(self.hand_out(false))
                 }
                 Err(e)
                     if e.code() == DXGI_ERROR_DEVICE_REMOVED
@@ -397,6 +414,22 @@ impl DxgiOutputCapturer {
         if let Err(e) = overlay.set_shape(&self.gpu.device, &image) {
             tracing::debug!("Could not upload the mouse pointer shape ({e:#}); keeping the last one");
         }
+    }
+
+    /// Hands out [`Self::frame_with_pointer`] and moves [`Self::frame_serial`] on when the
+    /// picture is not the one handed out last time: `new_image` (a desktop image was just
+    /// copied), the pointer was redrawn, or another texture is handed out (the pointer
+    /// appeared or went, so the plain image and the copy changed places).
+    fn hand_out(&mut self, new_image: bool) -> Option<ID3D11Texture2D> {
+        let draws_before = self.cursor.as_ref().map(CursorOverlay::draws);
+        let frame = self.frame_with_pointer();
+        let draws_after = self.cursor.as_ref().map(CursorOverlay::draws);
+        let handed_out = frame.as_ref().map_or(0, |tex| tex.as_raw() as usize);
+        if new_image || draws_after != draws_before || handed_out != self.last_handed_out {
+            self.frame_serial = crate::next_frame_serial();
+        }
+        self.last_handed_out = handed_out;
+        frame
     }
 
     /// The frame to hand on: the cached desktop image, with the mouse pointer drawn on a
@@ -498,6 +531,44 @@ mod tests {
 
     /// Runs only where the recorder itself can run (NVIDIA adapter, a desktop to duplicate):
     /// the real pointer of this desktop, drawn by the real driver.
+    #[test]
+    fn monitor_capture_numbers_its_pictures() {
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return;
+        };
+        let Ok(mut cap) = DxgiOutputCapturer::new(gpu.clone(), 0, true) else {
+            eprintln!("skipped: the desktop cannot be duplicated here");
+            return;
+        };
+        // What the recorder relies on to skip converting a picture twice: while the
+        // number stays, the very same texture is handed out; a new number is a higher one.
+        let started = Instant::now();
+        let mut last: Option<(u64, usize)> = None;
+        let (mut ticks, mut pictures) = (0u32, 0u32);
+        while started.elapsed() < Duration::from_millis(600) {
+            if let Some(frame) = cap.acquire_latest_texture().expect("acquire") {
+                ticks += 1;
+                let serial = cap.frame_serial();
+                assert_ne!(serial, 0, "a picture was handed out without a number");
+                let raw = frame.as_raw() as usize;
+                match last {
+                    Some((prev_serial, prev_raw)) if serial == prev_serial => {
+                        assert_eq!(raw, prev_raw, "the same number for another texture");
+                    }
+                    Some((prev_serial, _)) => {
+                        assert!(serial > prev_serial, "numbers only go up");
+                        pictures += 1;
+                    }
+                    None => pictures += 1,
+                }
+                last = Some((serial, raw));
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        eprintln!("monitor capture: {ticks} ticks, {pictures} different pictures");
+    }
+
     #[test]
     fn monitor_capture_draws_the_pointer_and_nothing_else() {
         use crate::cursor_overlay::test_support::read_back;
