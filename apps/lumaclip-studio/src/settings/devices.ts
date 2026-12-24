@@ -68,3 +68,12 @@ export const useMicrophones = (): AudioDeviceInfo[] | null => useDevices(listMic
 /** What the recorder says is wrong right now with something a row is about. */
 export const useProblem = (isIt: (problem: HealthProblem) => boolean): string | undefined =>
   useStore(telemetry, (t) => t?.health.problems.find(isIt)?.text);
+
+/** What the recorder says about keys, as one text: a list would be a new one every second. */
+export const useSaidAboutKeys = (): string[] =>
+  useStore(telemetry, (t) =>
+    [
+      ...(t?.hotkey_warnings ?? []),
+      ...(t?.health.problems ?? []).filter((p) => p.fix === "key_settings").map((p) => p.text),
+    ].join("\n")
+  ).split("\n");

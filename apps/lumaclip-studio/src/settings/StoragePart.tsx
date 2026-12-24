@@ -17,8 +17,11 @@ const MAX_LIMIT_GB = 2000;
 /** Long enough for a number that is being typed to be finished. */
 const TYPING_MS = 250;
 
-/** What a limit would mean; null while that is being worked out. */
-export function useOutlook(capGb: number): StorageOutlook | null {
+/**
+ * What a limit would mean; null while that is being worked out. Asked again when `folder`,
+ * the saved one, is another: the free space is that of its drive.
+ */
+export function useOutlook(capGb: number, folder = ""): StorageOutlook | null {
   const [outlook, setOutlook] = useState<StorageOutlook | null>(null);
   useEffect(() => {
     let gone = false;
@@ -34,7 +37,7 @@ export function useOutlook(capGb: number): StorageOutlook | null {
       gone = true;
       window.clearTimeout(timer);
     };
-  }, [capGb]);
+  }, [capGb, folder]);
   return outlook;
 }
 

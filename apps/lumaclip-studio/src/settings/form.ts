@@ -134,6 +134,7 @@ export function useSettingsForm() {
     const base = { ...now.saved, start_with_windows: written.start_with_windows };
     try {
       await saveConfigEdits(base, withCleanPaths(now.draft));
+      if (now.draft.start_with_windows !== written.start_with_windows) await readAutostart();
     } catch (e) {
       await Promise.all([readConfig().catch(console.error), readAutostart()]);
       throw e;

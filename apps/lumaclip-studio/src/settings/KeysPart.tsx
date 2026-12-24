@@ -1,8 +1,7 @@
 import { useState } from "react";
-import { telemetry } from "../state/recorder";
-import { useStore } from "../state/store";
 import { clock } from "../utils/format";
 import { HOTKEYS, hotkeyAction, keyWarning, sharesKeyWith, type HotkeyField } from "../utils/hotkeys";
+import { useSaidAboutKeys } from "./devices";
 import { useForm } from "./form";
 import { KeyField } from "./KeyField";
 import { Part, Row } from "./Row";
@@ -16,12 +15,6 @@ const ROW_OF: Record<HotkeyField, RowId> = {
   take_screenshot: "key-picture",
   toggle_replay: "key-replay",
 };
-
-/** What the recorder says about keys, as one text: a list would be a new one every second. */
-const useSaidAboutKeys = () =>
-  useStore(telemetry, (t) =>
-    [...(t?.hotkey_warnings ?? []), ...(t?.health.problems ?? []).filter((p) => p.fix === "key_settings").map((p) => p.text)].join("\n")
-  ).split("\n");
 
 export function KeysPart() {
   const { draft, saved, change } = useForm();

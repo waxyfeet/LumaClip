@@ -31,6 +31,9 @@ export function clipsRoot(chosen: string): string {
   return last === "lumaclip" ? path : `${path.replace(/\\$/, "")}\\LumaClip`;
 }
 
+/** "the last 2 minutes", "the last minute". */
+export const lastName = (secs: number): string => `the last ${lengthName(secs).replace(/^1 (?=minute$)/, "")}`;
+
 /** What the settings add up to, in one sentence. */
 export function summary(config: AppConfig): Piece[] {
   const plain = (text: string): Piece => ({ text, strong: false });
@@ -63,7 +66,7 @@ export function summary(config: AppConfig): Piece[] {
 
   return [
     plain("LumaClip keeps "),
-    strong(`the last ${lengthName(config.buffer.replay_duration_secs).replace(/^1 (?=minute$)/, "")}`),
+    strong(lastName(config.buffer.replay_duration_secs)),
     plain(" of your game"),
     ...(config.video.allow_desktop_recording ? [plain(", or "), strong("of the desktop"), plain(" when no game runs")] : []),
     plain(", "),
