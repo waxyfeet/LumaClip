@@ -197,13 +197,6 @@ export interface CatalogueCopy {
   clips: number;
 }
 
-/** The storage figures under the Library's sidebar. */
-export interface StorageStats {
-  /** Every unstarred clip, whether or not its file can be reached right now. */
-  unstarred_bytes: number;
-  cap_gb: number;
-}
-
 /** A place a clip's file is in that cannot be reached right now. */
 export interface UnreachablePlace {
   /** The drive or share (`F:\`) when that is what is away, else the folder. Never empty. */
@@ -225,18 +218,6 @@ export interface OfflineState {
   /** The drive new clips are saved to, when it is not connected right now. */
   clips_drive_offline?: string | null;
 }
-
-/**
- * What deleting a clip from the Library did. The delete is sent with the question the
- * user answered (delete the file, or remove the entry and leave the file), and when that
- * no longer fits the clip, nothing is changed.
- */
-export type DeleteClipOutcome =
-  | { result: "deleted" }
-  | { result: "entry_removed"; place: UnreachablePlace }
-  | { result: "place_is_back" }
-  | { result: "place_is_away"; place: UnreachablePlace }
-  | { result: "not_found" };
 
 /** What a save in progress is saving: the replay buffer, or a manual recording. */
 export type SaveKind = "replay" | "recording";
@@ -579,55 +560,10 @@ export interface UnsavedRecordingsInfo {
 /** How much smaller "Shrink Recording" should make the file. */
 export type ShrinkStrength = "light" | "strong";
 
-/** What `shrink_clip` did. `shrunk: false`: the recording was left as it was (see `note`). */
-export interface ShrinkClipOutcome {
-  clip: ClipRecord;
-  shrunk: boolean;
-  note: string | null;
-  before_bytes: number;
-  after_bytes: number;
-}
-
-export interface ExportResult {
-  output_path: string;
-  file_size_bytes: number;
-  copied_to_clipboard: boolean;
-  /** Real duration of the written file. */
-  duration_ms: number;
-  /** Source ranges actually written; a stream-copied trim starts on the keyframe before the in-point. */
-  kept_segments_ms: [number, number][];
-  speed: number;
-  /** True when the video was copied bit-exact (no re-encode). */
-  video_stream_copied: boolean;
-  /** True when an HDR clip was tone-mapped by the CPU fallback instead of the GPU. */
-  tonemap_cpu_fallback?: boolean;
-  /** Why the GPU attempt failed, when the export fell back to the CPU tone-mapper. */
-  tonemap_fallback_cause?: "filter_missing" | "attempt_failed" | null;
-  /** FFmpeg video encoder that wrote the file, or "copy" for a stream copy. */
-  video_encoder?: string | null;
-}
-
 export interface DiscordWebhookTarget {
   id: string;
   name: string;
   has_secret: boolean;
-}
-
-export type SettingsTab = "video" | "audio" | "buffer" | "sharing";
-
-export interface DiscordFitPlan {
-  out_width: number;
-  out_height: number;
-  out_fps: number;
-  video_bitrate_kbps: number;
-  audio_bitrate_kbps: number;
-  estimated_size_bytes: number;
-  /** False when the selection cannot fit the limit at any acceptable quality. */
-  fits_limit?: boolean;
-  /** Longest selection (seconds, after speed changes) that would fit the limit. */
-  max_fit_duration_secs?: number;
-  /** True when the clip fits, but 720p gets too few bits to look sharp. */
-  below_sharpness_floor?: boolean;
 }
 
 export type ExportQuality = "smaller" | "balanced" | "best";

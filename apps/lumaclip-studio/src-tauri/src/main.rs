@@ -34,7 +34,7 @@ use lumaclip_core::{
     chrono, is_safe_id, resolve_storage_layout, unreachable_clips, AppConfig, AudioTrackMeta,
     ClipHold, PlaySession, SessionGap,
     ClipCatalog, ClipCodec, ClipOrigin,
-    ClipQuery, ClipRecord, ConfirmedDelete, DaemonTelemetry,
+    ClipQuery, ClipRecord, DaemonTelemetry,
     DiscordWebhookTarget, HighlightMarker, LumaClipPaths, PerSecondNitSample, UnreachablePlace,
 };
 use lumaclip_daemon::{
@@ -274,8 +274,6 @@ fn main() {
         })
         .on_window_event(main_window::on_event)
         .invoke_handler(tauri::generate_handler![
-            autostart::get_autostart_enabled,
-            autostart::set_autostart_enabled,
             commands::recorder::get_media_base_url,
             commands::recorder::get_daemon_telemetry,
             commands::recorder::daemon_save_replay,
@@ -285,7 +283,6 @@ fn main() {
             commands::recorder::daemon_toggle_manual_record,
             commands::recorder::daemon_set_replay_enabled,
             commands::recorder::ignore_game_exe,
-            commands::recorder::capture_test_clip,
             commands::recorder::set_hotkeys_suspended,
             commands::recorder::get_unsaved_recordings,
             commands::recorder::open_unsaved_recordings_folder,
@@ -306,15 +303,10 @@ fn main() {
             commands::settings::export_diagnostics_zip,
             commands::clips::list_clips,
             commands::clips::reconcile_library,
-            commands::clips::star_clip,
             commands::clips::rename_clip,
-            commands::clips::delete_clip,
             commands::clips::remove_offline_clips,
             commands::clips::get_offline_state,
-            commands::clips::get_storage_stats,
-            commands::clips::prune_unstarred,
             commands::clips::open_clips_folder,
-            commands::clips::open_exports_folder,
             commands::editor::prepare_clip_editor,
             commands::editor::prepare_editor_audio,
             commands::editor::prepare_editor_filmstrip,
@@ -335,7 +327,6 @@ fn main() {
             commands::jobs::cancel_job,
             commands::jobs::retry_job,
             commands::jobs::dismiss_job,
-            commands::library::get_clip,
             commands::library::set_clips_starred,
             commands::library::set_clip_moment,
             commands::library::mark_clips_reviewed,

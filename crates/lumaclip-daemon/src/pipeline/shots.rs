@@ -3,7 +3,7 @@
 use super::*;
 
 /// Said when a screenshot is asked for while no game (or desktop) is being captured.
-pub(super) const SCREENSHOT_NOT_CAPTURING: &str = "nothing is being captured right now";
+pub(super) const SCREENSHOT_NOT_CAPTURING: &str = "nothing is being recorded right now";
 /// How long a screenshot waits for a frame, and then for the graphics card to copy it out.
 pub(super) const SCREENSHOT_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Each screenshot being saved holds a full frame in memory (66 MB for 4K HDR).
@@ -31,16 +31,16 @@ pub(super) fn fail_screenshot(reply: ScreenshotReply, ui_notifier: &UiNotifier, 
     tracing::info!("No screenshot taken: {why}");
     match reply {
         Some(tx) => {
-            let _ = tx.send(Err(anyhow!("No screenshot taken: {why}")));
+            let _ = tx.send(Err(anyhow!("{why}")));
         }
         None => ui_notifier.notify(DaemonUiEvent::PipelineError {
-            message: format!("No screenshot taken: {why}."),
+            message: format!("No picture was taken: {why}."),
         }),
     }
 }
 
 /// Saves a screenshot whose frame the graphics card has finished copying: reads the
-/// pixels, writes the files, adds the library entry, then makes the thumbnail.
+/// pixels, writes the files and adds the library entry.
 pub(super) fn spawn_screenshot_worker(
     shot: ScreenshotInFlight,
     cfg: AppConfig,
@@ -69,13 +69,12 @@ pub(super) fn spawn_screenshot_worker(
                 Ok(record) => record,
                 Err(e) => {
                     tracing::error!("Screenshot failed: {e:#}");
+                    let message = about_a_failed("picture", &e, &cfg);
                     match reply {
                         Some(tx) => {
-                            let _ = tx.send(Err(e.context("Screenshot failed")));
+                            let _ = tx.send(Err(anyhow!(message)));
                         }
-                        None => ui_notifier.notify(DaemonUiEvent::PipelineError {
-                            message: format!("Screenshot failed: {e:#}"),
-                        }),
+                        None => ui_notifier.notify(DaemonUiEvent::PipelineError { message }),
                     }
                     return;
                 }
@@ -89,29 +88,14 @@ pub(super) fn spawn_screenshot_worker(
             );
             match reply {
                 Some(tx) => {
-                    let _ = tx.send(Ok((record.id.clone(), record.file_path.clone())));
+                    let _ = tx.send(Ok((record.id, record.file_path)));
                 }
                 None => ui_notifier.notify(DaemonUiEvent::ScreenshotSaved {
-                    screenshot_id: record.id.clone(),
+                    screenshot_id: record.id,
                     file_path: record.file_path.to_string_lossy().into_owned(),
-                    game_name: record.game_name.clone(),
+                    game_name: record.game_name,
                     is_hdr: record.is_hdr,
                 }),
-            }
-
-            // The thumbnail comes last: the screenshot is saved without it.
-            let thumb = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                make_screenshot_thumbnail(&record, &cfg, &paths)
-            }));
-            match thumb {
-                Ok(Ok(thumb_path)) => {
-                    ui_notifier.notify(DaemonUiEvent::ScreenshotThumbnailReady {
-                        screenshot_id: record.id,
-                        thumbnail_path: thumb_path.to_string_lossy().into_owned(),
-                    })
-                }
-                Ok(Err(e)) => tracing::warn!("No thumbnail for screenshot {}: {e:#}", record.id),
-                Err(_) => tracing::error!("Making the thumbnail of screenshot {} crashed", record.id),
             }
         });
     match spawned {
@@ -122,7 +106,7 @@ pub(super) fn spawn_screenshot_worker(
             tracing::error!("Could not start the screenshot thread: {e}");
             if from_hotkey {
                 spawn_failure_notifier.notify(DaemonUiEvent::PipelineError {
-                    message: "Screenshot failed: could not start saving it.".into(),
+                    message: format!("The picture was not saved: the save could not be started ({e})"),
                 });
             }
             None

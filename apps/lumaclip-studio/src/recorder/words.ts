@@ -3,7 +3,7 @@
 import type { ClipRecord, RecorderReport, SessionGap, StorageOutlook } from "../types";
 import { playedAt } from "../utils/clips";
 import { timeOfDay } from "../utils/evenings";
-import { clock, count, formatBytes } from "../utils/format";
+import { about, clock, count, formatBytes } from "../utils/format";
 
 /** "48 seconds", "31 minutes", "1 hour 12 minutes" */
 export function howLong(secs: number): string {
@@ -53,7 +53,7 @@ export function storageLine(outlook: StorageOutlook): string {
   const drive = `Drive ${outlook.drive.replace(/\\+$/, "")}`;
   if (outlook.cap_bytes > 0 && outlook.room_for !== null) {
     return outlook.room_for > 0
-      ? `${drive}, room for about ${count(outlook.room_for, "more clip")}`
+      ? `${drive}, room for about ${count(about(outlook.room_for), "more clip")}`
       : `${drive}, full: the oldest clip without a star makes room for each new one`;
   }
   return outlook.drive_free_bytes === null ? drive : `${drive}, ${formatBytes(outlook.drive_free_bytes)} free`;

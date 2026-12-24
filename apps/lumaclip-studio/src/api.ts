@@ -64,8 +64,6 @@ export const playLastSeconds = (secs: number) => invoke<string>("play_last_secon
 export const trialRecording = (on: boolean) => invoke<void>("trial_recording", { on });
 /** A picture of the frame that is being recorded, as with the key. */
 export const takePicture = () => invoke<void>("take_picture");
-/** Records the screen for four seconds and saves it: gives the clip's id. */
-export const captureTestClip = () => invoke<string>("capture_test_clip");
 /** Puts the running game on the list of programs that are never recorded. */
 export const ignoreProgram = (exe: string) => invoke<void>("ignore_game_exe", { exeName: exe });
 /** While a key is being chosen in Settings the program must not take it. */
@@ -83,7 +81,6 @@ export const getMediaBase = () => invoke<string>("get_media_base_url");
 export const setLibraryVisible = (visible: boolean) => invoke<void>("library_visible", { visible });
 export const listClips = () =>
   invoke<ClipRecord[]>("list_clips", { query: { hdr_only: false, starred_only: false } });
-export const getClip = (clipId: string) => invoke<ClipRecord | null>("get_clip", { clipId });
 /** Drops entries whose files were deleted elsewhere; says how many. */
 export const reconcileLibrary = (force: boolean) => invoke<number>("reconcile_library", { force });
 export const getOfflineState = () => invoke<OfflineState>("get_offline_state");
@@ -118,7 +115,6 @@ export const listCatalogueCopies = () => invoke<CatalogueCopy[]>("list_catalogue
 export const restoreCatalogueCopy = (name: string) =>
   invoke<number>("restore_catalogue_copy", { name });
 export const openClipsFolder = () => invoke<void>("open_clips_folder");
-export const openExportsFolder = () => invoke<void>("open_exports_folder");
 
 // --- The editor ---
 

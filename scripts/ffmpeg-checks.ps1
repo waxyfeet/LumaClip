@@ -5,12 +5,14 @@
 # The parts of FFmpeg LumaClip uses that a build can be made without (the ones every build
 # has, such as trim or volume, are not listed). A build without one of these still starts,
 # so the release would look fine and fall short later on the user's machine: no libplacebo
-# means no GPU tone-mapping, no libwebp means no clip thumbnails.
-$script:RequiredFfmpegFilters = @("libplacebo", "zscale", "tonemap", "eq", "scale", "amix", "atempo", "loudnorm", "afftdn", "highpass")
+# means no GPU tone-mapping, no libwebp means no clip thumbnails, and without the two
+# bitstream filters no recording can be cut without encoding it again.
+$script:RequiredFfmpegFilters = @("libplacebo", "zscale", "tonemap", "eq", "lutyuv", "scale", "select", "amix", "apad", "aresample", "atempo", "loudnorm", "afftdn", "highpass")
+$script:RequiredFfmpegBitstreamFilters = @("noise", "setts")
 $script:RequiredFfmpegEncoders = @("h264_nvenc", "hevc_nvenc", "av1_nvenc", "aac", "libwebp", "mjpeg", "png", "bmp")
 
 function Invoke-FfmpegList {
-    param([string]$FfmpegExe, [string]$What)
+    param([string]$FfmpegExe, [string[]]$What)
     # Only what FFmpeg writes to standard output is wanted. With the caller's
     # $ErrorActionPreference = "Stop", Windows PowerShell turns any line FFmpeg writes to
     # standard error into an error that ends the script, even when FFmpeg succeeded.
@@ -22,13 +24,14 @@ function Invoke-FfmpegList {
     return @($lines | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
 }
 
-# Returns what the FFmpeg at $FfmpegExe lacks, as "filter <name>" / "encoder <name>".
-# An empty result means it has everything.
+# Returns what the FFmpeg at $FfmpegExe lacks, as "filter <name>", "encoder <name>" and so
+# on. An empty result means it has everything.
 function Get-FfmpegMissingFeatures {
     param(
         [string]$FfmpegExe,
         [string[]]$Filters = $script:RequiredFfmpegFilters,
-        [string[]]$Encoders = $script:RequiredFfmpegEncoders
+        [string[]]$Encoders = $script:RequiredFfmpegEncoders,
+        [string[]]$BitstreamFilters = $script:RequiredFfmpegBitstreamFilters
     )
     # " .. libplacebo        N->V       Apply various GPU filters from libplacebo"
     # (older FFmpeg versions print three flag characters)
@@ -41,12 +44,23 @@ function Get-FfmpegMissingFeatures {
     foreach ($line in (Invoke-FfmpegList $FfmpegExe "-encoders")) {
         if ($line -match '^\s*[VAS][A-Z.]{5}\s+(\S+)') { $haveEncoders[$Matches[1]] = $true }
     }
-    if ($haveFilters.Count -eq 0 -or $haveEncoders.Count -eq 0) {
+    # One name on each line, below a heading that ends with a colon.
+    $haveBitstreamFilters = @{}
+    foreach ($line in (Invoke-FfmpegList $FfmpegExe "-bsfs")) {
+        if ($line -match '^\s*(\w+)\s*$') { $haveBitstreamFilters[$Matches[1]] = $true }
+    }
+    if ($haveFilters.Count -eq 0 -or $haveEncoders.Count -eq 0 -or $haveBitstreamFilters.Count -eq 0) {
         throw "Could not read the filter or encoder list of '$FfmpegExe'."
     }
     $missing = @()
     foreach ($name in $Filters) { if (-not $haveFilters.ContainsKey($name)) { $missing += "filter $name" } }
     foreach ($name in $Encoders) { if (-not $haveEncoders.ContainsKey($name)) { $missing += "encoder $name" } }
+    foreach ($name in $BitstreamFilters) { if (-not $haveBitstreamFilters.ContainsKey($name)) { $missing += "bitstream filter $name" } }
+    # Exposure and contrast of an SDR copy are small programs for the graphics card that this
+    # option hands over.
+    if ($haveFilters.ContainsKey("libplacebo") -and -not ((Invoke-FfmpegList $FfmpegExe @("-h", "filter=libplacebo")) -match "custom_shader_bin")) {
+        $missing += "option custom_shader_bin of the filter libplacebo"
+    }
     return ,$missing
 }
 

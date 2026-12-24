@@ -66,8 +66,7 @@ function hear(event: RecorderUiEvent) {
     case "replay_saved": {
       cameIn(event.clip_id);
       const kind = kindOfSavedClip(library.get().saves, event.clip_id) ?? "replay";
-      const notes = event.notes.length > 0 ? ` ${event.notes.join(" ")}` : "";
-      toast(`${savedMessage(kind, event.game_name, event.duration_ms)}${notes}`, { key: "save" });
+      toast(savedMessage(kind, event.game_name, event.duration_ms, event.notes), { key: "save" });
       void refreshLibrary();
       break;
     }

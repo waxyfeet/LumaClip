@@ -73,16 +73,6 @@ pub(crate) async fn ignore_game_exe(state: State<'_, StudioState>, exe_name: Str
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub(crate) async fn capture_test_clip(state: State<'_, StudioState>) -> Result<String, String> {
-    let rec = Arc::clone(&state.recorder);
-    tokio::task::spawn_blocking(move || rec.capture_test_clip_blocking(4))
-        .await
-        .map_err(|e| e.to_string())?
-        .map(|(clip_id, _)| clip_id)
-        .map_err(|e| format!("{e:#}"))
-}
-
 /// Releases / restores the global hotkeys while Settings is capturing a new combination.
 #[tauri::command]
 pub(crate) fn set_hotkeys_suspended(state: State<'_, StudioState>, suspended: bool) {

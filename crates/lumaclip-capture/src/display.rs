@@ -331,7 +331,7 @@ fn query_monitor_refresh_hz(device_name_utf16: &[u16]) -> Option<u32> {
     }
 }
 
-/// Finds the primary NVIDIA GPU adapter (RTX 40-series+ target).
+/// Finds the primary NVIDIA GPU adapter.
 pub fn find_nvidia_adapter() -> Result<(IDXGIAdapter1, NvidiaAdapterInfo)> {
     unsafe {
         let factory: IDXGIFactory1 =
@@ -352,7 +352,7 @@ pub fn find_nvidia_adapter() -> Result<(IDXGIAdapter1, NvidiaAdapterInfo)> {
             idx += 1;
         }
         Err(anyhow!(
-            "No NVIDIA GPU adapter found. LumaClip requires an NVIDIA RTX 40-series or newer GPU."
+            "No NVIDIA graphics card was found. LumaClip records with the video encoder of a GeForce RTX card."
         ))
     }
 }

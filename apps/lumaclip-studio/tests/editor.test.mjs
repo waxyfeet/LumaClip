@@ -1,6 +1,7 @@
 // Tests of the editor's own rules: undo, the ladder of lengths, the strip, the looks, and
 // what is said before a recording is replaced.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { loadTs } from "./load-ts.mjs";
 
@@ -141,10 +142,33 @@ test("the light has a block for each time it was measured", () => {
 test("a look is laid over the preview film as a difference", () => {
   const [natural, brighter, vivid] = m.looksFrom(TONE);
   eq(natural.tone, TONE, "the first is what the program does by itself");
+  // The exporter's own test reads this file too (crates/lumaclip-export/src/tonemap.rs).
+  const looks = JSON.parse(readFileSync(new URL("../../../crates/lumaclip-export/tests/data/looks.json", import.meta.url), "utf8"));
+  same(m.USUAL_TONE, looks.Natural);
+  same(m.looksFrom(looks.Natural).map((l) => [l.name, l.tone]), Object.entries(looks), "the exporter's three looks");
+
   eq(m.filterOver(TONE, TONE), null, "which needs nothing");
-  near(m.filterOver(brighter.tone, TONE).lift, 0.1, "brighter");
-  near(m.filterOver(vivid.tone, TONE).slope, 1.12, "more contrast");
   near(m.filterOver({ ...TONE, saturation: 2.1 }, TONE).saturate, 2, "more colour");
+  eq(m.filterOver({ ...TONE, exposure: 2, target_peak_nits: 2 * TONE.target_peak_nits }, TONE), null, "the same light");
+  // Greys of 1, 20, 100, 203 and 1000 nits as the exporter makes them, 0 to 255: the natural
+  // look, and what another one makes of it.
+  const closeTo = (look, shown, wanted, off) => {
+    const { curve } = m.filterOver(look.tone, looks.Natural);
+    eq(curve[0], 0, "black stays black");
+    near(curve.at(-1), 1, "white stays white");
+    assert.ok(curve.every((v, i) => i === 0 || v > curve[i - 1]), "no step goes down");
+    for (const [i, v] of shown.entries()) {
+      const at = (v / 255) * (curve.length - 1), low = Math.floor(at);
+      const now = 255 * (curve[low] + (at - low) * (curve[low + 1] - curve[low]));
+      assert.ok(Math.abs(now - wanted[i]) <= off, `${look.name}: ${v} becomes ${now.toFixed(1)}, measured ${wanted[i]}`);
+    }
+  };
+  // The brightest spot of the scene has 4000 nits, then 1000. One curve for both: the second
+  // is shown a little too bright while the film plays. Paused, the exact picture is shown.
+  closeTo(brighter, [22, 79, 133, 160, 217], [25, 91, 151, 179, 232], 4);
+  closeTo(vivid, [22, 79, 133, 160, 217], [16, 73, 139, 172, 230], 4);
+  closeTo(brighter, [22, 86, 150, 181, 238], [28, 100, 162, 192, 240], 11);
+  closeTo(vivid, [22, 86, 150, 181, 238], [17, 80, 151, 185, 238], 11);
   for (const { tone } of [brighter, vivid]) {
     for (const [key, { from: least, to: most }] of Object.entries(m.TONE_RANGE)) {
       assert.ok(tone[key] >= least && tone[key] <= most, `${key} is within the sliders`);

@@ -38,13 +38,6 @@ fn switched_off(switch: &[u8]) -> bool {
     switch.first().is_some_and(|b| b % 2 == 1)
 }
 
-#[tauri::command]
-pub(crate) async fn get_autostart_enabled() -> Result<bool, String> {
-    tokio::task::spawn_blocking(|| read_autostart().on)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 pub(crate) fn set_autostart_registry(enabled: bool) -> Result<(), String> {
     unsafe {
         if enabled {
@@ -92,24 +85,6 @@ pub(crate) fn set_autostart_registry(enabled: bool) -> Result<(), String> {
         }
         Ok(())
     }
-}
-
-#[tauri::command]
-pub(crate) async fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let was_on = read_autostart().on;
-        set_autostart_registry(enabled)?;
-        // Told to whoever has just switched it on, not again at every save of the settings.
-        if enabled && !was_on && read_autostart().blocked_by_windows {
-            return Err("LumaClip is switched off in Task Manager, and that counts more. \
-                        To let it start with Windows, open Task Manager, choose \"Startup apps\" \
-                        and switch LumaClip on there."
-                .to_string());
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

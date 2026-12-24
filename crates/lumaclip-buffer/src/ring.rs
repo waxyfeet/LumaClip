@@ -944,6 +944,19 @@ impl ReplaySnapshot {
         self.pieces.len()
     }
 
+    /// About how large a file with this footage is.
+    pub fn size_bytes(&self) -> u64 {
+        let size = |piece: &StoredPiece| match &piece.footage {
+            Footage::InFile { len, .. } => *len,
+            Footage::InMemory(gop) => {
+                let video = gop.video_packets.iter().map(|p| p.data.len());
+                let audio = gop.audio_packets.iter().map(|p| p.data.len());
+                video.chain(audio).sum::<usize>() as u64
+            }
+        };
+        self.pieces.iter().map(size).sum()
+    }
+
     /// Reads the pieces, oldest first.
     pub fn read(&self) -> ReplayPieces<'_> {
         ReplayPieces {
@@ -1677,6 +1690,22 @@ pub(crate) mod tests {
         for snapshot in [&first, &second] {
             let read = snapshot.read().next().unwrap().unwrap();
             assert!(Arc::ptr_eq(&read, &piece));
+        }
+    }
+
+    #[test]
+    fn a_snapshot_knows_about_how_large_its_clip_will_be() {
+        let folder = Folder::new("snapshot_size");
+        let piece = make_gop_with(0, 1920, 1080, 60, VideoCodec::Av110Bit, true, 100_000);
+        for mode in [RingStorageMode::RamOnly, RingStorageMode::DiskCircular] {
+            let (mut writer, snapshotter) =
+                open_split(mode, &folder.file("ring.luma"), 30, 5_000).unwrap();
+            assert_eq!(snapshotter.snapshot(30).size_bytes(), 0);
+            for _ in 0..2 {
+                writer.push_gop(piece.clone()).unwrap();
+            }
+            let size = snapshotter.snapshot(30).size_bytes();
+            assert!((200_000..220_000).contains(&size), "{mode:?}: {size}");
         }
     }
 

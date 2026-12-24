@@ -52,6 +52,31 @@ test("the same pieces as the exporter keeps", () => {
   same(m.keptPieces(edit(0, 10000, [[20, 2000], [9970, 9990]])), [[2000, 9970]], "scraps at the ends");
 });
 
+test("what is kept with a clip but is no edit of ours is left alone", () => {
+  // The catalogue hands out whatever it holds, and one bad entry must not take the Library.
+  const clip = { file_size_bytes: 500, duration_ms: 9000 };
+  const stamp = { file_size_bytes: 500, duration_ms: 9000 };
+  const good = { ...edit(0, 100, [[10, 20]]), stamp };
+  eq(m.editOf({ ...clip, edit: good }), good, "an edit as it should be");
+  const odd = {
+    "a later version": { ...good, v: 2 },
+    "no version": { ...good, v: undefined },
+    "only the stamp": { v: 1, stamp },
+    "no options": { ...good, options: null },
+    "cuts of another shape": { ...good, options: { ...good.options, cut_ranges: { 0: [1, 2] } } },
+    "an empty cut": { ...good, options: { ...good.options, cut_ranges: [null] } },
+    "times as text": { ...good, start_ms: "0", end_ms: "100" },
+    "no tracks": { ...good, tracks: null },
+    "no look": { ...good, tone: undefined },
+    "a word": "edit",
+    "a list": [1, 2],
+  };
+  for (const [what, kept] of Object.entries(odd)) {
+    eq(m.editOf({ ...clip, edit: kept }), null, what);
+    same(short(m.openEdit({ ...CLIP, ...clip, edit: kept }, TONE)), [0, 9000], `${what}: the editor starts afresh`);
+  }
+});
+
 test("an edit only counts for the file it was made on", () => {
   const clip = { file_size_bytes: 500, duration_ms: 9000, edit: null };
   eq(m.editOf(clip), null, "none");

@@ -1,0 +1,5 @@
+{
+  "Natural": { "algorithm": "bt2390", "target_peak_nits": 203, "exposure": 1, "saturation": 1.05, "contrast": 1 },
+  "Brighter": { "algorithm": "bt2390", "target_peak_nits": 203, "exposure": 1.8, "saturation": 1.05, "contrast": 1 },
+  "Vivid": { "algorithm": "bt2390", "target_peak_nits": 203, "exposure": 1.2, "saturation": 1.3, "contrast": 1.2 }
+}

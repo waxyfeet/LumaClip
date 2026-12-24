@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../kit/icons";
 import { Menu, type MenuItem } from "../kit/Popover";
+import { toastError } from "../state/toasts";
 
 export interface Option<T> {
   value: T;
@@ -156,12 +157,14 @@ interface PathFieldProps {
   onChange: (path: string) => void;
   /** Opens Windows' own dialog; null: nothing was chosen. */
   pick: () => Promise<string | null>;
+  /** Shows the folder in Explorer. */
+  open?: () => Promise<void>;
   /** What an empty field stands for. */
   empty?: string;
 }
 
 /** A folder or a file: typed, pasted, or looked for. */
-export function PathField({ label, value, onChange, pick, empty }: PathFieldProps) {
+export function PathField({ label, value, onChange, pick, open, empty }: PathFieldProps) {
   return (
     <div className="set-path">
       <input
@@ -185,6 +188,11 @@ export function PathField({ label, value, onChange, pick, empty }: PathFieldProp
         <Icon name="folder" size={16} />
         Choose
       </button>
+      {open && (
+        <button type="button" className="set-value" onClick={() => void open().catch((e) => toastError("The folder could not be opened", e))}>
+          Open
+        </button>
+      )}
     </div>
   );
 }

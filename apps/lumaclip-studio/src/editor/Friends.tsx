@@ -43,9 +43,9 @@ export function FriendsLook({ state }: { state: FilmState }) {
           <filter id="ed-look" colorInterpolationFilters="sRGB">
             <feColorMatrix type="saturate" values={String(filtered.saturate)} />
             <feComponentTransfer>
-              <feFuncR type="linear" slope={filtered.slope} intercept={filtered.lift} />
-              <feFuncG type="linear" slope={filtered.slope} intercept={filtered.lift} />
-              <feFuncB type="linear" slope={filtered.slope} intercept={filtered.lift} />
+              <feFuncR type="table" tableValues={filtered.curve.join(" ")} />
+              <feFuncG type="table" tableValues={filtered.curve.join(" ")} />
+              <feFuncB type="table" tableValues={filtered.curve.join(" ")} />
             </feComponentTransfer>
           </filter>
         </svg>

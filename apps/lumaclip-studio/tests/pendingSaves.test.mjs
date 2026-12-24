@@ -191,6 +191,11 @@ test("saves that are over are forgotten after a while, those under way are not",
 });
 
 test("the notice for a saved clip says what was saved", () => {
-  is(m.savedMessage("replay", "Elden Ring", 120_000), "Replay saved: Elden Ring, 2:00");
-  is(m.savedMessage("recording", "Elden Ring", 3_725_000), "Recording saved: Elden Ring, 1:02:05");
+  is(m.savedMessage("replay", "Elden Ring", 120_000, []), "Replay saved: Elden Ring, 2:00");
+  is(m.savedMessage("recording", "Elden Ring", 3_725_000, []), "Recording saved: Elden Ring, 1:02:05");
+  is(
+    m.savedMessage("replay", "Elden Ring", 40_000, ["without the last 3 seconds", "without your voice"]),
+    "Replay saved: Elden Ring, 0:40, without the last 3 seconds, without your voice",
+    "with what there is to know about it"
+  );
 });
