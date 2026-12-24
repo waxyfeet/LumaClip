@@ -78,6 +78,9 @@ pub const WAKE_STUDIO_MSG_NAME: PCWSTR = w!("LumaClipShowStudio");
 pub const TRAY_WINDOW_CLASS: PCWSTR = w!("LumaClipUnifiedTrayWindow");
 pub const QUIT_MSG_NAME: PCWSTR = w!("LumaClipQuit");
 pub const ACCEPTS_QUIT_PROP: PCWSTR = w!("LumaClipAcceptsQuit");
+/// How many jobs are waiting or running, as a property of the same window; it has none
+/// when all are done. The installer asks the user before it ends them.
+pub const UNFINISHED_JOBS_PROP: PCWSTR = w!("LumaClip.UnfinishedJobs");
 
 /// The window behind the icon, for the program's other threads; 0 until there is one.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -207,6 +210,7 @@ pub fn spawn_tray_thread(
                 // Stops capture and waits for the recording and running saves to be
                 // written. The window is still there meanwhile: see `TRAY_WINDOW_CLASS`.
                 wind_down(&*ctx);
+                show_unfinished_jobs(hwnd, 0);
                 let _ = RemovePropW(hwnd, ACCEPTS_QUIT_PROP);
                 let _ = DestroyWindow(hwnd);
                 let ctx = Box::from_raw(ctx);
@@ -372,10 +376,22 @@ fn look_at_status(ctx: &TrayContext, hwnd: HWND, exact: bool) {
 
     ctx.playing.set(status.active_game.is_some());
     main_window::rest_behind_a_game(&ctx.app, ctx.playing.get());
+    show_unfinished_jobs(hwnd, ctx.app.state::<StudioState>().jobs.unfinished().len());
 
     let notice = ctx.stopped.borrow_mut().due(&status, Instant::now());
     if let Some((title, body)) = notice {
         balloon(&title, &body);
+    }
+}
+
+/// For the installer: see [`UNFINISHED_JOBS_PROP`].
+fn show_unfinished_jobs(hwnd: HWND, jobs: usize) {
+    unsafe {
+        if jobs > 0 {
+            let _ = SetPropW(hwnd, UNFINISHED_JOBS_PROP, HANDLE(jobs as *mut _));
+        } else {
+            let _ = RemovePropW(hwnd, UNFINISHED_JOBS_PROP);
+        }
     }
 }
 
@@ -653,7 +669,9 @@ mod tests {
     use super::*;
     use lumaclip_core::{HealthProblem, RecorderHealth};
     use windows::Win32::Graphics::Gdi::{DeleteObject, GetBitmapBits, HGDIOBJ};
-    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetIconInfo, GetPropW, HWND_MESSAGE, ICONINFO, WINDOW_STYLE,
+    };
 
     /// Blue, green, red, opacity of every pixel of an icon, row by row from the top.
     fn pixels(icon: HICON, size: usize) -> Vec<[u8; 4]> {
@@ -705,6 +723,21 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_installer_can_see_how_many_jobs_are_unfinished() {
+        unsafe {
+            // A window of a kind Windows itself has; nobody sees it.
+            let window =
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, None, None)
+                    .unwrap();
+            for (jobs, seen) in [(0, 0), (2, 2), (1, 1), (0, 0)] {
+                show_unfinished_jobs(window, jobs);
+                assert_eq!(GetPropW(window, w!("LumaClip.UnfinishedJobs")).0 as usize, seen);
+            }
+            DestroyWindow(window).unwrap();
         }
     }
 
