@@ -1,5 +1,6 @@
 //! Copies of the catalogue file: made once a day, and the way back from one.
 
+use crate::db::SCHEMA_VERSION;
 use crate::ClipCatalog;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
@@ -7,7 +8,6 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 /// The last days that have a copy keep it, however long ago that is.
@@ -25,12 +25,6 @@ const PARTS: [&str; 3] = ["-wal", "-shm", ""];
 /// What Windows says about a place on the disk that cannot be read any more:
 /// ERROR_CRC and ERROR_FILE_CORRUPT.
 const UNREADABLE: [i32; 2] = [23, 1392];
-
-/// The form that this version of LumaClip gives a catalogue.
-static OWN_FORM: LazyLock<i64> = LazyLock::new(|| {
-    let new = ClipCatalog::open_in_memory().and_then(|cat| Ok(version(&cat.conn)?));
-    new.unwrap_or(0)
-});
 
 /// A copy of the catalogue.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,7 +140,9 @@ impl CopyFile {
         let unfinished = with_suffix(db_file, ".tmp");
         std::fs::copy(&self.path, &unfinished)?;
         std::fs::rename(&unfinished, db_file)?;
-        ClipCatalog::open(db_file)
+        let catalog = ClipCatalog::open(db_file)?;
+        catalog.call_off_deletes()?;
+        Ok(catalog)
     }
 
     fn open(&self) -> Result<Connection> {
@@ -166,7 +162,7 @@ impl ClipCatalog {
         let as_it_is = Self { conn: Connection::open(path)? };
         as_it_is.conn.busy_timeout(Duration::from_secs(5))?;
         // What a later version made of the file cannot be judged here.
-        if version(&as_it_is.conn)? > *OWN_FORM {
+        if version(&as_it_is.conn)? > SCHEMA_VERSION {
             return Self::open(path).map_err(|e| anyhow!("{e:#}"));
         }
         // Before anything is written: changing the form of a damaged file damages it more.
@@ -189,7 +185,7 @@ impl ClipCatalog {
     pub(crate) fn keep_earlier_form(&self, db_file: &Path) -> Result<()> {
         let form = version(&self.conn)?;
         // A new file has the form 0. What `go_back_to` works on is a copy already.
-        if !(1..*OWN_FORM).contains(&form) || db_file.extension() != Some("db".as_ref()) {
+        if !(1..SCHEMA_VERSION).contains(&form) || db_file.extension() != Some("db".as_ref()) {
             return Ok(());
         }
         let kept = db_file.with_file_name("catalogue-copies").join(format!("clips.schema-{form}.db"));
@@ -241,6 +237,7 @@ impl ClipCatalog {
         let work = with_suffix(&copy.path, ".tmp");
         std::fs::copy(&copy.path, &work)?;
         let done = Self::open_checked(&work, &mut Vec::new()).and_then(|source| {
+            source.call_off_deletes()?;
             self.copy_to(copy.path.parent().unwrap_or(Path::new("")), now)?;
             match Backup::new(&source.conn, &mut self.conn)?.step(-1)? {
                 StepResult::Done => Ok(()),
@@ -511,7 +508,7 @@ mod tests {
         let kept = || Connection::open(dir.join("clips.schema-3.db")).unwrap();
         earlier("('a'), ('b')");
         let cat = ClipCatalog::open_checked(&place.db_file(), &mut notes).unwrap();
-        assert_eq!((cat.clip_count().unwrap(), version(&cat.conn).unwrap()), (2, *OWN_FORM));
+        assert_eq!((cat.clip_count().unwrap(), version(&cat.conn).unwrap()), (2, SCHEMA_VERSION));
         assert_eq!((count_clips(&kept()).unwrap(), version(&kept()).unwrap()), (2, 3));
         assert!(kept().prepare("SELECT trashed_at FROM clips").is_err(), "that came later");
         drop(cat);
@@ -652,6 +649,30 @@ mod tests {
         assert_eq!(place.files(&place.copies()).len(), 3);
         let mode: String = cat.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn a_delete_that_was_going_on_when_a_copy_was_made_is_not_carried_out_later() {
+        let place = Place::new("deletes");
+        let mut cat = ClipCatalog::open(&place.db_file()).unwrap();
+        add_clips(&cat, 0..5);
+        let now = Local::now().to_utc();
+        let taken_out = [("clip-1".to_string(), false), ("clip-2".to_string(), true)];
+        assert_eq!(cat.begin_delete("evening", &taken_out, now).unwrap().len(), 2);
+        let copy = cat.copy_to(&place.copies(), at("2026-03-13 20:11")).unwrap();
+        let waiting = |cat: &ClipCatalog| -> i64 {
+            let sql = "SELECT COUNT(*) FROM clips WHERE trash_batch IS NOT NULL";
+            cat.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((waiting(&cat), cat.clip_count().unwrap()), (2, 3));
+
+        cat.go_back_to(&copy, at("2026-03-14 20:11")).unwrap();
+        assert_eq!((waiting(&cat), cat.clip_count().unwrap()), (0, 5));
+
+        drop(cat);
+        put_aside(&place.db_file(), at("2026-03-15 08:00")).unwrap();
+        let cat = copy.put_in_place(&place.db_file()).unwrap();
+        assert_eq!((waiting(&cat), cat.clip_count().unwrap()), (0, 5));
     }
 
     #[test]

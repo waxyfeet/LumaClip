@@ -710,9 +710,11 @@ impl ClipCatalog {
         conn.busy_timeout(WAIT_FOR_OTHERS)?;
         let catalog = Self { conn };
 
-        // Up to here nothing in the file has changed. What has to happen while a catalogue
-        // still has the form that an earlier version gave it (`user_version` from 1 to below
-        // `SCHEMA_VERSION`; 0 is a new file) belongs here.
+        // Nothing in the file has changed yet: the moment to keep it for somebody who goes
+        // back to the version that made it.
+        if let Err(e) = catalog.keep_earlier_form(path) {
+            tracing::warn!("Could not keep the catalogue as an earlier version left it: {e:#}");
+        }
 
         Self::use_write_ahead_log(&catalog.conn)?;
         catalog.conn.pragma_update(None, "synchronous", "NORMAL")?;

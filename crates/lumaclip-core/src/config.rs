@@ -413,6 +413,7 @@ impl Default for AudioConfig {
                 "DiscordPTB.exe".into(),
                 "DiscordCanary.exe".into(),
                 "ts3client_win64.exe".into(),
+                "TeamSpeak.exe".into(),
             ],
             mic_device_id: None,
             aac_bitrate_kbps: 192,
