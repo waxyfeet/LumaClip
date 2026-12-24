@@ -198,11 +198,6 @@ pub struct ClipRecord {
     /// How bright Windows showed ordinary white when an HDR clip was recorded.
     #[serde(default)]
     pub sdr_white_nits: Option<f32>,
-    /// `false`: `title` is the one LumaClip makes from the game and the time. Told from the
-    /// title when the clip is read, not stored: an earlier version that opens the same
-    /// catalogue renames clips too.
-    #[serde(default)]
-    pub has_own_name: bool,
 }
 
 /// The title of a clip that nobody has named.
@@ -211,17 +206,19 @@ pub fn automatic_title(game_name: &str, at: DateTime<Utc>) -> String {
 }
 
 /// Whether `title` is one that LumaClip gave a clip of `game_name`: [`automatic_title`],
-/// with the "(Trim)" that an edit of such a clip got. Which time it names does not matter
-/// (it was the local time of another day, or of another time zone).
+/// with the "(Trim)" that an edit of such a clip got. Which time it names does not matter:
+/// it was the local time of another day, or of another time zone. The window tells the same
+/// from the title (`ownName` in `utils/clips.ts`).
 fn is_automatic_title(title: &str, game_name: &str) -> bool {
     let mut title = title.trim();
     while let Some(whole) = title.strip_suffix("(Trim)") {
         title = whole.trim_end();
     }
     let time = title.strip_prefix(game_name).and_then(|rest| rest.strip_prefix(" — "));
-    // With a leap year in front, the 29th of February is a day like any other.
     title.is_empty()
+        || title == game_name
         || time.is_some_and(|time| {
+            // With a leap year in front, the 29th of February is a day like any other.
             chrono::NaiveDateTime::parse_from_str(&format!("2000 {time}"), "%Y %b %d %H:%M").is_ok()
         })
 }
@@ -231,6 +228,12 @@ fn is_automatic_title(title: &str, game_name: &str) -> bool {
 const MOMENT_BEFORE_REPLAY_END_MS: u64 = 4_000;
 
 impl ClipRecord {
+    /// Whether the user named the clip. Told from the title and not stored: an earlier
+    /// version that opens the same catalogue renames clips too.
+    pub fn has_own_name(&self) -> bool {
+        !is_automatic_title(&self.title, &self.game_name)
+    }
+
     /// When the footage was recorded.
     pub fn happened_at(&self) -> DateTime<Utc> {
         self.recorded_at.unwrap_or(self.created_at)
@@ -238,13 +241,15 @@ impl ClipRecord {
 
     /// The place in the clip that it is about: where its picture is taken and where
     /// "Go through the night" starts near. The one set by hand, else the last pin, else a
-    /// little before the end of a replay, else the middle.
+    /// little before the end of a replay, else the middle. The same rule as `momentOf` in
+    /// the window (`utils/clips.ts`). A loud place that LumaClip marked by itself is no pin.
     pub fn moment(&self) -> u64 {
         let last = self.duration_ms.saturating_sub(1);
         if let Some(ms) = self.moment_ms {
             return ms.min(last);
         }
-        if let Some(pin) = self.markers.iter().map(|m| m.timestamp_ms).filter(|&t| t <= last).max() {
+        let pins = self.markers.iter().filter(|m| m.kind == MarkerKind::ManualPin);
+        if let Some(pin) = pins.map(|m| m.timestamp_ms).filter(|&t| t <= last).max() {
             return pin;
         }
         match self.origin {
@@ -575,6 +580,8 @@ pub struct DeletesFinished {
     pub gone: Vec<String>,
     /// Clips that are in the library again because their file could not be removed.
     pub kept: Vec<KeptClip>,
+    /// Clips nothing was done about because the catalogue could not be written: ask again.
+    pub put_off: usize,
 }
 
 /// What comparing the library with the files changed
@@ -605,6 +612,8 @@ enum Taken {
     /// The clip is not what it was a moment ago (taken back, or deleted by someone else):
     /// nothing was done.
     Changed,
+    /// The file would not go. It is where it was, and the clip is in the library.
+    Kept(anyhow::Error),
 }
 
 /// Held while the file of a clip is being removed, from the moment its row says so. In
@@ -834,7 +843,8 @@ impl ClipCatalog {
     fn surely_written<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn.pragma_update(None, "synchronous", "FULL")?;
         let result = write();
-        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Left at FULL, later writes would only be slower.
+        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
         result
     }
 
@@ -1539,6 +1549,14 @@ impl ClipCatalog {
         Ok(done)
     }
 
+    fn is_starred(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT starred FROM clips WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
     fn is_in_library(&self, id: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             &format!("SELECT EXISTS (SELECT 1 FROM clips WHERE id = ?1 AND {})", Self::IN_LIBRARY),
@@ -1649,8 +1667,9 @@ impl ClipCatalog {
             trashed_at: Option<DateTime<Utc>>,
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, file_path, COALESCE(trash_for_good, 0), trash_batch, trashed_at \
-             FROM clips WHERE trash_batch IS NOT NULL AND missing_since IS NULL ORDER BY created_at",
+            "SELECT id, title, file_path, COALESCE(trash_for_good, 0), trash_batch, trashed_at FROM clips \
+             WHERE trash_batch IS NOT NULL AND trashed_at IS NOT NULL AND missing_since IS NULL \
+             ORDER BY created_at",
         )?;
         let waiting: Vec<Waiting> = stmt
             .query_map([], |r| {
@@ -1682,26 +1701,34 @@ impl ClipCatalog {
                 places.location_of(&clip.file).map(|place| place.in_words())
             };
             let reason = match hindered {
-                Some(reason) => {
-                    // Unless the user was faster and it is back already.
-                    if !self.show_again(&clip.id, Some(&clip.batch))? {
+                Some(reason) => match self.show_again(&clip.id, Some(&clip.batch)) {
+                    Ok(true) => reason,
+                    // The user was faster: it is back already.
+                    Ok(false) => continue,
+                    Err(e) => {
+                        tracing::warn!("Could not call off a delete: {e:#}");
+                        done.put_off += 1;
                         continue;
                     }
-                    reason
-                }
+                },
                 None => {
                     let mut remove = |file: &Path| remove(file, clip.for_good);
                     match self.take_file_away(&clip.id, &clip.file, Some(&clip.batch), now, &mut remove) {
-                        Ok(Taken::Changed) => continue,
                         Ok(Taken::Removed { .. } | Taken::GoneAlready) => {
                             done.gone.push(clip.id);
                             continue;
                         }
+                        Ok(Taken::Changed) => continue,
                         // A drive that was pulled out a moment ago gives all sorts of errors.
-                        Err(e) => match Self::unreachable_location(&clip.file) {
+                        Ok(Taken::Kept(e)) => match Self::unreachable_location(&clip.file) {
                             Some(place) => place.in_words(),
                             None => format!("{e:#}"),
                         },
+                        Err(e) => {
+                            tracing::warn!("Could not finish a delete: {e:#}");
+                            done.put_off += 1;
+                            continue;
+                        }
                     }
                 }
             };
@@ -1726,7 +1753,7 @@ impl ClipCatalog {
     }
 
     /// Removes the file of one clip: one that waits in `batch`, or (`None`) one that is in
-    /// the library. On an error the file is still there and the clip is in the library.
+    /// the library. An error is one of the catalogue, and the file has not been touched.
     ///
     /// The row says first that the file is gone, and that is on the disk before the file is
     /// touched. Whatever ends LumaClip in between - a crash, a power cut, a drive that is
@@ -1758,7 +1785,7 @@ impl ClipCatalog {
             Ok(self.conn.execute(
                 "UPDATE clips SET trashed_at = COALESCE(trashed_at, ?2), missing_since = ?2, trash_batch = NULL \
                  WHERE id = ?1 AND missing_since IS NULL AND trash_batch IS ?3 \
-                 AND (?3 IS NOT NULL OR trashed_at IS NULL)",
+                 AND (trashed_at IS NULL) = (?3 IS NULL)",
                 params![id, now.to_rfc3339(), batch],
             )?)
         })?;
@@ -1780,8 +1807,11 @@ impl ClipCatalog {
                     Taken::GoneAlready
                 }
                 Err(e) => {
-                    self.show_again(id, None)?;
-                    return Err(e);
+                    // When even this cannot be written, the next look at the files does it.
+                    if let Err(e) = self.show_again(id, None) {
+                        tracing::warn!(clip_id = %id, "Its file stays, the clip is hidden for now: {e:#}");
+                    }
+                    return Ok(Taken::Kept(e));
                 }
             }
         };
@@ -1860,13 +1890,13 @@ impl ClipCatalog {
         };
         let video = Path::new(&file);
         match (keep_file, Self::unreachable_location(video)) {
-            (false, None) => match self.take_file_away(id, video, None, Utc::now(), remove) {
-                Ok(Taken::Changed) => Ok(ConfirmedDelete::NotFound),
-                Ok(Taken::Removed { .. } | Taken::GoneAlready) => Ok(ConfirmedDelete::Deleted),
+            (false, None) => match self.take_file_away(id, video, None, Utc::now(), remove)? {
+                Taken::Changed => Ok(ConfirmedDelete::NotFound),
+                Taken::Removed { .. } | Taken::GoneAlready => Ok(ConfirmedDelete::Deleted),
                 // Whatever Windows answered: when the place is away now, that is the reason
                 // (a card pulled a moment ago answers "no such file" or "the device is not
                 // ready", depending on the reader).
-                Err(e) => match Self::unreachable_location(video) {
+                Taken::Kept(e) => match Self::unreachable_location(video) {
                     Some(place) => Ok(ConfirmedDelete::PlaceIsAway(place)),
                     None => Err(e),
                 },
@@ -2063,7 +2093,13 @@ impl ClipCatalog {
             if (rules.keep)(&clip.id) {
                 continue;
             }
-            match self.take_file_away(&clip.id, &clip.file_path, None, rules.now, remove) {
+            let taken = self.take_file_away(&clip.id, &clip.file_path, None, rules.now, &mut |file| {
+                // And once more now that nobody can get at the clip any longer: it can have
+                // been opened or starred since.
+                anyhow::ensure!(!(rules.keep)(&clip.id) && !self.is_starred(&clip.id)?, "it is wanted after all");
+                remove(file)
+            });
+            match taken {
                 Ok(Taken::Removed { recycled }) => {
                     receipt.freed_bytes += clip.file_size_bytes;
                     receipt.removed.push(TidiedClip {
@@ -2077,7 +2113,7 @@ impl ClipCatalog {
                 }
                 // It went some other way: it takes no room any more.
                 Ok(Taken::GoneAlready | Taken::Changed) => {}
-                Err(e) => {
+                Ok(Taken::Kept(e)) | Err(e) => {
                     failures += 1;
                     tracing::warn!("Over the storage limit, but {} stays: {e:#}", clip.file_path.display());
                     continue;
@@ -2197,14 +2233,11 @@ impl ClipCatalog {
         let exact_codec = r
             .get::<_, Option<String>>(22)?
             .and_then(|raw| serde_json::from_str::<ClipCodec>(raw.trim()).ok());
-        let title: String = r.get(1)?;
-        let game_name: String = r.get(2)?;
 
         Ok(ClipRecord {
             id: id.clone(),
-            has_own_name: !is_automatic_title(&title, &game_name),
-            title,
-            game_name,
+            title: r.get(1)?,
+            game_name: r.get(2)?,
             game_exe: r.get(3)?,
             file_path: PathBuf::from(r.get::<_, String>(4)?),
             thumbnail_path: r.get::<_, Option<String>>(5)?.map(PathBuf::from),
