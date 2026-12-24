@@ -34,6 +34,30 @@ fn what_was_packed_comes_out_again() {
     assert!(parse_appended_bundle(&uninstaller).is_err(), "the uninstaller carries nothing");
 }
 
+/// Setups are packed by `scripts/build-release.ps1`, not by the function the tests here use.
+#[test]
+fn a_setup_from_the_release_script_can_be_read() {
+    let dir = TestDir::new("script");
+    write(dir.join("stub.exe"), program_header());
+    for name in FILES {
+        write(dir.join(name), program(name));
+    }
+    let files = FILES.map(|name| format!("'{name}' = \"$PWD\\{name}\"")).join("; ");
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+        .arg(format!(
+            "$ErrorActionPreference = 'Stop'; . $env:RELEASE_PARTS; \
+             Write-SetupFile \"$PWD\\stub.exe\" ([ordered]@{{ {files} }}) \"$PWD\\Setup.exe\""
+        ))
+        .env("RELEASE_PARTS", concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\scripts\release-parts.ps1"))
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    unpack_all(&dir.join("Setup.exe"), &dir.join("out"));
+    assert_eq!(parse_appended_bundle(&dir.join("Setup.exe")).unwrap().zip_offset, program_header().len() as u64);
+}
+
 /// Signing appends a signature and notes its place in the header, after the files were added.
 #[test]
 fn a_signed_setup_still_finds_its_files_and_its_uninstaller_claims_no_signature() {

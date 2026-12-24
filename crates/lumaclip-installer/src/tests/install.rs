@@ -4,7 +4,7 @@ use super::*;
 use crate::files::{NewFiles, SetAside};
 use crate::folders::is_path_inside_dir;
 use crate::make_way::CalledOff;
-use crate::registration::{shortcut_target, LEGACY_RUN_VALUE_NAME};
+use crate::registration::{autostart_command_line, shortcut_target, LEGACY_RUN_VALUE_NAME};
 
 #[test]
 fn a_first_install_puts_everything_in_place() {
@@ -59,6 +59,53 @@ fn an_update_replaces_its_own_files_and_leaves_the_others() {
     assert!(!dir.join("extra.dll").exists());
     assert!(dir.join("mine.dll").exists() && dir.join("notes.txt").exists());
     assert!(outside.exists(), "a changed list does not lead out of the folder");
+}
+
+/// The way most people get a new version: setup is opened and nothing is changed in it.
+#[test]
+fn an_update_from_1_2_1_keeps_settings_clips_and_the_choice_to_start_with_windows() {
+    for starts_with_windows in [true, false] {
+        let mut world = World::new(if starts_with_windows { "from-1.2.1-on" } else { "from-1.2.1-off" });
+        let dir = world.usual_dir();
+        let of_1_2_1 = [
+            "LumaClip.exe", "LumaClipUninstaller.exe", "ffmpeg.exe", "ffprobe.exe", "avcodec-63.dll",
+            "avdevice-63.dll", "swscale-10.dll", "FFMPEG-LICENSE.txt", "FFMPEG-README.txt",
+        ];
+        for name in of_1_2_1 {
+            write(dir.join(name), program("old"));
+        }
+        // Most of it is inside the folder that setup changes.
+        let of_the_user = [
+            r"Roaming\LumaClip\LumaClip\config\config.toml",
+            r"Local\LumaClip\LumaClip\data\clips.db",
+            r"Local\LumaClip\LumaClip\data\cache\ring.luma",
+            r"Local\LumaClip\LumaClip\data\thumbnails\1.jpg",
+            r"Local\LumaClip\Clips\best.mp4",
+            r"Videos\LumaClip\Clips\best.mp4",
+        ]
+        .map(|name| write(world.dir.join(name), "the user's"));
+        *world.computer.registered.borrow_mut() = Some(dir.clone());
+        if starts_with_windows {
+            let command = autostart_command_line(&dir.join(APP_EXE_NAME));
+            world.computer.autostart.borrow_mut().push(("LumaClip", command));
+        }
+        let choice = world.computer.autostart();
+        world.computer.run_lumaclip(&dir);
+
+        let other_dir = world.dir.join("elsewhere");
+        let cfg = plan_install(&CliOptions::default(), world.computer.registered_dir(), !choice.is_empty(), other_dir.clone());
+        assert_eq!(world.install_with(&cfg).unwrap(), Vec::<String>::new());
+
+        assert_is_new_lumaclip(&dir);
+        assert!(!other_dir.exists());
+        for file in of_the_user {
+            assert_eq!(fs::read(&file).unwrap(), b"the user's", "{}", file.display());
+        }
+        assert_eq!(world.computer.autostart(), choice);
+        assert_eq!(world.computer.registered_dir(), Some(dir.clone()));
+        let started = format!("started {}", dir.join(APP_EXE_NAME).display());
+        assert_eq!(world.computer.done().last(), Some(&started));
+    }
 }
 
 #[test]
