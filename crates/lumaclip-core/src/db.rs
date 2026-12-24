@@ -346,7 +346,7 @@ pub struct StoredClip {
     pub starred: bool,
     pub created_at: DateTime<Utc>,
     pub recorded_at: DateTime<Utc>,
-    /// When the user took it back after it had been deleted.
+    /// When it was back after it had been gone: by Undo, or because its file was there again.
     pub taken_back_at: Option<DateTime<Utc>>,
 }
 
@@ -368,8 +368,8 @@ pub struct StorageFigures {
     pub over_bytes: u64,
 }
 
-/// The storage rule leaves a clip alone for this long after it was made, and after the
-/// user took it back.
+/// The storage rule leaves a clip alone for this long after it was made, and after it came
+/// back from being deleted.
 const RULE_SPARES_DAYS: i64 = 7;
 /// How many clips [`StorageFigures::next_ids`] names.
 const NEXT_TO_GO: usize = 12;
@@ -451,6 +451,25 @@ pub struct ClipOverwriteUpdate<'a> {
     pub markers: &'a [HighlightMarker],
     pub nit_timeline: &'a [PerSecondNitSample],
     pub thumbnail_path: Option<&'a Path>,
+}
+
+/// How many bars the strip on a clip's card has (`LightStrip.tsx`).
+const BARS_ON_A_CARD: usize = 24;
+
+/// The brightness of a clip as the strip on its card shows it: the brightest second of each
+/// of [`BARS_ON_A_CARD`] equal stretches, noted at the beginning of its stretch.
+fn brightness_on_a_card(seconds: Vec<PerSecondNitSample>) -> Vec<PerSecondNitSample> {
+    if seconds.len() <= BARS_ON_A_CARD {
+        return seconds;
+    }
+    let stretch = |bar: usize| bar * seconds.len() / BARS_ON_A_CARD;
+    (0..BARS_ON_A_CARD)
+        .filter_map(|bar| {
+            let stretch = &seconds[stretch(bar)..stretch(bar + 1)];
+            let brightest = stretch.iter().max_by_key(|s| s.peak_nits)?;
+            Some(PerSecondNitSample { sec_offset: stretch[0].sec_offset, ..*brightest })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1007,13 +1026,14 @@ impl ClipCatalog {
         Ok(())
     }
 
-    /// The clips in the library, newest first, without the two parts that only the editor
-    /// needs and that can be long: `nit_timeline` is empty and `edit` is `None` in every
-    /// one. [`Self::get_clip`] reads them.
+    /// The clips in the library, newest first. Their brightness is thinned out to what the
+    /// strip on a card shows ([`brightness_on_a_card`]); [`Self::get_clip`] has all of it.
+    /// It is by far the largest part of a clip: for 5,000 HDR clips 47 of 54 MB.
     pub fn list_clips(&self, q: &ClipQuery) -> Result<Vec<ClipRecord>> {
         let mut sql = format!(
             "SELECT {} FROM clips WHERE {}",
-            Self::CLIP_COLUMNS.replace("nit_timeline_json", "'[]'").replace("edit_json", "NULL"),
+            Self::CLIP_COLUMNS
+                .replace("nit_timeline_json", "CASE WHEN is_hdr THEN nit_timeline_json ELSE '[]' END"),
             Self::IN_LIBRARY
         );
 
@@ -1049,7 +1069,10 @@ impl ClipCatalog {
         let mut out = Vec::new();
         for r in rows {
             match r {
-                Ok(clip) => out.push(clip),
+                Ok(mut clip) => {
+                    clip.nit_timeline = brightness_on_a_card(clip.nit_timeline);
+                    out.push(clip);
+                }
                 // One row this build cannot decode (written by a newer version, or damaged)
                 // must not blank the whole Library.
                 Err(
@@ -1505,12 +1528,11 @@ impl ClipCatalog {
             if !matches!(row.path.try_exists(), Ok(true)) {
                 continue;
             }
-            // One that LumaClip had removed was put back by the user, and the storage rule
-            // must not take it again at the next save.
+            // Most likely the user has put it back, and then the storage rule must not take
+            // it at the next save.
             let shown = self.conn.execute(
                 &format!(
-                    "UPDATE clips SET taken_back_at = CASE WHEN trashed_at IS NULL THEN taken_back_at ELSE ?2 END, \
-                     {} WHERE id = ?1 AND trash_batch IS NULL AND NOT ({})",
+                    "UPDATE clips SET taken_back_at = ?2, {} WHERE id = ?1 AND trash_batch IS NULL AND NOT ({})",
                     Self::SHOW_AGAIN,
                     Self::IN_LIBRARY
                 ),
@@ -1831,28 +1853,10 @@ impl ClipCatalog {
         self.update_thumbnail_path(id, None)
     }
 
-    /// Removes the row of a clip and, with `delete_files`, its files for good. For a clip
-    /// that never was one the user has seen, or whose file someone else has dealt with. What
-    /// the user deletes goes through [`Self::begin_delete`].
-    pub fn delete_clip(&self, id: &str, delete_files: bool) -> Result<()> {
-        if delete_files {
-            // Read only the two path columns: a row whose JSON columns cannot be decoded
-            // must still be deletable.
-            let paths: Option<(String, Option<String>)> = self
-                .conn
-                .query_row(
-                    "SELECT file_path, thumbnail_path FROM clips WHERE id = ?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((file_path, thumb)) = paths {
-                remove_file_if_exists(Path::new(&file_path))?;
-                if let Some(thumb) = thumb.filter(|t| !t.trim().is_empty()) {
-                    remove_file_if_exists(Path::new(&thumb))?;
-                }
-            }
-        }
+    /// Removes the row of a clip and nothing else: for one that never became a clip, or
+    /// whose file someone else has dealt with. What the user deletes goes through
+    /// [`Self::begin_delete`].
+    pub fn remove_entry(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -2332,6 +2336,82 @@ mod tests {
         }
     }
 
+    /// A folder of its own for one test, with a "clips" folder in it and a "bin" that stands
+    /// for the Recycle Bin. It goes when the test ends, however it ends.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("lumaclip_{name}_{}", Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("clips")).unwrap();
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            Self(dir)
+        }
+
+        fn catalog(&self) -> ClipCatalog {
+            ClipCatalog::open(&self.0.join("clips.db")).unwrap()
+        }
+
+        fn clips(&self) -> PathBuf {
+            self.0.join("clips")
+        }
+
+        fn file(&self, id: &str) -> PathBuf {
+            self.clips().join(format!("{id}.mp4"))
+        }
+
+        fn in_bin(&self, id: &str) -> PathBuf {
+            self.0.join("bin").join(format!("{id}.mp4"))
+        }
+
+        fn picture(&self, id: &str) -> PathBuf {
+            self.0.join(format!("{id}.webp"))
+        }
+
+        /// A clip that was made `days` ago, with a file and a picture.
+        fn clip(&self, id: &str, days: i64, bytes: u64) -> ClipRecord {
+            std::fs::write(self.file(id), b"video").unwrap();
+            std::fs::write(self.picture(id), b"picture").unwrap();
+            ClipRecord {
+                created_at: Utc::now() - ChronoDuration::days(days),
+                file_size_bytes: bytes,
+                thumbnail_path: Some(self.picture(id)),
+                ..make_test_clip(id, id, "Game", self.file(id))
+            }
+        }
+
+        fn add_clip(&self, db: &ClipCatalog, id: &str, days: i64, bytes: u64) {
+            db.insert_clip(&self.clip(id, days, bytes)).unwrap();
+        }
+
+        /// Moves a file to the "Recycle Bin".
+        fn recycle(&self, file: &Path) -> Result<bool> {
+            std::fs::rename(file, self.0.join("bin").join(file.file_name().unwrap()))?;
+            Ok(true)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const GB: u64 = 1024 * 1024 * 1024;
+
+    /// The ids of the clips in the library, in the order of the alphabet.
+    fn listed(db: &ClipCatalog) -> Vec<String> {
+        let mut ids: Vec<String> =
+            db.list_clips(&ClipQuery::default()).unwrap().into_iter().map(|c| c.id).collect();
+        ids.sort();
+        ids
+    }
+
+    /// The storage rule as it is after a save that made no clip of `ids`.
+    fn rules<'a>(dir: &'a Path, max_gb: u32, keep: &'a dyn Fn(&str) -> bool) -> TidyRules<'a> {
+        TidyRules { max_gb, keep, clips_dir: dir, now: Utc::now() }
+    }
+
     /// Takes a catalogue back to what version 3 of the schema was.
     const UNDO_VERSION_4: &str = "
         ALTER TABLE clips DROP COLUMN recorded_at;
@@ -2415,6 +2495,14 @@ mod tests {
     fn the_moment_of_a_clip() {
         let replay = make_test_clip("a", "A", "Game", PathBuf::from("a.mp4"));
         assert_eq!(replay.moment(), 42_500, "the last pin");
+        let mut loud = replay.clone();
+        loud.markers.push(HighlightMarker {
+            id: "loud".into(),
+            timestamp_ms: 50_000,
+            kind: MarkerKind::AutoAudioSpike,
+            label: None,
+        });
+        assert_eq!(loud.moment(), 42_500, "a loud place that nobody marked is no pin");
         let no_pin = ClipRecord { markers: vec![], ..replay.clone() };
         assert_eq!(no_pin.moment(), 56_000, "four seconds before the key was pressed");
         assert_eq!(ClipRecord { moment_ms: Some(7), ..replay.clone() }.moment(), 7, "set by hand");
@@ -2544,85 +2632,27 @@ mod tests {
     }
 
     #[test]
-    fn prune_unstarred_reconciles_missing_files_and_keeps_starred() {
-        let dir = std::env::temp_dir().join(format!("lumaclip_prune_test_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+    fn a_recording_larger_than_the_limit_does_not_push_out_everything_else() {
+        let dir = TestDir::new("huge");
+        let db = dir.catalog();
+        // One long recording, saved a moment ago in two parts that are over the limit together.
+        let tenth = GB / 10;
+        dir.add_clip(&db, "part1", 0, 9 * tenth);
+        dir.add_clip(&db, "part2", 0, 9 * tenth);
+        dir.add_clip(&db, "old", 30, 6 * tenth);
+        let keep = |id: &str| id.starts_with("part");
+        let mut remove = |file: &Path| dir.recycle(file);
 
-        let existing_old = dir.join("old.mp4");
-        let existing_new = dir.join("new.mp4");
-        let existing_starred = dir.join("starred.mp4");
-        std::fs::write(&existing_old, b"old").unwrap();
-        std::fs::write(&existing_new, b"new").unwrap();
-        std::fs::write(&existing_starred, b"star").unwrap();
+        // They count on top of the limit, so the rest still fits.
+        let receipt = db.tidy(&rules(&dir.clips(), 1, &keep), &mut remove).unwrap();
+        assert!(receipt.removed.is_empty(), "nothing has to go for clips that can never fit");
+        assert_eq!(receipt.over_bytes, 24 * tenth - GB, "and it is said that the limit is passed");
 
-        let now = Utc::now();
-        // Missing file row (2 GB) should be reconciled first and NOT count toward pruning existing clips.
-        let mut stale = make_test_clip("stale", "Missing", "Game", dir.join("missing.mp4"));
-        stale.created_at = now - ChronoDuration::seconds(30);
-        stale.file_size_bytes = 2 * 1024 * 1024 * 1024;
-        db.insert_clip(&stale).unwrap();
-
-        let mut old_clip = make_test_clip("old", "Old", "Game", existing_old.clone());
-        old_clip.created_at = now - ChronoDuration::seconds(20);
-        old_clip.file_size_bytes = 700 * 1024 * 1024;
-        db.insert_clip(&old_clip).unwrap();
-
-        let mut starred_clip = make_test_clip("star", "Star", "Game", existing_starred.clone());
-        starred_clip.created_at = now - ChronoDuration::seconds(15);
-        starred_clip.file_size_bytes = 2 * 1024 * 1024 * 1024;
-        starred_clip.starred = true;
-        db.insert_clip(&starred_clip).unwrap();
-
-        let mut new_clip = make_test_clip("new", "New", "Game", existing_new.clone());
-        new_clip.created_at = now - ChronoDuration::seconds(10);
-        new_clip.file_size_bytes = 600 * 1024 * 1024;
-        db.insert_clip(&new_clip).unwrap();
-
-        // Cap = 1 GB (1024 MB). After reconciling stale, unstarred = 700 + 600 = 1300 MB > 1024 MB.
-        // Should prune `old` (leaving `new` = 600 MB <= 1024 MB) and leave `star` untouched.
-        let pruned = db.prune_unstarred_to_cap(1).unwrap();
-        assert_eq!(pruned, 1);
-        assert!(db.get_clip("stale").unwrap().is_none());
-        assert!(db.get_clip("old").unwrap().is_none());
-        assert!(!existing_old.exists());
-        assert!(db.get_clip("new").unwrap().is_some());
-        assert!(existing_new.exists());
-        assert!(db.get_clip("star").unwrap().is_some());
-        assert!(existing_starred.exists());
-
-        // Regression: a clip larger than the whole cap used to be deleted right after it was
-        // saved (and took every other unstarred clip with it). The just-saved clip is kept.
-        let huge_path = dir.join("huge.mp4");
-        std::fs::write(&huge_path, b"x").unwrap();
-        let mut huge = make_test_clip("huge", "Long recording", "Game", huge_path.clone());
-        huge.created_at = now;
-        huge.file_size_bytes = 5 * 1024 * 1024 * 1024;
-        db.insert_clip(&huge).unwrap();
-        // The oversized clip counts on top of the cap, so the 600 MB of other clips still fit.
-        let pruned = db.prune_unstarred_to_cap_keeping(1, Some("huge")).unwrap();
-        assert_eq!(pruned, 0, "nothing else has to go for a clip that can never fit");
-        assert!(db.get_clip("new").unwrap().is_some());
-        assert!(db.get_clip("huge").unwrap().is_some());
-        assert!(huge_path.exists());
-
-        // The other clips are still held to the cap among themselves: oldest goes first.
-        let extra_path = dir.join("extra.mp4");
-        std::fs::write(&extra_path, b"x").unwrap();
-        let mut extra = make_test_clip("extra", "Extra", "Game", extra_path.clone());
-        extra.created_at = now + chrono::Duration::seconds(5);
-        extra.file_size_bytes = 700 * 1024 * 1024;
-        db.insert_clip(&extra).unwrap();
-        let pruned = db.prune_unstarred_to_cap_keeping(1, Some("huge")).unwrap();
-        assert_eq!(pruned, 1, "only the oldest other clip goes");
-        assert!(db.get_clip("new").unwrap().is_none());
-        assert!(db.get_clip("extra").unwrap().is_some());
-        assert!(db.get_clip("huge").unwrap().is_some());
-        assert!(huge_path.exists());
-        assert!(db.get_clip("star").unwrap().is_some());
-
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
+        // The rest is still held to the limit: the oldest goes.
+        dir.add_clip(&db, "older", 40, 6 * tenth);
+        let receipt = db.tidy(&rules(&dir.clips(), 1, &keep), &mut remove).unwrap();
+        assert_eq!(receipt.removed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["older"]);
+        assert_eq!(listed(&db), ["old", "part1", "part2"]);
     }
 
     #[test]
@@ -2755,7 +2785,8 @@ mod tests {
             .query_row("SELECT codec FROM clips WHERE id = 'export'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(legacy, "\"hevc10_bit\"");
-        // Looked at again at the next start: only what was missing or could not be probed.
+        // Looked at again at the next start: only what was missing or could not be probed,
+        // and of those not a clip that is hidden (it has its turn when it is back).
         let mut left: Vec<String> = db
             .clips_missing_exact_codec()
             .unwrap()
@@ -2764,6 +2795,8 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["busy", "gone"]);
+        db.reconcile_missing_files(&dir).unwrap();
+        assert_eq!(db.clips_missing_exact_codec().unwrap().len(), 1);
         assert_eq!(db.backfill_exact_codecs(|_| None).unwrap(), 0);
         // A clip that has an exact codec is never changed here: it may have been saved
         // again while the pass was running.
@@ -2841,7 +2874,14 @@ mod tests {
         assert_eq!(listed.len(), 1, "the readable clip is still listed");
         assert_eq!(listed[0].id, "good");
 
-        db.delete_clip("bad", true).unwrap();
+        db.begin_delete("batch", &[("bad".into(), true)], Utc::now()).unwrap();
+        let done = db
+            .finish_deletes(Some("batch"), Utc::now(), &|_| false, &mut |file, _| {
+                std::fs::remove_file(file)?;
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(done.gone, ["bad"]);
         assert!(!bad_file.exists());
         assert!(!db.all_clip_ids().unwrap().contains("bad"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2853,10 +2893,10 @@ mod tests {
         let clips = dir.join("Clips");
         std::fs::create_dir_all(&clips).unwrap();
         let db = ClipCatalog::open_in_memory().unwrap();
-        // File deleted by the user inside a folder that still exists -> row removed.
+        // File deleted by the user inside a folder that still exists -> clip hidden.
         db.insert_clip(&make_test_clip("gone", "Gone", "Game", clips.join("gone.mp4")))
             .unwrap();
-        // Folder itself missing (renamed, junction target offline) -> row kept.
+        // Folder itself missing (renamed, junction target offline) -> clip stays.
         db.insert_clip(&make_test_clip(
             "offline",
             "Offline",
@@ -2868,7 +2908,7 @@ mod tests {
         db.insert_clip(&make_test_clip("rel", "Rel", "Game", PathBuf::from("clip.mp4")))
             .unwrap();
 
-        assert_eq!(db.reconcile_missing_files().unwrap(), 1);
+        assert_eq!(db.reconcile_missing_files(&clips).unwrap().missing, 1);
         let ids = db.all_clip_ids().unwrap();
         assert!(!ids.contains("gone"));
         assert!(ids.contains("offline") && ids.contains("rel"));
@@ -3036,6 +3076,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
         let card = dir.join("card");
+        let mut remove = |file: &Path| Ok(std::fs::remove_file(file).map(|()| false)?);
 
         // The clip is on a "card" that is away. Its thumbnail is with LumaClip's own data.
         let on_card = card.join("clip.mp4");
@@ -3047,7 +3088,7 @@ mod tests {
 
         // "Delete the file?" was confirmed, and the file cannot be reached: nothing changes.
         assert_eq!(
-            db.delete_clip_as_confirmed("c", false).unwrap(),
+            db.delete_clip_as_confirmed("c", false, &mut remove).unwrap(),
             ConfirmedDelete::PlaceIsAway(folder_place(&card))
         );
         assert!(db.get_clip("c").unwrap().is_some());
@@ -3058,7 +3099,7 @@ mod tests {
         // again is not thrown away either: nothing changes.
         std::fs::create_dir_all(&card).unwrap();
         std::fs::write(&on_card, b"video").unwrap();
-        assert_eq!(db.delete_clip_as_confirmed("c", true).unwrap(), ConfirmedDelete::PlaceIsBack);
+        assert_eq!(db.delete_clip_as_confirmed("c", true, &mut remove).unwrap(), ConfirmedDelete::PlaceIsBack);
         assert!(on_card.exists(), "the file the user was told would stay is still there");
         assert!(db.get_clip("c").unwrap().is_some());
         assert!(thumb.exists());
@@ -3066,13 +3107,13 @@ mod tests {
         // The card is away again: the entry goes, with LumaClip's own thumbnail.
         std::fs::remove_dir_all(&card).unwrap();
         assert_eq!(
-            db.delete_clip_as_confirmed("c", true).unwrap(),
+            db.delete_clip_as_confirmed("c", true, &mut remove).unwrap(),
             ConfirmedDelete::EntryRemoved(folder_place(&card))
         );
         assert!(db.get_clip("c").unwrap().is_none());
         assert!(!thumb.exists());
-        assert_eq!(db.delete_clip_as_confirmed("c", true).unwrap(), ConfirmedDelete::NotFound);
-        assert_eq!(db.delete_clip_as_confirmed("c", false).unwrap(), ConfirmedDelete::NotFound);
+        assert_eq!(db.delete_clip_as_confirmed("c", true, &mut remove).unwrap(), ConfirmedDelete::NotFound);
+        assert_eq!(db.delete_clip_as_confirmed("c", false, &mut remove).unwrap(), ConfirmedDelete::NotFound);
 
         // An ordinary delete: the file is there and goes with the entry and its thumbnail.
         let here = dir.join("here.mp4");
@@ -3082,7 +3123,7 @@ mod tests {
         let mut here_clip = make_test_clip("h", "Here", "Game", here.clone());
         here_clip.thumbnail_path = Some(here_thumb.clone());
         db.insert_clip(&here_clip).unwrap();
-        assert_eq!(db.delete_clip_as_confirmed("h", false).unwrap(), ConfirmedDelete::Deleted);
+        assert_eq!(db.delete_clip_as_confirmed("h", false, &mut remove).unwrap(), ConfirmedDelete::Deleted);
         assert!(!here.exists());
         assert!(!here_thumb.exists());
         assert!(db.get_clip("h").unwrap().is_none());
@@ -3093,21 +3134,21 @@ mod tests {
         std::fs::write(&open, b"video").unwrap();
         db.insert_clip(&make_test_clip("o", "Open", "Game", open.clone())).unwrap();
         let reader = std::fs::File::open(&open).unwrap();
-        assert_eq!(db.delete_clip_as_confirmed("o", false).unwrap(), ConfirmedDelete::Deleted);
+        assert_eq!(db.delete_clip_as_confirmed("o", false, &mut remove).unwrap(), ConfirmedDelete::Deleted);
         assert!(db.get_clip("o").unwrap().is_none());
         drop(reader);
         assert!(!open.exists());
 
         // The folder is there and the file was already deleted by hand: still "deleted".
         db.insert_clip(&make_test_clip("m", "Missing", "Game", dir.join("missing.mp4"))).unwrap();
-        assert_eq!(db.delete_clip_as_confirmed("m", false).unwrap(), ConfirmedDelete::Deleted);
+        assert_eq!(db.delete_clip_as_confirmed("m", false, &mut remove).unwrap(), ConfirmedDelete::Deleted);
         assert!(db.get_clip("m").unwrap().is_none());
 
         // A file that cannot be deleted in a folder that is there: an error, entry kept.
         let locked = dir.join("locked.mp4");
         std::fs::create_dir_all(&locked).unwrap();
         db.insert_clip(&make_test_clip("l", "Locked", "Game", locked)).unwrap();
-        assert!(db.delete_clip_as_confirmed("l", false).is_err());
+        assert!(db.delete_clip_as_confirmed("l", false, &mut remove).is_err());
         assert!(db.get_clip("l").unwrap().is_some());
 
         // A whole drive that is gone.
@@ -3119,12 +3160,12 @@ mod tests {
                 is_drive: true,
             };
             assert_eq!(
-                db.delete_clip_as_confirmed("g", false).unwrap(),
+                db.delete_clip_as_confirmed("g", false, &mut remove).unwrap(),
                 ConfirmedDelete::PlaceIsAway(drive.clone())
             );
             assert!(db.get_clip("g").unwrap().is_some());
             assert_eq!(
-                db.delete_clip_as_confirmed("g", true).unwrap(),
+                db.delete_clip_as_confirmed("g", true, &mut remove).unwrap(),
                 ConfirmedDelete::EntryRemoved(drive)
             );
             assert!(db.get_clip("g").unwrap().is_none());
@@ -3183,84 +3224,33 @@ mod tests {
     }
 
     #[test]
-    fn the_storage_cap_neither_deletes_nor_counts_clips_it_cannot_reach() {
-        let dir = std::env::temp_dir().join(format!("lumaclip_offline_prune_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
-        let now = Utc::now();
-        let gb = 1024 * 1024 * 1024u64;
-
-        // The oldest clips are on a card that was pulled out: 3 GB the cap can do nothing about.
-        for (i, id) in ["card1", "card2", "card3"].into_iter().enumerate() {
-            let mut c = make_test_clip(id, id, "Game", dir.join("card").join(format!("{id}.mp4")));
-            c.created_at = now - ChronoDuration::seconds(100 - i as i64);
-            c.file_size_bytes = gb;
-            db.insert_clip(&c).unwrap();
+    fn the_storage_rule_neither_takes_nor_counts_clips_it_cannot_reach() {
+        let dir = TestDir::new("rule_away");
+        let db = dir.catalog();
+        // The oldest clips are on a card that was pulled out: 3 GB the rule can do nothing about.
+        for id in ["card1", "card2", "card3"] {
+            let mut clip = make_test_clip(id, id, "Game", dir.0.join("card").join(format!("{id}.mp4")));
+            clip.created_at = Utc::now() - ChronoDuration::days(300);
+            clip.file_size_bytes = GB;
+            db.insert_clip(&clip).unwrap();
         }
-        // Two clips that are here, 600 MB together: well under the 1 GB cap on their own.
-        let mut here = Vec::new();
-        for (i, id) in ["here1", "here2"].into_iter().enumerate() {
-            let path = dir.join(format!("{id}.mp4"));
-            std::fs::write(&path, b"video").unwrap();
-            let mut c = make_test_clip(id, id, "Game", path.clone());
-            c.created_at = now - ChronoDuration::seconds(10 - i as i64);
-            c.file_size_bytes = 300 * 1024 * 1024;
-            db.insert_clip(&c).unwrap();
-            here.push(path);
-        }
+        // Two clips that are here: well under the limit on their own.
+        dir.add_clip(&db, "here1", 30, GB * 3 / 10);
+        dir.add_clip(&db, "here2", 29, GB * 3 / 10);
+        assert_eq!(db.unstarred_storage_bytes().unwrap(), 3 * GB + 2 * (GB * 3 / 10));
 
-        assert_eq!(db.unstarred_storage_bytes().unwrap(), 3 * gb + 600 * 1024 * 1024);
-        assert_eq!(db.prune_unstarred_to_cap(1).unwrap(), 0, "nothing reachable is over the cap");
-        for id in ["card1", "card2", "card3", "here1", "here2"] {
-            assert!(db.get_clip(id).unwrap().is_some(), "{id} must still be in the library");
-        }
-        assert!(here.iter().all(|p| p.exists()));
+        let nothing = |_: &str| false;
+        let mut remove = |file: &Path| dir.recycle(file);
+        let receipt = db.tidy(&rules(&dir.clips(), 1, &nothing), &mut remove).unwrap();
+        assert_eq!(receipt, TidyReceipt::default(), "nothing reachable is over the limit");
+        assert_eq!(listed(&db).len(), 5);
 
-        // Over the cap with reachable clips: the oldest reachable one goes, the card's stay.
-        let big = dir.join("big.mp4");
-        std::fs::write(&big, b"video").unwrap();
-        let mut c = make_test_clip("big", "Big", "Game", big.clone());
-        c.file_size_bytes = 600 * 1024 * 1024;
-        db.insert_clip(&c).unwrap();
-        assert_eq!(db.prune_unstarred_to_cap(1).unwrap(), 1);
-        assert!(db.get_clip("here1").unwrap().is_none(), "the oldest clip that is here");
-        assert!(!here[0].exists());
-        for id in ["card1", "card2", "card3", "here2", "big"] {
-            assert!(db.get_clip(id).unwrap().is_some(), "{id} must still be in the library");
-        }
-
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn delete_clip_propagates_file_lock_error_without_deleting_row() {
-        let dir = std::env::temp_dir().join(format!("lumaclip_del_test_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
-
-        // Point file_path to an existing directory: std::fs::remove_file on a directory fails on Windows (PermissionDenied)
-        // while `exists()` is true, deterministically testing non-NotFound error propagation.
-        let dir_as_file = dir.join("locked_dir.mp4");
-        std::fs::create_dir_all(&dir_as_file).unwrap();
-
-        let clip = make_test_clip("locked_id", "Locked", "Game", dir_as_file);
-        db.insert_clip(&clip).unwrap();
-
-        let err = db.delete_clip("locked_id", true).unwrap_err();
-        assert!(err.to_string().contains("Failed to delete file"));
-        assert!(db.get_clip("locked_id").unwrap().is_some());
-
-        // Missing file + missing thumbnail deletes cleanly
-        let missing_thumb = dir.join("missing.webp");
-        let mut clip2 = make_test_clip("missing_id", "Missing", "Game", dir.join("no_such.mp4"));
-        clip2.thumbnail_path = Some(missing_thumb);
-        db.insert_clip(&clip2).unwrap();
-        db.delete_clip("missing_id", true).unwrap();
-        assert!(db.get_clip("missing_id").unwrap().is_none());
-
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
+        // Over the limit with the clips that are here: the oldest of those goes.
+        dir.add_clip(&db, "big", 1, GB * 6 / 10);
+        let receipt = db.tidy(&rules(&dir.clips(), 1, &nothing), &mut remove).unwrap();
+        assert_eq!(receipt.removed.len(), 1);
+        assert_eq!(listed(&db), ["big", "card1", "card2", "card3", "here2"]);
+        assert!(!dir.file("here1").exists());
     }
 
     #[test]
@@ -3350,7 +3340,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_missing_files_removes_orphaned_thumbs_and_guards_unmounted_volumes() {
+    fn reconcile_hides_what_was_deleted_and_guards_unmounted_volumes() {
         let dir = std::env::temp_dir().join(format!("lumaclip_reconcile_test_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
@@ -3387,13 +3377,13 @@ mod tests {
             r"\\nonexistent-lumaclip-share-0000\clips\test.mp4"
         )));
 
-        let removed = db.reconcile_missing_files().unwrap();
-        assert_eq!(removed, 1);
+        let done = db.reconcile_missing_files(&dir).unwrap();
+        assert_eq!(done, Reconciled { missing: 1, ..Default::default() });
         assert!(db.get_clip("keep1").unwrap().is_some());
         assert!(db.get_clip("gone1").unwrap().is_none());
         assert!(db.get_clip("unmounted1").unwrap().is_some());
         assert!(existing_thumb.exists());
-        assert!(!orphaned_thumb.exists());
+        assert!(orphaned_thumb.exists(), "kept for the day the file comes back");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3419,21 +3409,30 @@ mod tests {
             asked += 1;
             ClipCatalog::is_clip_folder_available(p)
         };
-        assert_eq!(db.reconcile_missing_files_asking(&mut ask).unwrap(), 0);
+        assert!(!db.reconcile_missing_files_asking(&dir, Utc::now(), &mut ask).unwrap().changed_the_library());
         assert_eq!(asked, 2, "thirty clips in two folders: two questions");
 
         // A file that is gone gets its folder asked once more (the drive may have gone
-        // with it), and only that file's entry is dropped.
+        // with it), and only that file's clip is hidden.
         std::fs::remove_file(a.join("clip3.mp4")).unwrap();
         let mut asked = 0usize;
         let mut ask = |p: &Path| {
             asked += 1;
             ClipCatalog::is_clip_folder_available(p)
         };
-        assert_eq!(db.reconcile_missing_files_asking(&mut ask).unwrap(), 1);
+        assert_eq!(db.reconcile_missing_files_asking(&dir, Utc::now(), &mut ask).unwrap().missing, 1);
         assert_eq!(asked, 3);
         assert!(db.get_clip("c3").unwrap().is_none());
         assert!(db.get_clip("c4").unwrap().is_some());
+
+        // It is hidden for weeks, and no longer costs a question of its own.
+        let mut asked = 0usize;
+        let mut ask = |p: &Path| {
+            asked += 1;
+            ClipCatalog::is_clip_folder_available(p)
+        };
+        assert!(!db.reconcile_missing_files_asking(&dir, Utc::now(), &mut ask).unwrap().changed_the_library());
+        assert_eq!(asked, 2);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3454,18 +3453,18 @@ mod tests {
             asked += 1;
             false
         };
-        assert_eq!(db.reconcile_missing_files_asking(&mut away).unwrap(), 0);
+        assert!(!db.reconcile_missing_files_asking(&dir, Utc::now(), &mut away).unwrap().changed_the_library());
         assert_eq!(asked, 1);
         assert_eq!(db.list_clips(&ClipQuery::default()).unwrap().len(), 12);
 
         // A drive that goes away between the two questions: reachable at first, gone when
-        // asked again after the file was missed. Nothing may be dropped.
+        // asked again after the file was missed. Nothing may be hidden.
         let mut asked = 0usize;
         let mut going = |_: &Path| {
             asked += 1;
             asked == 1
         };
-        assert_eq!(db.reconcile_missing_files_asking(&mut going).unwrap(), 0);
+        assert!(!db.reconcile_missing_files_asking(&dir, Utc::now(), &mut going).unwrap().changed_the_library());
         assert_eq!(asked, 13, "once for the folder, then once more per missed file");
         assert_eq!(db.list_clips(&ClipQuery::default()).unwrap().len(), 12);
 
@@ -3473,44 +3472,393 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn tidying_says_what_it_took_out_of_the_library() {
-        let dir = std::env::temp_dir().join(format!("lumaclip_tidy_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
-        let gb = 1024u64 * 1024 * 1024;
-        for (i, id) in ["old", "mid", "new"].into_iter().enumerate() {
-            let mp4 = dir.join(format!("{id}.mp4"));
-            std::fs::write(&mp4, b"video").unwrap();
-            let mut clip = make_test_clip(id, id, "Game", mp4);
-            clip.file_size_bytes = gb * 45 / 100;
-            clip.created_at = Utc::now() - chrono::Duration::seconds(100 - i as i64);
-            db.insert_clip(&clip).unwrap();
+    /// The catalogue as LumaClip finds it at the next start when it ended at this moment.
+    fn after_a_crash(dir: &TestDir) -> ClipCatalog {
+        let copy = dir.0.join(format!("crash-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&copy).unwrap();
+        for name in ["clips.db", "clips.db-wal"] {
+            if dir.0.join(name).exists() {
+                std::fs::copy(dir.0.join(name), copy.join(name)).unwrap();
+            }
         }
-        let gone = dir.join("gone.mp4");
-        db.insert_clip(&make_test_clip("gone", "Gone", "Game", gone)).unwrap();
+        ClipCatalog::open(&copy.join("clips.db")).unwrap()
+    }
 
-        // No cap: nothing is looked at.
-        assert_eq!(db.tidy_to_cap_keeping(0, Some("new")).unwrap(), LibraryTidied::default());
-        assert!(db.get_clip("gone").unwrap().is_some());
+    /// What LumaClip does a little after a start, `minutes` from now.
+    fn next_start(
+        db: &ClipCatalog,
+        dir: &TestDir,
+        minutes: i64,
+        remove: &mut dyn FnMut(&Path, bool) -> Result<bool>,
+    ) -> DeletesFinished {
+        let now = Utc::now() + ChronoDuration::minutes(minutes);
+        let done = db.finish_deletes(None, now, &|_| false, remove).unwrap();
+        db.reconcile_missing_files_asking(&dir.clips(), now, &mut ClipCatalog::is_clip_folder_available)
+            .unwrap();
+        done
+    }
 
-        // 1 GB cap, 1.35 GB of clips: the entry without a file goes, then the oldest clip.
-        let tidied = db.tidy_to_cap_keeping(1, Some("new")).unwrap();
-        assert_eq!(tidied, LibraryTidied { missing: 1, pruned: 1 });
-        assert!(tidied.changed_the_library());
-        assert!(db.get_clip("old").unwrap().is_none());
-        assert!(db.get_clip("mid").unwrap().is_some());
-        assert!(db.get_clip("new").unwrap().is_some());
+    /// Where LumaClip can end in the middle of a delete.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Cut {
+        WhileUndoIsOffered,
+        BeforeTheFileGoes,
+        AfterTheFileWent,
+        AfterTheLastWrite,
+    }
 
-        // Again: nothing left to do, and it says so.
-        let again = db.tidy_to_cap_keeping(1, Some("new")).unwrap();
-        assert_eq!(again, LibraryTidied::default());
-        assert!(!again.changed_the_library());
-        // The older name still gives the number of clips deleted for the cap.
-        assert_eq!(db.prune_unstarred_to_cap_keeping(1, Some("new")).unwrap(), 0);
+    /// Crash, power cut (which can also lose the last thing that was done to the file) and a
+    /// drive that is away at the next start, at every step of a delete by the user and by the
+    /// storage rule.
+    #[test]
+    fn a_delete_that_is_cut_off_anywhere_leaves_the_clip_where_its_file_is() {
+        use Cut::*;
+        let mut cases = Vec::new();
+        for cut in [WhileUndoIsOffered, BeforeTheFileGoes, AfterTheFileWent, AfterTheLastWrite] {
+            for by_the_rule in [false, true] {
+                for file_stayed in [false, true] {
+                    for drive_is_away in [false, true] {
+                        cases.push((cut, by_the_rule, file_stayed, drive_is_away));
+                    }
+                }
+            }
+        }
+        // The storage rule offers no Undo of its own.
+        cases.retain(|&(cut, by_the_rule, ..)| !(by_the_rule && cut == WhileUndoIsOffered));
 
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
+        for case @ (cut, by_the_rule, file_stayed, drive_is_away) in cases {
+            let dir = TestDir::new("cut_off");
+            let db = dir.catalog();
+            let clip = ClipRecord {
+                title: "Ace with the pistol".into(),
+                starred: !by_the_rule,
+                moment_ms: Some(12_000),
+                ..dir.clip("ace", 30, 2 * GB)
+            };
+            db.insert_clip(&clip).unwrap();
+
+            let mut left = None;
+            let mut remove = |file: &Path| {
+                if cut == BeforeTheFileGoes {
+                    left = Some(after_a_crash(&dir));
+                }
+                dir.recycle(file)?;
+                if cut == AfterTheFileWent {
+                    left = Some(after_a_crash(&dir));
+                }
+                Ok(true)
+            };
+            if by_the_rule {
+                let receipt = db.tidy(&rules(&dir.clips(), 1, &|_| false), &mut remove).unwrap();
+                assert_eq!(receipt.removed.len(), 1, "{case:?}");
+            } else {
+                db.begin_delete("batch", &[("ace".into(), false)], Utc::now()).unwrap();
+                if cut != WhileUndoIsOffered {
+                    let mut remove = |file: &Path, _| remove(file);
+                    db.finish_deletes(Some("batch"), Utc::now(), &|_| false, &mut remove).unwrap();
+                }
+            }
+            let db = left.unwrap_or_else(|| after_a_crash(&dir));
+            let (from, to) = match file_stayed {
+                true => (dir.in_bin("ace"), dir.file("ace")),
+                false => (dir.file("ace"), dir.in_bin("ace")),
+            };
+            if from.exists() {
+                std::fs::rename(from, to).unwrap();
+            }
+
+            // With the drive away nothing is concluded and nothing is touched.
+            if drive_is_away {
+                let away = dir.0.join("away");
+                std::fs::rename(dir.clips(), &away).unwrap();
+                next_start(&db, &dir, 1, &mut |file, _| panic!("{case:?}: {}", file.display()));
+                assert_eq!(db.clip_files().unwrap().len(), 1, "{case:?}");
+                std::fs::rename(&away, dir.clips()).unwrap();
+            }
+            next_start(&db, &dir, 2, &mut |file, _| dir.recycle(file));
+
+            // A delete that the user asked for is completed, unless its drive was away then.
+            // One that had begun is not begun again: the file may be one that came back.
+            let completed = cut == WhileUndoIsOffered && !drive_is_away;
+            assert_eq!(dir.file("ace").exists(), file_stayed && !completed, "{case:?}");
+            assert_eq!(!listed(&db).is_empty(), dir.file("ace").exists(), "{case:?}");
+
+            // The user puts the file back in Explorer: the clip is there again as it was, and
+            // neither the old delete nor the storage rule takes it a second time.
+            let put_back = !dir.file("ace").exists();
+            if put_back {
+                std::fs::rename(dir.in_bin("ace"), dir.file("ace")).unwrap();
+            }
+            next_start(&db, &dir, 3, &mut |file, _| panic!("{case:?}: {}", file.display()));
+            let back = db.get_clip("ace").unwrap().unwrap_or_else(|| panic!("{case:?}"));
+            assert_eq!(
+                (back.title, back.starred, back.moment_ms, back.markers.len()),
+                (clip.title, clip.starred, clip.moment_ms, clip.markers.len()),
+                "{case:?}"
+            );
+            if put_back {
+                db.set_starred(&["ace".into()], false).unwrap();
+                let receipt = db
+                    .tidy(&rules(&dir.clips(), 1, &|_| false), &mut |file| panic!("{case:?}: {}", file.display()))
+                    .unwrap();
+                assert_eq!(receipt.over_bytes, GB, "{case:?}: over the limit, and it stays");
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_says_of_every_clip_what_became_of_it() {
+        let dir = TestDir::new("batch");
+        let db = dir.catalog();
+        for id in ["ordinary", "no-bin", "in-use", "locked", "deleted-by-hand"] {
+            dir.add_clip(&db, id, 1, GB);
+        }
+        let away = dir.0.join("card").join("away.mp4");
+        db.insert_clip(&make_test_clip("away", "Away", "Game", away.clone())).unwrap();
+        let batch: Vec<(String, bool)> =
+            listed(&db).into_iter().map(|id| (id.clone(), id == "no-bin")).collect();
+        let asked_for = db.begin_delete("batch", &batch, Utc::now()).unwrap();
+        assert_eq!(asked_for.len(), 6);
+        assert!(listed(&db).is_empty(), "out of the Library at once");
+        assert!(dir.file("ordinary").exists() && dir.picture("ordinary").exists(), "the files stay for now");
+        assert!(db.begin_delete("again", &batch, Utc::now()).unwrap().is_empty());
+        std::fs::remove_file(dir.file("deleted-by-hand")).unwrap();
+
+        let mut told_for_good = Vec::new();
+        let mut remove = |file: &Path, for_good: bool| {
+            anyhow::ensure!(file != dir.file("locked"), "another program has the file open");
+            if for_good {
+                told_for_good.push(file.to_path_buf());
+            }
+            dir.recycle(file)
+        };
+        let mut done =
+            db.finish_deletes(Some("batch"), Utc::now(), &|id| id == "in-use", &mut remove).unwrap();
+        done.gone.sort();
+        assert_eq!(done.gone, ["deleted-by-hand", "no-bin", "ordinary"]);
+        assert_eq!(told_for_good, [dir.file("no-bin")], "only where the user was told so");
+        let mut kept: Vec<_> = done.kept.iter().map(|k| (k.id.as_str(), k.reason.as_str())).collect();
+        kept.sort();
+        let card = format!("its folder was not found: {}", away.parent().unwrap().display());
+        assert_eq!(
+            kept,
+            [("away", card.as_str()), ("in-use", CLIP_IS_IN_USE), ("locked", "another program has the file open")]
+        );
+        assert_eq!(listed(&db), ["away", "in-use", "locked"], "what was not deleted is in the Library again");
+
+        // The picture goes with the file, and stays with it.
+        assert!(!dir.picture("ordinary").exists() && dir.picture("locked").exists());
+        // It is over: neither Undo nor another start changes anything.
+        assert!(db.undo_delete("batch", Utc::now()).unwrap().is_empty());
+        let done = next_start(&db, &dir, 1, &mut |file, _| panic!("{}", file.display()));
+        assert_eq!(done, DeletesFinished::default());
+        assert_eq!(listed(&db).len(), 3);
+    }
+
+    #[test]
+    fn a_whole_drive_that_is_away_is_named_when_a_delete_is_called_off() {
+        let Some(letter) = unused_drive_letter() else { return };
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let file = PathBuf::from(format!("{letter}:\\LumaClip\\Clips\\a.mp4"));
+        db.insert_clip(&make_test_clip("a", "Ace", "Game", file)).unwrap();
+        db.begin_delete("batch", &[("a".into(), false)], Utc::now()).unwrap();
+        let done = db
+            .finish_deletes(Some("batch"), Utc::now(), &|_| false, &mut |file, _| panic!("{}", file.display()))
+            .unwrap();
+        assert_eq!(done.kept[0].title, "Ace");
+        assert_eq!(done.kept[0].reason, format!("{letter}:\\ is not connected"));
+        assert_eq!(listed(&db), ["a"]);
+    }
+
+    #[test]
+    fn a_drive_that_is_pulled_out_while_its_file_is_moved_keeps_the_clip() {
+        let dir = TestDir::new("pulled_out");
+        let db = dir.catalog();
+        dir.add_clip(&db, "a", 30, 2 * GB);
+        let away = dir.0.join("away");
+        let mut pull_out = |_: &Path| {
+            std::fs::rename(dir.clips(), &away).unwrap();
+            anyhow::bail!("the device is not ready")
+        };
+        let receipt = db.tidy(&rules(&dir.clips(), 1, &|_| false), &mut pull_out).unwrap();
+        assert!(receipt.removed.is_empty());
+        assert_eq!(listed(&db), ["a"], "by the storage rule");
+        std::fs::rename(&away, dir.clips()).unwrap();
+
+        db.begin_delete("batch", &[("a".into(), false)], Utc::now()).unwrap();
+        let mut pull_out = |file: &Path, _| pull_out(file);
+        let done = db.finish_deletes(Some("batch"), Utc::now(), &|_| false, &mut pull_out).unwrap();
+        assert_eq!(listed(&db), ["a"], "by the user");
+        let reason = &done.kept[0].reason;
+        assert!(reason.starts_with("its folder was not found"), "the reason that helps: {reason}");
+    }
+
+    #[test]
+    fn undo_works_as_long_as_the_file_is_where_it_was() {
+        let dir = TestDir::new("undo");
+        let db = dir.catalog();
+        for id in ["a", "b", "c"] {
+            dir.add_clip(&db, id, 1, GB);
+        }
+        let all: Vec<(String, bool)> = ["a", "b", "c"].map(|id| (id.to_string(), false)).to_vec();
+
+        // Long after the ten seconds, and also after a restart.
+        db.begin_delete("one", &all, Utc::now() - ChronoDuration::hours(2)).unwrap();
+        assert!(db.undo_delete("another", Utc::now()).unwrap().is_empty());
+        assert_eq!(dir.catalog().undo_delete("one", Utc::now()).unwrap().len(), 3);
+        assert_eq!(listed(&db), ["a", "b", "c"]);
+        let done = next_start(&db, &dir, 1, &mut |file, _| panic!("{}", file.display()));
+        assert_eq!(done, DeletesFinished::default(), "it was taken back for good");
+
+        // In the middle of the batch: the first is on its way, the others are back.
+        db.begin_delete("two", &all, Utc::now()).unwrap();
+        let window = dir.catalog();
+        let mut undone = Vec::new();
+        let done = db
+            .finish_deletes(Some("two"), Utc::now(), &|_| false, &mut |file, _| {
+                undone = window.undo_delete("two", Utc::now()).unwrap();
+                dir.recycle(file)
+            })
+            .unwrap();
+        assert_eq!((done.gone.len(), done.kept.len(), undone.len()), (1, 0, 2));
+        undone.sort();
+        assert_eq!(listed(&db), undone);
+        assert!(undone.iter().all(|id| dir.file(id).exists()));
+    }
+
+    /// Undo and the end of the ten seconds at the same moment, many times: every clip goes
+    /// one way or the other, and the file with it.
+    #[test]
+    fn undo_and_the_recycle_bin_never_both_get_the_same_clip() {
+        let dir = TestDir::new("race");
+        let db = dir.catalog();
+        let ids = ["a", "b", "c", "d"];
+        for id in ids {
+            dir.add_clip(&db, id, 1, GB);
+        }
+        let all: Vec<(String, bool)> = ids.map(|id| (id.to_string(), false)).to_vec();
+        for round in 0..24u64 {
+            db.begin_delete("batch", &all, Utc::now()).unwrap();
+            let mover = dir.catalog();
+            let start = std::sync::Barrier::new(2);
+            let (done, back) = std::thread::scope(|threads| {
+                let (dir, start) = (&dir, &start);
+                let mover = threads.spawn(move || {
+                    start.wait();
+                    mover
+                        .finish_deletes(Some("batch"), Utc::now(), &|_| false, &mut |file, _| dir.recycle(file))
+                        .unwrap()
+                });
+                start.wait();
+                std::thread::sleep(Duration::from_millis(round));
+                let back = db.undo_delete("batch", Utc::now()).unwrap();
+                (mover.join().unwrap(), back)
+            });
+            let mut every: Vec<String> = [done.gone.clone(), back.clone()].concat();
+            every.sort();
+            assert_eq!(every, ids, "round {round}");
+            assert!(done.gone.iter().all(|id| dir.in_bin(id).exists()), "round {round}");
+            assert!(back.iter().all(|id| dir.file(id).exists()), "round {round}");
+            assert_eq!(listed(&db).len(), back.len(), "round {round}");
+
+            for id in &done.gone {
+                std::fs::rename(dir.in_bin(id), dir.file(id)).unwrap();
+            }
+            let found = db.reconcile_missing_files(&dir.clips()).unwrap();
+            assert_eq!(found.came_back.len(), done.gone.len(), "round {round}");
+        }
+    }
+
+    #[test]
+    fn only_deletes_whose_undo_time_is_over_are_finished_at_the_next_start() {
+        let dir = TestDir::new("due");
+        let db = dir.catalog();
+        let now = Utc::now();
+        // Seconds since the delete. The last one: the clock was set back since.
+        for (id, ago) in [("just-now", 3), ("over", 11), ("yesterday", 86_400), ("clock", -3_600)] {
+            dir.add_clip(&db, id, 1, GB);
+            db.begin_delete(id, &[(id.into(), false)], now - ChronoDuration::seconds(ago)).unwrap();
+        }
+        let mut done = db.finish_deletes(None, now, &|_| false, &mut |file, _| dir.recycle(file)).unwrap();
+        done.gone.sort();
+        assert_eq!(done.gone, ["clock", "over", "yesterday"]);
+        assert_eq!(db.undo_delete("just-now", now).unwrap(), ["just-now"]);
+    }
+
+    /// The files are looked at after every save, also while a file is on its way.
+    #[test]
+    fn a_file_on_its_way_to_the_bin_is_not_taken_for_one_that_came_back() {
+        let dir = TestDir::new("on_its_way");
+        let db = dir.catalog();
+        dir.add_clip(&db, "a", 1, GB);
+        db.begin_delete("batch", &[("a".into(), false)], Utc::now()).unwrap();
+        std::thread::scope(|threads| {
+            let mut look = None;
+            db.finish_deletes(Some("batch"), Utc::now(), &|_| false, &mut |file, _| {
+                let other = dir.catalog();
+                let clips = dir.clips();
+                look = Some(threads.spawn(move || other.reconcile_missing_files(&clips).unwrap()));
+                std::thread::sleep(Duration::from_millis(150));
+                dir.recycle(file)
+            })
+            .unwrap();
+            assert_eq!(look.unwrap().join().unwrap(), Reconciled::default());
+        });
+        assert!(listed(&db).is_empty());
+    }
+
+    #[test]
+    fn a_catalogue_that_was_put_back_from_a_copy_does_not_carry_out_old_deletes() {
+        let dir = TestDir::new("copy");
+        let db = dir.catalog();
+        dir.add_clip(&db, "a", 1, GB);
+        db.begin_delete("batch", &[("a".into(), false)], Utc::now()).unwrap();
+        let copy = after_a_crash(&dir);
+        assert_eq!(db.undo_delete("batch", Utc::now()).unwrap(), ["a"]);
+
+        assert_eq!(copy.call_off_deletes().unwrap(), 1);
+        next_start(&copy, &dir, 60 * 24, &mut |file, _| panic!("{}", file.display()));
+        assert_eq!(listed(&copy), ["a"]);
+    }
+
+    #[test]
+    fn a_file_that_two_entries_name_is_not_removed_with_one_of_them() {
+        let dir = TestDir::new("shared");
+        let db = dir.catalog();
+        dir.add_clip(&db, "first", 1, GB);
+        let mut second = dir.clip("first", 1, GB);
+        second.id = "second".into();
+        second.thumbnail_path = None;
+        db.insert_clip(&second).unwrap();
+
+        db.begin_delete("one", &[("second".into(), false)], Utc::now()).unwrap();
+        let done = db
+            .finish_deletes(Some("one"), Utc::now(), &|_| false, &mut |file, _| panic!("{}", file.display()))
+            .unwrap();
+        assert_eq!(done.gone, ["second"]);
+        assert_eq!(listed(&db), ["first"]);
+        assert_eq!(db.clip_files().unwrap().len(), 1, "or it would come back with the file");
+
+        // The last one takes the file with it.
+        db.begin_delete("two", &[("first".into(), false)], Utc::now()).unwrap();
+        db.finish_deletes(Some("two"), Utc::now(), &|_| false, &mut |file, _| dir.recycle(file)).unwrap();
+        assert!(dir.in_bin("first").exists());
+    }
+
+    /// "Take it back" and "the file is gone" have to survive a power cut: SQLite may lose the
+    /// last commits otherwise.
+    #[test]
+    fn what_must_survive_a_power_cut_is_written_through() {
+        let dir = TestDir::new("sync");
+        let db = dir.catalog();
+        let level = || -> i64 { db.conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap() };
+        const NORMAL: i64 = 1;
+        const FULL: i64 = 2;
+        assert_eq!(level(), NORMAL);
+        assert_eq!(db.surely_written(|| Ok(level())).unwrap(), FULL);
+        assert_eq!(level(), NORMAL);
+        assert!(db.surely_written(|| -> Result<()> { anyhow::bail!("no") }).is_err());
+        assert_eq!(level(), NORMAL, "also after an error");
     }
 
     fn make_test_screenshot(id: &str, dir: &Path, seconds_ago: i64) -> ScreenshotRecord {
