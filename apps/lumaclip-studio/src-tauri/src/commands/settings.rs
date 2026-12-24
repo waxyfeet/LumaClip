@@ -23,9 +23,12 @@ pub(crate) async fn update_config(state: State<'_, StudioState>, config: AppConf
     let autostart = config.start_with_windows;
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         rec.update_config(config).map_err(|e| format!("{e:#}"))?;
-        set_autostart_registry(autostart).map_err(|e| {
-            format!("Everything is saved, but Windows did not take the change to \"Start with Windows\": {e}")
-        })
+        match set_autostart_registry(autostart) {
+            Err(e) if read_autostart().on != autostart => Err(format!(
+                "Everything is saved, but Windows did not take the change to \"Start with Windows\": {e}"
+            )),
+            _ => Ok(()),
+        }
     })
     .await
     .map_err(|e| e.to_string())?

@@ -279,8 +279,8 @@ fn place_of(window: HWND) -> Option<Place> {
     }
 }
 
-/// The window is behind a game, or minimised: its content is switched off, so that it
-/// costs neither processor time nor video memory.
+/// The content is switched off, so that it takes neither processor time nor video memory
+/// from the game that is being played.
 static RESTING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {

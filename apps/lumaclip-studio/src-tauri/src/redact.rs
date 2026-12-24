@@ -30,11 +30,12 @@ const OTHER_FILES: [&str; 14] = [
     "exe", "dll", "sys", "db", "luma", "toml", "json", "txt", "log", "ini", "zip", "lnk", "bin", "rs",
 ];
 
-/// What messages put between quotes that is no name.
-const TECHNICAL_WORDS: [&str; 16] = [
+/// What messages put between quotes that is no name: technical words, and what the keys do.
+const HARMLESS: [&str; 22] = [
     "av1_10_bit", "hevc_10_bit", "av1_nvenc", "hevc_nvenc", "h264_nvenc", "libplacebo", "zscale",
     "tonemap", "aac", "yuv420p", "yuv420p10le", "p010le", "tv", "main", "<unnamed>",
-    "tokio-runtime-worker",
+    "tokio-runtime-worker", "Save clip", "Save the last 30 seconds", "Mark this moment",
+    "Take a picture", "Record until I stop", "Instant Replay on or off",
 ];
 
 pub(crate) struct Redactor {
@@ -151,7 +152,8 @@ impl Redactor {
                 }
                 _ if !in_a_word && (rest.starts_with("https://") || rest.starts_with("http://")) => {
                     // The address of a Discord channel is the key to it.
-                    let len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    let word = rest.split(char::is_whitespace).next().unwrap_or(rest);
+                    let len = word.trim_end_matches(|c: char| c.is_ascii_punctuation() && c != '/').len();
                     shown.push_str(HIDDEN);
                     len
                 }
@@ -366,7 +368,7 @@ fn without_bare_file_names(line: String) -> String {
 }
 
 /// Whether a text between quotes is certainly no name of a window: the file name of a
-/// program, a key, a thread, a technical word, or code.
+/// program, a key, a thread, a word of LumaClip's own, or code.
 fn is_harmless(text: &str, quote: &str) -> bool {
     if quote == "`" {
         // The messages about a crash quote code in this way, and also the text at fault.
@@ -378,5 +380,5 @@ fn is_harmless(text: &str, quote: &str) -> bool {
     let is_combination = !text.contains(' ')
         && lower.split_once('+').is_some_and(|(first, _)| ["ctrl", "alt", "shift", "win"].contains(&first));
     let is_thread = lower.starts_with("lumaclip-") && !text.contains(' ');
-    is_program || is_function_key || is_combination || is_thread || TECHNICAL_WORDS.contains(&text)
+    is_program || is_function_key || is_combination || is_thread || HARMLESS.contains(&text)
 }

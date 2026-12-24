@@ -191,6 +191,7 @@ pub(crate) fn in_background(
         .spawn(move || {
             if let Err(e) = work(&recorder) {
                 tracing::warn!("The recorder did not do what was asked: {e:#}");
+                tray::balloon("LumaClip could not do that", &format!("{e:#}"));
             }
         });
 }

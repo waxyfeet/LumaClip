@@ -36,7 +36,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer,
+    DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer,
     LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, RemovePropW, SetForegroundWindow, SetPropW, SetTimer,
     SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR,
@@ -325,7 +325,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 // Normally Windows ends the process next. When it does not (an installer's
                 // Restart Manager asks apps to close this way), leave through the normal
                 // exit path instead of staying in the tray with the recorder stopped.
-                PostQuitMessage(0);
+                quit(ctx);
             }
             // Also reached with wparam 0 when the user cancelled the shutdown.
             let _ = ShutdownBlockReasonDestroy(hwnd);
@@ -352,6 +352,8 @@ unsafe extern "system" fn tray_wnd_proc(
 
 unsafe fn quit(ctx: &TrayContext) {
     ctx.shutting_down.store(true, Ordering::Release);
+    // An open menu would take the message that ends this thread for itself.
+    let _ = EndMenu();
     PostQuitMessage(0);
 }
 
