@@ -53,23 +53,18 @@ pub(crate) async fn start_drag_out(
     clip_ids: Vec<String>,
 ) -> Result<bool, String> {
     let _in_use: Vec<_> = clip_ids.iter().map(|id| state.recorder.clips_in_use.hold(id)).collect();
-    let (files, away) = files_of(&state, clip_ids).await?;
+    let (files, away) = files_of(&state.db, clip_ids).await?;
     // Not without a word only the others: it would be noticed when it is too late.
     if let Some(why) = away.into_iter().next() {
         return Err(why);
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.run_on_main_thread(move || {
-        let _ = tx.send(drag_out::drag(&files));
-    })
-    .map_err(|e| e.to_string())?;
-    rx.await.map_err(|e| e.to_string())?
+    drag_out::drag(&app, files).await
 }
 
 /// The recordings themselves on the clipboard, as files. Says how many.
 #[tauri::command]
 pub(crate) async fn copy_clip_files(state: State<'_, StudioState>, clip_ids: Vec<String>) -> Result<u32, String> {
-    let (files, away) = files_of(&state, clip_ids).await?;
+    let (files, away) = files_of(&state.db, clip_ids).await?;
     if let (true, Some(why)) = (files.is_empty(), away.into_iter().next()) {
         return Err(why);
     }
@@ -83,8 +78,11 @@ pub(crate) async fn copy_clip_files(state: State<'_, StudioState>, clip_ids: Vec
 }
 
 /// The files of these clips that are there, and a sentence for each one that is not.
-async fn files_of(state: &StudioState, clip_ids: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), String> {
-    let db = Arc::clone(&state.db);
+async fn files_of(
+    db: &Arc<Mutex<ClipCatalog>>,
+    clip_ids: Vec<String>,
+) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    let db = Arc::clone(db);
     tokio::task::spawn_blocking(move || {
         let mut clips = Vec::with_capacity(clip_ids.len());
         for id in &clip_ids {
@@ -526,6 +524,47 @@ mod tests {
         ] {
             assert_eq!(read(no_clip), None, "{no_clip}");
         }
+    }
+
+    #[test]
+    fn files_that_are_away_are_named_with_the_reason() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_files_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("here.mp4"), "video").unwrap();
+        let no_drive = ('D'..='Z').rev().map(|l| format!(r"{l}:\")).find(|d| !Path::new(d).exists()).unwrap();
+        let cat = ClipCatalog::open_in_memory().unwrap();
+        for (id, title, file) in [
+            ("here", "Here", dir.join("here.mp4")),
+            ("deleted", "Deleted", dir.join("deleted.mp4")),
+            ("moved", "", dir.join("moved").join("a.mp4")),
+            ("unplugged", "Unplugged", Path::new(&no_drive).join("a.mp4")),
+        ] {
+            cat.insert_clip(&ClipRecord {
+                id: id.into(),
+                title: title.into(),
+                game_name: "Hades II".into(),
+                file_path: file,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let db = Arc::new(Mutex::new(cat));
+        let ask = |ids: &[&str]| {
+            tauri::async_runtime::block_on(files_of(&db, ids.iter().map(|id| id.to_string()).collect()))
+        };
+        assert_eq!(ask(&["here"]), Ok((vec![dir.join("here.mp4")], vec![])));
+        let (files, away) = ask(&["deleted", "here", "moved", "unplugged"]).unwrap();
+        assert_eq!(files, [dir.join("here.mp4")]);
+        assert_eq!(away[0], "The video of \"Deleted\" is not there any more.");
+        assert!(away[1].starts_with("The folder of \"Hades II\" was not found: "), "{}", away[1]);
+        assert_eq!(
+            away[2],
+            format!("\"Unplugged\" is on {no_drive}, which is not connected right now. Reconnect it and try again.")
+        );
+        assert!(ask(&["here", "unknown"]).is_err());
+        assert!(ask(&["../here"]).is_err());
+        assert!(ask(&[]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Dragging clips out of the window into another program, as files.
 
 use crate::*;
+use std::cell::{Cell, RefCell};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::IDataObject;
@@ -13,20 +14,49 @@ use windows::Win32::UI::Shell::{
     BHID_DataObject, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetCursorPos, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+    GetAncestor, GetCursorPos, GetWindowThreadProcessId, KillTimer, SetTimer, WindowFromPoint, GA_ROOT,
 };
+
+type Answer = tokio::sync::oneshot::Sender<Result<bool, String>>;
+
+thread_local! {
+    /// For the main thread: the drag that begins next, and who waits for the answer.
+    static NEXT: RefCell<Option<(Vec<PathBuf>, Answer)>> = const { RefCell::new(None) };
+    static UNDER_WAY: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Drags `files` until the mouse button is let go or Esc is pressed, and says whether
 /// another program took them.
 ///
-/// Only on the main thread: it has the window that the button went down in. Windows runs a
-/// message loop of its own meanwhile, so the window stays alive; what others want from the
-/// main thread is held back by Tauri and done afterwards.
-pub(crate) fn drag(files: &[PathBuf]) -> Result<bool, String> {
-    tracing::info!("Dragging {} file(s) out of the window", files.len());
-    let taken = drag_files(files);
-    tracing::info!("The drag is over: {taken:?}");
-    taken.map_err(|e| format!("Windows could not start dragging ({}).", e.message()))
+/// This happens on the main thread, which has the window that the button went down in.
+/// Windows runs a message loop of its own meanwhile, so the window stays alive.
+pub(crate) async fn drag(app: &AppHandle, files: Vec<PathBuf>) -> Result<bool, String> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        NEXT.set(Some((files, answer)));
+        // Not in here: as long as this closure runs, Tauri keeps everything else waiting
+        // that the program wants from this thread. A timer is called by the message loop.
+        if unsafe { SetTimer(None, 0, 0, Some(begin)) } == 0 {
+            NEXT.take();
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    answered.await.unwrap_or_else(|_| Err("Windows could not start dragging.".into()))
+}
+
+unsafe extern "system" fn begin(_: HWND, _: u32, timer: usize, _: u32) {
+    let _ = KillTimer(None, timer);
+    let Some((files, answer)) = NEXT.take() else {
+        return;
+    };
+    let mut taken = Ok(false);
+    if !UNDER_WAY.replace(true) {
+        tracing::info!("Dragging {} file(s) out of the window", files.len());
+        taken = drag_files(&files).map_err(|e| format!("Windows could not start dragging ({}).", e.message()));
+        tracing::info!("The drag is over, taken by another program: {taken:?}");
+        UNDER_WAY.set(false);
+    }
+    let _ = answer.send(taken);
 }
 
 fn drag_files(files: &[PathBuf]) -> windows::core::Result<bool> {
