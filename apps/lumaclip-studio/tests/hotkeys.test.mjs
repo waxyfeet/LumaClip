@@ -36,6 +36,7 @@ test("a pressed key gets the name the recorder knows it by", () => {
     [["PageDown", "PageDown", 34], "PageDown"],
     [["PageUp", "PageUp", 33, "shift"], "Shift+PageUp"],
     [["Pause", "Pause", 19], "Pause"],
+    [["PrintScreen", "PrintScreen", 44], "PrintScreen"],
     [["1", "Numpad1", 97], "Numpad1"],
     [["k", "KeyK", 75, "ctrl alt shift"], "Ctrl+Alt+Shift+K"],
     [["ArrowUp", "ArrowUp", 38, "ctrl alt"], "Ctrl+Alt+Up"],

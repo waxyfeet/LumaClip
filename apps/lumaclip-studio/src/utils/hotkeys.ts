@@ -56,10 +56,10 @@ export interface KeyAnswer {
 }
 
 /** Keys that nobody types with: these can be chosen alone. F12 belongs to Windows. */
-const GOES_ALONE = /^(F([1-9]|1[01])|PageUp|PageDown|Insert|Home|End|Pause|Numpad\d)$/;
+const GOES_ALONE = /^(F([1-9]|1[01])|PageUp|PageDown|Insert|Home|End|Pause|PrintScreen|Numpad\d)$/;
 
 const WHAT_GOES =
-  "F1 to F11, Page Up, Page Down, Insert, Home, End, Pause and the number pad work alone, letters and digits together with Ctrl or Alt.";
+  "F1 to F11, Page Up, Page Down, Insert, Home, End, Pause, Print Screen and the number pad work alone, letters and digits together with Ctrl or Alt.";
 
 /** Shortcuts people rely on in every program: a key that LumaClip has reaches nobody else. */
 const IN_EVERY_PROGRAM = new Set([
@@ -92,6 +92,7 @@ const BY_NUMBER: Record<number, string> = {
   38: "Up",
   39: "Right",
   40: "Down",
+  44: "PrintScreen",
   45: "Insert",
   46: "Delete",
 };
