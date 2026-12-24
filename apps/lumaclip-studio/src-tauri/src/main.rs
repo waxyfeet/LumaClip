@@ -8,14 +8,18 @@ mod catalogue_copy;
 mod commands;
 mod diagnostics;
 mod drag_out;
+mod events;
 mod jobs;
+mod keys;
 mod light;
+mod main_window;
 mod media_server;
 mod sessions;
 mod sounds;
 mod startup;
 mod state;
 mod tray;
+mod tray_menu;
 
 use autostart::*;
 use startup::*;
@@ -215,7 +219,7 @@ fn main() {
     spawn_codec_backfill(paths.db_file.clone(), config.ffmpeg_path.clone());
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<DaemonUiEvent>();
-    let recorder = match RecorderHandle::start(paths.clone(), config, Some(ui_tx)) {
+    let recorder = match RecorderHandle::start(paths.clone(), config, Some(ui_tx.clone())) {
         Ok(r) => Arc::new(r),
         Err(e) => {
             show_fatal_error(&format!("Failed to start LumaClip capture engine:\n{e:#}"));
@@ -229,7 +233,7 @@ fn main() {
     sessions::spawn(Arc::clone(&recorder), &paths, Arc::clone(&shutting_down));
     let tray_recorder = Arc::clone(&recorder);
     let tray_shutting_down = Arc::clone(&shutting_down);
-    let ui_rx_slot = Mutex::new(Some(ui_rx));
+    let ui_channel = Mutex::new(Some((ui_tx, ui_rx)));
 
     let app_builder = tauri::Builder::default()
         .manage(StudioState {
@@ -244,7 +248,7 @@ fn main() {
             open_clip: Mutex::new(None),
         })
         .setup(move |app| {
-            let ui_rx = ui_rx_slot
+            let (ui_tx, ui_rx) = ui_channel
                 .lock()
                 .ok()
                 .and_then(|mut s| s.take())
@@ -252,6 +256,7 @@ fn main() {
             tray::spawn_tray_thread(
                 app.handle().clone(),
                 Arc::clone(&tray_recorder),
+                ui_tx,
                 ui_rx,
                 Arc::clone(&tray_shutting_down),
             )?;
@@ -261,10 +266,11 @@ fn main() {
                 Arc::clone(&tray_shutting_down),
             );
             if !minimized {
-                tray::open_or_focus_main_window(app.handle());
+                main_window::open_or_focus(app.handle());
             }
             Ok(())
         })
+        .on_window_event(main_window::on_event)
         .invoke_handler(tauri::generate_handler![
             autostart::get_autostart_enabled,
             autostart::set_autostart_enabled,
