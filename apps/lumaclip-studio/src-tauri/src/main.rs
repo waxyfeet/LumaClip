@@ -306,6 +306,7 @@ fn main() {
             commands::editor::prepare_clip_editor,
             commands::editor::prepare_editor_audio,
             commands::editor::prepare_editor_filmstrip,
+            commands::editor::prepare_filmstrip_part,
             commands::editor::generate_hdr_preview_proxy,
             commands::editor::grab_still_frame,
             commands::editor::default_tonemap_params,
