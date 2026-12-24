@@ -201,6 +201,18 @@ mod tests {
     }
 
     #[test]
+    fn the_window_offers_the_same_three_looks() {
+        // The window's own test reads this file too (apps/lumaclip-studio/tests/editor.test.mjs).
+        let file = include_str!("../tests/data/looks.json");
+        let looks: std::collections::BTreeMap<String, ToneMapParams> = serde_json::from_str(file).unwrap();
+        let named = |name: &str| looks[name];
+        assert_eq!(looks.len(), 3);
+        assert_eq!(named("Natural"), LOOK_NATURAL);
+        assert_eq!(named("Brighter"), LOOK_BRIGHTER);
+        assert_eq!(named("Vivid"), LOOK_VIVID);
+    }
+
+    #[test]
     fn the_usual_look_needs_no_extra_steps() {
         let card = LOOK_NATURAL.build_libplacebo_filter();
         assert_eq!(card, "libplacebo=tonemapping=bt.2390:saturation=1.050:gamut_mode=perceptual:peak_detect=true:color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv:format=nv12");
