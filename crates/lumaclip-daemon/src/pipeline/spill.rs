@@ -224,7 +224,7 @@ pub(super) fn remove_notes(spill_path: &Path) {
 pub(super) struct SpillContents {
     /// Its intact pieces, in the order they were recorded in.
     pub(super) pieces: Vec<SpillPart>,
-    /// When the last of them ends, on the clock of the time stamps.
+    /// When the last picture in them ends, on the clock of the time stamps.
     pub(super) end_us: i64,
     /// There is damage in it, and more than the piece that was being written when the PC
     /// went down.
@@ -280,12 +280,13 @@ pub(super) fn look_through(file: &mut (impl Read + Seek), len: u64) -> SpillCont
             None
         });
         if let Some((piece, size)) = here {
+            let (begins_us, ends_us) = pictures_of(&piece);
             if let Some(from) = damaged_from.take() {
                 found.damaged = true;
                 if found.pieces.is_empty() {
                     unknown_bytes += at - from;
                 } else {
-                    lost_us += piece.start_pts_us.saturating_sub(found.end_us).max(0);
+                    lost_us += begins_us.saturating_sub(found.end_us).max(0);
                 }
             }
             found.pieces.push(SpillPart {
@@ -293,8 +294,8 @@ pub(super) fn look_through(file: &mut (impl Read + Seek), len: u64) -> SpillCont
                 gops: 1,
                 offset: at,
             });
-            found.end_us = piece.end_pts_us;
-            intact_us += piece.end_pts_us.saturating_sub(piece.start_pts_us).max(0);
+            found.end_us = ends_us;
+            intact_us += ends_us.saturating_sub(begins_us).max(0);
             intact_bytes += size;
             largest = largest.max(size);
             at += size;
@@ -325,6 +326,14 @@ pub(super) fn look_through(file: &mut (impl Read + Seek), len: u64) -> SpillCont
     }
     found.lost_ms = (lost_us / 1000) as u64;
     found
+}
+
+/// From when to when there are pictures. A piece can be closed long after its last one.
+fn pictures_of(piece: &GopChunk) -> (i64, i64) {
+    match (piece.video_packets.first(), piece.video_packets.last()) {
+        (Some(first), Some(last)) => (first.pts_us, last.pts_us.saturating_add(last.duration_us)),
+        _ => (piece.start_pts_us, piece.end_pts_us),
+    }
 }
 
 /// The piece that begins at `at`, with its size. `None`: there is no intact one.

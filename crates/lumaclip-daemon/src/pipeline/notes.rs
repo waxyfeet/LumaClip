@@ -90,7 +90,7 @@ fn shorter_than_asked(
     let just_started =
         |began: DateTime<Utc>| (clip.began_at() - began).num_milliseconds() < ONLY_JUST_MS;
     let why = match replay.left_out.map(|left_out| left_out.why) {
-        Some(LeftOutWhy::OtherFormat) => "the picture settings were changed then",
+        Some(LeftOutWhy::OtherFormat) => "the picture settings changed just before",
         Some(LeftOutWhy::LongGap) => "nothing was recorded for a while before that",
         None if footage.began.is_some_and(just_started) => "the recording had only just started",
         None => return Some(lengths),
@@ -112,7 +112,7 @@ fn more_clips(clips: &[SavedClip]) -> Option<String> {
         2 => "and 1 more clip".to_string(),
         n => format!("and {} more clips", n - 1),
     };
-    Some(format!("{more}: the picture settings were changed on the way"))
+    Some(format!("{more}: the picture settings changed on the way"))
 }
 
 /// The breaks that `clips` jump over, added up for each reason that is known, the longest

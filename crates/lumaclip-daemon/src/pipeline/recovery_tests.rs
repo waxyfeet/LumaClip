@@ -621,8 +621,8 @@ fn the_folder_was_changed_and_the_recording_still_gets_its_game_and_its_time() {
     std::fs::create_dir_all(&old).unwrap();
     let spill = old.join("manual_aaaa.luma");
     record(&spill, (0..3).map(tiny_gop));
-    // Written when the recording began; its last picture ends after a quarter past eight.
-    let evening: DateTime<Utc> = "2026-12-24T20:15:30.5Z".parse().unwrap();
+    // Written when the recording began; its last picture ends at a quarter past eight.
+    let evening: DateTime<Utc> = "2026-12-24T20:15:00Z".parse().unwrap();
     let last = tiny_gop(2).video_packets.pop().unwrap();
     let ends_us = last.pts_us + last.duration_us;
     let about = AboutFootage {
@@ -722,7 +722,7 @@ fn a_recording_that_ends_in_the_middle_of_a_piece_is_not_called_damaged() {
     std::fs::write(&spill, &bytes[..bytes.len() - 50]).unwrap();
     let contents = look_into_spill(&spill).unwrap();
     assert_eq!((contents.pieces.len(), contents.damaged, contents.lost_ms), (2, false, 0));
-    assert_eq!(contents.end_us, 2_000_000);
+    assert_eq!(contents.end_us, 1_000_000 + 60 * 16_667, "the end of its last picture");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -793,7 +793,7 @@ fn a_spot_that_the_drive_cannot_read_costs_the_pieces_there_and_no_more() {
     let found: Vec<u64> = contents.pieces.iter().map(|piece| piece.offset).collect();
     assert_eq!(found, [places[0], places[2], places[3]]);
     assert!(contents.damaged && contents.read_failure.is_none());
-    assert_eq!(contents.lost_ms, 1_000);
+    assert_eq!(contents.lost_ms, 999);
 
     // The same spot in the last piece: nobody knows what is there. Nothing is given up yet.
     let last = places[3] + 100..places[3] + 4_196;
