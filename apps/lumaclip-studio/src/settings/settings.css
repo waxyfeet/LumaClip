@@ -67,6 +67,12 @@
   gap: 2px;
   padding-left: 12px;
 }
+/* Easier to hit than its line is high. */
+.set-nav p .link {
+  display: block;
+  padding: 5px 0;
+  margin: -5px 0;
+}
 
 /* The column. Everything in it keeps the same distance from its edges, so that the row
    that was asked for can be marked over its whole width. */

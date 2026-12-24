@@ -210,6 +210,12 @@
   background: #aab0b8;
   transition: left 0.12s;
 }
+/* Easier to hit than it is large. */
+.switch::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+}
 .switch[aria-checked="true"] {
   background: var(--live);
 }
