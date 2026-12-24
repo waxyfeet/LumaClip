@@ -157,7 +157,9 @@ export function togglePicked(key: string) {
   if (ids.some((id) => picked.has(id))) for (const id of ids) next.delete(id);
   else for (const id of ids) next.add(id);
   memory.pickedFrom = key;
-  move({ picked: next, current: key });
+  flushSync(() => move({ picked: next, current: key }));
+  // The bar takes its room from the list: the card stays in sight.
+  if (picked.size === 0) cardOf(key)?.scrollIntoView({ block: "nearest" });
 }
 
 /** Selects everything from the last card that was clicked up to this one. */

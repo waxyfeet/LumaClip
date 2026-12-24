@@ -1,14 +1,14 @@
 // What can be done with clips, wherever it is asked for: card, menu, selection, key.
 import { copyClipFiles, showInFolder } from "../api";
 import { forgetOffline, library, removeClips, star } from "../state/library";
-import { ask } from "../state/question";
+import { ask, type Question } from "../state/question";
 import { begin } from "../state/jobs";
 import { toast, toastError } from "../state/toasts";
 import { openClip } from "../state/view";
 import type { ClipRecord, JobRequest, ShrinkStrength } from "../types";
 import { count } from "../utils/format";
 import { summarizeOfflineClips, takeOutQuestion } from "../utils/offline";
-import { move, place } from "./place";
+import { giveKeyboard, move, place } from "./place";
 
 /** Discord takes this many files in one message. */
 export const AT_ONCE = 10;
@@ -43,6 +43,16 @@ export const showFile = (clip: ClipRecord) =>
 /** Those that can be reached are deleted, with Undo; the program names the others. */
 export const remove = (clips: readonly ClipRecord[]) => removeClips(idsOf(clips));
 
+/** Asks, and gives the keyboard back: the button that asked may have left the page meanwhile. */
+async function askHere(q: Question): Promise<boolean> {
+  const yes = await ask(q);
+  window.setTimeout(() => {
+    const { current } = place.get();
+    if (current && document.activeElement === document.body) giveKeyboard(current);
+  });
+  return yes;
+}
+
 /**
  * Takes clips that are away out of the Library. Asks: it cannot be taken back. The answer
  * counts for the clips that are still away then; the file of one that has come back stays
@@ -54,7 +64,7 @@ export async function takeOut(ids: readonly string[]) {
     return summarizeOfflineClips(clips.filter((c) => ids.includes(c.id)), offline.clips);
   };
   const asked = away();
-  if (asked.ids.length === 0 || !(await ask(takeOutQuestion(asked)))) return;
+  if (asked.ids.length === 0 || !(await askHere(takeOutQuestion(asked)))) return;
   const now = away().ids;
   if (now.length > 0) await forgetOffline(now);
 }
@@ -66,7 +76,7 @@ export async function shrink(clips: readonly ClipRecord[], strength: ShrinkStren
     strength === "light"
       ? "About a third smaller, with hardly any difference to see."
       : "About half the size. Fast scenes get softer.";
-  const yes = await ask({
+  const yes = await askHere({
     title: `Make ${what} smaller?`,
     text: `${how} The ${clips.length === 1 ? "recording is" : "recordings are"} written again, and the ${
       clips.length === 1 ? "file as it is now is" : "files as they are now are"
