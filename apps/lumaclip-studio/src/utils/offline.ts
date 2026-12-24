@@ -59,6 +59,12 @@ export const awayText = (where: UnreachablePlace): string =>
     ? `On ${placeName(where.place)}, which is not connected`
     : `Folder not found: ${where.place}`;
 
+/** Said when something was to be done with a clip that is away. */
+export const awaySentence = (where: UnreachablePlace): string =>
+  where.is_drive
+    ? `This clip is on ${placeName(where.place)}, which is not connected.`
+    : `The folder of this clip was not found: ${where.place}`;
+
 /** The line above the evenings about clips that are away; null when all are there. */
 export function awayLine({ ids, drives, folders }: OfflineClips): string | null {
   if (ids.length === 0) return null;

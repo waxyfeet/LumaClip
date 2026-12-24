@@ -1,6 +1,8 @@
 import { useKeys } from "../kit/keys";
-import { refreshByHand } from "../state/library";
+import { library, refreshByHand } from "../state/library";
+import { toast } from "../state/toasts";
 import type { ClipRecord } from "../types";
+import { awaySentence, unreachablePlaceOf } from "../utils/offline";
 import { clipsById, open, pickedClips, remove, toggleStar } from "./actions";
 import { BAR } from "./Bar";
 import { goToSearch } from "./Find";
@@ -84,7 +86,10 @@ export function useLibraryKeys(showKeys: () => void) {
     if (key === "Ctrl+C") {
       // Text that somebody marked is copied as text.
       if (clips.length === 0 || window.getSelection()?.toString()) return false;
-      move({ menu: { key: picked.size > 0 ? BAR : card!.key, what: "copy" } });
+      const away = picked.size > 0 ? null : unreachablePlaceOf(library.get().offline.clips, clips[0].id);
+      // Its card has no button to copy, so the menu would have no place.
+      if (away) toast(awaySentence(away), { bad: true, key: "away" });
+      else move({ menu: { key: picked.size > 0 ? BAR : card!.key, what: "copy" } });
       return true;
     }
     if (key === "Delete" && clips.length > 0) return void remove(clips), true;

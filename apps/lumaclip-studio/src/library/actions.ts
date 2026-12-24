@@ -24,14 +24,16 @@ export function open(clip: ClipRecord) {
 export const toggleStar = (clips: readonly ClipRecord[]) =>
   void star(idsOf(clips), clips.some((c) => !c.starred));
 
+/** Copies those that can be reached, and says how many could not. */
 export async function copyRecordings(clips: readonly ClipRecord[]) {
   try {
     const n = await copyClipFiles(idsOf(clips));
-    toast(
-      n === 1
+    const away = clips.length - n;
+    const text =
+      clips.length === 1
         ? "The recording is on the clipboard, as a file."
-        : `${count(n, "recording")} on the clipboard, as files.`
-    );
+        : `${count(n, "recording")} on the clipboard, as ${n === 1 ? "a file" : "files"}.`;
+    toast(away > 0 ? `${text} ${away} could not be reached.` : text, { bad: away > 0 });
   } catch (e) {
     toastError("Not copied", e);
   }

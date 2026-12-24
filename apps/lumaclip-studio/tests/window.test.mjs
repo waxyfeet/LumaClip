@@ -7,6 +7,7 @@ const page = openPage();
 const m = await loadWindow(`
   export { startKeys } from "./kit/keys";
   export { Menu } from "./kit/Popover";
+  export { copyRecordings } from "./library/actions";
   export { Evening } from "./library/Evening";
   export { blocks, goTo, memory, move, openPile, pick, place, settle } from "./library/place";
   export { rowsOf, shelvesOf } from "./library/shelf";
@@ -64,6 +65,7 @@ async function settled() {
   await new Promise((go) => setTimeout(go, 5));
   cards.again();
 }
+const said = () => m.toasts.get().map((t) => t.text);
 const told = (command) => page.asked.filter(([c]) => c === command).map(([, args]) => args);
 
 beforeEach(() => {
@@ -167,4 +169,30 @@ test("a key that is held down does its work once; only the arrows and what scrol
   const button = Object.assign(new HTMLElement(), { closest: () => button });
   eq(page.press("Enter", { target: button }), false, "presses the button");
   eq(page.press("Enter", { target: button, repeat: true }), true, "does not press it again");
+});
+
+test("a clip that cannot be reached is not copied, and that is said", async () => {
+  const [there, away, moved] = [clip("there", 50), clip("away", 40), clip("moved", 30)];
+  openLibrary(there, away, moved);
+  const clips = { away: { place: "F:\\", is_drive: true }, moved: { place: "D:\\Old", is_drive: false } };
+  m.library.set((l) => ({ ...l, offline: { clips } }));
+  /** Ctrl+C on a card: the menu it opens and what is said. */
+  const copy = (id) => {
+    m.goTo(id);
+    page.press("c", { ctrlKey: true });
+    return [m.place.get().menu, said().at(-1)];
+  };
+  same(copy("away"), [null, "This clip is on F:, which is not connected."], "its card has no button for the menu to stand at");
+  same(copy("moved"), [null, "The folder of this clip was not found: D:\\Old"]);
+  same(copy("there")[0], { key: "there", what: "copy" });
+
+  const copyFiles = async (n, ...of) => {
+    page.answers.copy_clip_files = () => n;
+    await m.copyRecordings(of);
+    return said().at(-1);
+  };
+  eq(await copyFiles(1, there), "The recording is on the clipboard, as a file.");
+  eq(await copyFiles(3, there, away, moved), "3 recordings on the clipboard, as files.");
+  eq(await copyFiles(2, there, away, moved), "2 recordings on the clipboard, as files. 1 could not be reached.");
+  eq(await copyFiles(1, there, away, moved), "1 recording on the clipboard, as a file. 2 could not be reached.");
 });
