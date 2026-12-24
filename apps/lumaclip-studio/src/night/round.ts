@@ -89,7 +89,11 @@ const without = (set: ReadonlySet<string>, id: string) =>
   set.has(id) ? new Set([...set].filter((i) => i !== id)) : set;
 
 export const looked = (round: Round, id: string): Round => ({ ...round, seen: having(round.seen, id) });
-export const gotName = (round: Round, id: string): Round => ({ ...round, named: having(round.named, id) });
+/** Got a name, or lost the one it had (`named` false). */
+export const gotName = (round: Round, id: string, named = true): Round => ({
+  ...round,
+  named: (named ? having : without)(round.named, id),
+});
 /** Off the pile again: what else was decided about them stays. */
 export const takeBack = (round: Round, ids: readonly string[]): Round => ({
   ...round,
