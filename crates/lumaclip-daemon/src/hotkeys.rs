@@ -79,6 +79,18 @@ pub fn re_register_hotkeys(cfg: &HotkeyConfig) -> Vec<String> {
     register_hotkeys(cfg)
 }
 
+/// Tries again to claim the keys that another program had, and leaves the ones that work
+/// alone. Returns the warnings that are left.
+pub fn retry_hotkeys(cfg: &HotkeyConfig) -> Vec<String> {
+    re_register_hotkeys(cfg)
+}
+
+/// Which action (`HK_...`) the id of a `WM_HOTKEY` message stands for: one action can hold
+/// several registrations.
+pub fn action_of(hotkey_id: i32) -> i32 {
+    hotkey_id
+}
+
 pub fn unregister_hotkeys() {
     unsafe {
         let _ = UnregisterHotKey(None, HK_SAVE_REPLAY);

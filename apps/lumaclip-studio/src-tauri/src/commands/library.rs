@@ -39,6 +39,10 @@ pub(crate) struct StorageOutlook {
     /// The clips that go first, in that order (at most 12).
     pub(crate) next_ids: Vec<String>,
     pub(crate) next_bytes: u64,
+    /// Clips that go at the next save because the limit is already passed (with a limit that
+    /// is only being tried in Settings: what it would cost).
+    pub(crate) over_count: u32,
+    pub(crate) over_bytes: u64,
     /// The drive, and what is free on it.
     pub(crate) drive: String,
     pub(crate) drive_free_bytes: Option<u64>,
@@ -116,7 +120,16 @@ pub(crate) async fn undo_delete(_state: State<'_, StudioState>, token: String) -
     Err(NOT_BUILT.into())
 }
 
+/// `cap_gb`: a limit that is being tried in Settings; `None`: the one that is saved.
 #[tauri::command]
-pub(crate) async fn get_storage_outlook(_state: State<'_, StudioState>) -> Result<StorageOutlook, String> {
+pub(crate) async fn get_storage_outlook(
+    _state: State<'_, StudioState>,
+    cap_gb: Option<u32>,
+) -> Result<StorageOutlook, String> {
+    let _ = cap_gb;
     Err(NOT_BUILT.into())
 }
+
+/// A little after start, in the background: finishes deletes whose time for Undo ended
+/// while LumaClip was not running, and forgets clips that have been gone for long.
+pub(crate) fn spawn_housekeeping(_paths: &LumaClipPaths) {}

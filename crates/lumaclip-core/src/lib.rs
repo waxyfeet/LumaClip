@@ -176,6 +176,21 @@ fn migrate_config_if_missing(target_dir: &Path, alternate_dir: &Path) {
 }
 
 impl LumaClipPaths {
+    /// The picture "What friends see" shows for a clip. Made again for every look.
+    pub fn friend_still(&self, clip_id: &str) -> PathBuf {
+        self.previews_dir.join(clip_id).join("friend.jpg")
+    }
+
+    /// Where the short films of "Play the last 10 seconds" go. Emptied at every start.
+    pub fn proof_dir(&self) -> PathBuf {
+        self.cache_dir.join("proof")
+    }
+
+    /// The daily copies of the catalogue.
+    pub fn catalogue_copies_dir(&self) -> PathBuf {
+        self.data_dir.join("catalogue-copies")
+    }
+
     pub fn resolve() -> Result<Self> {
         let proj = ProjectDirs::from("com", "LumaClip", "LumaClip")
             .context("Failed to resolve Windows AppData directories")?;

@@ -224,6 +224,7 @@ fn main() {
 
     let shutting_down = Arc::new(AtomicBool::new(false));
     catalogue_copy::spawn(&paths);
+    commands::library::spawn_housekeeping(&paths);
     sessions::spawn(Arc::clone(&recorder), &paths, Arc::clone(&shutting_down));
     let tray_recorder = Arc::clone(&recorder);
     let tray_shutting_down = Arc::clone(&shutting_down);
