@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ClipEditor } from "./components/ClipEditor";
 import { ClipLibrary } from "./components/ClipLibrary";
 import { SettingsModal } from "./components/SettingsModal";
@@ -10,19 +10,46 @@ import type {
   AppConfig,
   ClipRecord,
   DaemonTelemetry,
+  DeleteClipOutcome,
+  OfflineState,
   HardwareCapabilities,
   PreparedEditorBundle,
   RecorderUiEvent,
   SettingsTab,
+  StorageStats,
 } from "./types";
-import { exeEntryFileName } from "./types";
+import {
+  deleteClipMessage,
+  exeEntryFileName,
+  libraryRefreshMessage,
+  libraryRefreshPendingMessage,
+  removeOfflineMessage,
+  summarizeOfflineClips,
+  unreachablePlaceOf,
+} from "./types";
 
 export function App() {
   const [mediaBaseUrl, setMediaBaseUrl] = useState("");
   const [telemetry, setTelemetry] = useState<DaemonTelemetry | null>(null);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [clips, setClips] = useState<ClipRecord[]>([]);
-  const [storage, setStorage] = useState({ unstarred_bytes: 0, cap_gb: 50 });
+  const [storage, setStorage] = useState<StorageStats>({
+    unstarred_bytes: 0,
+    cap_gb: 50,
+  });
+  // Which clips cannot be reached right now (their drive is not connected, their folder
+  // is gone). Read apart from the list: it means asking Windows about drives.
+  const [offlineState, setOfflineState] = useState<OfflineState>({ clips: {} });
+  const offlineSeqRef = useRef({ started: 0, applied: 0, running: 0 });
+  // The drive state now on screen, readable at once (the state itself follows a render later).
+  const offlineShownRef = useRef<OfflineState>({ clips: {} });
+  // The list now on screen, for code that runs outside a render.
+  const clipsRef = useRef<ClipRecord[]>([]);
+  // The listed clips that cannot be reached, counted and their places named.
+  const offline = useMemo(
+    () => summarizeOfflineClips(clips, offlineState.clips),
+    [clips, offlineState]
+  );
   // Whether the storage figures have been read at least once (they are zeros until then).
   const [storageKnown, setStorageKnown] = useState(false);
   // Whether the clip list has been read at least once, and why the last read failed (null
@@ -33,10 +60,13 @@ export function App() {
   libraryErrorRef.current = libraryError;
   // True while a refresh the user asked for (Try Again, the refresh button, F5) is running.
   const [libraryRetrying, setLibraryRetrying] = useState(false);
+  // When the Library was last re-read because the window came back to the front.
+  const lastReturnRefreshRef = useRef(0);
   // Refreshes of the clip list overlap (a save, a focus change and a recorder event can
   // each start one), so their answers can arrive out of order. Numbered in starting order:
   // the last one started, the newest whose list is on screen, the newest that failed.
-  const librarySeqRef = useRef({ started: 0, applied: 0, failed: 0 });
+  // `storage` is the newest whose storage figures are on screen.
+  const librarySeqRef = useRef({ started: 0, applied: 0, failed: 0, storage: 0 });
 
   const [filter, setFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
@@ -81,7 +111,41 @@ export function App() {
     };
   }, []);
 
-  const refreshLibrary = useCallback(async () => {
+  /**
+   * Finds out which clips cannot be reached right now. Gives what is on screen afterwards
+   * (the answer, or a newer one that got there first), or null when it could not be found
+   * out (what is on screen then stays as it was).
+   */
+  const readOfflineState = useCallback(async (): Promise<OfflineState | null> => {
+    const seqs = offlineSeqRef.current;
+    const seq = ++seqs.started;
+    seqs.running += 1;
+    try {
+      const state = await invoke<OfflineState>("get_offline_state");
+      // An older answer arriving late must not replace a newer one.
+      if (seq > seqs.applied) {
+        seqs.applied = seq;
+        offlineShownRef.current = state;
+        setOfflineState(state);
+      }
+      return offlineShownRef.current;
+    } catch (e) {
+      console.error(e);
+      return null;
+    } finally {
+      seqs.running -= 1;
+    }
+  }, []);
+
+  /**
+   * Reads the clip list again. Gives the list now on screen (also when a newer read got
+   * there first), or null when it could not be read.
+   */
+  const refreshLibrary = useCallback(async (): Promise<ClipRecord[] | null> => {
+    // Which clips can be reached is asked alongside, and not waited for. One question at
+    // a time: with a share that is switched off each one can take many seconds.
+    if (offlineSeqRef.current.running === 0) void readOfflineState();
+
     invoke<AppConfig>("get_config")
       .then((cfg) => {
         setConfig(cfg);
@@ -95,19 +159,32 @@ export function App() {
     const seqs = librarySeqRef.current;
     const seq = ++seqs.started;
     // The list and the storage figures are read separately: the figures failing (they need
-    // the settings file) must not be reported as the clip list failing.
-    const [listResult, storageResult] = await Promise.allSettled([
+    // the settings file) must not be reported as the clip list failing, and the list must
+    // not wait for them (reading the settings looks at the clips folder, which can take a
+    // while on a share that is switched off).
+    void invoke<StorageStats>("get_storage_stats").then(
+      (stats) => {
+        // An older answer arriving late must not replace newer figures.
+        if (seq < seqs.storage) return;
+        seqs.storage = seq;
+        setStorage(stats);
+        setStorageKnown(true);
+      },
+      // The last figures that were read stay (or the dash, if none were).
+      (e) => console.error(e)
+    );
+    const [listResult] = await Promise.allSettled([
       invoke<ClipRecord[]>("list_clips", {
         query: { hdr_only: false, starred_only: false },
       }),
-      invoke<{ unstarred_bytes: number; cap_gb: number }>("get_storage_stats"),
     ]);
 
     if (listResult.status === "fulfilled") {
       // An older answer arriving late must not replace a newer list.
-      if (seq < seqs.applied) return;
+      if (seq < seqs.applied) return clipsRef.current;
       seqs.applied = seq;
       const list = listResult.value;
+      clipsRef.current = list;
       setClips(list);
       setLibraryLoaded(true);
       // A newer refresh has already failed: this list is the newest there is, and still
@@ -118,40 +195,58 @@ export function App() {
         const updated = list.find((c) => c.id === prev.clip.id);
         return updated ? { ...prev, clip: updated } : prev;
       });
-      if (storageResult.status === "fulfilled") {
-        setStorage(storageResult.value);
-        setStorageKnown(true);
-      } else {
-        // The last figures that were read stay (or the dash, if none were).
-        console.error(storageResult.reason);
-      }
+      return list;
     } else {
       console.error(listResult.reason);
       seqs.failed = Math.max(seqs.failed, seq);
       // The list on screen (if any) stays: it is the last one that was read. A failure
       // older than that list says nothing about it.
       if (seq > seqs.applied) setLibraryError(String(listResult.reason));
+      return null;
     }
-  }, []);
+  }, [readOfflineState]);
 
+  /**
+   * Drops the entries of clips whose files were deleted, then reads the list again when
+   * there is a reason to. `always` reads it whatever the outcome. Gives how many entries
+   * were dropped, whether the check against the files could be made at all, and the list
+   * now on screen (null when it was not read, or could not be).
+   */
   const reconcileAndRefresh = useCallback(
-    async (force: boolean) => {
+    async (force: boolean, always = false) => {
+      let removed = 0;
+      let checked = true;
+      let list: ClipRecord[] | null = null;
       try {
-        const removed = await invoke<number>("reconcile_library", { force });
+        removed = await invoke<number>("reconcile_library", { force });
         // While the last read is shown as failed, every chance to read again is taken
         // (coming back to the window is one): the error would otherwise stay until asked.
-        if (removed > 0 || force || libraryErrorRef.current !== null) {
-          await refreshLibrary();
+        if (removed > 0 || force || always || libraryErrorRef.current !== null) {
+          list = await refreshLibrary();
         }
       } catch (e) {
         console.warn("Library reconcile failed:", e);
-        if (force || libraryErrorRef.current !== null) {
-          await refreshLibrary();
+        checked = false;
+        if (force || always || libraryErrorRef.current !== null) {
+          list = await refreshLibrary();
         }
       }
+      return { removed, checked, list };
     },
     [refreshLibrary]
   );
+
+  /**
+   * Coming back to the window: a drive may have been taken out or put back meanwhile, and
+   * nothing else tells the Library, so the list is read again (not more than every few
+   * seconds: a click into the window is a focus change too).
+   */
+  const refreshOnReturn = useCallback(() => {
+    const now = Date.now();
+    const always = now - lastReturnRefreshRef.current >= 3000;
+    if (always) lastReturnRefreshRef.current = now;
+    void reconcileAndRefresh(false, always);
+  }, [reconcileAndRefresh]);
 
   const telemetryInFlightRef = useRef(false);
   const lastUnfocusedPollRef = useRef(0);
@@ -203,7 +298,7 @@ export function App() {
       if (!document.hidden && document.hasFocus()) {
         pollTelemetry(true);
         if (!activeBundleRef.current) {
-          void reconcileAndRefresh(false);
+          refreshOnReturn();
         }
       }
     };
@@ -215,7 +310,7 @@ export function App() {
       });
       pollTelemetry(true);
       if (!activeBundleRef.current) {
-        void reconcileAndRefresh(false);
+        refreshOnReturn();
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -227,7 +322,7 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("focus", onFocus);
     };
-  }, [refreshLibrary, reconcileAndRefresh, pollTelemetry]);
+  }, [refreshLibrary, reconcileAndRefresh, refreshOnReturn, pollTelemetry]);
 
   useEffect(() => {
     const unlistenReconcilePromise = listen<number>("library-reconciled", () => {
@@ -239,11 +334,13 @@ export function App() {
         showToast(`Replay saved: ${ev.game_name} (${(ev.duration_ms / 1000).toFixed(1)}s)`);
         refreshLibrary();
       } else if (ev.kind === "thumbnail_ready") {
-        setClips((prev) =>
-          prev.map((c) =>
+        setClips((prev) => {
+          const next = prev.map((c) =>
             c.id === ev.clip_id ? { ...c, thumbnail_path: ev.thumbnail_path } : c
-          )
-        );
+          );
+          clipsRef.current = next;
+          return next;
+        });
         setThumbVersions((prev) => ({
           ...prev,
           [ev.clip_id]: (prev[ev.clip_id] ?? 0) + 1,
@@ -376,8 +473,12 @@ export function App() {
         clipId: clip.id,
       });
       setActiveBundle(bundle);
+      // It opened although the Library had it down as not reachable: the drive is back.
+      if (unreachablePlaceOf(offlineState.clips, clip.id)) void refreshLibrary();
     } catch (e) {
       showToast(`Failed to open editor: ${e}`);
+      // The reason may be a drive that has just been taken out: show that on the cards.
+      void refreshLibrary();
     }
   };
 
@@ -439,7 +540,10 @@ export function App() {
           togglingReplay={togglingReplay}
           selectedFilter={filter}
           search={search}
-          unstarredBytes={storage.unstarred_bytes}
+          unstarredBytes={Math.max(0, storage.unstarred_bytes - offline.unstarredBytes)}
+          unreachable={offlineState.clips}
+          offline={offline}
+          clipsDriveOffline={offlineState.clips_drive_offline ?? null}
           capGb={storage.cap_gb}
           onFilterChange={setFilter}
           onSearchChange={setSearch}
@@ -447,9 +551,56 @@ export function App() {
           onRefreshLibrary={() => {
             if (libraryRetrying) return;
             setLibraryRetrying(true);
-            void reconcileAndRefresh(true).finally(() => setLibraryRetrying(false));
+            // Asked now, so the answer is from after the click, and waited for below.
+            const reachability = readOfflineState();
+            void reconcileAndRefresh(true)
+              .then(async ({ removed, checked }) => {
+                const seqs = librarySeqRef.current;
+                // A read that failed is on screen as an error (also when it is a newer
+                // read than the one that gave this list); no toast on top of that. When
+                // this read failed and a newer one put a list on screen (`list` is null
+                // then), that list is what the refresh reports.
+                if (seqs.failed > seqs.applied) return;
+                if (!checked) {
+                  showToast(
+                    "The Library was read again, but LumaClip could not check it against the files on disk."
+                  );
+                  return;
+                }
+                // The drives are not waited for without end: Windows can take a long
+                // time to give up on a share that is switched off. The cards and the
+                // notice follow when the answer comes.
+                const answer = await Promise.race([
+                  reachability,
+                  new Promise<"slow">((resolve) => window.setTimeout(() => resolve("slow"), 4000)),
+                ]);
+                // Looked at again after the wait: the notice describes what is on screen
+                // now, not the list from before it.
+                if (seqs.failed > seqs.applied) return;
+                const shown = clipsRef.current;
+                showToast(
+                  answer === "slow"
+                    ? libraryRefreshPendingMessage(shown.length, removed)
+                    : libraryRefreshMessage(
+                        shown.length,
+                        removed,
+                        answer ? summarizeOfflineClips(shown, answer.clips) : null
+                      )
+                );
+              })
+              .finally(() => setLibraryRetrying(false));
           }}
           onOpenSettings={() => openSettings("video")}
+          onOpenStorageSettings={() => openSettings("buffer")}
+          onRemoveOfflineClips={async (clipIds) => {
+            try {
+              const count = await invoke<number>("remove_offline_clips", { clipIds });
+              showToast(removeOfflineMessage(clipIds.length, count));
+            } catch (e) {
+              showToast(`Could not remove the clips: ${e}`);
+            }
+            await refreshLibrary();
+          }}
           onToggleStar={async (clip) => {
             try {
               await invoke("star_clip", { clipId: clip.id, starred: !clip.starred });
@@ -458,14 +609,33 @@ export function App() {
               showToast(String(e));
             }
           }}
-          onDeleteClip={async (clip) => {
+          onDeleteClip={async (clip, keepFile) => {
             try {
-              await invoke("delete_clip", { clipId: clip.id });
-              showToast(`Deleted "${clip.title}".`);
-              await refreshLibrary();
+              const outcome = await invoke<DeleteClipOutcome>("delete_clip", {
+                clipId: clip.id,
+                keepFile,
+              });
+              showToast(deleteClipMessage(clip.title, outcome));
+              if (outcome.result === "place_is_back" || outcome.result === "place_is_away") {
+                // The delete was refused because the cards were out of date about this
+                // clip. What the refusal says is put on the card at once, so that the
+                // trash button asks the right question next time, and an answer that was
+                // already on its way (from before the drive changed) is not allowed to
+                // undo that: only a question asked from now on counts.
+                const place = outcome.result === "place_is_away" ? outcome.place : null;
+                offlineSeqRef.current.applied = offlineSeqRef.current.started;
+                const corrected = { ...offlineShownRef.current.clips };
+                if (place) corrected[clip.id] = place;
+                else delete corrected[clip.id];
+                const next = { ...offlineShownRef.current, clips: corrected };
+                offlineShownRef.current = next;
+                setOfflineState(next);
+                void readOfflineState();
+              }
             } catch (e) {
               showToast(`Delete failed: ${e}`);
             }
+            await refreshLibrary();
           }}
           onPruneStorage={async () => {
             try {
@@ -494,6 +664,9 @@ export function App() {
             setConfig(newCfg);
             pollTelemetry(true);
             showToast("Settings saved & applied.");
+            // The clips folder may now be on another drive: the Library says when the
+            // drive clips are saved to is not connected.
+            void refreshLibrary();
           }}
           onOpenWizard={() => setShowWizard(true)}
         />

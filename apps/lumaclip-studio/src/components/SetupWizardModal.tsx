@@ -13,9 +13,13 @@ import {
 import { useEffect, useRef, useState } from "react";
 import {
   estimateRingFootprintBytes,
+  expectedRecordingHeight,
   formatBytes,
   MAX_REPLAY_DURATION_SECS,
   MIN_REPLAY_DURATION_SECS,
+  QUALITY_STEPS,
+  qualityStepLabel,
+  recordingBitrateLimitMbps,
   REPLAY_DURATION_PRESETS,
   type AppConfig,
   type AudioDeviceInfo,
@@ -578,7 +582,7 @@ export function SetupWizardModal({
                   <span className="field-label-with-tip">
                     Quality
                     <HelpTip
-                      text="Balanced targets ~100–180 MB for a 2-minute 4K replay while keeping crisp gameplay detail."
+                      text="How much bitrate a recording may use: more is sharper in fast scenes and makes larger files. The number on each choice is its limit for the size and frame rate chosen here."
                       recommendation="Balanced (Recommended)."
                     />
                   </span>
@@ -591,10 +595,28 @@ export function SetupWizardModal({
                       }))
                     }
                   >
-                    <option value="compact">Compact (Smallest Files)</option>
-                    <option value="balanced">Balanced (Recommended)</option>
-                    <option value="archival">Archival (Max Detail)</option>
-                    <option value="custom">Custom</option>
+                    {QUALITY_STEPS.map((step) => (
+                      <option key={step.tier} value={step.tier}>
+                        {qualityStepLabel(
+                          step,
+                          recordingBitrateLimitMbps(
+                            draft.video,
+                            expectedRecordingHeight(draft, hardware),
+                            step.tier
+                          )
+                        )}
+                      </option>
+                    ))}
+                    {/* Custom uses the numbers typed in Settings; there are no fields for them here. */}
+                    <option value="custom">
+                      Custom ·{" "}
+                      {recordingBitrateLimitMbps(
+                        draft.video,
+                        expectedRecordingHeight(draft, hardware),
+                        "custom"
+                      )}{" "}
+                      Mbps (Set In Settings)
+                    </option>
                   </select>
                 </label>
               </div>

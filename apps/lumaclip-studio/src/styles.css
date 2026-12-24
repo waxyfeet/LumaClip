@@ -300,7 +300,8 @@ select,
   transform: translateY(1px);
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -575,6 +576,38 @@ select,
   left: 8px;
   display: flex;
   gap: 5px;
+}
+
+.thumb-overlay-bl {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  display: flex;
+}
+
+.thumb-overlay-bl .pill {
+  background: rgba(30, 20, 5, 0.88);
+  backdrop-filter: blur(6px);
+}
+
+/* A clip whose drive is not connected: still listed, visibly not available. */
+.clip-card-offline .clip-thumb,
+.clip-card-offline .clip-thumb-placeholder {
+  filter: grayscale(0.85) brightness(0.55);
+}
+
+.clip-card-offline .clip-card-title {
+  color: var(--text-secondary);
+}
+
+.icon-spin {
+  animation: icon-spin 0.9s linear infinite;
+}
+
+@keyframes icon-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .thumb-overlay-br {
@@ -1820,4 +1853,17 @@ dialog.modal-box::backdrop {
     transition: none !important;
     animation: none !important;
   }
+}
+
+/* Text for screen readers only (what a tooltip says to everyone else). */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }

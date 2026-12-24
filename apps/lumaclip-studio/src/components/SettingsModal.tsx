@@ -15,8 +15,15 @@ import {
   estimateRingFootprintBytes,
   formatBytes,
   MAX_REPLAY_DURATION_SECS,
+  MAX_CUSTOM_BITRATE_MBPS,
+  MIN_CUSTOM_BITRATE_MBPS,
   MIN_REPLAY_DURATION_SECS,
+  QUALITY_STEPS,
   REPLAY_DURATION_PRESETS,
+  describeRecordingBitrate,
+  expectedRecordingHeight,
+  qualityStepLabel,
+  recordingBitrateLimitMbps,
   type AppConfig,
   type AudioDeviceInfo,
   type CaptureMode,
@@ -132,6 +139,8 @@ export function SettingsModal({
   );
 
   const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
+  // The picture height the bitrate limits on the Quality choices are worked out for.
+  const recordingHeight = expectedRecordingHeight(draft, hardware);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
 
@@ -663,8 +672,8 @@ export function SettingsModal({
                   <span className="field-label-with-tip">
                     Quality
                     <HelpTip
-                      text="Controls sharpness vs. disk size. Balanced gives crisp 4K replays at roughly 100–180 MB per 2 minutes."
-                      recommendation="Balanced (Recommended)."
+                      text="How much bitrate a recording may use: more is sharper in fast scenes and makes larger files. The number on each choice is its limit for the size and frame rate chosen here. Custom lets you type the limit."
+                      recommendation="Balanced for everyday clips; High or Maximum for footage you will edit or upload."
                     />
                   </span>
                   <select
@@ -676,10 +685,15 @@ export function SettingsModal({
                       })
                     }
                   >
-                    <option value="compact">Compact (Smallest Files)</option>
-                    <option value="balanced">Balanced (Recommended)</option>
-                    <option value="archival">Archival (Max Detail)</option>
-                    <option value="custom">Custom</option>
+                    {QUALITY_STEPS.map((step) => (
+                      <option key={step.tier} value={step.tier}>
+                        {qualityStepLabel(
+                          step,
+                          recordingBitrateLimitMbps(draft.video, recordingHeight, step.tier)
+                        )}
+                      </option>
+                    ))}
+                    <option value="custom">Custom (Set The Bitrate)</option>
                   </select>
                 </label>
 
@@ -687,10 +701,33 @@ export function SettingsModal({
                   <>
                     <label className="field-row">
                       <span className="field-label-with-tip">
-                        Custom Quality (12–40)
+                        Bitrate Limit (Mbps)
                         <HelpTip
-                          text="Lower numbers mean sharper video and larger files. 26 is Balanced; 20 is Archival."
-                          recommendation="24–28 for everyday gaming."
+                          text={`The most a recording may use, reached in busy scenes. ${MIN_CUSTOM_BITRATE_MBPS}–${MAX_CUSTOM_BITRATE_MBPS} Mbps; every 10 Mbps is up to about 72 MB per minute.`}
+                          recommendation="At 1440p: 20 for everyday clips, 35–70 for footage you will edit or upload."
+                        />
+                      </span>
+                      <NumberField
+                        min={MIN_CUSTOM_BITRATE_MBPS}
+                        max={MAX_CUSTOM_BITRATE_MBPS}
+                        fallback={32}
+                        style={{ width: 84 }}
+                        value={draft.video.custom_max_bitrate_mbps}
+                        onCommit={(n) =>
+                          setDraft((d) => ({
+                            ...d,
+                            video: { ...d.video, custom_max_bitrate_mbps: n },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="field-row">
+                      <span className="field-label-with-tip">
+                        Quality Target (12–40)
+                        <HelpTip
+                          text="The picture quality the encoder aims for inside the bitrate limit. Lower numbers are sharper and use more of the limit: 26 is Balanced, 20 is High, 18 is Maximum."
+                          recommendation="18–20 with a high bitrate limit, or the limit is rarely reached."
                         />
                       </span>
                       <NumberField
@@ -704,31 +741,31 @@ export function SettingsModal({
                         }
                       />
                     </label>
-
-                    <label className="field-row">
-                      <span className="field-label-with-tip">
-                        Max Bitrate Cap (Mbps)
-                        <HelpTip
-                          text="Upper ceiling on video bitrate during busy action scenes."
-                          recommendation="12–35 Mbps depending on resolution."
-                        />
-                      </span>
-                      <NumberField
-                        min={5}
-                        max={200}
-                        fallback={32}
-                        style={{ width: 84 }}
-                        value={draft.video.custom_max_bitrate_mbps}
-                        onCommit={(n) =>
-                          setDraft((d) => ({
-                            ...d,
-                            video: { ...d.video, custom_max_bitrate_mbps: n },
-                          }))
-                        }
-                      />
-                    </label>
                   </>
                 )}
+
+                <div
+                  style={{
+                    gridColumn: "1 / -1",
+                    fontSize: 11.5,
+                    lineHeight: 1.45,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {describeRecordingBitrate(draft, hardware)}
+                  {draft.video.quality_tier === "custom" && draft.video.codec === "hevc10_bit" && (
+                    <> With HEVC the limit is 30% above the number typed, to match AV1's picture.</>
+                  )}
+                  {draft.video.quality_tier !== "custom" &&
+                    draft.video.resolution === "native" &&
+                    draft.video.capture_mode === "wgc_game_window" && (
+                      <>
+                        {" "}
+                        A game in a window smaller than the monitor is recorded at the window's
+                        size, with the limit for that size.
+                      </>
+                    )}
+                </div>
 
                 <label className="field-row">
                   <span className="field-label-with-tip">

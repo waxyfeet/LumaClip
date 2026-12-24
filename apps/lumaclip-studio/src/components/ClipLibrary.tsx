@@ -4,6 +4,7 @@ import {
   Ban,
   Film,
   Flame,
+  HardDrive,
   Power,
   RefreshCw,
   Settings,
@@ -18,10 +19,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   formatBytes,
   formatTimecode,
+  offlineBadge,
+  offlineNotice,
+  removeEntryQuestion,
+  unreachablePlaceOf,
   type AppConfig,
   type ClipRecord,
   type DaemonTelemetry,
   type HardwareCapabilities,
+  type OfflineClips,
+  type UnreachablePlace,
 } from "../types";
 
 /**
@@ -50,15 +57,30 @@ interface ClipLibraryProps {
   togglingReplay: boolean;
   selectedFilter: "all" | "hdr" | "starred" | string;
   search: string;
+  /** Unstarred clips that can be reached: what the cap is measured against. */
   unstarredBytes: number;
+  /** Clip id to the place its file is in, for the clips that cannot be reached right now. */
+  unreachable: Record<string, UnreachablePlace>;
+  /** Those clips counted and their places named (`summarizeOfflineClips`). */
+  offline: OfflineClips;
+  /** The drive new clips are saved to, when it is not connected right now. */
+  clipsDriveOffline: string | null;
   capGb: number;
   onFilterChange: (f: string) => void;
   onSearchChange: (s: string) => void;
   onOpenClip: (clip: ClipRecord) => void;
   onRefreshLibrary: () => void;
   onOpenSettings: () => void;
+  /** Opens Settings on the tab that has the clips folder. */
+  onOpenStorageSettings: () => void;
+  /** Removes the Library entries of these clips, which cannot be reached; files are not touched. */
+  onRemoveOfflineClips: (clipIds: string[]) => Promise<void>;
   onToggleStar: (clip: ClipRecord) => void;
-  onDeleteClip: (clip: ClipRecord) => void;
+  /**
+   * `keepFile` is the question the user answered: true for "remove from the Library, the
+   * file stays" (the clip could not be reached), false for "delete the file".
+   */
+  onDeleteClip: (clip: ClipRecord, keepFile: boolean) => void;
   onPruneStorage: () => void;
   onCaptureTestClip: () => void;
   onToggleReplay: (enabled: boolean) => void;
@@ -82,12 +104,17 @@ export function ClipLibrary({
   selectedFilter,
   search,
   unstarredBytes,
+  unreachable,
+  offline,
+  clipsDriveOffline,
   capGb,
   onFilterChange,
   onSearchChange,
   onOpenClip,
   onRefreshLibrary,
   onOpenSettings,
+  onOpenStorageSettings,
+  onRemoveOfflineClips,
   onToggleStar,
   onDeleteClip,
   onPruneStorage,
@@ -96,14 +123,66 @@ export function ClipLibrary({
   onIgnoreGameExe,
 }: ClipLibraryProps) {
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  // The delete question that is open: for which clip, and which of the two questions it
+  // is. `away` is where the clip was when the question was put (null: it could be
+  // reached, and the question is "delete the file?"). The answer is sent with it.
+  const [confirmDelete, setConfirmDelete] = useState<{
+    id: string;
+    away: UnreachablePlace | null;
+  } | null>(null);
+  // The clips the "remove from Library" question names, while it is open.
+  const [confirmRemoveIds, setConfirmRemoveIds] = useState<string[] | null>(null);
+  const [removingOffline, setRemovingOffline] = useState(false);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const confirmBarRef = useRef<HTMLDivElement | null>(null);
+  const removeOfflineBtnRef = useRef<HTMLButtonElement | null>(null);
+  const removeOfflineCancelRef = useRef<HTMLButtonElement | null>(null);
+  const refreshBtnRef = useRef<HTMLButtonElement | null>(null);
+  const hadRemoveQuestionRef = useRef(false);
 
   // The confirmation opens under its card: on the last visible row that is below the fold.
   useEffect(() => {
-    if (confirmDeleteId) confirmBarRef.current?.scrollIntoView({ block: "nearest" });
-  }, [confirmDeleteId]);
+    if (confirmDelete) confirmBarRef.current?.scrollIntoView({ block: "nearest" });
+  }, [confirmDelete]);
+
+  // A question is about the clip as it was when asked. When the clip has since become
+  // reachable or unreachable, the question on screen would be the wrong one: it closes,
+  // and the trash button asks the right one.
+  useEffect(() => {
+    setConfirmDelete((cur) => {
+      if (!cur) return cur;
+      const now = unreachablePlaceOf(unreachable, cur.id);
+      const same =
+        (cur.away === null && now === null) ||
+        (cur.away !== null && now !== null && cur.away.place === now.place && cur.away.is_drive === now.is_drive);
+      return same ? cur : null;
+    });
+  }, [unreachable]);
+
+  // The same for the question about all of them: it names a number of clips.
+  useEffect(() => {
+    setConfirmRemoveIds((cur) => {
+      if (!cur) return cur;
+      const same = cur.length === offline.ids.length && cur.every((id, i) => id === offline.ids[i]);
+      return same ? cur : null;
+    });
+  }, [offline.ids]);
+
+  // The question replaces the button that asked it, and the button comes back when it
+  // closes: the keyboard focus goes with them instead of being dropped. On closing it is
+  // only moved when it was on the question (whose buttons are gone by now, which leaves it
+  // on the page itself): a question that closes by itself must not take the focus away
+  // from where the user is typing. When the clips were removed the button is gone too,
+  // and the refresh button takes it.
+  useEffect(() => {
+    const open = confirmRemoveIds !== null;
+    if (open && !hadRemoveQuestionRef.current) removeOfflineCancelRef.current?.focus();
+    if (!open && hadRemoveQuestionRef.current) {
+      const lost = !document.activeElement || document.activeElement === document.body;
+      if (lost) (removeOfflineBtnRef.current ?? refreshBtnRef.current)?.focus();
+    }
+    hadRemoveQuestionRef.current = open;
+  }, [confirmRemoveIds]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -156,6 +235,11 @@ export function ClipLibrary({
 
     return { games: sortedGames, hdrCount: hdr, starredCount: starred, filtered: list };
   }, [clips, selectedFilter, search]);
+
+  // Clips that cannot be reached (a memory card that was taken out, a folder that was
+  // moved), and whether the drive new clips go to is away too.
+  const notice = offlineNotice(offline, clipsDriveOffline);
+  const offlineCount = offline.ids.length;
 
   const capBytes = Math.max(1, capGb) * 1024 ** 3;
   const pct = Math.min(100, (unstarredBytes / capBytes) * 100);
@@ -248,6 +332,14 @@ export function ClipLibrary({
               <div className="storage-fill" style={{ width: `${pct}%` }} />
             </div>
           )}
+          {storageKnown && offline.unstarredBytes > 0 && (
+            <div
+              style={{ fontSize: 10.5, color: "var(--text-secondary)", lineHeight: 1.4 }}
+              title="Clips that cannot be reached right now (a drive that is not connected, a folder that was not found) are not counted towards the cap or cleaned up until they can be reached again."
+            >
+              + {formatBytes(offline.unstarredBytes)} that cannot be reached right now (not counted)
+            </div>
+          )}
           <button
             type="button"
             className="btn"
@@ -309,11 +401,16 @@ export function ClipLibrary({
             <button
               type="button"
               className="btn btn-icon"
-              title="Refresh clip library (F5)"
+              title={libraryRetrying ? "Refreshing…" : "Refresh clip library (F5)"}
               aria-label="Refresh clip library"
-              onClick={onRefreshLibrary}
+              ref={refreshBtnRef}
+              aria-busy={libraryRetrying}
+              aria-disabled={libraryRetrying}
+              onClick={() => {
+                if (!libraryRetrying) onRefreshLibrary();
+              }}
             >
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={libraryRetrying ? "icon-spin" : undefined} />
             </button>
           </div>
         </div>
@@ -494,6 +591,111 @@ export function ClipLibrary({
           </div>
         )}
 
+        {/* Clips that cannot be reached stay listed, and new clips may have nowhere to go. */}
+        {libraryLoaded && notice && (
+          <div
+            className="status-banner"
+            style={{
+              borderColor: "rgba(245, 158, 11, 0.5)",
+              background: "rgba(120, 53, 15, 0.2)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
+              <HardDrive size={18} color="#fbbf24" style={{ flexShrink: 0 }} />
+              <div role="status" style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                <div
+                  className="selectable"
+                  style={{ fontSize: 12.5, fontWeight: 700, color: "#fde68a", wordBreak: "break-word" }}
+                >
+                  {notice.heading}
+                </div>
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: "rgba(253, 230, 138, 0.85)",
+                    lineHeight: 1.45,
+                    wordBreak: "break-word",
+                  }}
+                >
+                  {notice.body}
+                </div>
+              </div>
+            </div>
+            {confirmRemoveIds ? (
+              <div
+                role="group"
+                aria-labelledby="remove-offline-question"
+                style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+              >
+                <span
+                  id="remove-offline-question"
+                  style={{ fontSize: 11.5, color: "#fde68a", maxWidth: 300, lineHeight: 1.4 }}
+                >
+                  {confirmRemoveIds.length === 1
+                    ? "Remove this clip from the Library? No file is deleted, but its star, title and pins are forgotten."
+                    : `Remove these ${confirmRemoveIds.length} clips from the Library? No file is deleted, but their stars, titles and pins are forgotten.`}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  ref={removeOfflineCancelRef}
+                  disabled={removingOffline}
+                  onClick={() => setConfirmRemoveIds(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={removingOffline}
+                  onClick={() => {
+                    const ids = confirmRemoveIds;
+                    setRemovingOffline(true);
+                    void onRemoveOfflineClips(ids).finally(() => {
+                      setRemovingOffline(false);
+                      setConfirmRemoveIds(null);
+                    });
+                  }}
+                >
+                  {removingOffline
+                    ? "Removing..."
+                    : `Remove ${confirmRemoveIds.length} Clip${confirmRemoveIds.length === 1 ? "" : "s"}`}
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  aria-disabled={libraryRetrying}
+                  onClick={() => {
+                    if (!libraryRetrying) onRefreshLibrary();
+                  }}
+                >
+                  <RefreshCw size={13} className={libraryRetrying ? "icon-spin" : undefined} />{" "}
+                  {libraryRetrying ? "Checking..." : "Check Again"}
+                </button>
+                {clipsDriveOffline && (
+                  <button type="button" className="btn" onClick={onOpenStorageSettings}>
+                    <Settings size={13} /> Change Clips Folder
+                  </button>
+                )}
+                {offlineCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn"
+                    ref={removeOfflineBtnRef}
+                    title="Take these clips out of the Library without touching their files"
+                    onClick={() => setConfirmRemoveIds(offline.ids)}
+                  >
+                    Remove From Library...
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {!libraryLoaded ? (
           <div
             style={{
@@ -592,8 +794,17 @@ export function ClipLibrary({
               lastGridScrollTop = e.currentTarget.scrollTop;
             }}
           >
-            {filtered.map((clip) => (
-              <article key={clip.id} className="clip-card">
+            {filtered.map((clip) => {
+              // Where the clip is when it cannot be reached right now, else null.
+              const away = unreachablePlaceOf(unreachable, clip.id);
+              const badge = away ? offlineBadge(away) : null;
+              // The question that is open for this clip, if one is.
+              const asked = confirmDelete?.id === clip.id ? confirmDelete : null;
+              return (
+              <article
+                key={clip.id}
+                className={`clip-card${away ? " clip-card-offline" : ""}`}
+              >
                 <button
                   type="button"
                   className="clip-card-open-btn"
@@ -643,6 +854,15 @@ export function ClipLibrary({
                       </span>
                     </div>
 
+                    {badge && (
+                      <div className="thumb-overlay-bl">
+                        <span className="pill pill-warn" title={badge.detail}>
+                          <HardDrive size={11} aria-hidden="true" /> {badge.label}
+                          <span className="visually-hidden">. {badge.detail}</span>
+                        </span>
+                      </div>
+                    )}
+
                     <div className="thumb-overlay-br mono">
                       {formatTimecode(clip.duration_ms)}
                     </div>
@@ -677,10 +897,10 @@ export function ClipLibrary({
                         type="button"
                         className="btn btn-icon btn-danger"
                         style={{ minWidth: 26, minHeight: 26, padding: 4 }}
-                        title="Delete clip"
-                        aria-label="Delete clip"
+                        title={away ? "Remove from Library" : "Delete clip"}
+                        aria-label={away ? "Remove clip from Library" : "Delete clip"}
                         onClick={() =>
-                          setConfirmDeleteId((cur) => (cur === clip.id ? null : clip.id))
+                          setConfirmDelete((cur) => (cur?.id === clip.id ? null : { id: clip.id, away }))
                         }
                       >
                         <Trash2 size={13} />
@@ -689,15 +909,17 @@ export function ClipLibrary({
                   </div>
                 </div>
 
-                {confirmDeleteId === clip.id && (
+                {asked && (
                   <div className="delete-confirm-bar" ref={confirmBarRef}>
-                    <span style={{ color: "#fda4af", fontWeight: 600 }}>Delete MP4 from disk?</span>
+                    <span style={{ color: "#fda4af", fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" }}>
+                      {asked.away ? removeEntryQuestion(asked.away) : "Delete MP4 from disk?"}
+                    </span>
                     <div style={{ display: "flex", gap: 6 }}>
                       <button
                         type="button"
                         className="btn"
                         style={{ padding: "3px 8px", fontSize: 11 }}
-                        onClick={() => setConfirmDeleteId(null)}
+                        onClick={() => setConfirmDelete(null)}
                       >
                         Cancel
                       </button>
@@ -706,17 +928,19 @@ export function ClipLibrary({
                         className="btn btn-danger"
                         style={{ padding: "3px 8px", fontSize: 11 }}
                         onClick={() => {
-                          setConfirmDeleteId(null);
-                          onDeleteClip(clip);
+                          // Sent as it was asked: "the file stays" can never delete a file.
+                          setConfirmDelete(null);
+                          onDeleteClip(clip, asked.away !== null);
                         }}
                       >
-                        Delete
+                        {asked.away ? "Remove" : "Delete"}
                       </button>
                     </div>
                   </div>
                 )}
               </article>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

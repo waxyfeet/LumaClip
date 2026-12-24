@@ -210,6 +210,72 @@ fn remove_file_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// A place a clip's file is in that cannot be reached right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnreachablePlace {
+    /// The drive or share (`F:\`, `\\server\share\`) when that is what is away, else the
+    /// folder. Never empty.
+    pub place: String,
+    /// `true`: the whole drive or share is away (a memory card that was taken out, an
+    /// external drive that is off, a share that is offline) and may come back by itself.
+    /// `false`: the drive is there and the folder is not (moved, renamed or deleted).
+    pub is_drive: bool,
+}
+
+/// What [`ClipCatalog::delete_clip_as_confirmed`] did. The user confirms a delete with one
+/// of two questions - "delete the file?" or, for a clip that cannot be reached, "remove it
+/// from the Library? the file stays" - and whatever has changed since the question was
+/// put, the answer is only ever carried out as it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmedDelete {
+    /// The entry is gone and so is the video file (deleted now, or missing already).
+    Deleted,
+    /// The entry is gone; the file was left where it is, in a place that cannot be reached.
+    EntryRemoved(UnreachablePlace),
+    /// Nothing was changed. The user was told the file would stay because its place could
+    /// not be reached, and it can be reached again: removing only the entry would orphan a
+    /// file they can now have, and deleting the file is not what they agreed to.
+    PlaceIsBack,
+    /// Nothing was changed. The user was told the file would be deleted, and its place
+    /// cannot be reached.
+    PlaceIsAway(UnreachablePlace),
+    /// There is no such clip.
+    NotFound,
+}
+
+/// Answers [`ClipCatalog::unreachable_location`] once per folder: asking Windows about a
+/// share that is offline can take seconds, and a library has many clips per folder.
+#[derive(Default)]
+struct UnreachableFolders(std::collections::HashMap<PathBuf, Option<UnreachablePlace>>);
+
+impl UnreachableFolders {
+    /// Where `file` lives when that place cannot be reached right now, else `None`.
+    fn location_of(&mut self, file: &Path) -> Option<UnreachablePlace> {
+        let folder = file.parent().unwrap_or(file).to_path_buf();
+        self.0
+            .entry(folder)
+            .or_insert_with(|| ClipCatalog::unreachable_location(file))
+            .clone()
+    }
+
+    fn is_reachable(&mut self, file: &Path) -> bool {
+        self.location_of(file).is_none()
+    }
+}
+
+/// Of `files` (clip id and video file), the ones whose place cannot be reached right now.
+/// Asks Windows about each folder once, which can take seconds for a share that is
+/// offline: call it without holding a lock on the catalog.
+pub fn unreachable_clips(
+    files: &[(String, PathBuf)],
+) -> std::collections::HashMap<String, UnreachablePlace> {
+    let mut folders = UnreachableFolders::default();
+    files
+        .iter()
+        .filter_map(|(id, path)| Some((id.clone(), folders.location_of(path)?)))
+        .collect()
+}
+
 /// SQLite-backed clip catalog shared by `lumaclip-daemon` and `lumaclip-studio`.
 pub struct ClipCatalog {
     conn: Connection,
@@ -692,9 +758,9 @@ impl ClipCatalog {
         Ok(record)
     }
 
-    /// Checks whether the backing volume/drive root of `path` (e.g. `F:\`) is currently mounted.
-    /// Prevents wiping library entries when a removable SD card or external drive is unplugged.
-    fn is_volume_root_available(path: &Path) -> bool {
+    /// The drive or share `path` is on (`F:\`, `\\server\share\`). `None` for a path
+    /// without one: a relative path depends on the process working directory.
+    fn volume_root(path: &Path) -> Option<PathBuf> {
         use std::path::Component;
         let mut prefix_root = PathBuf::new();
         let mut has_prefix = false;
@@ -711,12 +777,63 @@ impl ClipCatalog {
                 _ => break,
             }
         }
-        if !has_prefix {
-            // A relative path depends on the process working directory: never treat a miss
-            // as proof that the clip was deleted.
-            return false;
+        has_prefix.then_some(prefix_root)
+    }
+
+    /// Checks whether the backing volume/drive root of `path` (e.g. `F:\`) is currently mounted.
+    /// Prevents wiping library entries when a removable SD card or external drive is unplugged.
+    ///
+    /// Both ways a drive can be gone count: the letter no longer exists (a miss), and a
+    /// card reader that is still there with no card in it (an error, "the device is not
+    /// ready").
+    fn is_volume_root_available(path: &Path) -> bool {
+        // A relative path: never treat a miss as proof that the clip was deleted.
+        Self::volume_root(path).is_some_and(|root| matches!(root.try_exists(), Ok(true)))
+    }
+
+    /// The drive or share `dir` is on, when it is not connected right now. `None` when it
+    /// is there, whether or not `dir` itself exists yet.
+    pub fn offline_drive(dir: &Path) -> Option<String> {
+        let root = Self::volume_root(dir)?;
+        // A folder that answers is on a drive that is there, whatever the root says (the
+        // root of a share can refuse to be looked at).
+        if matches!(dir.try_exists(), Ok(true)) {
+            return None;
         }
-        matches!(prefix_root.try_exists(), Ok(true))
+        (!matches!(root.try_exists(), Ok(true))).then(|| root.display().to_string())
+    }
+
+    /// Where the file at `path` lives, when that place cannot be reached right now: the
+    /// drive or share (`F:\`) when the whole volume is gone, else the folder. `None` when
+    /// the folder is there, whether or not the file itself is.
+    ///
+    /// This is what tells "the clip was deleted" (folder there, file gone) from "the clip
+    /// cannot be looked at right now" (card pulled, share offline, folder moved).
+    ///
+    /// The folder is asked first: a folder that answers is reachable whatever its drive's
+    /// root says (the root of a share can refuse to be looked at while a folder below it
+    /// is open). The root is only asked to tell which of the two is away.
+    pub fn unreachable_location(path: &Path) -> Option<UnreachablePlace> {
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let named = |p: &Path, is_drive: bool| {
+            let mut place = p.display().to_string();
+            if place.trim().is_empty() {
+                // A row without a usable path: there is still something to show.
+                place = "(unknown folder)".to_string();
+            }
+            Some(UnreachablePlace { place, is_drive })
+        };
+        // A path without a drive depends on the working directory: never "reachable".
+        let Some(root) = Self::volume_root(path) else {
+            return named(folder.unwrap_or(Path::new("")), false);
+        };
+        if folder.is_some_and(|f| matches!(f.try_exists(), Ok(true))) {
+            return None;
+        }
+        if !matches!(root.try_exists(), Ok(true)) {
+            return named(&root, true);
+        }
+        named(folder.unwrap_or(path), false)
     }
 
     /// `true` only when the clip's folder is reachable. A missing *file* inside an existing
@@ -748,7 +865,9 @@ impl ClipCatalog {
                     return None;
                 }
                 match path.try_exists() {
-                    Ok(false) => Some((id, thumb_str)),
+                    // The folder is asked once more after the miss: a drive that goes away
+                    // between the two questions makes every file on it look deleted.
+                    Ok(false) => Self::is_clip_folder_available(path).then_some((id, thumb_str)),
                     Ok(true) => None,
                     Err(err) => {
                         tracing::warn!("Skipping reconcile check for '{}': {err}", path_str);
@@ -807,6 +926,140 @@ impl ClipCatalog {
         Ok(())
     }
 
+    /// Deletes a clip the way the user confirmed it. `keep_file` is what they were told:
+    /// `false` for "the video file is deleted", `true` for "the clip cannot be reached, so
+    /// only its Library entry is removed and the file stays".
+    ///
+    /// Whether the clip can be reached is looked at again here, and when that no longer
+    /// fits what the user was told, nothing is changed (see [`ConfirmedDelete`]). In
+    /// particular a `keep_file` delete never deletes a video file: the card may have been
+    /// put back since the question was asked.
+    ///
+    /// A file that cannot be deleted although its folder is there (open in another
+    /// program, access denied) is an error, and the entry stays.
+    pub fn delete_clip_as_confirmed(&self, id: &str, keep_file: bool) -> Result<ConfirmedDelete> {
+        // Only the two path columns: a row whose JSON columns cannot be decoded must still
+        // be deletable.
+        let paths: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT file_path, thumbnail_path FROM clips WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((file_path, thumb)) = paths else {
+            return Ok(ConfirmedDelete::NotFound);
+        };
+        let video = Path::new(&file_path);
+        match (keep_file, Self::unreachable_location(video)) {
+            (false, None) => {
+                if let Err(e) = std::fs::remove_file(video) {
+                    // Whatever Windows answered: when the place is away now, that is the
+                    // reason (a card pulled a moment ago answers "no such file" or "the
+                    // device is not ready", depending on the reader).
+                    if let Some(place) = Self::unreachable_location(video) {
+                        return Ok(ConfirmedDelete::PlaceIsAway(place));
+                    }
+                    // "No such file" in a folder that is there: the file was gone already,
+                    // provided it really is gone. A drive that was away for an instant
+                    // gives the same answer for a file that is still there, and "deleted"
+                    // must not be said of that one.
+                    let gone_already = e.kind() == std::io::ErrorKind::NotFound
+                        && matches!(video.try_exists(), Ok(false));
+                    if !gone_already {
+                        return Err(anyhow::Error::new(e)
+                            .context(format!("Failed to delete file {}", video.display())));
+                    }
+                }
+                // The video is deleted once, here, and not asked for a second time: on a
+                // memory card (exFAT) a file that a player still has open is only marked
+                // for deletion, and a second delete is refused with "access denied", which
+                // would report a failure and keep the entry of a file that is going away.
+                self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+                Self::remove_own_thumbnail(thumb);
+                Ok(ConfirmedDelete::Deleted)
+            }
+            (false, Some(place)) => Ok(ConfirmedDelete::PlaceIsAway(place)),
+            (true, None) => Ok(ConfirmedDelete::PlaceIsBack),
+            (true, Some(place)) => {
+                self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+                Self::remove_own_thumbnail(thumb);
+                Ok(ConfirmedDelete::EntryRemoved(place))
+            }
+        }
+    }
+
+    /// Removes the thumbnail of an entry that has just been removed. Thumbnails are
+    /// LumaClip's own files, kept with its data; one that cannot be removed is left.
+    fn remove_own_thumbnail(thumb: Option<String>) {
+        if let Some(thumb) = thumb.filter(|t| !t.trim().is_empty()) {
+            let thumb = Path::new(&thumb);
+            if Self::is_clip_folder_available(thumb) {
+                let _ = remove_file_if_exists(thumb);
+            }
+        }
+    }
+
+    /// Removes the Library entries (and thumbnails) of the clips in `ids` whose place
+    /// still cannot be reached, and returns the ids removed. No video file is touched.
+    ///
+    /// `ids` are the clips the user was shown and confirmed: a clip that became
+    /// unreachable since is not removed with them, and one that can be reached again is
+    /// spared. This is never done unasked, because the stars, titles, pins and upload
+    /// links of those clips cannot be recovered.
+    pub fn remove_unreachable_entries(&self, ids: &[String]) -> Result<Vec<String>> {
+        let mut rows: Vec<(String, String, Option<String>)> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let row: Option<(String, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT file_path, thumbnail_path FROM clips WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((path, thumb)) = row {
+                rows.push((id.clone(), path, thumb));
+            }
+        }
+
+        let mut reachable = UnreachableFolders::default();
+        let gone: Vec<(String, Option<String>)> = rows
+            .into_iter()
+            .filter(|(_, path, _)| !reachable.is_reachable(Path::new(path)))
+            .map(|(id, _, thumb)| (id, thumb))
+            .collect();
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tx = ImmediateTxGuard::begin(&self.conn)?;
+        let mut removed = Vec::with_capacity(gone.len());
+        let mut thumbs = Vec::new();
+        for (id, thumb) in gone {
+            if self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])? > 0 {
+                removed.push(id);
+                thumbs.push(thumb);
+            }
+        }
+        tx.commit()?;
+
+        for thumb in thumbs {
+            Self::remove_own_thumbnail(thumb);
+        }
+        Ok(removed)
+    }
+
+    /// Id and video file of every clip: what [`unreachable_clips`] takes.
+    pub fn clip_files(&self) -> Result<Vec<(String, PathBuf)>> {
+        let mut stmt = self.conn.prepare("SELECT id, file_path FROM clips")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?))))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
     /// Ids of every clip in the catalog (used to find orphaned per-clip cache folders).
     pub fn all_clip_ids(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self.conn.prepare("SELECT id FROM clips")?;
@@ -816,7 +1069,7 @@ impl ClipCatalog {
         Ok(ids)
     }
 
-    /// Returns total storage used by unstarred clips in bytes.
+    /// Returns total storage used by unstarred clips in bytes, reachable or not.
     pub fn unstarred_storage_bytes(&self) -> Result<u64> {
         let bytes: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(file_size_bytes), 0) FROM clips WHERE starred = 0",
@@ -843,13 +1096,27 @@ impl ClipCatalog {
         }
         let _ = self.reconcile_missing_files()?;
 
+        // Clips whose folder cannot be reached right now (card pulled, share offline) are
+        // left out altogether. Deleting their entries would free nothing - the files
+        // cannot be deleted from here - and would lose their stars and titles; counting
+        // them would get clips that ARE here deleted to make room for ones that are not.
+        // Looked up before the transaction: asking about an offline share can take seconds.
+        let unreachable: std::collections::HashSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, file_path FROM clips WHERE starred = 0")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            let mut reachable = UnreachableFolders::default();
+            rows.into_iter()
+                .filter(|(_, path)| !reachable.is_reachable(Path::new(path)))
+                .map(|(id, _)| id)
+                .collect()
+        };
+
         let cap_bytes = (max_gb as u64) * 1024 * 1024 * 1024;
         let tx = ImmediateTxGuard::begin(&self.conn)?;
-        let mut current = self.unstarred_storage_bytes()?;
-        if current <= cap_bytes {
-            tx.commit()?;
-            return Ok(0);
-        }
 
         let mut stmt = self.conn.prepare(
             "SELECT id, file_size_bytes, file_path, thumbnail_path FROM clips WHERE starred = 0 ORDER BY created_at ASC",
@@ -857,13 +1124,22 @@ impl ClipCatalog {
         let candidates: Vec<(String, u64, PathBuf, Option<PathBuf>)> = stmt
             .query_map([], |r| {
                 let id: String = r.get(0)?;
-                let size = r.get::<_, i64>(1)? as u64;
+                let size = r.get::<_, i64>(1)?.max(0) as u64;
                 let file_path = PathBuf::from(r.get::<_, String>(2)?);
                 let thumb_path = r.get::<_, Option<String>>(3)?.map(PathBuf::from);
                 Ok((id, size, file_path, thumb_path))
             })?
-            .collect::<std::result::Result<_, _>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|c| !unreachable.contains(&c.0))
+            .collect();
         drop(stmt);
+
+        let mut current = candidates.iter().fold(0u64, |sum, c| sum.saturating_add(c.1));
+        if current <= cap_bytes {
+            tx.commit()?;
+            return Ok(0);
+        }
 
         // A protected clip that is larger than the cap on its own can never be brought under
         // it: without this, every other unstarred clip would be deleted for nothing. Such a
@@ -1615,6 +1891,289 @@ mod tests {
             })
             .unwrap();
         assert_eq!(limited.len(), 2);
+    }
+
+    /// A drive letter nothing is mounted on, or `None` on a machine that uses them all.
+    fn unused_drive_letter() -> Option<char> {
+        ('D'..='Z')
+            .rev()
+            .find(|l| !matches!(Path::new(&format!("{l}:\\")).try_exists(), Ok(true)))
+    }
+
+    fn folder_place(dir: &Path) -> UnreachablePlace {
+        UnreachablePlace {
+            place: dir.display().to_string(),
+            is_drive: false,
+        }
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_reached_is_named_as_a_drive_or_as_a_folder() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_places_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A folder that is there is not a problem, with or without the file in it.
+        let here = dir.join("here.mp4");
+        std::fs::write(&here, b"video").unwrap();
+        assert_eq!(ClipCatalog::unreachable_location(&here), None);
+        assert_eq!(ClipCatalog::unreachable_location(&dir.join("deleted.mp4")), None);
+        assert_eq!(ClipCatalog::offline_drive(&dir.join("not-made-yet")), None, "the drive is there");
+
+        // The drive is there and the folder is not: the folder is named, not the drive.
+        let moved = dir.join("moved-away").join("clip.mp4");
+        assert_eq!(
+            ClipCatalog::unreachable_location(&moved),
+            Some(folder_place(&dir.join("moved-away")))
+        );
+
+        // The whole drive is gone: the drive is named.
+        if let Some(letter) = unused_drive_letter() {
+            let on_gone_drive = PathBuf::from(format!("{letter}:\\LumaClip\\Clips\\a.mp4"));
+            let drive = UnreachablePlace {
+                place: format!("{letter}:\\"),
+                is_drive: true,
+            };
+            assert_eq!(ClipCatalog::unreachable_location(&on_gone_drive), Some(drive.clone()));
+            assert_eq!(
+                ClipCatalog::offline_drive(on_gone_drive.parent().unwrap()),
+                Some(drive.place.clone())
+            );
+            // A file directly in the root of the missing drive.
+            assert_eq!(
+                ClipCatalog::unreachable_location(Path::new(&format!("{letter}:\\a.mp4"))),
+                Some(drive)
+            );
+        }
+
+        // Paths that say nothing about where they are never count as reachable, and the
+        // place always has something to show.
+        for odd in ["", "clip.mp4", "clips\\clip.mp4"] {
+            let place = ClipCatalog::unreachable_location(Path::new(odd))
+                .unwrap_or_else(|| panic!("{odd:?} must not count as reachable"));
+            assert!(!place.is_drive && !place.place.trim().is_empty(), "{odd:?}: {place:?}");
+            assert_ne!(place.place, "clip.mp4", "a file name is not shown as a folder");
+        }
+        // A folder that is there is on a drive that is there.
+        assert_eq!(ClipCatalog::offline_drive(&dir), None);
+
+        // One answer per folder, and the same answer as asking directly.
+        let mut folders = UnreachableFolders::default();
+        assert_eq!(folders.location_of(&moved), ClipCatalog::unreachable_location(&moved));
+        assert_eq!(folders.location_of(&here), None);
+        let found = unreachable_clips(&[
+            ("a".to_string(), here.clone()),
+            ("b".to_string(), moved.clone()),
+            ("c".to_string(), dir.join("moved-away").join("other.mp4")),
+        ]);
+        assert_eq!(found.len(), 2);
+        assert!(!found.contains_key("a"));
+        assert_eq!(found["b"], folder_place(&dir.join("moved-away")));
+        assert_eq!(found["c"], found["b"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delete_is_carried_out_only_as_the_user_confirmed_it() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_confirmed_del_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+        let card = dir.join("card");
+
+        // The clip is on a "card" that is away. Its thumbnail is with LumaClip's own data.
+        let on_card = card.join("clip.mp4");
+        let thumb = dir.join("clip.webp");
+        std::fs::write(&thumb, b"thumb").unwrap();
+        let mut clip = make_test_clip("c", "Clip", "Game", on_card.clone());
+        clip.thumbnail_path = Some(thumb.clone());
+        db.insert_clip(&clip).unwrap();
+
+        // "Delete the file?" was confirmed, and the file cannot be reached: nothing changes.
+        assert_eq!(
+            db.delete_clip_as_confirmed("c", false).unwrap(),
+            ConfirmedDelete::PlaceIsAway(folder_place(&card))
+        );
+        assert!(db.get_clip("c").unwrap().is_some());
+        assert!(thumb.exists());
+
+        // The card is put back before the user answers "remove from the Library? the file
+        // stays". The file must not be deleted, and the entry of a clip that is available
+        // again is not thrown away either: nothing changes.
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::write(&on_card, b"video").unwrap();
+        assert_eq!(db.delete_clip_as_confirmed("c", true).unwrap(), ConfirmedDelete::PlaceIsBack);
+        assert!(on_card.exists(), "the file the user was told would stay is still there");
+        assert!(db.get_clip("c").unwrap().is_some());
+        assert!(thumb.exists());
+
+        // The card is away again: the entry goes, with LumaClip's own thumbnail.
+        std::fs::remove_dir_all(&card).unwrap();
+        assert_eq!(
+            db.delete_clip_as_confirmed("c", true).unwrap(),
+            ConfirmedDelete::EntryRemoved(folder_place(&card))
+        );
+        assert!(db.get_clip("c").unwrap().is_none());
+        assert!(!thumb.exists());
+        assert_eq!(db.delete_clip_as_confirmed("c", true).unwrap(), ConfirmedDelete::NotFound);
+        assert_eq!(db.delete_clip_as_confirmed("c", false).unwrap(), ConfirmedDelete::NotFound);
+
+        // An ordinary delete: the file is there and goes with the entry and its thumbnail.
+        let here = dir.join("here.mp4");
+        std::fs::write(&here, b"video").unwrap();
+        let here_thumb = dir.join("here.webp");
+        std::fs::write(&here_thumb, b"thumb").unwrap();
+        let mut here_clip = make_test_clip("h", "Here", "Game", here.clone());
+        here_clip.thumbnail_path = Some(here_thumb.clone());
+        db.insert_clip(&here_clip).unwrap();
+        assert_eq!(db.delete_clip_as_confirmed("h", false).unwrap(), ConfirmedDelete::Deleted);
+        assert!(!here.exists());
+        assert!(!here_thumb.exists());
+        assert!(db.get_clip("h").unwrap().is_none());
+
+        // A file that another program is still reading (LumaClip's own player does that)
+        // is deleted once and reported as deleted; it is gone when the reader lets go.
+        let open = dir.join("open.mp4");
+        std::fs::write(&open, b"video").unwrap();
+        db.insert_clip(&make_test_clip("o", "Open", "Game", open.clone())).unwrap();
+        let reader = std::fs::File::open(&open).unwrap();
+        assert_eq!(db.delete_clip_as_confirmed("o", false).unwrap(), ConfirmedDelete::Deleted);
+        assert!(db.get_clip("o").unwrap().is_none());
+        drop(reader);
+        assert!(!open.exists());
+
+        // The folder is there and the file was already deleted by hand: still "deleted".
+        db.insert_clip(&make_test_clip("m", "Missing", "Game", dir.join("missing.mp4"))).unwrap();
+        assert_eq!(db.delete_clip_as_confirmed("m", false).unwrap(), ConfirmedDelete::Deleted);
+        assert!(db.get_clip("m").unwrap().is_none());
+
+        // A file that cannot be deleted in a folder that is there: an error, entry kept.
+        let locked = dir.join("locked.mp4");
+        std::fs::create_dir_all(&locked).unwrap();
+        db.insert_clip(&make_test_clip("l", "Locked", "Game", locked)).unwrap();
+        assert!(db.delete_clip_as_confirmed("l", false).is_err());
+        assert!(db.get_clip("l").unwrap().is_some());
+
+        // A whole drive that is gone.
+        if let Some(letter) = unused_drive_letter() {
+            let gone = PathBuf::from(format!("{letter}:\\LumaClip\\Clips\\a.mp4"));
+            db.insert_clip(&make_test_clip("g", "Gone", "Game", gone)).unwrap();
+            let drive = UnreachablePlace {
+                place: format!("{letter}:\\"),
+                is_drive: true,
+            };
+            assert_eq!(
+                db.delete_clip_as_confirmed("g", false).unwrap(),
+                ConfirmedDelete::PlaceIsAway(drive.clone())
+            );
+            assert!(db.get_clip("g").unwrap().is_some());
+            assert_eq!(
+                db.delete_clip_as_confirmed("g", true).unwrap(),
+                ConfirmedDelete::EntryRemoved(drive)
+            );
+            assert!(db.get_clip("g").unwrap().is_none());
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_unreachable_entries_takes_only_the_confirmed_clips_that_are_still_away() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_offline_bulk_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+
+        let here = dir.join("here.mp4");
+        std::fs::write(&here, b"video").unwrap();
+        db.insert_clip(&make_test_clip("here", "Here", "Game", here.clone())).unwrap();
+        // Deleted by hand: the folder is there, so this one is for reconcile, not for here.
+        db.insert_clip(&make_test_clip("deleted", "Deleted", "Game", dir.join("deleted.mp4")))
+            .unwrap();
+        let thumb = dir.join("away.webp");
+        std::fs::write(&thumb, b"thumb").unwrap();
+        let mut away = make_test_clip("away1", "Away", "Game", dir.join("gone").join("a.mp4"));
+        away.thumbnail_path = Some(thumb.clone());
+        away.starred = true;
+        db.insert_clip(&away).unwrap();
+        db.insert_clip(&make_test_clip("away2", "Away 2", "Game", dir.join("gone").join("b.mp4")))
+            .unwrap();
+        // Went away after the user was shown the list: not part of what they confirmed.
+        db.insert_clip(&make_test_clip("later", "Later", "Game", dir.join("nas").join("c.mp4")))
+            .unwrap();
+        // Was away when the user was shown the list, and is back.
+        let back_dir = dir.join("back");
+        std::fs::create_dir_all(&back_dir).unwrap();
+        std::fs::write(back_dir.join("d.mp4"), b"video").unwrap();
+        db.insert_clip(&make_test_clip("back", "Back", "Game", back_dir.join("d.mp4"))).unwrap();
+
+        let confirmed: Vec<String> = ["away1", "away2", "back", "here", "deleted", "no-such-clip"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut removed = db.remove_unreachable_entries(&confirmed).unwrap();
+        removed.sort();
+        assert_eq!(removed, vec!["away1".to_string(), "away2".to_string()]);
+        for id in ["here", "deleted", "later", "back"] {
+            assert!(db.get_clip(id).unwrap().is_some(), "{id} must still be in the library");
+        }
+        assert!(here.exists() && back_dir.join("d.mp4").exists(), "no video file is touched");
+        assert!(!thumb.exists());
+        assert!(db.remove_unreachable_entries(&confirmed).unwrap().is_empty(), "nothing left");
+        assert!(db.remove_unreachable_entries(&[]).unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_storage_cap_neither_deletes_nor_counts_clips_it_cannot_reach() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_offline_prune_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
+        let now = Utc::now();
+        let gb = 1024 * 1024 * 1024u64;
+
+        // The oldest clips are on a card that was pulled out: 3 GB the cap can do nothing about.
+        for (i, id) in ["card1", "card2", "card3"].into_iter().enumerate() {
+            let mut c = make_test_clip(id, id, "Game", dir.join("card").join(format!("{id}.mp4")));
+            c.created_at = now - ChronoDuration::seconds(100 - i as i64);
+            c.file_size_bytes = gb;
+            db.insert_clip(&c).unwrap();
+        }
+        // Two clips that are here, 600 MB together: well under the 1 GB cap on their own.
+        let mut here = Vec::new();
+        for (i, id) in ["here1", "here2"].into_iter().enumerate() {
+            let path = dir.join(format!("{id}.mp4"));
+            std::fs::write(&path, b"video").unwrap();
+            let mut c = make_test_clip(id, id, "Game", path.clone());
+            c.created_at = now - ChronoDuration::seconds(10 - i as i64);
+            c.file_size_bytes = 300 * 1024 * 1024;
+            db.insert_clip(&c).unwrap();
+            here.push(path);
+        }
+
+        assert_eq!(db.unstarred_storage_bytes().unwrap(), 3 * gb + 600 * 1024 * 1024);
+        assert_eq!(db.prune_unstarred_to_cap(1).unwrap(), 0, "nothing reachable is over the cap");
+        for id in ["card1", "card2", "card3", "here1", "here2"] {
+            assert!(db.get_clip(id).unwrap().is_some(), "{id} must still be in the library");
+        }
+        assert!(here.iter().all(|p| p.exists()));
+
+        // Over the cap with reachable clips: the oldest reachable one goes, the card's stay.
+        let big = dir.join("big.mp4");
+        std::fs::write(&big, b"video").unwrap();
+        let mut c = make_test_clip("big", "Big", "Game", big.clone());
+        c.file_size_bytes = 600 * 1024 * 1024;
+        db.insert_clip(&c).unwrap();
+        assert_eq!(db.prune_unstarred_to_cap(1).unwrap(), 1);
+        assert!(db.get_clip("here1").unwrap().is_none(), "the oldest clip that is here");
+        assert!(!here[0].exists());
+        for id in ["card1", "card2", "card3", "here2", "big"] {
+            assert!(db.get_clip(id).unwrap().is_some(), "{id} must still be in the library");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
