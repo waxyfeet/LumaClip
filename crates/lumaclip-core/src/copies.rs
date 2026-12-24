@@ -126,9 +126,16 @@ impl CopyFile {
         Ok(count_clips(&self.open()?)?)
     }
 
-    /// Makes this copy the catalogue. There must be none at `db_file`.
+    /// An error when the copy is damaged itself.
+    pub fn check(&self) -> Result<()> {
+        Ok(check(&self.open()?)?)
+    }
+
+    /// Makes this copy the catalogue, where there is none any more.
     pub fn put_in_place(&self, db_file: &Path) -> Result<ClipCatalog> {
-        check(&self.open()?)?;
+        if db_file.exists() {
+            bail!("{} is still there", db_file.display());
+        }
         let unfinished = with_suffix(db_file, ".tmp");
         std::fs::copy(&self.path, &unfinished)?;
         std::fs::rename(&unfinished, db_file)?;
@@ -230,7 +237,9 @@ fn count_clips(conn: &Connection) -> rusqlite::Result<u32> {
 /// Whether every page of the file is what it should be.
 fn check(conn: &Connection) -> rusqlite::Result<()> {
     let answer: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-    if answer == "ok" {
+    // It names damage to the file first. When there is none it goes on to values that do
+    // not belong in their column: those keep nobody from reading the rest.
+    if answer == "ok" || answer.contains(" value in ") || answer.starts_with("CHECK constraint") {
         return Ok(());
     }
     Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_CORRUPT), Some(answer)))
@@ -416,6 +425,29 @@ mod tests {
     }
 
     #[test]
+    fn an_odd_value_in_a_row_is_no_damage() {
+        let place = Place::new("odd");
+        let cat = ClipCatalog::open(&place.db_file()).unwrap();
+        add_clips(&cat, 0..5);
+        for (value, column) in [("NULL", "a TEXT NOT NULL"), ("5", "a TEXT"), ("'5'", "a INTEGER"), ("5", "a CHECK (a > 6)")] {
+            cat.conn
+                .execute_batch(&format!(
+                    "DROP TABLE IF EXISTS odd; CREATE TABLE odd (a); INSERT INTO odd VALUES ({value});
+                     PRAGMA writable_schema = ON;
+                     UPDATE sqlite_master SET sql = 'CREATE TABLE odd ({column})' WHERE name = 'odd';
+                     PRAGMA writable_schema = RESET;"
+                ))
+                .unwrap();
+            let answer: String = cat.conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap();
+            assert_ne!(answer, "ok", "{column}");
+            let opened = ClipCatalog::open_checked(&place.db_file()).map_err(|e| format!("{e:#}"));
+            assert_eq!(opened.map(|cat| cat.clip_count().unwrap()), Ok(5), "{answer}");
+        }
+        // Such a catalogue is copied as well.
+        assert_eq!(cat.copy_to(&place.copies(), at("2026-03-14 20:11")).unwrap().clips().unwrap(), 5);
+    }
+
+    #[test]
     fn what_can_pass_is_no_damage() {
         let sqlite = |code: i32| anyhow::Error::new(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
         for code in [ffi::SQLITE_CORRUPT, ffi::SQLITE_NOTADB] {
@@ -494,9 +526,9 @@ mod tests {
         drop(cat);
         let size = std::fs::metadata(&bad.path).unwrap().len();
         damage(&bad.path, size / 2);
+        assert!(bad.check().is_err() && good.check().is_ok());
+        assert!(good.put_in_place(&place.db_file()).is_err(), "there is one already");
         put_aside(&place.db_file(), at("2026-03-15 08:00")).unwrap();
-        assert!(bad.put_in_place(&place.db_file()).is_err());
-        assert!(!place.db_file().exists());
         let cat = good.put_in_place(&place.db_file()).unwrap();
         assert_eq!(cat.clip_count().unwrap(), 200);
         // The copy is still there, and does not change with the catalogue.

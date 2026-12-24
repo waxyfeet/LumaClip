@@ -59,7 +59,7 @@ fn recover_at(paths: &LumaClipPaths, now: NaiveDateTime) -> anyhow::Result<(Clip
     let copies = copies_in(&paths.catalogue_copies_dir());
     // Where there are copies there was a catalogue. To begin a new one without a word would
     // look as if all clips were deleted.
-    let what = if !paths.db_file.exists() && !copies.is_empty() {
+    let what = if matches!(paths.db_file.try_exists(), Ok(false)) && !copies.is_empty() {
         tracing::error!("The catalogue is not there any more");
         "gone"
     } else {
@@ -73,13 +73,18 @@ fn recover_at(paths: &LumaClipPaths, now: NaiveDateTime) -> anyhow::Result<(Clip
     };
     let aside = put_aside(&paths.db_file, now)?;
     tracing::warn!("What was left of the catalogue is kept as {}", aside.display());
-    for copy in copies {
-        match copy.put_in_place(&paths.db_file) {
-            Ok(cat) => return Ok((cat, vec![note(what, Some(copy.made_at), now)])),
-            Err(e) => tracing::warn!("The copy {} cannot be used: {e:#}", copy.name()),
+    let newest = copies.iter().find(|copy| match copy.check() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("The copy {} cannot be used: {e:#}", copy.name());
+            false
         }
-    }
-    Ok((ClipCatalog::open(&paths.db_file)?, vec![note(what, None, now)]))
+    });
+    let cat = match newest {
+        Some(copy) => copy.put_in_place(&paths.db_file)?,
+        None => ClipCatalog::open(&paths.db_file)?,
+    };
+    Ok((cat, vec![note(what, newest.map(|copy| copy.made_at), now)]))
 }
 
 /// What the user is told. `copy`: when the copy was made that is used now.
