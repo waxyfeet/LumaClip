@@ -46,6 +46,18 @@ pub struct RecorderHandle {
     pub thumbnails: ThumbnailQueue,
 }
 
+/// What the panel behind the light shows about the recorder itself. Counted since the
+/// recorder began with the game (or the screen) it records now.
+#[derive(Debug, Clone, Default)]
+pub struct RecorderDetails {
+    /// "The game's own window, 3840 x 2160, 60 fps, HDR"
+    pub picture: String,
+    pub lanes: Vec<LaneStatus>,
+    pub frames: u64,
+    pub late_frames: u64,
+    pub written_bytes: u64,
+}
+
 impl RecorderHandle {
     pub fn start(
         paths: LumaClipPaths,
@@ -367,6 +379,10 @@ impl RecorderHandle {
     /// nothing is tidied or announced.
     pub fn proof_clip_blocking(&self, _secs: u32) -> Result<PathBuf> {
         Err(anyhow!("not available yet"))
+    }
+
+    pub fn details(&self) -> RecorderDetails {
+        RecorderDetails::default()
     }
 
     pub fn update_config(&self, new_cfg: AppConfig) -> Result<()> {

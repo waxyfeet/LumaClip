@@ -11,4 +11,5 @@ pub use process_tree::{
 pub use resampler::{AudioResampler, ChannelFormat};
 pub use wasapi::{
     list_input_devices, AudioCaptureManager, AudioDeviceInfo, AudioTrackTarget, EncodedAudioPacket,
+    LaneStatus,
 };

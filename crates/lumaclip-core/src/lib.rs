@@ -1,9 +1,12 @@
 pub mod config;
+pub mod copies;
 pub mod db;
 pub mod frame;
 pub mod hdr;
 pub mod in_use;
 pub mod ipc;
+pub mod lost;
+pub mod sessions;
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;

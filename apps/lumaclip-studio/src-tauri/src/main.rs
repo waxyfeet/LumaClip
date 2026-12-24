@@ -7,6 +7,7 @@ mod autostart;
 mod catalogue_copy;
 mod commands;
 mod diagnostics;
+mod drag_out;
 mod jobs;
 mod media_server;
 mod sessions;
@@ -336,13 +337,13 @@ fn main() {
             commands::library::delete_clips,
             commands::library::undo_delete,
             commands::library::get_storage_outlook,
-            commands::library::list_play_sessions,
-            commands::library::start_drag_out,
-            commands::library::copy_clip_files,
-            commands::library::find_lost_clips,
-            commands::library::add_lost_clips,
-            commands::library::list_catalogue_copies,
-            commands::library::restore_catalogue_copy,
+            commands::extras::list_play_sessions,
+            commands::extras::start_drag_out,
+            commands::extras::copy_clip_files,
+            commands::extras::find_lost_clips,
+            commands::extras::add_lost_clips,
+            commands::extras::list_catalogue_copies,
+            commands::extras::restore_catalogue_copy,
             commands::shell::get_autostart,
             commands::shell::get_version_info,
             commands::shell::open_download_page,

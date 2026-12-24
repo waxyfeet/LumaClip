@@ -7,8 +7,8 @@ pub mod pacer;
 pub mod wgc_capture;
 
 pub use display::{
-    probe_system_hardware, query_monitor_color_epoch, DisplayInfo, HardwareCapabilities,
-    MonitorCapabilityInfo, NvidiaAdapterInfo,
+    list_monitors, probe_system_hardware, query_monitor_color_epoch, resolve_monitor, DisplayInfo,
+    HardwareCapabilities, MonitorCapabilityInfo, MonitorEntry, NvidiaAdapterInfo,
 };
 pub use dxgi_capture::DxgiOutputCapturer;
 pub use frame_grab::PendingFrameGrab;

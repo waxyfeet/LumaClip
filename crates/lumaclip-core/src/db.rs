@@ -448,7 +448,7 @@ pub fn unreachable_clips(
 
 /// SQLite-backed clip catalog shared by `lumaclip-daemon` and `lumaclip-studio`.
 pub struct ClipCatalog {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl ClipCatalog {

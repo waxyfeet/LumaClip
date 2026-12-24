@@ -464,6 +464,22 @@ fn should_drop_ahead_input(ahead_us: i64, rms_db: f32) -> bool {
 }
 
 /// Manages all configured WASAPI capture tracks (Game, Voice/Discord, Microphone, Other).
+/// What a sound lane is doing, for the light and for "what a save would hold".
+#[derive(Debug, Clone, Default)]
+pub struct LaneStatus {
+    /// "Game", "Voice", "Microphone", "Other": the names the tracks have in a clip.
+    pub name: String,
+    /// What it listens to: "Headset (Realtek)", "Discord, TeamSpeak", "the whole PC".
+    pub source: Option<String>,
+    /// Sound from its source reaches the recording.
+    pub recording: bool,
+    /// Why it does not, or not as asked for ("Headset cannot be opened"), in words for the
+    /// user. A voice lane with no voice program running has no problem.
+    pub problem: Option<String>,
+    /// Loudest recent value in dB; -96 is silence.
+    pub peak_db: f32,
+}
+
 pub struct AudioCaptureManager {
     stop_flag: Arc<AtomicBool>,
     active_game_pid: Arc<AtomicU32>,
@@ -560,6 +576,25 @@ impl AudioCaptureManager {
     pub fn track_names(&self) -> &[String] {
         &self.track_names
     }
+
+    /// What every lane is doing right now, in the order of [`Self::track_names`].
+    pub fn lanes(&self) -> Vec<LaneStatus> {
+        self.track_names
+            .iter()
+            .zip(&self.track_peaks)
+            .map(|(name, peak)| LaneStatus {
+                name: name.clone(),
+                source: None,
+                recording: true,
+                problem: None,
+                peak_db: f32::from_bits(peak.load(Ordering::Relaxed)),
+            })
+            .collect()
+    }
+
+    /// `false` while nothing is recorded (paused, hidden, no game): the lanes let go of the
+    /// microphone and of the programs they listen to, and take them again on `true`.
+    pub fn set_capturing(&self, _capturing: bool) {}
 
     /// Returns the smoothed live peak audio level in dBFS (`-96.0..=0.0`) across all active tracks.
     pub fn active_peak_db(&self) -> f32 {

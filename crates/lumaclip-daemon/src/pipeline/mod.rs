@@ -12,7 +12,7 @@ mod saves;
 mod shots;
 
 pub use events::{DaemonUiEvent, SavedReplayInfo};
-pub use handle::{PipelineCommand, RecorderHandle};
+pub use handle::{PipelineCommand, RecorderDetails, RecorderHandle};
 pub use recorder_loop::select_effective_codec;
 pub use recovery::{list_unsaved_recordings, UnsavedRecordings, UnsavedRetryOutcome};
 pub(crate) use saves::{ensure_output_folder, sanitize_clip_stem};
@@ -33,7 +33,7 @@ use crate::game_detect::{
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
-use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket};
+use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket, LaneStatus};
 use lumaclip_buffer::{
     free_space_bytes, mux_gop_reader_to_mp4, open_split, scan_spill_gops, GopChunk, GopSpillFile,
     GopSpillIter, RingSnapshotter, RingWriter, SpillReadFailure, SpillScan, StoredAudioPacket,

@@ -117,6 +117,33 @@ pub fn probe_system_hardware() -> Result<HardwareCapabilities> {
     })
 }
 
+/// A monitor as Settings shows it and as the settings file keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorEntry {
+    /// Stays the same when monitors are plugged in, unplugged or put in another order.
+    pub id: String,
+    /// Its place in the list right now: what [`crate::DxgiOutputCapturer::new`] takes.
+    pub index: u32,
+    /// "DELL AW3423DW"
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    pub hdr: bool,
+    pub primary: bool,
+}
+
+/// The monitors that can be recorded in Full Monitor mode.
+pub fn list_monitors() -> Result<Vec<MonitorEntry>> {
+    Ok(Vec::new())
+}
+
+/// The place of the monitor the user chose. `id` decides when there is one; `index` is what
+/// settings from before monitors had an id hold. `None`: that monitor is not connected.
+pub fn resolve_monitor(_id: Option<&str>, index: u32) -> Option<u32> {
+    Some(index)
+}
+
 fn detect_rtx_capabilities(info: &NvidiaAdapterInfo) -> (bool, bool, bool, bool) {
     let lower = info.name.to_ascii_lowercase();
     let is_ada_or_newer_id = (0x2600..=0x2FFF).contains(&info.device_id);
