@@ -9,8 +9,6 @@ pub(crate) struct StudioState {
     pub(crate) recorder: Arc<RecorderHandle>,
     pub(crate) db: Arc<Mutex<ClipCatalog>>,
     pub(crate) last_reconcile_ms: Arc<AtomicU64>,
-    pub(crate) active_export_cancel: Mutex<Option<Arc<AtomicBool>>>,
-    pub(crate) active_upload_abort: tokio::sync::Mutex<Option<tokio::task::AbortHandle>>,
     pub(crate) jobs: Arc<jobs::Jobs>,
     /// The clip in the editor.
     pub(crate) open_clip: Mutex<Option<ClipHold>>,
@@ -39,23 +37,6 @@ pub(crate) fn validate_safe_id(id: &str, label: &str) -> Result<(), String> {
         return Err(format!("Invalid {label}"));
     }
     Ok(())
-}
-
-pub(crate) fn validate_output_filename(name: &str) -> Result<String, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 160 {
-        return Err("Invalid output filename".into());
-    }
-    let p = Path::new(trimmed);
-    let mut comps = p.components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => {}
-        _ => return Err("Output filename must not contain path separators".into()),
-    }
-    if !trimmed.to_ascii_lowercase().ends_with(".mp4") {
-        return Err("Output filename must end with .mp4".into());
-    }
-    Ok(trimmed.to_string())
 }
 
 pub(crate) fn validate_allowed_file_path(

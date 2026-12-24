@@ -5,7 +5,25 @@
 //! tried again. The list is kept in memory only; what is unfinished when LumaClip quits is
 //! gone, which is why quitting asks first ([`Jobs::unfinished`]).
 
+mod copies;
+mod desk;
+mod files;
+mod part;
+mod queue;
+mod saving;
+mod sending;
+#[cfg(test)]
+mod tests;
+
 use crate::*;
+use copies::Copies;
+use desk::{Asked, Desk, Program};
+use queue::{NewJob, Queue, Work};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use tauri::Manager;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 /// The editor's work on a clip, as the window sends it and as it is kept with the clip
 /// (`ClipRecord::edit`). `ClipEdit` in `types.ts`.
@@ -142,30 +160,235 @@ pub(crate) struct JobInfo {
     pub(crate) created_ms: u64,
 }
 
-/// The queue. One job runs at a time.
+/// The jobs of this run of LumaClip. One runs at a time ([`queue`]).
 #[derive(Default)]
-pub(crate) struct Jobs {}
+pub(crate) struct Jobs(OnceLock<Office>);
+
+/// What there is as soon as somebody has asked for a job.
+struct Office {
+    queue: Arc<Queue>,
+    desk: Arc<Desk>,
+}
 
 impl Jobs {
+    fn office(&self, app: &AppHandle) -> &Office {
+        self.0.get_or_init(|| {
+            let state = app.state::<StudioState>();
+            let recorder = Arc::clone(&state.recorder);
+            let program = Program { app: app.clone(), recorder: Arc::clone(&recorder) };
+            let clips_in_use = recorder.clips_in_use.clone();
+            let app = app.clone();
+            let tell = move |job: &JobInfo| {
+                let _ = app.emit("job-changed", job);
+                if let Some((title, body)) = told_by_balloon(job, recorder.config.read().show_save_toast) {
+                    if !window_is_in_front() {
+                        tray::balloon(&title, &body);
+                    }
+                }
+            };
+            Office {
+                queue: Queue::new(clips_in_use, tell),
+                desk: Arc::new(Desk::new(state.paths.clone(), Arc::clone(&state.db), Box::new(program))),
+            }
+        })
+    }
+
+    pub(crate) fn all(&self) -> Vec<JobInfo> {
+        self.0.get().map(|office| office.queue.all()).unwrap_or_default()
+    }
+
     /// Waiting and running jobs, for the question that quitting asks.
     pub(crate) fn unfinished(&self) -> Vec<JobInfo> {
-        Vec::new()
+        self.0.get().map(|office| office.queue.unfinished()).unwrap_or_default()
+    }
+
+    pub(crate) fn cancel(&self, id: &str) -> Result<(), String> {
+        self.0.get().map_or(Ok(()), |office| office.queue.cancel(id))
+    }
+
+    pub(crate) fn retry(&self, id: &str) -> Result<JobInfo, String> {
+        let office = self.0.get().ok_or("This is not in the list any more.")?;
+        office.queue.retry(id)
+    }
+
+    pub(crate) fn dismiss(&self, id: &str) -> Result<(), String> {
+        self.0.get().map_or(Ok(()), |office| office.queue.dismiss(id))
+    }
+
+    /// Whether `file` was made by a job since LumaClip started.
+    pub(crate) fn has_made(&self, file: &Path) -> bool {
+        self.0.get().is_some_and(|office| office.desk.has_made(file))
     }
 
     /// Ends everything and removes half-written files. For quitting.
-    pub(crate) fn stop_all(&self) {}
+    pub(crate) fn stop_all(&self) {
+        if let Some(office) = self.0.get() {
+            office.queue.close();
+        }
+    }
+}
+
+/// At the start of LumaClip, in the background: puts right what was left when it was ended in
+/// the middle of a job, and deletes the copies for Discord whose time is over.
+pub(crate) fn clear_up_in_background(paths: &LumaClipPaths) {
+    let paths = paths.clone();
+    let _ = std::thread::Builder::new().name("lumaclip-clear-up".into()).spawn(move || {
+        if let Err(e) = clear_up(&paths) {
+            tracing::warn!("Could not clear up after jobs from before this start: {e}");
+        }
+    });
+}
+
+fn clear_up(paths: &LumaClipPaths) -> Result<(), String> {
+    let config = load_config_for(paths)?;
+    let db = ClipCatalog::open(&paths.db_file).map_err(|e| format!("{e:#}"))?;
+    let clips = db.clip_files().map_err(|e| format!("{e:#}"))?;
+    // Recordings are replaced where they are, everything else is made in these folders.
+    let mut folders: HashSet<PathBuf> =
+        clips.iter().filter_map(|(_, file)| file.parent().map(Path::to_path_buf)).collect();
+    for base in [&config.buffer.clips_dir, &paths.default_clips_dir] {
+        let layout = resolve_storage_layout(base);
+        let copies = Copies::within(&layout.exports_dir);
+        folders.extend([copies.folder().to_path_buf(), layout.clips_dir, layout.exports_dir]);
+    }
+    let size_in_catalogue = |file: &Path| {
+        let (id, _) = clips.iter().find(|(_, clip)| clip.as_os_str().eq_ignore_ascii_case(file))?;
+        Some(db.get_clip(id).ok()??.file_size_bytes)
+    };
+    files::clear_up(&folders, &size_in_catalogue);
+    for base in [&config.buffer.clips_dir, &paths.default_clips_dir] {
+        Copies::within(&resolve_storage_layout(base).exports_dir).remove_old(copies::now_ms());
+    }
+    Ok(())
+}
+
+/// LumaClip's own window is in front, and tells the user itself.
+fn window_is_in_front() -> bool {
+    let mut process = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+        process == GetCurrentProcessId()
+    }
 }
 
 /// Puts a job in the queue; it runs without the window from here on.
-pub(crate) fn start(_app: &AppHandle, _request: JobRequest) -> Result<JobInfo, String> {
-    Err(NOT_BUILT.into())
+pub(crate) fn start(app: &AppHandle, request: JobRequest) -> Result<JobInfo, String> {
+    let state = app.state::<StudioState>();
+    let office = state.jobs.office(app);
+    office.queue.add(new_job(&office.desk, request)?)
 }
 
 /// "Copy the last 30 seconds for Discord" in the tray menu: the newest clip. The outcome
 /// is told by a balloon, because no window may be open.
-pub(crate) fn copy_end_of_newest_clip(_app: &AppHandle, _last_secs: u32) -> Result<JobInfo, String> {
-    Err(NOT_BUILT.into())
+pub(crate) fn copy_end_of_newest_clip(app: &AppHandle, last_secs: u32) -> Result<JobInfo, String> {
+    let state = app.state::<StudioState>();
+    // The same one that the menu names.
+    let query = ClipQuery { limit: Some(1), ..Default::default() };
+    let newest = state.jobs.office(app).desk.catalogue(|db| db.list_clips(&query))?;
+    let clip_ids: Vec<String> = newest.into_iter().map(|clip| clip.id).collect();
+    if clip_ids.is_empty() {
+        return Err("There is no clip in the Library yet.".into());
+    }
+    start(app, JobRequest::CopyForDiscord { clip_ids, last_secs: Some(last_secs), edit: None, limit_mb: None })
 }
 
-/// What a command answers until its part is built.
-pub(crate) const NOT_BUILT: &str = "This is not available yet";
+/// As many characters as Discord takes above a clip.
+const LONGEST_CAPTION: usize = 2000;
+
+/// Looks up what a request is about. What can be told at once that it does not work is an
+/// error here, and no job.
+fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
+    use JobRequest::*;
+    let (ids, edit, last_secs): (&[String], _, _) = match &request {
+        CopyForDiscord { clip_ids, last_secs, edit, .. } | PostToChannel { clip_ids, last_secs, edit, .. } => {
+            (clip_ids, edit.as_ref(), *last_secs)
+        }
+        SaveFile { clip_id, edit, .. } | SaveAsClip { clip_id, edit, .. } => {
+            (std::slice::from_ref(clip_id), edit.as_ref(), None)
+        }
+        ReplaceOriginal { clip_id, edit, .. } => (std::slice::from_ref(clip_id), Some(edit), None),
+        Shrink { clip_ids, .. } => (clip_ids, None, None),
+    };
+    let (mut asked, mut clips): (Vec<Asked>, Vec<ClipRecord>) = Default::default();
+    for id in ids {
+        // The same clip twice is not two clips.
+        if asked.iter().all(|asked| asked.id != *id) {
+            let (one, clip) = desk.ask_for(id, edit, last_secs)?;
+            asked.push(one);
+            clips.push(clip);
+        }
+    }
+    let clip_ids: Vec<String> = asked.iter().map(|asked| asked.id.clone()).collect();
+    let takes_a_part = !matches!(request, Shrink { .. });
+    match asked.as_slice() {
+        [] => return Err("No clip is chosen.".into()),
+        // With several clips the others go on, and this one is told about at the end.
+        [Asked { part: Err(why), .. }] if takes_a_part => return Err(why.clone()),
+        _ => {}
+    }
+
+    let upload = desk.outside.config().upload;
+    let channel = match &request {
+        PostToChannel { webhook_id, caption, .. } => {
+            if caption.chars().count() > LONGEST_CAPTION {
+                return Err(format!("The text is too long. Discord takes {LONGEST_CAPTION} characters."));
+            }
+            let channel = upload.discord_webhooks.iter().find(|channel| channel.id == *webhook_id);
+            Some(channel.ok_or("This channel is no longer in Settings.")?.name.clone())
+        }
+        _ => None,
+    };
+    let title = part::title_of(&request, &clips, channel.as_deref());
+    let as_json = serde_json::to_value(&request).map_err(|e| e.to_string())?;
+    let kind = as_json["kind"].as_str().unwrap_or_default().to_string();
+
+    let desk = Arc::clone(desk);
+    let limit = |limit_mb: Option<u32>| limit_mb.unwrap_or(upload.default_discord_limit_mb);
+    let mut first = asked.clone().into_iter();
+    let mut one = || first.next().ok_or("No clip is chosen.");
+    let work: Box<dyn Work> = match request {
+        CopyForDiscord { limit_mb, .. } => Box::new(sending::CopyForDiscord::new(desk, asked, limit(limit_mb))),
+        PostToChannel { limit_mb, webhook_id, caption, .. } => {
+            Box::new(sending::PostToChannel::new(desk, asked, limit(limit_mb), webhook_id, caption))
+        }
+        SaveFile { output, keep_hdr, .. } => Box::new(saving::SaveFile { desk, clip: one()?, output, keep_hdr }),
+        SaveAsClip { keep_hdr, .. } => Box::new(saving::SaveAsClip { desk, clip: one()?, keep_hdr }),
+        ReplaceOriginal { .. } => Box::new(saving::ReplaceOriginal { desk, clip: one()? }),
+        Shrink { strength, .. } => Box::new(saving::Shrink { desk, clip_ids: clip_ids.clone(), strength }),
+    };
+    Ok(NewJob { kind, clip_ids, title, request: as_json.to_string(), work })
+}
+
+/// What a balloon at the tray icon says about a job that is over, for when LumaClip's window
+/// is not in front. `good_news`: the user wants to hear when something has worked (the same
+/// setting as for a saved clip). That a copy waits on the clipboard is always worth it.
+fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
+    let result = job.result.as_ref();
+    let is_copy = job.kind == "copy_for_discord";
+    let title = match (job.state, job.kind.as_str()) {
+        (JobState::Failed, "copy_for_discord") => "The copy was not made",
+        (JobState::Failed, "post_to_channel") => "It was not posted",
+        (JobState::Failed, "save_file") => "The file was not made",
+        (JobState::Failed, "save_as_clip") => "The clip was not made",
+        (JobState::Failed, _) => "The recording is unchanged",
+        (JobState::Done, "copy_for_discord") if result.is_some_and(|result| result.copied) => {
+            "Copied. Press Ctrl+V in Discord"
+        }
+        (JobState::Done, "copy_for_discord") => "The copy is ready, but not on the clipboard",
+        (JobState::Done, _) if !good_news => return None,
+        (JobState::Done, "post_to_channel") => "Posted",
+        (JobState::Done, "save_file") => "The file is ready",
+        (JobState::Done, "save_as_clip") => "The new clip is in the Library",
+        (JobState::Done, "replace_original") => "The recording is now the edited version",
+        (JobState::Done, _) => "Done",
+        _ => return None,
+    };
+    let body = match (&job.error, result) {
+        (Some(why), _) => format!("{}. {why}", job.title),
+        (None, Some(result)) if is_copy || !result.notes.is_empty() => {
+            std::iter::once(format!("{}.", job.title)).chain(result.notes.clone()).collect::<Vec<_>>().join(" ")
+        }
+        _ => job.title.clone(),
+    };
+    Some((title.into(), body))
+}

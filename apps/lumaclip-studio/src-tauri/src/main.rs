@@ -34,28 +34,27 @@ use lumaclip_core::{
     chrono, is_safe_id, resolve_storage_layout, unreachable_clips, AppConfig, AudioTrackMeta,
     ClipHold, PlaySession, SessionGap,
     ClipCatalog, ClipCodec, ClipOrigin,
-    ClipOverwriteUpdate, ClipQuery, ClipRecord, ConfirmedDelete, DaemonTelemetry,
+    ClipQuery, ClipRecord, ConfirmedDelete, DaemonTelemetry,
     DiscordWebhookTarget, HighlightMarker, LumaClipPaths, PerSecondNitSample, UnreachablePlace,
 };
 use lumaclip_daemon::{
     list_unsaved_recordings, smoke_test::run_smoke_test, DaemonUiEvent, RecorderHandle,
 };
 use lumaclip_export::{
-    compute_crop_rect, compute_discord_fit_plan, compute_kept_segments_ms,
-    copy_file_to_clipboard, count_audio_streams, delete_original_after_trim,
+    compute_crop_rect, compute_discord_fit_plan,
+    copy_file_to_clipboard, count_audio_streams,
     extract_audio_tracks_and_peaks, probe_video_codec_name, resolve_ffmpeg_binary,
-    generate_filmstrip_frames, generate_preview_proxy, generate_tonemapped_thumbnail,
-    grab_still_frame_to_clipboard, probe_ffmpeg_status, replace_file_with_rollback,
-    run_export_cancellable,
-    shrink::{run_shrink_cancellable, ShrinkRequest, ShrinkStrength},
+    generate_filmstrip_frames, generate_preview_proxy,
+    grab_still_frame_to_clipboard, probe_ffmpeg_status,
+    shrink::ShrinkStrength,
     try_load_cached_audio_tracks_and_peaks, try_load_cached_filmstrip_frames, AudioTrackPreview,
-    CropSettings, DiscordFitPlan, EditOptions, ExportMode, ExportRequest, ExportResult,
+    CropSettings, DiscordFitPlan, EditOptions, ExportResult,
     OutputOptions,
     ToneMapParams, TrackMixSetting,
 };
 use lumaclip_upload::{delete_secret, save_secret, validate_discord_webhook_url};
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -234,6 +233,7 @@ fn main() {
     let shutting_down = Arc::new(AtomicBool::new(false));
     catalogue_copy::spawn(&paths);
     commands::library::spawn_housekeeping(&paths);
+    jobs::clear_up_in_background(&paths);
     sessions::spawn(Arc::clone(&recorder), &paths, Arc::clone(&shutting_down));
     let tray_recorder = Arc::clone(&recorder);
     let tray_shutting_down = Arc::clone(&shutting_down);
@@ -246,8 +246,6 @@ fn main() {
             recorder: Arc::clone(&recorder),
             db: Arc::new(Mutex::new(db)),
             last_reconcile_ms: Arc::new(AtomicU64::new(0)),
-            active_export_cancel: Mutex::new(None),
-            active_upload_abort: tokio::sync::Mutex::new(None),
             jobs: Arc::default(),
             open_clip: Mutex::new(None),
         })
@@ -324,12 +322,6 @@ fn main() {
             commands::editor::generate_hdr_preview_proxy,
             commands::editor::grab_still_frame,
             commands::editor::default_tonemap_params,
-            commands::exports::export_clip,
-            commands::exports::save_trimmed_clip,
-            commands::exports::overwrite_original_clip,
-            commands::exports::shrink_clip,
-            commands::exports::cancel_active_job,
-            commands::exports::preview_discord_fit_plan,
             commands::exports::copy_exported_file_to_clipboard,
             commands::exports::supports_av1_export,
             commands::exports::open_youtube_studio,
