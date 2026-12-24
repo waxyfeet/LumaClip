@@ -22,9 +22,11 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
 };
 
-/// How often a lane takes what has arrived. Windows keeps a second of sound, so a late round
-/// loses nothing.
-const TURN: Duration = Duration::from_millis(20);
+/// How often a lane takes the sound of a program. Windows keeps only 30 ms of it.
+const PROGRAM_TURN: Duration = Duration::from_millis(10);
+/// How often a lane takes the sound of a device. Windows keeps a second of that, so a late
+/// round loses nothing.
+const DEVICE_TURN: Duration = Duration::from_millis(20);
 /// The same for a lane that listens to nothing, which only fills its track with silence.
 const IDLE_TURN: Duration = Duration::from_millis(100);
 /// How often a lane checks that it listens to the right things.
@@ -95,8 +97,8 @@ fn planned_audio_tracks(cfg: &AudioConfig) -> Vec<(u8, &'static str)> {
 /// Runs the lanes of all tracks that are switched on (Game, Voice, Microphone, Other). They
 /// start to record right away and end when this is dropped.
 ///
-/// The functions only leave a note for the lanes or read one, so the thread that records the
-/// picture may call them.
+/// Starting and dropping it wait for the threads. The other functions only leave a note for
+/// the lanes or read one, so the thread that records the picture may call them.
 pub struct AudioCaptureManager {
     control: Arc<Control>,
     shown: Vec<Arc<Shown>>,
@@ -280,6 +282,13 @@ impl VoicePrograms {
         }
     }
 
+    /// Makes the next question a fresh look.
+    fn look_again(&self) {
+        if let Some((at, _)) = self.last_look.lock().as_mut() {
+            *at = at.checked_sub(LOOK_FOR_VOICE_EVERY).unwrap_or(*at);
+        }
+    }
+
     /// The root process and the file name of each, in the order of the user's list.
     fn running(&self) -> Vec<(u32, String)> {
         let mut last_look = self.last_look.lock();
@@ -359,7 +368,7 @@ struct Source {
     pid: u32,
     /// The game's own sound, not a way around it.
     is_game_alone: bool,
-    /// For a device: tells when another one should be used.
+    /// Only a device has one: it tells when another device should be used.
     watch: Option<EndpointWatch>,
     opened_at: Instant,
 }
@@ -375,6 +384,10 @@ impl Source {
             watch: None,
             opened_at: Instant::now(),
         }
+    }
+
+    fn is_device(&self) -> bool {
+        self.watch.is_some()
     }
 
     /// Everything that goes to the speakers. An error is a sentence for the user.
@@ -415,7 +428,7 @@ struct Lane {
 
     mix: Mix,
     out: Output,
-    last_warn: Option<Instant>,
+    last_warn: LastWarn,
     /// What one source had to say in this round, and the same stretched.
     run: Vec<i16>,
     stretched: Vec<i16>,
@@ -434,7 +447,7 @@ fn run_lane(kind: LaneKind, voice: Arc<VoicePrograms>, out: Output, control: &Co
         }
         lane.turn(wanted.game_pid);
         let since = Instant::now();
-        wanted = control.wait(wanted, Some(lane.rest()));
+        wanted = lane.rest(control, wanted);
         if since.elapsed() > PC_SLEPT {
             // What the streams still hold is from before the sleep, and their devices may be
             // gone. Open them anew.
@@ -489,11 +502,16 @@ impl Lane {
             .hand_out_until(now - HOLD, &mut |frame, pcm| out.feed(frame, pcm));
     }
 
-    fn rest(&self) -> Duration {
-        if self.sources.is_empty() {
-            IDLE_TURN
+    /// Sleeps until the next round is due or, where that is far off, something else is wanted.
+    fn rest(&self, control: &Control, known: Wanted) -> Wanted {
+        if self.sources.iter().any(|source| !source.is_device()) {
+            // Exact to a millisecond. The wait below can take 30 ms when asked for 10.
+            thread::sleep(PROGRAM_TURN);
+            control.wanted()
+        } else if !self.sources.is_empty() {
+            control.wait(known, Some(DEVICE_TURN))
         } else {
-            TURN
+            control.wait(known, Some(IDLE_TURN))
         }
     }
 
@@ -719,8 +737,10 @@ impl Lane {
                     self.warn(format!("{} broke off: {e:#}", source.name));
                     self.game_alone_broke = source.is_game_alone
                         && source.opened_at.elapsed() < GAME_ALONE_WORKED_AFTER;
-                    // Again at once, unless it had only just been opened.
+                    // Again at once, unless it had only just been opened. A program may have
+                    // ended, so see first what runs.
                     self.look_at = source.opened_at + LOOK_EVERY;
+                    self.voice.look_again();
                 }
             }
         }
@@ -755,10 +775,18 @@ impl Lane {
     }
 }
 
-fn warn_throttled(last_warn: &mut Option<Instant>, track_name: &str, message: &str) {
-    if last_warn.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
-        *last_warn = Some(Instant::now());
+/// The last warning of a lane and when it was given.
+type LastWarn = Option<(Instant, String)>;
+
+/// A microphone that cannot be opened is tried again every second, for hours perhaps: the same
+/// warning is repeated every ten minutes, not every time.
+fn warn_throttled(last: &mut LastWarn, track_name: &str, message: &str) {
+    let is_news = last.as_ref().map_or(true, |(at, said)| {
+        said != message || at.elapsed() >= Duration::from_secs(600)
+    });
+    if is_news {
         tracing::warn!("Track {track_name}: {message}");
+        *last = Some((Instant::now(), message.to_string()));
     }
 }
 
@@ -867,7 +895,7 @@ struct Output {
     is_broken: bool,
     /// Nobody takes the packets any more.
     is_closed: bool,
-    last_warn: Option<Instant>,
+    last_warn: LastWarn,
 }
 
 impl Output {

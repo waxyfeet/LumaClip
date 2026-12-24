@@ -34,9 +34,12 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
 const WAVE_FORMAT_PCM_TAG: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
 const SPEAKER_FRONT_LEFT_RIGHT: u32 = 0x0000_0003; // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
-/// How much sound Windows keeps for a stream that is not read: 1 s, in units of 100 ns. The
-/// stream is read far more often than that and gets no slower by it; the rest is for the
-/// moments when a game keeps every core busy. It was 50 ms, and a longer wait lost sound.
+/// How much sound Windows should keep for a stream that is not read: 1 s, in units of 100 ns.
+/// It makes nothing slower and is there for the moments when a game keeps every core busy.
+///
+/// Windows does so for a device. For the sound of a program it keeps 30 ms whatever it is
+/// asked for (measured on Windows 11, for 0 to 2 s, with and without events) and does not
+/// say when it drops something, so such a stream has to be read every 10 ms.
 const BUFFER_100NS: i64 = 10_000_000;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

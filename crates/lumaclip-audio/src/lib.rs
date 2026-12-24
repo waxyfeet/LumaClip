@@ -1,4 +1,4 @@
-pub mod lane;
+mod lane;
 pub mod mf_aac;
 pub mod process_tree;
 pub mod resampler;
