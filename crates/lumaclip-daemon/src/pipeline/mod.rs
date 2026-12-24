@@ -1,0 +1,69 @@
+//! The recorder. One thread captures and encodes (`recorder_loop`); saves, recoveries and
+//! screenshots run on threads of their own; the rest of the program talks to it through
+//! [`RecorderHandle`].
+//!
+//! Every module here starts with `use super::*`, so the imports below are shared by all.
+
+mod events;
+mod handle;
+mod recorder_loop;
+mod recovery;
+mod saves;
+mod shots;
+
+pub use events::{DaemonUiEvent, SavedReplayInfo};
+pub use handle::{PipelineCommand, RecorderHandle};
+pub use recorder_loop::select_effective_codec;
+pub use recovery::{list_unsaved_recordings, UnsavedRecordings, UnsavedRetryOutcome};
+pub(crate) use saves::{ensure_output_folder, sanitize_clip_stem};
+
+use events::*;
+#[cfg(test)]
+use handle::*;
+use recorder_loop::*;
+use recovery::*;
+use saves::*;
+use shots::*;
+
+use crate::game_detect::{
+    current_process_ram_mb, find_active_game_window, is_privacy_blocked_window,
+    add_to_ignore_list, is_user_forced_exe, is_user_ignored_exe, is_window_still_alive,
+    resolve_game_name, GameLists, UNKNOWN_EXE_NAME,
+};
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use crossbeam_channel::{bounded, Receiver, Sender};
+use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket};
+use lumaclip_buffer::{
+    free_space_bytes, mux_gop_reader_to_mp4, open_split, scan_spill_gops, GopChunk, GopSpillFile,
+    GopSpillIter, RingSnapshotter, RingWriter, SpillReadFailure, SpillScan, StoredAudioPacket,
+    StoredVideoPacket,
+};
+use crate::game_detect::{desktop_ui_framework_now, GameQualifier};
+use lumaclip_capture::{
+    qpc_now_us, CfrFramePacer, ColorConvertPipeline, DxgiOutputCapturer, GpuDeviceContext,
+    WgcWindowCapturer,
+};
+use lumaclip_core::{
+    AppConfig, CaptureMode, ClipCatalog, ClipRecord, ColorSpaceEpoch, DaemonTelemetry,
+    HdrLightStats, HighlightMarker, LumaClipPaths, MarkerKind, RecorderState, ResolutionPreset,
+    RingStorageMode, SaveInProgress, SaveKind,
+};
+use lumaclip_encode::{NvencEncoder, NvencSessionConfig, DEFAULT_GOP_SECS};
+use crate::screenshot::{make_screenshot_thumbnail, save_screenshot, ScreenshotMeta};
+use lumaclip_capture::PendingFrameGrab;
+use lumaclip_export::generate_tonemapped_thumbnail;
+use parking_lot::{Mutex, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender as UiSender;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+};
+#[cfg(test)]
+mod tests;
