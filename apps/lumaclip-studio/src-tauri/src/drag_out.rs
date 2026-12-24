@@ -1,1 +1,154 @@
 //! Dragging clips out of the window into another program, as files.
+
+use crate::*;
+use windows::core::HSTRING;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Ole::{
+    OleInitialize, OleUninitialize, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetCursorPos, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+};
+
+/// Drags `files` until the mouse button is let go or Esc is pressed, and says whether
+/// another program took them.
+///
+/// Only on the main thread: it has the window that the button went down in. Windows runs a
+/// message loop of its own meanwhile, so the window stays alive; what others want from the
+/// main thread is held back by Tauri and done afterwards.
+pub(crate) fn drag(files: &[PathBuf]) -> Result<bool, String> {
+    tracing::info!("Dragging {} file(s) out of the window", files.len());
+    let taken = drag_files(files);
+    tracing::info!("The drag is over: {taken:?}");
+    taken.map_err(|e| format!("Windows could not start dragging ({}).", e.message()))
+}
+
+fn drag_files(files: &[PathBuf]) -> windows::core::Result<bool> {
+    let _ole = Ole::start()?;
+    let data = data_object(files)?;
+    // Let go by now: Windows would drop the files where the pointer happens to be.
+    if !is_button_down() {
+        return Ok(false);
+    }
+    // Never "move": the clip has to stay where it is. Without a window of ours Windows
+    // draws the picture that Explorer would show.
+    let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0);
+    let done = unsafe { SHDoDragDrop(None, &data, None, allowed)? };
+    Ok(done != DROPEFFECT_NONE && !is_pointer_on_own_window())
+}
+
+/// The window's own drop target needs OLE too, so Tauri has started it on this thread. It
+/// counts how often it was started.
+struct Ole;
+
+impl Ole {
+    fn start() -> windows::core::Result<Self> {
+        unsafe { OleInitialize(None)? };
+        Ok(Self)
+    }
+}
+
+impl Drop for Ole {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() };
+    }
+}
+
+/// The shell's name for a file.
+struct ItemId(*mut ITEMIDLIST);
+
+impl Drop for ItemId {
+    fn drop(&mut self) {
+        unsafe { ILFree(Some(self.0)) };
+    }
+}
+
+/// What Explorer would hand over for these files. They may be in different folders.
+fn data_object(files: &[PathBuf]) -> windows::core::Result<IDataObject> {
+    let mut items = Vec::with_capacity(files.len());
+    for file in files {
+        let mut item = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(&HSTRING::from(file.as_os_str()), None, &mut item, 0, None)? };
+        items.push(ItemId(item));
+    }
+    let ids: Vec<*const ITEMIDLIST> = items.iter().map(|item| item.0.cast_const()).collect();
+    unsafe { SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject) }
+}
+
+/// Either button: on a mouse for the left hand they are swapped, and this asks the mouse.
+fn is_button_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON].iter().any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
+}
+
+/// The window takes dropped files as well, and nothing comes of it.
+fn is_pointer_on_own_window() -> bool {
+    let mut at = POINT::default();
+    let mut process = 0;
+    unsafe {
+        if GetCursorPos(&mut at).is_ok() {
+            // The page belongs to a process of the browser. The window around it is ours.
+            GetWindowThreadProcessId(GetAncestor(WindowFromPoint(at), GA_ROOT), Some(&mut process));
+        }
+    }
+    process == std::process::id()
+}
+
+/// These stop short of a drag: that would take over the mouse of whoever sits here.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::{SHCreateShellItemArrayFromDataObject, IShellItemArray, SIGDN_FILESYSPATH};
+
+    fn files_in(data: &IDataObject) -> Vec<PathBuf> {
+        unsafe {
+            let items: IShellItemArray = SHCreateShellItemArrayFromDataObject(data).unwrap();
+            (0..items.GetCount().unwrap())
+                .map(|n| {
+                    let name = items.GetItemAt(n).unwrap().GetDisplayName(SIGDN_FILESYSPATH).unwrap();
+                    let path = PathBuf::from(name.to_string().unwrap());
+                    windows::Win32::System::Com::CoTaskMemFree(Some(name.0.cast()));
+                    path
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn other_programs_get_the_files_themselves() {
+        let _ole = Ole::start().unwrap();
+        let dir = std::env::temp_dir().join(format!("lumaclip_drag_{}", Uuid::new_v4()));
+        let files: Vec<PathBuf> = ["Clips/Größe & 100%.mp4", "Clips/ドラゴン.mp4", "Older clips/one.mp4"]
+            .iter()
+            .map(|name| dir.join(name.replace('/', "\\")))
+            .collect();
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "video").unwrap();
+        }
+        for chosen in [&files[..1], &files[..2], &files[..]] {
+            let data = data_object(chosen).unwrap();
+            assert_eq!(files_in(&data), chosen);
+            // The form that every program understands.
+            let as_files = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            assert!(unsafe { data.QueryGetData(&as_files) }.is_ok());
+        }
+        // A file that went away in the meantime is an error and not a drag of the others.
+        std::fs::remove_file(&files[1]).unwrap();
+        assert!(data_object(&files).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

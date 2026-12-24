@@ -1,7 +1,6 @@
 //! Commands for play sessions, dragging clips out, files the Library lost, and the daily
 //! copies of the catalogue.
 
-use crate::jobs::NOT_BUILT;
 use crate::*;
 use lumaclip_core::copies::{copies_in, is_damaged};
 use lumaclip_core::lost::{OwnFileName, UnlistedVideo};
@@ -48,16 +47,74 @@ pub(crate) async fn list_play_sessions(state: State<'_, StudioState>, days: u32)
 /// Starts dragging the clips' files out of the window (called while the mouse button is
 /// down) and answers when they have been dropped: `true` when something took them.
 #[tauri::command]
-pub(crate) async fn start_drag_out(_app: AppHandle, clip_ids: Vec<String>) -> Result<bool, String> {
-    let _ = clip_ids;
-    Err(NOT_BUILT.into())
+pub(crate) async fn start_drag_out(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    clip_ids: Vec<String>,
+) -> Result<bool, String> {
+    let _in_use: Vec<_> = clip_ids.iter().map(|id| state.recorder.clips_in_use.hold(id)).collect();
+    let (files, away) = files_of(&state, clip_ids).await?;
+    // Not without a word only the others: it would be noticed when it is too late.
+    if let Some(why) = away.into_iter().next() {
+        return Err(why);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(drag_out::drag(&files));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
 }
 
 /// The recordings themselves on the clipboard, as files. Says how many.
 #[tauri::command]
-pub(crate) async fn copy_clip_files(_state: State<'_, StudioState>, clip_ids: Vec<String>) -> Result<u32, String> {
-    let _ = clip_ids;
-    Err(NOT_BUILT.into())
+pub(crate) async fn copy_clip_files(state: State<'_, StudioState>, clip_ids: Vec<String>) -> Result<u32, String> {
+    let (files, away) = files_of(&state, clip_ids).await?;
+    if let (true, Some(why)) = (files.is_empty(), away.into_iter().next()) {
+        return Err(why);
+    }
+    tokio::task::spawn_blocking(move || {
+        let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        lumaclip_export::copy_files_to_clipboard(&files).map_err(|e| format!("{e:#}"))?;
+        Ok(files.len() as u32)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The files of these clips that are there, and a sentence for each one that is not.
+async fn files_of(state: &StudioState, clip_ids: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let mut clips = Vec::with_capacity(clip_ids.len());
+        for id in &clip_ids {
+            validate_safe_id(id, "clip_id")?;
+            let db = db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+            let clip = db.get_clip(id).map_err(|e| format!("{e:#}"))?;
+            clips.push(clip.ok_or("This clip is not in the Library any more.")?);
+        }
+        if clips.is_empty() {
+            return Err("No clip is chosen.".into());
+        }
+        // A drive that has gone to sleep takes seconds to answer: not with the lock held.
+        let (there, away): (Vec<_>, Vec<_>) = clips.into_iter().partition(|clip| clip.file_path.is_file());
+        Ok((there.into_iter().map(|clip| clip.file_path).collect(), away.iter().map(why_away).collect()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn why_away(clip: &ClipRecord) -> String {
+    let name = if clip.title.trim().is_empty() { &clip.game_name } else { &clip.title };
+    match ClipCatalog::unreachable_location(&clip.file_path) {
+        Some(UnreachablePlace { place, is_drive: true }) => {
+            format!("\"{name}\" is on {place}, which is not connected right now. Reconnect it and try again.")
+        }
+        Some(UnreachablePlace { place, is_drive: false }) => {
+            format!("The folder of \"{name}\" was not found: {place}. It may have been moved, renamed or deleted.")
+        }
+        None => format!("The video of \"{name}\" is not there any more."),
+    }
 }
 
 /// The videos in the clips folder that no clip names, newest first.
