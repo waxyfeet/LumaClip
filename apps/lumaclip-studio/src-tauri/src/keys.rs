@@ -112,7 +112,7 @@ impl Keys {
     fn claim(&mut self, how: fn(&HotkeyConfig) -> Vec<String>) {
         let keys = self.recorder.config.read().hotkeys.clone();
         let warnings = how(&keys);
-        let notice = save_key_notice(&keys, &warnings);
+        let notice = save_key_notice(&warnings);
         if let Some(text) = notice.as_ref().filter(|_| notice != self.told) {
             tray::balloon("The key for saving clips does not work", text);
         }
@@ -217,20 +217,16 @@ fn refusal(action: i32, state: RecorderState, recording: bool) -> Option<String>
     }
 }
 
-/// What the balloon says when there is no key to save with. The warnings name the action
-/// first.
-fn save_key_notice(keys: &HotkeyConfig, warnings: &[String]) -> Option<String> {
-    let missing = warnings
+/// What the balloon says when there is no key to save with: the same as Settings. The
+/// warnings name the action first.
+fn save_key_notice(warnings: &[String]) -> Option<String> {
+    let warning = warnings
         .iter()
-        .any(|w| w.starts_with("Save") && !w.starts_with("Save the last"));
-    let combo = keys.save_replay.trim();
-    missing.then(|| {
-        if hotkeys::parse_hotkey(combo).is_some() {
-            format!("{combo} is taken by another program. Close that program, or choose another key in Settings.")
-        } else {
-            "There is no key LumaClip can use. Choose one in Settings.".into()
-        }
-    })
+        .find(|w| w.starts_with("Save") && !w.starts_with("Save the last"))?;
+    let what = warning.split_once(": ").map_or(warning.as_str(), |(_action, what)| what);
+    let mut letters = what.chars();
+    let first = letters.next()?;
+    Some(format!("{}{}", first.to_uppercase(), letters.as_str()))
 }
 
 #[cfg(test)]
@@ -264,27 +260,22 @@ mod tests {
 
     #[test]
     fn only_a_missing_save_key_is_worth_a_balloon() {
-        let keys = HotkeyConfig::default();
-        let notice = |warning: &str| save_key_notice(&keys, &[warning.to_string()]);
-        for warning in [
-            "Save clip: Alt+F10 is taken by another program. Close it or choose another key",
-            "Save Replay (Alt+F10) registration conflict (already claimed by another application): 0x80070581",
+        let other = [
+            "Save the last 30 seconds: Alt+F11 is taken by another program. Close it or choose another key.",
+            "Take a picture: Alt+F1 is taken by another program. Close it or choose another key.",
+        ];
+        for (warning, notice) in [
+            (
+                "Save clip: Alt+F10 is taken by another program. Close it or choose another key.",
+                "Alt+F10 is taken by another program. Close it or choose another key.",
+            ),
+            ("Save clip: no key is set. Choose one.", "No key is set. Choose one."),
         ] {
-            assert_eq!(
-                notice(warning).as_deref(),
-                Some("Alt+F10 is taken by another program. Close that program, or choose another key in Settings.")
-            );
+            let mut warnings = other.map(String::from).to_vec();
+            assert_eq!(save_key_notice(&warnings), None);
+            warnings.push(warning.into());
+            assert_eq!(save_key_notice(&warnings).as_deref(), Some(notice));
         }
-        for warning in [
-            "Save the last 30 seconds: Alt+F11 is taken by another program. Close it or choose another key",
-            "Take a picture: Alt+F1 is taken by another program. Close it or choose another key",
-            "Drop Highlight Pin (Alt+F10) duplicates Save Replay — assign distinct hotkeys in Settings",
-        ] {
-            assert_eq!(notice(warning), None, "{warning}");
-        }
-        assert_eq!(save_key_notice(&keys, &[]), None);
-        let broken = HotkeyConfig { save_replay: "Alt+".into(), ..Default::default() };
-        let text = save_key_notice(&broken, &["Save clip: could not read the key 'Alt+'".into()]);
-        assert!(text.unwrap().contains("Choose one in Settings"));
+        assert_eq!(save_key_notice(&[]), None);
     }
 }

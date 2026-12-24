@@ -324,28 +324,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    #[ignore = "writes the pictures to the file named in LUMACLIP_LIGHT_SHEET, to look at"]
-    fn sheet() {
-        let Some(file) = std::env::var_os("LUMACLIP_LIGHT_SHEET") else { return };
-        let mut out = Vec::new();
-        for light in [false, true] {
-            for size in [16usize, 20, 24, 32] {
-                for step in 0..=12u8 {
-                    out.push((size, light, Picture::Ring { filled: step, disc: Disc::Lit }));
-                }
-                for picture in EVERY_PICTURE {
-                    out.push((size, light, picture));
-                }
-            }
-        }
-        let mut raw = Vec::new();
-        for (size, light, picture) in out {
-            raw.extend((size as u32).to_le_bytes());
-            raw.extend((light as u32).to_le_bytes());
-            raw.extend(draw(picture, size, light));
-        }
-        std::fs::write(file, raw).unwrap();
-    }
 }
