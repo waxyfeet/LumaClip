@@ -131,7 +131,7 @@ function MoreSound() {
           <div className="ed-switchrow">
             <span>
               Soften the cuts
-              <small>A short dip where a piece was cut out</small>
+              <small>Picture and sound dip for a moment at each cut</small>
             </span>
             <Switch label="Soften the cuts" on={cut_fade} onChange={(cut_fade) => options({ cut_fade })} />
           </div>
@@ -142,6 +142,7 @@ function MoreSound() {
             </span>
             <Switch label="Even out the loudness" on={edit.even_loudness} onChange={(even_loudness) => session.change({ ...session.now, even_loudness })} />
           </div>
+          <p className="small soft">You will notice these in the copy, not here.</p>
         </Popover>
       )}
     </>

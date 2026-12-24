@@ -9,7 +9,7 @@ import { begin } from "../../state/jobs";
 import { removeClips, setMoment } from "../../state/library";
 import { ask } from "../../state/question";
 import { useStore } from "../../state/store";
-import { toast, toastError } from "../../state/toasts";
+import { sentence, toast, toastError } from "../../state/toasts";
 import { openLibrary } from "../../state/view";
 import type { JobRequest, ShrinkStrength } from "../../types";
 import { sameEdit } from "../../utils/edit";
@@ -52,7 +52,7 @@ export function More() {
               label: "Show this moment in the Library",
               icon: "mark",
               note: "As the picture of the clip",
-              run: () => void setMoment(clipNow(clip), player.at.get()),
+              run: () => void showMoment(open),
             },
             {
               label: "Show in folder",
@@ -95,12 +95,20 @@ export function More() {
 
 async function copyPicture({ clip, session, player }: OpenClip) {
   const { tone, options } = session.now;
+  toast("Copying the picture", { key: "picture" });
   try {
     await copyFrame(clip.id, player.at.get(), tone, options.crop ?? null);
-    toast("The picture is copied. Press Ctrl+V where you want it.");
+    toast("The picture is copied. Press Ctrl+V where you want it.", { key: "picture" });
   } catch (e) {
-    toastError("The picture was not copied", e);
+    toast(`The picture was not copied: ${sentence(e)}`, { key: "picture", bad: true });
   }
+}
+
+async function showMoment({ clip, player }: OpenClip) {
+  const ms = player.at.get();
+  await setMoment(clipNow(clip), ms);
+  // A failure has been told by then.
+  if (clipNow(clip).moment_ms === ms) toast("The Library shows this moment now.");
 }
 
 async function replace(open: OpenClip) {

@@ -96,7 +96,7 @@ function Opened({ clip: first, natural }: { clip: ClipRecord; natural: ToneMapPa
         ) : (
           <div className="ed-body" onFocus={freeKeyboard}>
             <main className="ed-main" inert={changing !== null}>
-              <Picture material={changing ? LET_GO : material} />
+              <Picture material={material} letGo={changing !== null} />
               <Tools />
               <Overview />
               <Strip material={material} />
@@ -120,16 +120,6 @@ const changesFile = (job: JobInfo, clipId: string) =>
   (job.kind === "replace_original" || job.kind === "shrink") &&
   (job.state === "waiting" || job.state === "running") &&
   job.clip_ids.includes(clipId);
-
-/** No film while the file is replaced: Windows would refuse. The still stays. */
-const LET_GO = {
-  film: null,
-  preview: null,
-  lanes: null,
-  lanesFailed: false,
-  pictures: [],
-  failed: null,
-};
 
 /** Over the picture while its recording is replaced. The rest of the window stays usable. */
 function Changing({ job }: { job: JobInfo }) {

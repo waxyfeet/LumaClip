@@ -8,10 +8,17 @@ import { useStore } from "../state/store";
 import { CropFrame } from "./CropFrame";
 import { useFilm } from "./film";
 import { FriendsLook, SeenSwitch } from "./Friends";
-import type { Material } from "./material";
+import { NOTHING, type Material } from "./material";
 import { useClip, useOpen } from "./open";
 
-export function Picture({ material }: { material: Material }) {
+interface PictureProps {
+  material: Material;
+  /** The recording is being replaced: Windows would refuse that while a film reads it. */
+  letGo: boolean;
+}
+
+export function Picture({ material: prepared, letGo }: PictureProps) {
+  const material = letGo ? NOTHING : prepared;
   const { clip, player, session } = useOpen();
   const [film, setFilm] = useState<HTMLVideoElement | null>(null);
   const held = useRef<HTMLCanvasElement>(null);
@@ -67,10 +74,12 @@ export function Picture({ material }: { material: Material }) {
         {clip.is_hdr && <FriendsLook state={state} />}
         <CropFrame />
         {clip.is_hdr && <SeenSwitch />}
-        {state.trouble && (
+        {state.trouble ? (
           <p className="ed-pill ed-trouble" role="status">
             {state.trouble}
           </p>
+        ) : (
+          !shown && !letGo && <Opening />
         )}
         <Hint />
       </div>
@@ -89,6 +98,24 @@ function Still() {
   const [gone, setGone] = useState<string | null>(null);
   if (!url || gone === url) return null;
   return <img className="ed-still" src={url} alt="" onError={() => setGone(url)} />;
+}
+
+const LONG_MS = 800;
+
+/** Said only when it takes a while: most films are there at once. */
+function Opening() {
+  const [long, setLong] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setLong(true), LONG_MS);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return (
+    long && (
+      <p className="ed-pill ed-trouble" role="status">
+        Opening the film
+      </p>
+    )
+  );
 }
 
 /** What to do next while a piece is being marked. */

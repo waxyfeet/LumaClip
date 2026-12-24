@@ -39,7 +39,7 @@ export interface Material {
   failed: string | null;
 }
 
-const NOTHING: Material = {
+export const NOTHING: Material = {
   film: null,
   preview: null,
   lanes: null,
