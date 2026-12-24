@@ -15,6 +15,7 @@ mod light;
 mod log_file;
 mod main_window;
 mod media_server;
+mod redact;
 mod sessions;
 mod sounds;
 mod startup;
