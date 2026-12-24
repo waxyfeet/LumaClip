@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { loadTs } from "./load-ts.mjs";
 
 const m = {};
-for (const part of ["clips", "light", "lamp", "jobs", "lengths", "format"]) {
+for (const part of ["clips", "light", "lamp", "jobs", "lengths", "format", "evenings", "sound"]) {
   Object.assign(m, await loadTs(`src/utils/${part}.ts`));
 }
 const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
@@ -132,4 +132,45 @@ test("what a finished or failed job says", () => {
   assert.match(m.doneMessage({ ...job, result: { ...result, paths: ["a", "b", "c"] } }), /^3 clips copied\. One Ctrl\+V/);
   assert.match(m.doneMessage({ ...job, result: { ...result, notes: ["Without sound."] } }), / Without sound\.$/);
   eq(m.failedMessage({ ...job, error: "the disk is full" }), "No copy was made: the disk is full");
+});
+
+test("evenings last until six in the morning and are called what people call them", () => {
+  const at = (day, hour, minute = 0) => new Date(2026, 11, day, hour, minute);
+  eq(m.eveningOf(at(25, 23, 41)), "2026-12-25");
+  eq(m.eveningOf(at(26, 5, 59)), "2026-12-25", "after midnight");
+  eq(m.eveningOf(at(26, 6)), "2026-12-26");
+  eq(m.eveningOf(new Date(2027, 0, 1, 1)), "2026-12-31", "over the turn of the year");
+  eq(m.eveningBefore("2026-12-01", 1), "2026-11-30");
+  eq(m.eveningBefore("2026-10-26", 1), "2026-10-25", "also when the clocks change");
+
+  const now = at(25, 23, 41);
+  const name = (evening, when = now) => m.eveningName(evening, when);
+  eq(name("2026-12-25"), "Tonight");
+  eq(name("2026-12-25", at(25, 14)), "Today");
+  eq(name("2026-12-25", at(26, 1)), "Tonight", "still the same evening after midnight");
+  eq(name("2026-12-24"), "Last night");
+  eq(name("2026-12-23"), "Wednesday");
+  eq(name("2026-12-18"), "Friday 18 December", "a week ago would be this Friday too");
+  eq(name("2025-12-31", new Date(2026, 1, 2, 20)), "Wednesday 31 December 2025");
+
+  const clip = (id, when) => ({ id, recorded_at: when.toISOString(), created_at: "" });
+  const list = [clip("a", at(26, 1)), clip("b", at(25, 22)), clip("c", at(23, 19))];
+  same(m.byEvening(list).map((e) => [e.key, e.clips.map((c) => c.id)]), [
+    ["2026-12-25", ["a", "b"]],
+    ["2026-12-23", ["c"]],
+  ]);
+  eq(m.whenPlayed(list[1], now), "tonight 22:00");
+  eq(m.whenPlayed(list[2], now), "Wednesday 19:00");
+  eq(m.whenPlayed(clip("d", new Date(2026, 9, 18, 22, 14)), now), "18 October 22:14");
+});
+
+test("sound tracks have the names the user knows", () => {
+  same(["Game", "Voice", "Microphone", "Other"].map(m.laneName), [
+    "Game",
+    "Voice chat",
+    "My microphone",
+    "Music and browser",
+  ]);
+  eq(m.laneName("Game Audio"), "Game", "older clips");
+  eq(m.laneName("Commentary"), "Commentary", "a name from elsewhere");
 });

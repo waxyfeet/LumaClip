@@ -141,3 +141,26 @@ export function mergeSettings(base: AppConfig, edited: AppConfig, live: AppConfi
     video: { ...next.video, ignored_game_executables: ignored, forced_game_executables: forced },
   };
 }
+
+/**
+ * Whether this change would empty the replay or cut it in two: another length or place of
+ * the buffer, or another picture format. The recorder goes on as before until the next
+ * game starts; `restartRecorder` changes it at once.
+ */
+export function waitsForNextGame(base: AppConfig, next: AppConfig): boolean {
+  const parts = ({ buffer, video }: AppConfig) => [
+    buffer.storage_mode,
+    buffer.replay_duration_secs,
+    buffer.ring_dir ?? null,
+    video.resolution,
+    video.fps,
+    video.codec,
+    video.quality_tier,
+    video.quality_tier === "custom" ? [video.custom_cq, video.custom_max_bitrate_mbps] : null,
+    video.encoder_mode ?? null,
+    video.zero_cuda_contention,
+    video.dual_nvenc_split_frame,
+    video.ten_bit_sdr,
+  ];
+  return JSON.stringify(parts(base)) !== JSON.stringify(parts(next));
+}

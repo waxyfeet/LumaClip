@@ -49,11 +49,19 @@ export const setPaused = (paused: boolean) => invoke<void>("daemon_set_paused", 
 export const pauseUntilNextGame = () => invoke<void>("pause_until_next_game");
 export const setReplayEnabled = (enabled: boolean) =>
   invoke<void>("daemon_set_replay_enabled", { enabled });
+/** Uses changed settings at once, too, at the price of what is in the replay now. */
 export const restartRecorder = () => invoke<void>("restart_recorder");
 export const markMoment = () => invoke<void>("daemon_drop_marker", { label: null });
 export const toggleRecording = () => invoke<void>("daemon_toggle_manual_record");
 /** The address of a film of the last seconds. The next one replaces it; it is no clip. */
 export const playLastSeconds = (secs: number) => invoke<string>("play_last_seconds", { secs });
+/**
+ * Records the screen as if it were a game, for the first start. Ends by itself after 90
+ * seconds: call it again and again while the page is open.
+ */
+export const trialRecording = (on: boolean) => invoke<void>("trial_recording", { on });
+/** A picture of the frame that is being recorded, as with the key. */
+export const takePicture = () => invoke<void>("take_picture");
 /** Records the screen for four seconds and saves it: gives the clip's id. */
 export const captureTestClip = () => invoke<string>("capture_test_clip");
 /** Puts the running game on the list of programs that are never recorded. */

@@ -39,8 +39,27 @@ export function keyText(e: KeyboardEvent): string {
     .join("+");
 }
 
+/** What the browser under the window would do: reload the page, print it, search in it. */
+const BROWSER_KEYS = new Set([
+  "F3",
+  "F5",
+  "F7",
+  "Ctrl+F",
+  "Ctrl+F5",
+  "Ctrl+G",
+  "Ctrl+J",
+  "Ctrl+P",
+  "Ctrl+R",
+  "Ctrl+S",
+  "Ctrl+Shift+R",
+  "Ctrl+U",
+  "Alt+ArrowLeft",
+  "Alt+ArrowRight",
+]);
+
 function dispatch(e: KeyboardEvent) {
   if (e.defaultPrevented || e.isComposing) return;
+  if (BROWSER_KEYS.has(keyText(e))) e.preventDefault();
   const typing = isTyping(e.target);
   if ((e.key === " " || e.key === "Enter") && worksByItself(e.target)) return;
   const key = keyText(e);
@@ -51,6 +70,20 @@ function dispatch(e: KeyboardEvent) {
     }
     if (layer.modal) return;
   }
+}
+
+/** Starts hearing keys; the function it gives stops it. Once, for the whole window. */
+export function startKeys(): () => void {
+  // A reload would throw away what is being edited; the menu of the browser offers one.
+  const noBrowserMenu = (e: MouseEvent) => {
+    if (!isTyping(e.target)) e.preventDefault();
+  };
+  window.addEventListener("keydown", dispatch);
+  window.addEventListener("contextmenu", noBrowserMenu);
+  return () => {
+    window.removeEventListener("keydown", dispatch);
+    window.removeEventListener("contextmenu", noBrowserMenu);
+  };
 }
 
 /**
@@ -65,12 +98,10 @@ export function useKeys(
   latest.current = handler;
   useEffect(() => {
     if (!active) return;
-    if (layers.length === 0) window.addEventListener("keydown", dispatch);
     const layer: Layer = { handler: latest, modal, whileTyping };
     layers.push(layer);
     return () => {
       layers.splice(layers.indexOf(layer), 1);
-      if (layers.length === 0) window.removeEventListener("keydown", dispatch);
     };
   }, [modal, whileTyping, active]);
 }

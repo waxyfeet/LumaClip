@@ -68,6 +68,21 @@ test("only the settings edited in the dialog are applied on top of the live sett
   }
 });
 
+test("settings that would empty or cut the replay are told from the others", () => {
+  const base = {
+    buffer: { storage_mode: "disk_circular", replay_duration_secs: 120, ring_dir: null, clips_dir: "D:\\Clips", max_unstarred_storage_gb: 50 },
+    video: { resolution: "native", fps: 60, codec: "av110_bit", quality_tier: "balanced", custom_cq: 28, custom_max_bitrate_mbps: 40, capture_cursor: true },
+  };
+  const waits = (part, change) => m.waitsForNextGame(base, { ...base, [part]: { ...base[part], ...change } });
+  eq(m.waitsForNextGame(base, structuredClone(base)), false, "nothing changed");
+  eq(waits("buffer", { replay_duration_secs: 300 }), true, "another length");
+  eq(waits("video", { fps: 120 }), true, "another picture");
+  eq(waits("video", { quality_tier: "custom" }), true);
+  eq(waits("video", { custom_max_bitrate_mbps: 90 }), false, "numbers that are not in use");
+  eq(waits("buffer", { clips_dir: "E:\\Clips", max_unstarred_storage_gb: 100 }), false, "the clips folder is another matter");
+  eq(waits("video", { capture_cursor: false }), false);
+});
+
 test("times and sizes are formatted for display", () => {
   eq(m.formatTimecode(0), "00:00.00", "zero");
   eq(m.formatTimecode(61_500), "01:01.50", "minutes, seconds, hundredths");

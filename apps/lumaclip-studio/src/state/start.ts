@@ -5,6 +5,7 @@
 // every redraw takes something from the game: it asks less often while it is not in front,
 // and not at all while it is minimised.
 import { onJobChanged, onLibraryReconciled, onRecorderEvent } from "../api";
+import { startKeys } from "../kit/keys";
 import type { RecorderUiEvent } from "../types";
 import {
   forgetOldSaves,
@@ -101,6 +102,7 @@ function hear(event: RecorderUiEvent) {
 /** Starts it all; the function it gives stops it again. */
 export function startWindow(): () => void {
   let stopped = false;
+  const stopKeys = startKeys();
   const listening = [
     onRecorderEvent(hear),
     onJobChanged(jobChanged),
@@ -146,6 +148,7 @@ export function startWindow(): () => void {
 
   return () => {
     stopped = true;
+    stopKeys();
     window.clearInterval(timer);
     document.removeEventListener("visibilitychange", returned);
     window.removeEventListener("focus", wakeUp);
