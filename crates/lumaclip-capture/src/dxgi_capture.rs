@@ -880,6 +880,32 @@ mod tests {
         drop(cap);
     }
 
+    /// After a lost device all is made anew, maybe many times before it works. One object
+    /// that stayed would keep the old device, and the video memory of everything on it.
+    #[test]
+    fn nothing_is_left_of_a_lost_device_when_all_is_made_anew() {
+        // Everything that was made on a device and still exists holds a reference to it.
+        let references = |gpu: &GpuDeviceContext| unsafe {
+            let (device, unknown) = (gpu.device.as_raw(), &gpu.device.vtable().base__);
+            (unknown.AddRef)(device);
+            (unknown.Release)(device)
+        };
+        for _ in 0..4 {
+            let Some((_turn, gpu, mut cap)) = real_capture(true) else { return };
+            let mut pipe = crate::ColorConvertPipeline::new(gpu.clone(), 1280, 720, true)
+                .expect("ColorConvertPipeline::new");
+            assert!(poll_until(&mut cap, |cap, frame| {
+                frame.is_some_and(|f| pipe.convert(&f, cap.color_epoch(), true).is_ok())
+            }));
+            assert!(pipe.take_light_sample().is_none(), "nothing has been fetched yet");
+            lose(&mut cap, DXGI_ERROR_DEVICE_REMOVED).expect_err("this ends the capture");
+            let in_use = references(&gpu);
+            drop((pipe, cap));
+            let unused = GpuDeviceContext::create_nvidia().expect("the next device");
+            assert_eq!(references(&gpu), references(&unused), "{in_use} while in use");
+        }
+    }
+
     #[test]
     fn the_pointer_can_be_switched_while_recording() {
         let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
