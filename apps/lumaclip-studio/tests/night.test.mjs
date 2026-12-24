@@ -135,3 +135,53 @@ test("the evening inside a sentence", () => {
   eq(n.eveningInWords("2026-12-23", now), "Wednesday");
   eq(n.eveningInWords("2026-12-04", now), "Friday 4 December");
 });
+
+const w = await loadTs("src/recorder/words.ts");
+const GB = 1024 ** 3;
+
+test("what was recorded since the game started", () => {
+  eq(w.howLong(48), "48 seconds");
+  eq(w.howLong(60), "1 minute");
+  eq(w.howLong(31 * 60 + 59), "31 minutes", "never rounded up");
+  eq(w.howLong(3600), "1 hour");
+  eq(w.howLong(2 * 3600 + 60), "2 hours 1 minute");
+});
+
+test("what was left out, and why", () => {
+  const gap = (from, to, reason) => ({ from: at(from), to: at(to), reason });
+  eq(w.leftOut([]), null);
+  same(w.leftOut([gap("23:21", "23:21:48", "Paused")]), { line: "Left out: 0:48, Paused", all: "23:21, 0:48: Paused" });
+  const three = [gap("20:00", "20:01", "Paused"), gap("20:05", "20:06", "1Password was on screen"), gap("20:10", "20:10:30", "Paused")];
+  eq(w.leftOut(three).line, "Left out: 2:30, Paused, 1Password was on screen", "each reason once");
+  eq(w.leftOut([...three, gap("20:20", "20:21", "The PC slept")]).line, "Left out: 3:30, Paused, 1Password was on screen and more");
+});
+
+test("the game since it started, as a bar", () => {
+  const since_ms = Date.parse(at("20:00"));
+  const report = { game: "Game", since_ms, recorded_secs: 45 * 60, gaps: [{ from: at("20:15"), to: at("20:30"), reason: "Paused" }] };
+  const clips = [clip("a", "20:45"), clip("before", "19:59"), clip("other", "20:50", { game_name: "Other" }), clip("cut", "20:40", { origin: "edit" })];
+  const now = Date.parse(at("21:00"));
+  same(w.sinceBar(report, clips, now), { gaps: [{ from: 0.25, to: 0.5 }], saved: [0.75] });
+  same(w.sinceBar(report, clips, null), { gaps: [{ from: 0.25, to: 0.5 }], saved: [0.75] }, "closed: ends with the game");
+});
+
+test("storage, what LumaClip uses, and frames that came late", () => {
+  const outlook = { drive: "D:\\", cap_bytes: 50 * GB, room_for: 40, drive_free_bytes: 412 * GB };
+  eq(w.storageLine(outlook), "Drive D:, room for about 40 more clips");
+  eq(w.storageLine({ ...outlook, room_for: 1 }), "Drive D:, room for about 1 more clip");
+  eq(w.storageLine({ ...outlook, room_for: 0 }), "Drive D:, full: the oldest clip without a star makes room for each new one");
+  eq(w.storageLine({ ...outlook, cap_bytes: 0, room_for: null }), "Drive D:, 412.00 GB free", "no limit");
+  eq(w.storageLine({ ...outlook, room_for: null, drive_free_bytes: null }), "Drive D:", "nothing known");
+  const uses = { processor_percent: 0.42, video_memory_mb: 236.4, written_bytes: 7 * GB, since_ms: Date.parse(at("23:09")) };
+  eq(w.usesLine(uses), "Processor 0.4 %, video memory 236 MB, 7.00 GB written since 23:09");
+  eq(w.usesLine({ ...uses, processor_percent: null, written_bytes: 0 }), "Video memory 236 MB");
+  eq(w.usesLine({ processor_percent: null, video_memory_mb: null, written_bytes: 0, since_ms: null }), "", "nothing known");
+  eq(w.lateLine({ late_frames: 3, frames: 111_600 }), null, "not worth a word");
+  eq(w.lateLine({ late_frames: 0, frames: 0 }), null);
+  eq(w.lateLine({ late_frames: 446, frames: 111_600 }), "0.4 % of the frames came late: the graphics card was busy with the game");
+  eq(w.loudness(-96), 0);
+  eq(w.loudness(-30), 0.5);
+  eq(w.loudness(3), 1);
+  eq(w.proofSecs(4.9), 4);
+  eq(w.proofSecs(120), 10);
+});
