@@ -81,10 +81,7 @@ pub(crate) struct RecorderReport {
 
 #[tauri::command]
 pub(crate) async fn get_autostart(_state: State<'_, StudioState>) -> Result<AutostartState, String> {
-    Ok(AutostartState {
-        on: autostart::get_autostart_enabled().await?,
-        blocked_by_windows: false,
-    })
+    tokio::task::spawn_blocking(read_autostart).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
