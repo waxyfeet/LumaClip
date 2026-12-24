@@ -30,6 +30,7 @@ import type {
   ResolvedProgramPath,
   SoundKind,
   StorageOutlook,
+  StripPicture,
   ToneMapParams,
   UnsavedRecordingsInfo,
   UnsavedRetryInfo,
@@ -126,6 +127,9 @@ export const prepareEditorSound = (clipId: string) =>
   invoke<PreparedAudioLane[]>("prepare_editor_audio", { clipId });
 export const prepareFilmstrip = (clipId: string) =>
   invoke<string[]>("prepare_editor_filmstrip", { clipId });
+/** More pictures, for a part of the clip that fills the strip: about one every 3 seconds. */
+export const prepareStripPart = (clipId: string, fromMs: number, toMs: number) =>
+  invoke<StripPicture[]>("prepare_filmstrip_part", { clipId, fromMs, toMs });
 /** A film of the clip as a normal screen shows it; also for clips the page cannot play. */
 export const preparePreviewFilm = (clipId: string) =>
   invoke<string>("generate_hdr_preview_proxy", { clipId });

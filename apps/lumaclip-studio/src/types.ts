@@ -412,8 +412,10 @@ export interface ClipEdit {
   end_ms: number;
   options: EditOptions;
   tracks: TrackMixSetting[];
+  /** Quiet clips louder and loud ones quieter, to what players are used to. */
+  even_loudness: boolean;
   tone: ToneMapParams;
-  /** Which file the edit was made on; an edit for another file is not applied. */
+  /** Which file the edit was made on; an edit for another file is not applied (`editOf`). */
   stamp: EditStamp | null;
 }
 
@@ -422,9 +424,17 @@ export interface EditStamp {
   duration_ms: number;
 }
 
+/** A picture for the editor's strip, and its place in the clip. */
+export interface StripPicture {
+  at_ms: number;
+  url: string;
+}
+
 /**
  * Work that goes on after the click, also when the window is closed. Without `edit` the
- * edit kept with the clip counts, or the whole clip when there is none.
+ * edit kept with the clip counts, or the whole clip when there is none. `last_secs` counts
+ * from the end of the recording and leaves a kept edit out: as long as the clip or longer,
+ * it means all of the recording.
  */
 export type JobRequest =
   /** A version that fits Discord, on the clipboard. Nothing leaves the PC. */

@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { loadTs } from "./load-ts.mjs";
 
 const m = {};
-for (const part of ["clips", "light", "lamp", "jobs", "lengths", "format", "evenings", "sound"]) {
+for (const part of ["clips", "light", "lamp", "jobs", "lengths", "format", "evenings", "sound", "piles"]) {
   Object.assign(m, await loadTs(`src/utils/${part}.ts`));
 }
 const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
@@ -173,4 +173,22 @@ test("sound tracks have the names the user knows", () => {
   ]);
   eq(m.laneName("Game Audio"), "Game", "older clips");
   eq(m.laneName("Commentary"), "Commentary", "a name from elsewhere");
+});
+
+test("several saves of one moment lie on one pile", () => {
+  const at = (minute, second) => new Date(2026, 11, 25, 22, minute, second).toISOString();
+  const replay = (id, when, secs = 120, more = {}) => ({
+    id, recorded_at: when, created_at: when, duration_ms: secs * 1000,
+    origin: "replay", game_exe: "a.exe", game_name: "Hades II", title: "Hades II", starred: false, ...more,
+  });
+  const ids = (list) => m.pilesOf(list).map((pile) => pile.map((c) => c.id).join("+"));
+  same(ids([replay("b", at(10, 8)), replay("a", at(10, 0))]), ["b+a"], "pressed twice");
+  same(ids([replay("b", at(10, 40)), replay("a", at(10, 0))]), ["b", "a"], "pressed for something else");
+  same(ids([replay("b", at(10, 20), 30), replay("a", at(10, 0), 30)]), ["b", "a"], "less than half in common");
+  same(ids([replay("b", at(10, 5), 30), replay("a", at(10, 0), 120)]), ["a+b"], "the longer one is shown");
+  same(ids([replay("c", at(10, 50)), replay("b", at(10, 25)), replay("a", at(10, 0))]), ["c+b", "a"], "no chains");
+  same(ids([replay("b", at(10, 8)), replay("a", at(10, 0), 120, { starred: true })]), ["a+b"], "the starred one is shown");
+  same(ids([replay("b", at(10, 8)), replay("a", at(10, 0), 120, { title: "Last boss" })]), ["a+b"], "else the named one");
+  same(ids([replay("b", at(10, 8)), replay("a", at(10, 0), 120, { game_exe: "b.exe" })]), ["b", "a"], "another game");
+  same(ids([replay("b", at(10, 8)), replay("a", at(10, 0), 120, { origin: "edit" })]), ["b", "a"], "an edit is not a save");
 });

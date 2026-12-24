@@ -19,6 +19,9 @@ pub(crate) struct ClipEdit {
     pub(crate) options: EditOptions,
     #[serde(default)]
     pub(crate) tracks: Vec<TrackMixSetting>,
+    /// Quiet clips louder and loud ones quieter, to what players are used to.
+    #[serde(default)]
+    pub(crate) even_loudness: bool,
     #[serde(default)]
     pub(crate) tone: ToneMapParams,
     /// Which file the edit was made on. An edit kept for another file (the original was
@@ -34,7 +37,8 @@ pub(crate) struct EditStamp {
 }
 
 /// What the window asks for. `edit: None` means the edit kept with the clip, or the whole
-/// clip when there is none.
+/// clip when there is none. `last_secs` counts from the end of the recording and leaves a
+/// kept edit out; as long as the clip or longer, it means all of the recording.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum JobRequest {
