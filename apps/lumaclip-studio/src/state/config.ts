@@ -1,5 +1,5 @@
 // The settings as they are saved, and the card they are for.
-import { getConfig, getHardware, updateConfig } from "../api";
+import { getAutostart, getConfig, getHardware, updateConfig } from "../api";
 import type { AppConfig, HardwareCapabilities } from "../types";
 import { mergeSettings } from "../utils/settings";
 import { createStore, useStore } from "./store";
@@ -22,6 +22,14 @@ export async function readConfig(): Promise<AppConfig> {
  */
 export async function saveConfigEdits(base: AppConfig, edited: AppConfig): Promise<AppConfig> {
   const next = mergeSettings(base, edited, await getConfig());
+  // Every save also tells Windows whether to start LumaClip. The installer sets that too, so
+  // what is written down can be out of date: saving something else leaves it as it is.
+  if (edited.start_with_windows === base.start_with_windows) {
+    next.start_with_windows = await getAutostart().then(
+      ({ on }) => on,
+      () => next.start_with_windows
+    );
+  }
   await updateConfig(next);
   config.set(next);
   return next;

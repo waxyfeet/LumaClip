@@ -1,7 +1,7 @@
 // The settings as the dialog holds them: changed here first, and saved as a whole.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { getAutostart } from "../api";
-import { config, readConfig, saveConfigEdits, useConfig } from "../state/config";
+import { readConfig, saveConfigEdits, useConfig } from "../state/config";
 import { sentence } from "../state/toasts";
 import type { AppConfig, AutostartState } from "../types";
 import { mergeSettings } from "../utils/settings";
@@ -127,14 +127,10 @@ export function useSettingsForm() {
   /** Saves everything. When it fails, the dialog shows again what is really set. */
   const save = useCallback(async () => {
     const now = latest.current;
-    const written = config.get();
-    if (!now || !written) return;
-    // What is written down about the start with Windows can differ from what is so: it is
-    // the base here, so that saving something else never changes it.
-    const base = { ...now.saved, start_with_windows: written.start_with_windows };
+    if (!now) return;
     try {
-      await saveConfigEdits(base, withCleanPaths(now.draft));
-      if (now.draft.start_with_windows !== written.start_with_windows) await readAutostart();
+      await saveConfigEdits(now.saved, withCleanPaths(now.draft));
+      if (now.draft.start_with_windows !== now.saved.start_with_windows) await readAutostart();
     } catch (e) {
       await Promise.all([readConfig().catch(console.error), readAutostart()]);
       throw e;
