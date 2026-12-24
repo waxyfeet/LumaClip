@@ -122,7 +122,12 @@ export function Player({ clip, current, mayPrepare, preparing, soundOn, onSound,
           >
             <Icon name={playing ? "pause" : "play"} />
           </button>
-          <Place film={film} clip={clip} onMoment={() => tell.current.onMoment()} />
+          <Place
+            film={film}
+            clip={clip}
+            disabled={has.film === "failed"}
+            onMoment={() => tell.current.onMoment()}
+          />
           <SoundButton on={soundOn} sound={has.sound} onClick={onSound} />
         </div>
       </div>
@@ -154,14 +159,22 @@ function SoundButton({ on, sound, onClick }: { on: boolean; sound: keyof typeof 
   );
 }
 
+interface PlaceProps {
+  film: HTMLVideoElement | null;
+  clip: ClipRecord;
+  disabled: boolean;
+  onMoment: () => void;
+}
+
 /** The place in the clip: a click or a drag goes there. The moment is marked on it. */
-function Place({ film, clip, onMoment }: { film: HTMLVideoElement | null; clip: ClipRecord; onMoment: () => void }) {
+function Place({ film, clip, disabled, onMoment }: PlaceProps) {
   const bar = useRef<HTMLInputElement>(null);
   const time = useRef<HTMLSpanElement>(null);
   /** Where a drag wants to be while the film is still on its way to an earlier place. */
   const wanted = useRef<number | null>(null);
   const whole = clip.duration_ms;
   const moment = momentOf(clip);
+  const start = startOf(clip);
   const reached = useRef(onMoment);
   reached.current = onMoment;
 
@@ -170,7 +183,8 @@ function Place({ film, clip, onMoment }: { film: HTMLVideoElement | null; clip: 
     if (!film) return;
     let there = false;
     const show = () => {
-      const at = wanted.current ?? film.currentTime * 1000;
+      // Before the film has loaded it says 0, and it will start further on.
+      const at = wanted.current ?? (film.readyState > 0 ? film.currentTime * 1000 : start);
       const text = clock(at);
       if (bar.current) {
         bar.current.value = String(at);
@@ -201,7 +215,7 @@ function Place({ film, clip, onMoment }: { film: HTMLVideoElement | null; clip: 
       film.removeEventListener("seeked", arrived);
       film.removeEventListener("ended", show);
     };
-  }, [film, whole, moment]);
+  }, [film, whole, moment, start]);
 
   const goTo = (ms: number) => {
     if (!film) return;
@@ -219,14 +233,15 @@ function Place({ film, clip, onMoment }: { film: HTMLVideoElement | null; clip: 
           min={0}
           max={whole}
           step="any"
-          defaultValue={startOf(clip)}
+          disabled={disabled}
+          defaultValue={start}
           aria-label={`Place in the clip. The moment is at ${clock(moment)}`}
           onChange={(e) => goTo(Number(e.currentTarget.value))}
         />
         <i style={{ left: `${(moment / whole) * 100}%` }} />
       </div>
       <span className="night-time num">
-        <span ref={time}>{clock(startOf(clip))}</span> / {clock(whole)}
+        <span ref={time}>{clock(start)}</span> / {clock(whole)}
       </span>
     </>
   );

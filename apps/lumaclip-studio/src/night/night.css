@@ -113,6 +113,9 @@
   height: 30px;
   background: var(--live);
 }
+.night-place input:disabled::-webkit-slider-thumb {
+  visibility: hidden;
+}
 .night-place i {
   position: absolute;
   top: -2px;
@@ -131,7 +134,7 @@
   white-space: nowrap;
 }
 .night-sound {
-  width: 184px;
+  width: 196px;
   margin-right: -10px;
   padding: 0 10px;
   color: var(--soft);
@@ -299,13 +302,20 @@
 /* The end. */
 .night-end {
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   overflow: auto;
   padding: 24px;
 }
 .night-end > div {
+  display: flex;
+  flex-direction: column;
   width: 640px;
   max-width: 100%;
+  max-height: 100%;
+}
+.night-end > div > :not(section) {
+  flex: none;
 }
 .night-facts-end {
   margin: 20px 0 0;
@@ -324,11 +334,15 @@
 .night-open {
   margin-top: 14px;
 }
-.night-end h2 {
+/* A long pile scrolls by itself: what the button does stays in sight. */
+.night-end section {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 130px;
   margin-top: 28px;
 }
 .night-pile {
-  max-height: 232px;
   margin-top: 6px;
   overflow: auto;
 }
@@ -396,5 +410,16 @@
   .night-help {
     margin-top: 6px;
     font-size: 12px;
+  }
+  .night-facts-end {
+    margin-top: 10px;
+  }
+  .night-facts-end div {
+    padding: 7px 0;
+    font-size: 15px;
+  }
+  .night-end section,
+  .night-buttons {
+    margin-top: 16px;
   }
 }

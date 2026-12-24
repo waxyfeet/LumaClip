@@ -33,9 +33,10 @@ export function Decide({ clip, again, mark, sum, leftOut, field, onAct, onName, 
     <section className="night-side" aria-label="This clip">
       <NameField key={clip.id} clip={clip} field={field} onName={onName} onEnter={onNamed} />
       <p className="night-facts" title={clip.game_name}>
-        <span className="cut">{clip.game_name}</span>
+        <span className="cut">{clip.game_name},</span>
         <span>
-          , {timeOfDay(playedAt(clip))}, {clock(clip.duration_ms)}
+          {" "}
+          {timeOfDay(playedAt(clip))}, {clock(clip.duration_ms)}
         </span>
       </p>
       {/* Both keep their place when there is nothing in them: the buttons stay where they are. */}
