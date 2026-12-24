@@ -6,10 +6,12 @@
 
 mod events;
 mod handle;
+mod notes;
 mod recorder_loop;
 mod recovery;
 mod saves;
 mod shots;
+mod spill;
 
 pub use events::{DaemonUiEvent, SavedReplayInfo};
 pub use handle::{PipelineCommand, RecorderDetails, RecorderHandle};
@@ -24,6 +26,7 @@ use recorder_loop::*;
 use recovery::*;
 use saves::*;
 use shots::*;
+use spill::*;
 
 use crate::game_detect::{
     current_process_ram_mb, find_active_game_window, is_privacy_blocked_window,
@@ -35,9 +38,9 @@ use chrono::{DateTime, Utc};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket, LaneStatus};
 use lumaclip_buffer::{
-    free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split, scan_spill_gops,
-    FinishedSpill, GopChunk, GopSpillIter, ReplayOrder, ReplaySnapshot, RingWriter,
-    SpillReadFailure, SpillScan, SpillWriter, StoredAudioPacket, StoredVideoPacket,
+    free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split, FinishedSpill,
+    GopChunk, GopSpillIter, ReplayOrder, ReplaySnapshot, RingWriter, SpillReadFailure,
+    SpillWriter, StoredAudioPacket, StoredVideoPacket,
 };
 use crate::game_detect::{still_looks_like_a_game, GameQualifier};
 use lumaclip_capture::{
@@ -56,7 +59,6 @@ use lumaclip_core::ClipsInUse;
 use lumaclip_encode::{NvencEncoder, NvencSessionConfig, DEFAULT_GOP_SECS};
 use crate::screenshot::{make_screenshot_thumbnail, save_screenshot, ScreenshotMeta};
 use lumaclip_capture::PendingFrameGrab;
-use lumaclip_export::generate_tonemapped_thumbnail;
 use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -72,7 +74,6 @@ use windows::Win32::System::Threading::{
 
 /// What the recorder knows about the footage that it hands over for a save.
 #[derive(Clone, Debug, Default)]
-#[expect(dead_code, reason = "the recorder's loop and the saves are being written against it")]
 struct Footage {
     game_name: String,
     game_exe: String,
@@ -86,6 +87,8 @@ struct Footage {
     trial: bool,
 }
 
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod save_tests;
 #[cfg(test)]

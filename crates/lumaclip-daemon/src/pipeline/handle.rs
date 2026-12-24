@@ -85,17 +85,20 @@ impl RecorderHandle {
             initial_tel.buffered_secs = 0;
         }
 
+        let telemetry = Arc::new(RwLock::new(initial_tel));
+        let config = Arc::new(RwLock::new(config));
+        let ui_notifier = start_save_services(ui_tx, &paths, &config, &telemetry);
         let handle = Self {
             paths,
-            telemetry: Arc::new(RwLock::new(initial_tel)),
-            config: Arc::new(RwLock::new(config)),
-            ui_notifier: UiNotifier::new(ui_tx),
+            telemetry,
+            config,
+            clips_in_use: ui_notifier.clips_in_use.clone(),
+            thumbnails: ui_notifier.thumbnails.clone(),
+            ui_notifier,
             runtime: Mutex::new(None),
             lifecycle_lock: Mutex::new(()),
             hotkey_suspend_gen: Arc::new(AtomicU64::new(0)),
             vitals: Arc::default(),
-            clips_in_use: ClipsInUse::default(),
-            thumbnails: ThumbnailQueue::default(),
         };
 
         if initial_enabled {
@@ -557,6 +560,7 @@ impl RecorderHandle {
     pub fn shutdown(&self) {
         let _guard = self.lifecycle_lock.lock();
         self.stop_pipeline_locked();
+        self.ui_notifier.waiting.finish();
     }
 }
 

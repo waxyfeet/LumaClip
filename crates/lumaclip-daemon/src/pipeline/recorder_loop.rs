@@ -457,25 +457,6 @@ pub(super) fn run_pipeline_thread(
     let mut last_hotkey_shot_at: Option<Instant> = None;
     let shots_being_saved = Arc::new(AtomicUsize::new(0));
 
-    // Finish saving manual recordings that a crash or a failed save left on disk.
-    if let Some(h) = recover_orphaned_manual_spills(
-        cfg.clone(),
-        paths.clone(),
-        ui_notifier.clone(),
-        ORPHAN_SPILL_MIN_AGE,
-    ) {
-        save_workers.push(h);
-    }
-    // And one more try at the recordings an earlier version gave up on.
-    if let Some(h) = retry_unsaved_after_update(
-        cfg.clone(),
-        paths.clone(),
-        ui_notifier.clone(),
-        APP_VERSION,
-    ) {
-        save_workers.push(h);
-    }
-
     let mut active_disk_ring: Option<PathBuf> =
         (cfg.buffer.storage_mode == RingStorageMode::DiskCircular).then(|| ring_path.clone());
     let mut stale_ring_file: Option<PathBuf> = None;
@@ -586,6 +567,12 @@ pub(super) fn run_pipeline_thread(
                             }
                             match SpillWriter::create(&spill_path) {
                                 Ok(spill) => {
+                                    let (game, exe) = if sticky_game.is_some() {
+                                        (active_game_name.as_str(), active_game_exe.as_str())
+                                    } else {
+                                        ("Desktop", "explorer.exe")
+                                    };
+                                    note_new_recording(&spill_path, game, exe, &paths);
                                     manual_spill = Some(spill);
                                     manual_recording = true;
                                     tracing::info!(

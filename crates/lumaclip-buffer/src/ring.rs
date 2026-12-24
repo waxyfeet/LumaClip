@@ -944,6 +944,19 @@ impl ReplaySnapshot {
         self.pieces.len()
     }
 
+    /// About how large a file with this footage is.
+    pub fn size_bytes(&self) -> u64 {
+        let size = |piece: &StoredPiece| match &piece.footage {
+            Footage::InFile { len, .. } => *len,
+            Footage::InMemory(gop) => {
+                let video = gop.video_packets.iter().map(|p| p.data.len());
+                let audio = gop.audio_packets.iter().map(|p| p.data.len());
+                video.chain(audio).sum::<usize>() as u64
+            }
+        };
+        self.pieces.iter().map(size).sum()
+    }
+
     /// Reads the pieces, oldest first.
     pub fn read(&self) -> ReplayPieces<'_> {
         ReplayPieces {
