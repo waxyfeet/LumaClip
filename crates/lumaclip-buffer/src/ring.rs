@@ -802,18 +802,12 @@ impl RingWriter {
     /// more, except into those that were ordered before. To be called right before the first
     /// piece of the new game.
     pub fn begin_session(&mut self) {
-        self.forget();
+        self.clear();
     }
 
-    /// Forgets everything. A ring in memory gives that memory back to Windows.
+    /// Forgets everything, except what was ordered before. A ring in memory gives that
+    /// memory back to Windows.
     pub fn clear(&mut self) {
-        self.forget();
-        if self.file.is_none() {
-            release_unused_memory();
-        }
-    }
-
-    fn forget(&mut self) {
         let mut index = self.shared.index.lock();
         index.serve_orders(true);
         index.footage_us = 0;
@@ -1362,9 +1356,6 @@ impl Iterator for GopSpillIter {
         }
     }
 }
-
-/// Memory that was freed can stay with the process, to be used again. Hands it back.
-fn release_unused_memory() {}
 
 fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool> {
     let mut read_so_far = 0;
