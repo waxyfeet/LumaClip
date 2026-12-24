@@ -331,140 +331,418 @@ fn read_pe_version_string(full_path: &str, field: &str) -> Option<String> {
     }
 }
 
-#[derive(Clone)]
-struct CachedTitleMeta {
-    steam_name: Option<String>,
-    product_name: Option<String>,
-    file_desc: Option<String>,
-    from_exe: String,
+/// What a running game is called, found once and kept while it runs.
+struct KnownName {
+    /// From the store's files or from the window title: this stays.
+    settled: Option<String>,
+    /// From the program itself, used until there is something better.
+    from_program: String,
 }
 
-fn cached_title_meta(pid: u32, exe_name: &str, full_path: Option<&str>) -> CachedTitleMeta {
-    static CACHE: OnceLock<Mutex<HashMap<(u32, String), CachedTitleMeta>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let path_key = full_path.unwrap_or("").to_string();
-    let key = (pid, path_key);
-
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return hit.clone();
-        }
-    }
-
-    let meta = CachedTitleMeta {
-        steam_name: full_path.and_then(steam_title_for_path),
-        product_name: full_path.and_then(|p| read_pe_version_string(p, "ProductName")),
-        file_desc: full_path.and_then(|p| read_pe_version_string(p, "FileDescription")),
-        from_exe: prettify_game_name(exe_name, full_path),
-    };
-
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 64 {
-            guard.clear();
-        }
-        guard.insert(key, meta.clone());
-    }
-    meta
-}
-
+/// The name a game is recorded under.
+///
+/// The store's own files come first: they give the same name every time. A window title
+/// can carry a version, a mode or a server ("Minecraft 1.21 - Singleplayer"), and one game
+/// then becomes several in the Library. For the same reason the first good answer stays the
+/// name for as long as the program runs, whatever its title says later.
+///
+/// The first call for a program reads files; every later one is a look into a table.
 pub fn resolve_game_name(
     pid: u32,
     exe_name: &str,
     full_path: Option<&str>,
     window_title: &str,
 ) -> String {
-    if is_usable_window_title(window_title, exe_name) {
-        return window_title.trim().to_string();
+    static KNOWN: OnceLock<Mutex<HashMap<(u32, String), KnownName>>> = OnceLock::new();
+    let key = (pid, full_path.unwrap_or("").to_string());
+    let mut known = match KNOWN.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        Ok(known) => known,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if known.len() >= 64 && !known.contains_key(&key) {
+        known.clear();
     }
-
-    let meta = cached_title_meta(pid, exe_name, full_path);
-    for cand in [meta.steam_name, meta.product_name, meta.file_desc]
-        .into_iter()
-        .flatten()
-    {
-        if is_plausible_metadata_title(&cand, exe_name) {
-            return cand;
-        }
+    let name = known.entry(key).or_insert_with(|| KnownName {
+        settled: full_path.and_then(store_name_for_path),
+        from_program: name_from_program(exe_name, full_path),
+    });
+    if name.settled.is_none() {
+        name.settled = name_from_title(window_title, exe_name);
     }
-    meta.from_exe
+    name.settled.as_ref().unwrap_or(&name.from_program).clone()
 }
 
-pub fn clean_game_name(exe_name: &str, window_title: &str) -> String {
-    if is_usable_window_title(window_title, exe_name) {
-        return window_title.trim().to_string();
+fn name_from_program(exe_name: &str, full_path: Option<&str>) -> String {
+    ["ProductName", "FileDescription"]
+        .into_iter()
+        .filter_map(|field| read_pe_version_string(full_path?, field))
+        .find(|name| is_plausible_metadata_title(name, exe_name))
+        .unwrap_or_else(|| prettify_game_name(exe_name, full_path))
+}
+
+/// What to call a program that is not a game, in a sentence: "Notepad++", "Google Chrome".
+pub(super) fn program_display_name(exe_name: &str, full_path: Option<&str>) -> String {
+    let field = |name| full_path.and_then(|path| read_pe_version_string(path, name));
+    pick_display_name(field("FileDescription"), field("ProductName"), exe_name)
+}
+
+/// The description names the program ("Microsoft Word", where the product is "Microsoft
+/// Office"), but some makers write a whole sentence there.
+fn pick_display_name(
+    description: Option<String>,
+    product: Option<String>,
+    exe_name: &str,
+) -> String {
+    let is_a_name = |text: &String| text.chars().count() <= 40 && !text.contains([':', ';', ',']);
+    description
+        .filter(is_a_name)
+        .or_else(|| product.filter(is_a_name))
+        .unwrap_or_else(|| prettify_game_name(exe_name, None))
+}
+
+fn name_from_title(window_title: &str, exe_name: &str) -> Option<String> {
+    let title = window_title.trim();
+    if has_build_or_telemetry_junk(title) {
+        return None;
     }
-    let trimmed = window_title.trim();
-    if !trimmed.is_empty() && trimmed.len() <= 64 && !has_build_or_telemetry_junk(trimmed) {
-        return trimmed.to_string();
-    }
-    Path::new(exe_name)
+    let exe_stem = Path::new(exe_name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Desktop".into())
+        .unwrap_or_default();
+    let steady = steady_part_of_title(title, &exe_stem);
+    is_usable_window_title(steady, exe_name).then(|| steady.to_string())
+}
+
+/// The part of a title that is the same in every session: what stands before a version
+/// number or a picture size ("Minecraft 1.21 - Singleplayer"), or the program's own name
+/// when the title starts with it and goes on with something else ("osu! - Artist - Song").
+fn steady_part_of_title<'a>(title: &'a str, exe_stem: &str) -> &'a str {
+    if let Some(start) = title.get(..exe_stem.len()) {
+        let rest = &title[start.len()..];
+        let something_else_follows = rest.starts_with(':')
+            || (rest.starts_with(' ')
+                && rest.trim_start().starts_with(['-', '\u{2013}', '\u{2014}', '|', '(', '[']));
+        if !start.is_empty() && start.eq_ignore_ascii_case(exe_stem) && something_else_follows {
+            return start;
+        }
+    }
+    let mut end = 0;
+    for word in title.split(' ') {
+        if end > 0 && is_version_or_size(word) {
+            return title[..end].trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '-' | '\u{2013}' | '\u{2014}' | '|' | ':' | '(' | '[' | '*')
+            });
+        }
+        end += word.len() + 1;
+    }
+    title
+}
+
+/// `1.21`, `v0.9.4b`, `(1920x1080)`, but not `2077` or `1.5+2.5`.
+fn is_version_or_size(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '*'));
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if let Some((width, height)) = word.split_once(['x', 'X']) {
+        return width.len() >= 3 && height.len() >= 3 && is_number(width) && is_number(height);
+    }
+    let version = word.strip_prefix(['v', 'V']).unwrap_or(word);
+    let version = version.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    version.contains('.') && version.split('.').all(is_number)
+}
+
+/// The game's name in the files its store keeps, for the stores that have such files.
+fn store_name_for_path(full_path: &str) -> Option<String> {
+    let epic_manifests = std::env::var("ProgramData")
+        .map(|dir| Path::new(&dir).join(r"Epic\EpicGamesLauncher\Data\Manifests"))
+        .ok();
+    let name = steam_title_for_path(full_path)
+        .or_else(|| {
+            // The folder of the program and the ones above it, up to the game's own:
+            // `Game\Project\Binaries\Win64\game.exe` is the deepest common layout.
+            Path::new(full_path)
+                .ancestors()
+                .skip(1)
+                .take(4)
+                .filter(|folder| folder.parent().is_some()) // not the whole drive
+                .find_map(|folder| {
+                    gog_name(folder).or_else(|| xbox_name(folder)).or_else(|| ea_name(folder))
+                })
+        })
+        .or_else(|| epic_name(full_path, &epic_manifests?))?;
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty() && name.chars().count() <= 100).then_some(name)
+}
+
+/// GOG puts `goggame-<number>.info` into the game's folder, and one more for every extra.
+fn gog_name(folder: &Path) -> Option<String> {
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+        let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !(file.starts_with("goggame-") && file.ends_with(".info")) {
+            continue;
+        }
+        let Some(info) = read_json(&entry.path()) else {
+            continue;
+        };
+        let is_an_extra = info
+            .get("rootGameId")
+            .is_some_and(|root| Some(root) != info.get("gameId"));
+        if let (false, Some(name)) = (is_an_extra, info["name"].as_str()) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn xbox_name(folder: &Path) -> Option<String> {
+    let config = read_text(&folder.join("MicrosoftGame.config"))?;
+    let name = xml_text(between(&config, "DefaultDisplayName=\"", "\"")?);
+    // A translated name is only a reference to a text elsewhere.
+    (!name.starts_with("ms-resource:")).then_some(name)
+}
+
+fn ea_name(folder: &Path) -> Option<String> {
+    let data = read_text(&folder.join("__Installer").join("installerdata.xml"))?;
+    let title = between(&data, "<gameTitle locale=\"en_US\">", "</gameTitle>")
+        .or_else(|| between(&data, "<gameTitle", "</gameTitle>")?.split_once('>').map(|t| t.1))?;
+    Some(xml_text(title))
+}
+
+/// The Epic launcher keeps one file per installed game, all in one folder.
+fn epic_name(full_path: &str, manifests: &Path) -> Option<String> {
+    for entry in std::fs::read_dir(manifests).ok()?.flatten() {
+        if entry.path().extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("item")) {
+            continue;
+        }
+        let Some(item) = read_json(&entry.path()) else {
+            continue;
+        };
+        let is_this_game = item["InstallLocation"]
+            .as_str()
+            .is_some_and(|folder| super::is_path_under_dir(full_path, folder));
+        let is_an_extra = item["bIsApplication"].as_bool() == Some(false);
+        if let (true, false, Some(name)) = (is_this_game, is_an_extra, item["DisplayName"].as_str())
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&read_text(path)?).ok()
+}
+
+/// A small text file in UTF-8 or, as some installers write it, UTF-16.
+fn read_text(path: &Path) -> Option<String> {
+    if std::fs::metadata(path).ok()?.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if let Some(utf16) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> =
+            utf16.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    let utf8 = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    Some(String::from_utf8_lossy(utf8).into_owned())
+}
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = &text[text.find(start)? + start.len()..];
+    Some(&rest[..rest.find(end)?])
+}
+
+/// Text from an XML file with its `&amp;` and `&#8482;` written out.
+fn xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.trim();
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let decoded = rest[1..].split_once(';').and_then(|(code, after)| {
+            let ch = match code {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                _ => {
+                    let number = code.strip_prefix('#')?;
+                    let value = match number.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => number.parse().ok()?,
+                    };
+                    char::from_u32(value)?
+                }
+            };
+            Some((ch, after))
+        });
+        match decoded {
+            Some((ch, after)) => {
+                out.push(ch);
+                rest = after;
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
-    #[test]
-    fn clean_game_name_prefers_short_title_and_falls_back_to_exe_stem() {
-        assert_eq!(
-            clean_game_name("eldenring.exe", "  ELDEN RING™  "),
-            "ELDEN RING™"
-        );
-        assert_eq!(clean_game_name("valorant.exe", ""), "valorant");
-        let long_title = "A".repeat(80);
-        assert_eq!(clean_game_name("Cyberpunk2077.exe", &long_title), "Cyberpunk2077");
-        assert_eq!(clean_game_name("", ""), "Desktop");
+    /// A folder of its own for one test, removed when the test ends.
+    struct TestFolder(PathBuf);
+
+    impl TestFolder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("lumaclip_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn file(&self, path: &str, contents: impl AsRef<[u8]>) -> String {
+            let path = self.0.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
-    fn resolve_game_name_rejects_telemetry_titles_and_uses_steam_or_prettified_exe() {
-        let root = std::env::temp_dir().join(format!(
-            "lumaclip_steam_lookup_{}",
-            std::process::id()
-        ));
-        let steamapps = root.join("steamapps");
-        let game_bin = steamapps
-            .join("common")
-            .join("CodenameLarp")
-            .join("Project")
-            .join("Binaries")
-            .join("Win64");
-        std::fs::create_dir_all(&game_bin).unwrap();
-        std::fs::write(
-            steamapps.join("appmanifest_999999.acf"),
+    fn the_name_in_steams_files_beats_the_window_title() {
+        let dir = TestFolder::new("steam_name");
+        dir.file(
+            r"steamapps\appmanifest_999999.acf",
             "\"AppState\"\n{\n\t\"appid\"\t\"999999\"\n\t\"name\"\t\"ARC Raiders Playtest\"\n\t\"installdir\"\t\"CodenameLarp\"\n}\n",
-        )
-        .unwrap();
-
-        let exe_path = game_bin.join("PioneerGame-Win64-Shipping.exe");
-        let exe_str = exe_path.to_string_lossy().into_owned();
-
-        // Dynamic FPS/frame-time title is rejected -> resolves clean Steam title
-        assert_eq!(
-            resolve_game_name(
-                4242,
-                "PioneerGame-Win64-Shipping.exe",
-                Some(&exe_str),
-                "Americas | larp 29 fps 34.8 ms/frame 6591 draws/frame",
-            ),
-            "ARC Raiders Playtest"
         );
-
-        // Clean existing window titles remain untouched (never splits existing Libraries)
-        assert_eq!(
-            resolve_game_name(4242, "PathOfExileSteam.exe", Some(&exe_str), "Path of Exile 2"),
-            "Path of Exile 2"
+        let game = dir.file(
+            r"steamapps\common\CodenameLarp\Project\Binaries\Win64\PioneerGame-Win64-Shipping.exe",
+            "",
         );
-        assert_eq!(
-            resolve_game_name(4242, "eldenring.exe", Some(&exe_str), "ELDEN RING™"),
-            "ELDEN RING™"
-        );
+        for (pid, title) in [
+            (4242, "Americas | larp 29 fps 34.8 ms/frame 6591 draws/frame"),
+            (4243, "ARC Raiders 1.2.0 (connected to Frankfurt)"),
+            (4244, ""),
+        ] {
+            assert_eq!(
+                resolve_game_name(pid, "PioneerGame-Win64-Shipping.exe", Some(&game), title),
+                "ARC Raiders Playtest",
+                "{title}"
+            );
+        }
+    }
 
-        // Prettified exe / Unreal folder fallback when no Steam manifest exists
+    #[test]
+    fn a_name_once_found_stays_while_the_program_runs() {
+        let name = |pid, title| resolve_game_name(pid, "SomeGame-Win64-Shipping.exe", None, title);
+        // No good title yet: the program's own name stands in ...
+        assert_eq!(name(5151, "SomeGame 58 fps"), "Some Game");
+        // ... until there is one, which then stays through every later title.
+        assert_eq!(name(5151, "Some Great Game"), "Some Great Game");
+        assert_eq!(name(5151, "Some Great Game - Level 2"), "Some Great Game");
+        assert_eq!(name(5151, ""), "Some Great Game");
+        // Another process starts afresh.
+        assert_eq!(name(5152, "Another Title"), "Another Title");
+    }
+
+    #[test]
+    fn a_title_gives_the_same_name_in_every_session() {
+        for (exe, title, name) in [
+            ("javaw.exe", "Minecraft 1.21 - Singleplayer", Some("Minecraft")),
+            ("javaw.exe", "Minecraft* 1.20.1 - Multiplayer (3rd-party Server)", Some("Minecraft")),
+            ("osu!.exe", "osu!", Some("osu!")),
+            ("osu!.exe", "osu!  - xi - FREEDOM DiVE [FOUR DIMENSIONS]", Some("osu!")),
+            ("Terraria.exe", "Terraria: Dig Peon, Dig!", Some("Terraria")),
+            ("factorio.exe", "Factorio 1.1.110", Some("Factorio")),
+            ("bg3.exe", "Baldur's Gate 3 (3440x1440) - (D3D11) - (8 + 8 WT)", Some("Baldur's Gate 3")),
+            ("Bannerlord.exe", "Mount & Blade II: Bannerlord v1.2.9.34019", Some("Mount & Blade II: Bannerlord")),
+            // Numbers and signs that belong to the name.
+            ("Cyberpunk2077.exe", "Cyberpunk 2077", Some("Cyberpunk 2077")),
+            ("eldenring.exe", "  ELDEN RING\u{2122}  ", Some("ELDEN RING\u{2122}")),
+            ("kh.exe", "KINGDOM HEARTS HD 1.5+2.5 ReMIX", Some("KINGDOM HEARTS HD 1.5+2.5 ReMIX")),
+            ("Stalker.exe", "S.T.A.L.K.E.R.: Shadow of Chernobyl", Some("S.T.A.L.K.E.R.: Shadow of Chernobyl")),
+            ("DOOM.exe", "DOOM Eternal", Some("DOOM Eternal")),
+            // Nothing to call a game by.
+            ("game.exe", "Dolphin 5.0 | JIT64 | FPS: 60 - VPS: 60", None),
+            ("game.exe", "game", None),
+            ("game.exe", "1.0.3", None),
+            ("game.exe", "", None),
+        ] {
+            assert_eq!(name_from_title(title, exe).as_deref(), name, "{title}");
+        }
+    }
+
+    #[test]
+    fn the_files_of_the_other_stores_are_understood() {
+        let dir = TestFolder::new("store_names");
+
+        // GOG: the file of an extra beside the game's own does not count.
+        dir.file(
+            r"GOG\Cyberpunk 2077\goggame-1000.info",
+            r#"{"gameId":"1000","rootGameId":"2000","name":"Bonus Content"}"#,
+        );
+        dir.file(
+            r"GOG\Cyberpunk 2077\goggame-2000.info",
+            r#"{"gameId":"2000","rootGameId":"2000","name":"Cyberpunk 2077"}"#,
+        );
+        let gog = dir.file(r"GOG\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe", "");
+        assert_eq!(store_name_for_path(&gog).as_deref(), Some("Cyberpunk 2077"));
+
+        // Xbox, written with a mark at the start of the file.
+        dir.file(
+            r"XboxGames\Pets\Content\MicrosoftGame.config",
+            "\u{feff}<Game><ShellVisuals DefaultDisplayName=\"Cats &amp; Dogs&#x2122;\" Square44x44Logo=\"x\"/></Game>",
+        );
+        let xbox = dir.file(r"XboxGames\Pets\Content\Pets.exe", "");
+        assert_eq!(store_name_for_path(&xbox).as_deref(), Some("Cats & Dogs\u{2122}"));
+        // A name that only points to a translation elsewhere is no name.
+        dir.file(
+            r"XboxGames\Other\Content\MicrosoftGame.config",
+            "<ShellVisuals DefaultDisplayName=\"ms-resource:AppName\"/>",
+        );
+        let other = dir.file(r"XboxGames\Other\Content\Other.exe", "");
+        assert_eq!(store_name_for_path(&other), None);
+
+        // EA, in UTF-16: English when there are several languages.
+        let xml = "<gameTitles><gameTitle locale=\"de_DE\">Die Sims</gameTitle><gameTitle locale=\"en_US\">The Sims</gameTitle></gameTitles>";
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+        dir.file(r"EA Games\Sims\__Installer\installerdata.xml", utf16);
+        let ea = dir.file(r"EA Games\Sims\Game\Bin\TS.exe", "");
+        assert_eq!(store_name_for_path(&ea).as_deref(), Some("The Sims"));
+
+        // Epic: one folder with a file per installed game.
+        let epic = dir.file(r"Anywhere\Alan\AlanWake2.exe", "");
+        let install = dir.0.join(r"Anywhere\Alan").to_string_lossy().replace('\\', "/");
+        dir.file(r"Manifests\broken.item", "{");
+        dir.file(
+            r"Manifests\a.item",
+            format!(r#"{{"DisplayName":"Alan Wake 2 Extras","InstallLocation":"{install}","bIsApplication":false}}"#),
+        );
+        dir.file(
+            r"Manifests\b.item",
+            format!(r#"{{"DisplayName":"Alan Wake 2","InstallLocation":"{install}","bIsApplication":true}}"#),
+        );
+        let manifests = dir.0.join("Manifests");
+        assert_eq!(epic_name(&epic, &manifests).as_deref(), Some("Alan Wake 2"));
+        assert_eq!(epic_name(&gog, &manifests), None, "another folder");
+    }
+
+    #[test]
+    fn a_name_without_store_or_title_is_made_from_the_program_file() {
         assert_eq!(
             prettify_game_name(
                 "Client-Win64-Shipping.exe",
@@ -472,11 +750,20 @@ mod tests {
             ),
             "Wuthering Waves"
         );
-        assert_eq!(
-            prettify_game_name("Cyberpunk2077.exe", None),
-            "Cyberpunk 2077"
-        );
+        assert_eq!(prettify_game_name("Cyberpunk2077.exe", None), "Cyberpunk 2077");
+    }
 
-        let _ = std::fs::remove_dir_all(&root);
+    #[test]
+    fn a_program_is_called_what_its_maker_calls_it() {
+        let name = |description: &str, product: &str, exe: &str| {
+            let given = |text: &str| (!text.is_empty()).then(|| text.to_string());
+            pick_display_name(given(description), given(product), exe)
+        };
+        assert_eq!(name("Microsoft Word", "Microsoft Office", "winword.exe"), "Microsoft Word");
+        assert_eq!(
+            name("Notepad++ : a free (GPL v3) source code editor", "Notepad++", "notepad++.exe"),
+            "Notepad++"
+        );
+        assert_eq!(name("", "", "SomeTool.exe"), "Some Tool");
     }
 }

@@ -1,6 +1,6 @@
 mod names;
 
-pub use names::{clean_game_name, prettify_game_name, resolve_game_name, steam_title_for_path};
+pub use names::{prettify_game_name, resolve_game_name, steam_title_for_path};
 
 use lumaclip_core::PrivacyGuardConfig;
 use std::collections::HashMap;
