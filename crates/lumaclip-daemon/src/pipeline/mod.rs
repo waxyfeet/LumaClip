@@ -58,7 +58,7 @@ use crate::health::{judge, Vitals};
 use crate::thumbnails::ThumbnailQueue;
 use lumaclip_core::ClipsInUse;
 use lumaclip_encode::{NvencEncoder, NvencSessionConfig, DEFAULT_GOP_SECS};
-use crate::screenshot::{make_screenshot_thumbnail, save_screenshot, ScreenshotMeta};
+use crate::screenshot::{save_screenshot, ScreenshotMeta};
 use lumaclip_capture::PendingFrameGrab;
 use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};

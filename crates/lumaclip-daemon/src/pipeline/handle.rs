@@ -315,10 +315,10 @@ impl RecorderHandle {
         let (id, path) = match rx.recv_timeout(SCREENSHOT_REPLY_TIMEOUT) {
             Ok(answer) => answer?,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                return Err(anyhow!("No screenshot taken: the recorder did not answer in time"));
+                return Err(anyhow!("the recorder did not answer in time"));
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                return Err(anyhow!("No screenshot taken: the recorder stopped"));
+                return Err(anyhow!("the recorder stopped"));
             }
         };
         Ok((id, path.to_string_lossy().into_owned()))
@@ -333,7 +333,7 @@ impl RecorderHandle {
         if !delivered {
             // A hotkey that does nothing must say so instead of failing silently.
             self.ui_notifier.notify(DaemonUiEvent::PipelineError {
-                message: format!("No screenshot taken: {SCREENSHOT_NOT_CAPTURING}."),
+                message: format!("No picture was taken: {SCREENSHOT_NOT_CAPTURING}."),
             });
         }
     }

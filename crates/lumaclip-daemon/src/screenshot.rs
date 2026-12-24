@@ -1,12 +1,12 @@
-//! Saving a screenshot once its pixels are in memory: the files, the library entry and the
-//! thumbnail. Runs on a worker thread; the recording loop only copies the frame out (see
+//! Saving a screenshot once its pixels are in memory: the files and the library entry. Runs
+//! on a worker thread; the recording loop only copies the frame out (see
 //! `lumaclip_capture::frame_grab`) and hands it over.
 
 use crate::pipeline::{sanitize_clip_stem, NotListed};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use lumaclip_core::{AppConfig, ClipCatalog, LumaClipPaths, RawFrame, ScreenshotRecord};
-use lumaclip_export::{generate_image_thumbnail, write_still, ToneMapParams};
+use lumaclip_export::{write_still, ToneMapParams};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -87,19 +87,6 @@ pub(crate) fn save_screenshot(
         NotListed(format!("The picture is saved as {file}, but the Library could not take it in"))
     })?;
     Ok(record)
-}
-
-/// Makes the Library thumbnail of a saved screenshot and records it. Needs FFmpeg, like a
-/// clip's thumbnail; without it the screenshot simply has none.
-pub(crate) fn make_screenshot_thumbnail(
-    record: &ScreenshotRecord,
-    cfg: &AppConfig,
-    paths: &LumaClipPaths,
-) -> Result<PathBuf> {
-    let thumb_path = paths.thumbnails_dir.join(format!("{}.webp", record.id));
-    generate_image_thumbnail(&record.file_path, &thumb_path, cfg.ffmpeg_path.as_deref())?;
-    ClipCatalog::open(&paths.db_file)?.update_screenshot_thumbnail(&record.id, Some(&thumb_path))?;
-    Ok(thumb_path)
 }
 
 #[cfg(test)]
@@ -217,23 +204,6 @@ mod tests {
         assert_eq!(files.len(), 2, "the PNG and the original: {files:?}");
         let png = files.iter().find(|file| file.extension().unwrap() == "png").unwrap();
         assert!(err.to_string().contains(&png.display().to_string()), "{err:#}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_screenshot_gets_a_thumbnail_when_ffmpeg_is_there() {
-        let (root, cfg, paths) = test_env("thumb");
-        if lumaclip_export::resolve_ffmpeg_binary(cfg.ffmpeg_path.as_deref()).is_err() {
-            eprintln!("skipped: no ffmpeg");
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
-        let rec = save_screenshot(sdr_frame(), &meta(false), &cfg, &paths).unwrap();
-        let thumb = make_screenshot_thumbnail(&rec, &cfg, &paths).unwrap();
-        assert!(thumb.is_file() && std::fs::metadata(&thumb).unwrap().len() > 0);
-        assert_eq!(thumb.file_name().unwrap().to_string_lossy(), format!("{}.webp", rec.id));
-        let stored = ClipCatalog::open(&paths.db_file).unwrap().get_screenshot(&rec.id).unwrap().unwrap();
-        assert_eq!(stored.thumbnail_path, Some(thumb));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

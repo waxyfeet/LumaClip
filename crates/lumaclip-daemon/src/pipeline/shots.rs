@@ -40,7 +40,7 @@ pub(super) fn fail_screenshot(reply: ScreenshotReply, ui_notifier: &UiNotifier, 
 }
 
 /// Saves a screenshot whose frame the graphics card has finished copying: reads the
-/// pixels, writes the files, adds the library entry, then makes the thumbnail.
+/// pixels, writes the files and adds the library entry.
 pub(super) fn spawn_screenshot_worker(
     shot: ScreenshotInFlight,
     cfg: AppConfig,
@@ -88,29 +88,14 @@ pub(super) fn spawn_screenshot_worker(
             );
             match reply {
                 Some(tx) => {
-                    let _ = tx.send(Ok((record.id.clone(), record.file_path.clone())));
+                    let _ = tx.send(Ok((record.id, record.file_path)));
                 }
                 None => ui_notifier.notify(DaemonUiEvent::ScreenshotSaved {
-                    screenshot_id: record.id.clone(),
+                    screenshot_id: record.id,
                     file_path: record.file_path.to_string_lossy().into_owned(),
-                    game_name: record.game_name.clone(),
+                    game_name: record.game_name,
                     is_hdr: record.is_hdr,
                 }),
-            }
-
-            // The thumbnail comes last: the screenshot is saved without it.
-            let thumb = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                make_screenshot_thumbnail(&record, &cfg, &paths)
-            }));
-            match thumb {
-                Ok(Ok(thumb_path)) => {
-                    ui_notifier.notify(DaemonUiEvent::ScreenshotThumbnailReady {
-                        screenshot_id: record.id,
-                        thumbnail_path: thumb_path.to_string_lossy().into_owned(),
-                    })
-                }
-                Ok(Err(e)) => tracing::warn!("No thumbnail for screenshot {}: {e:#}", record.id),
-                Err(_) => tracing::error!("Making the thumbnail of screenshot {} crashed", record.id),
             }
         });
     match spawned {
