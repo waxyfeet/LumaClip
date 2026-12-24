@@ -62,7 +62,11 @@ function dispatch(e: KeyboardEvent) {
   if (e.defaultPrevented || e.isComposing) return;
   if (BROWSER_KEYS.has(keyText(e))) e.preventDefault();
   const typing = isTyping(e.target);
-  if ((e.key === " " || e.key === "Enter") && worksByItself(e.target)) return;
+  if ((e.key === " " || e.key === "Enter") && worksByItself(e.target)) {
+    // Held down, Enter would press it again and again, or what has the keyboard after it.
+    if (e.key === "Enter" && e.repeat) e.preventDefault();
+    return;
+  }
   const key = keyText(e);
   for (const layer of [...layers].reverse()) {
     if ((!typing || layer.whileTyping || key === "Escape") && layer.handler.current(key, e)) {

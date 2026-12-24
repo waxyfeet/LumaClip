@@ -48,9 +48,12 @@ const isAtCards = () => nothingHasKeyboard() || document.activeElement?.closest(
 
 /** The keys of the Library. What lies on top (menus, dialogs, fields) hears them first. */
 export function useLibraryKeys(showKeys: () => void) {
-  useKeys((key) => {
+  useKeys((key, e) => {
     const { picked, pile } = place.get();
     if (key in STEPS) return isAtCards() && (step(STEPS[key]), true);
+    // Held down, a key would go on with the clip that comes next. The browser may do its own
+    // with it (scroll, go on to the next button), but not with these two.
+    if (e.repeat) return key === "Space" || key === "Ctrl+A";
     switch (key) {
       case "Ctrl+F":
       case "/":

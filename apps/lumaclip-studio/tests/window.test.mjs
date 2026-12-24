@@ -139,3 +139,32 @@ test("a key that a menu shows works for what the menu belongs to, and no key goe
   page.press("Escape");
   eq(m.place.get().menu, null);
 });
+
+test("a key that is held down does its work once; only the arrows and what scrolls go on", async () => {
+  openLibrary(clip("a", 50), clip("b", 40), clip("c", 30), clip("d", 20));
+  const hold = async (key) => {
+    page.press(key);
+    for (let i = 0; i < 4; i++) {
+      await settled();
+      page.press(key, { repeat: true });
+    }
+    await settled();
+  };
+  const at = () => document.activeElement.dataset.card;
+  m.goTo("a");
+  await hold("Delete");
+  same(told("delete_clips"), [{ clipIds: ["a"] }], "not the clips that come after it");
+  eq(at(), "b", "the keyboard has moved on");
+  await hold("s");
+  same(told("set_clips_starred"), [{ clipIds: ["b"], starred: true }]);
+  await hold("ArrowRight");
+  eq(at(), "d");
+  eq(page.press(" ", { repeat: true }), true, "Space does not scroll the page");
+  eq(page.press("a", { ctrlKey: true, repeat: true }), true, "nor does Ctrl+A mark its text");
+  same([...m.place.get().picked], []);
+  for (const key of ["PageDown", "Tab"]) eq(page.press(key, { repeat: true }), false, `${key} is the browser's`);
+  // A button hears Enter by itself, and again for as long as it is held.
+  const button = Object.assign(new HTMLElement(), { closest: () => button });
+  eq(page.press("Enter", { target: button }), false, "presses the button");
+  eq(page.press("Enter", { target: button, repeat: true }), true, "does not press it again");
+});
