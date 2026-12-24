@@ -2115,7 +2115,7 @@ pub(super) fn run_pipeline_thread(
                 repeated_frames += 1;
                 (slot, None)
             }
-            None => match sp.convert(&src_tex, ap.current_epoch.is_hdr(), hist_due) {
+            None => match sp.convert(&src_tex, ap.current_epoch, hist_due) {
                 Ok(c) => {
                     ap.converted_serial = Some(frame_serial);
                     ap.hist_owed = false;

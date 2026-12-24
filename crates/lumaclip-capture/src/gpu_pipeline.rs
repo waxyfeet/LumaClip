@@ -1,8 +1,12 @@
 use crate::display::{find_nvidia_adapter, NvidiaAdapterInfo};
 use anyhow::{anyhow, bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
-use lumaclip_core::{compute_light_stats_from_histogram, HdrLightStats, NIT_HISTOGRAM_BINS};
+use lumaclip_core::{
+    compute_light_stats_from_histogram, ColorSpaceEpoch, HdrLightStats, NIT_HISTOGRAM_BINS,
+};
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
@@ -33,6 +37,13 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 const SHADER_SOURCE: &str = include_str!("shaders/color_convert.hlsl");
+const SHADER_ENTRY_POINTS: [&str; 5] = [
+    "CS_ScrgbToP010",
+    "CS_Rgb10PqToP010",
+    "CS_BgraToP010Pq",
+    "CS_BgraToP010Sdr",
+    "CS_BgraToNv12",
+];
 /// Converted frames kept for the encoder. A conversion writes the slot that was not
 /// written last, and the recorder hands the slot written last to the encoder again while
 /// the game shows nothing new. The encoder has taken a frame in by the time
@@ -64,7 +75,7 @@ struct ConvertParams {
     dst_width: u32,
     dst_height: u32,
     collect_histogram: u32,
-    _pad0: u32,
+    sdr_white_nits: f32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -179,11 +190,12 @@ pub struct ConvertedSurface {
     pub shader_time_ms: f32,
 }
 
-/// Manages the 4 compiled HLSL compute shaders, the P010/NV12 output pool, and 64-bin GPU nit histogram.
+/// Manages the compiled HLSL compute shaders, the P010/NV12 output pool, and 64-bin GPU nit histogram.
 pub struct ColorConvertPipeline {
     gpu: GpuDeviceContext,
     cs_scrgb_to_p010: ID3D11ComputeShader,
     cs_rgb10pq_to_p010: ID3D11ComputeShader,
+    cs_bgra_to_p010_pq: ID3D11ComputeShader,
     cs_bgra_to_p010_sdr: ID3D11ComputeShader,
     cs_bgra_to_nv12: ID3D11ComputeShader,
     cbuffer: ID3D11Buffer,
@@ -209,10 +221,11 @@ impl ColorConvertPipeline {
         out_height: u32,
         use_p010: bool,
     ) -> Result<Self> {
-        let cs_scrgb_to_p010 = compile_cs(&gpu.device, "CS_ScrgbToP010")?;
-        let cs_rgb10pq_to_p010 = compile_cs(&gpu.device, "CS_Rgb10PqToP010")?;
-        let cs_bgra_to_p010_sdr = compile_cs(&gpu.device, "CS_BgraToP010Sdr")?;
-        let cs_bgra_to_nv12 = compile_cs(&gpu.device, "CS_BgraToNv12")?;
+        let cs_scrgb_to_p010 = create_cs(&gpu.device, "CS_ScrgbToP010")?;
+        let cs_rgb10pq_to_p010 = create_cs(&gpu.device, "CS_Rgb10PqToP010")?;
+        let cs_bgra_to_p010_pq = create_cs(&gpu.device, "CS_BgraToP010Pq")?;
+        let cs_bgra_to_p010_sdr = create_cs(&gpu.device, "CS_BgraToP010Sdr")?;
+        let cs_bgra_to_nv12 = create_cs(&gpu.device, "CS_BgraToNv12")?;
 
         let cbuffer = unsafe {
             let desc = D3D11_BUFFER_DESC {
@@ -281,6 +294,7 @@ impl ColorConvertPipeline {
             gpu,
             cs_scrgb_to_p010,
             cs_rgb10pq_to_p010,
+            cs_bgra_to_p010_pq,
             cs_bgra_to_p010_sdr,
             cs_bgra_to_nv12,
             cbuffer,
@@ -403,13 +417,15 @@ impl ColorConvertPipeline {
 
     /// Converts any captured GPU surface (`R16G16B16A16_FLOAT` scRGB, `R10G10B10A2_UNORM` PQ,
     /// or `B8G8R8A8_UNORM` SDR) directly into the next pre-allocated `P010`/`NV12` VRAM slot.
+    /// `epoch` is the colour space of the recording, which the encoder labels it with.
     pub fn convert(
         &mut self,
         src_tex: &ID3D11Texture2D,
-        is_hdr_mode: bool,
+        epoch: ColorSpaceEpoch,
         collect_histogram: bool,
     ) -> Result<ConvertedSurface> {
         let t0 = Instant::now();
+        let is_hdr_mode = epoch.is_hdr();
         unsafe {
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             src_tex.GetDesc(&mut src_desc);
@@ -426,6 +442,7 @@ impl ColorConvertPipeline {
                 }
                 DXGI_FORMAT_R16G16B16A16_FLOAT => &self.cs_scrgb_to_p010,
                 DXGI_FORMAT_R10G10B10A2_UNORM if is_hdr_mode => &self.cs_rgb10pq_to_p010,
+                _ if is_hdr_mode => &self.cs_bgra_to_p010_pq,
                 _ => {
                     if self.out_format == DXGI_FORMAT_P010 {
                         &self.cs_bgra_to_p010_sdr
@@ -435,13 +452,23 @@ impl ColorConvertPipeline {
                 }
             };
 
+            let (src_width, src_height) = converted_part(
+                (src_desc.Width, src_desc.Height),
+                (self.out_width, self.out_height),
+            );
             let params = ConvertParams {
-                src_width: src_desc.Width,
-                src_height: src_desc.Height,
+                src_width,
+                src_height,
                 dst_width: self.out_width,
                 dst_height: self.out_height,
                 collect_histogram: u32::from(collect_histogram && is_hdr_mode),
-                _pad0: 0,
+                sdr_white_nits: match epoch {
+                    ColorSpaceEpoch::HdrRec2020Pq {
+                        sdr_white_level_nits,
+                        ..
+                    } => sdr_white_level_nits,
+                    ColorSpaceEpoch::SdrRec709 => 0.0,
+                },
                 _pad1: 0,
                 _pad2: 0,
             };
@@ -543,6 +570,18 @@ impl ColorConvertPipeline {
     }
 }
 
+/// The part of a captured picture that is recorded. A window can be an odd number of pixels
+/// wide or high and a recording cannot: it goes without the last column or row then. Scaling
+/// the whole picture by less than a pixel instead would blur it and take the graphics card 16
+/// reads for every pixel.
+fn converted_part(captured: (u32, u32), recorded: (u32, u32)) -> (u32, u32) {
+    if (captured.0 & !1, captured.1 & !1) == recorded {
+        recorded
+    } else {
+        captured
+    }
+}
+
 fn create_output_pool(
     device: &ID3D11Device,
     width: u32,
@@ -606,13 +645,30 @@ fn create_output_pool(
     Ok(pool)
 }
 
-fn compile_hlsl_bytecode(entry: &str) -> Result<ID3DBlob> {
-    compile_hlsl(SHADER_SOURCE, entry, "cs_5_0")
+/// The compiled entry points of `color_convert.hlsl`. The compiler takes a quarter of a second
+/// for each of them, so it runs once per run of the program, and for all of them side by side:
+/// no game and no lost graphics device has to wait for that again before it is recorded.
+fn shader_bytecode() -> Result<&'static HashMap<&'static str, Vec<u8>>> {
+    static CODE: OnceLock<HashMap<&'static str, Vec<u8>>> = OnceLock::new();
+    if let Some(code) = CODE.get() {
+        return Ok(code);
+    }
+    let code = std::thread::scope(|scope| {
+        SHADER_ENTRY_POINTS
+            .map(|entry| (entry, scope.spawn(move || compile_hlsl(SHADER_SOURCE, entry, "cs_5_0"))))
+            .into_iter()
+            .map(|(entry, compiler)| {
+                let code = compiler.join().map_err(|_| anyhow!("the HLSL compiler stopped"))??;
+                Ok((entry, code))
+            })
+            .collect::<Result<_>>()
+    })?;
+    Ok(CODE.get_or_init(|| code))
 }
 
 /// Compiles one entry point of an HLSL source for the given target profile (`cs_5_0`,
 /// `vs_5_0`, `ps_5_0`).
-pub(crate) fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<ID3DBlob> {
+pub(crate) fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
     let entry_c = CString::new(entry)?;
     let target_c = CString::new(target)?;
     unsafe {
@@ -631,31 +687,27 @@ pub(crate) fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<ID
             &mut code,
             Some(&mut errs),
         );
+        let bytes = |blob: ID3DBlob| {
+            std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+                .to_vec()
+        };
         if let Err(e) = hr {
             let err_msg = errs
-                .map(|b| {
-                    let slice = std::slice::from_raw_parts(
-                        b.GetBufferPointer() as *const u8,
-                        b.GetBufferSize(),
-                    );
-                    String::from_utf8_lossy(slice).into_owned()
-                })
+                .map(|b| String::from_utf8_lossy(&bytes(b)).into_owned())
                 .unwrap_or_else(|| e.to_string());
             return Err(anyhow!("HLSL compile failed for {entry}: {err_msg}"));
         }
-        code.context("D3DCompile returned null bytecode")
+        code.map(bytes).context("D3DCompile returned null bytecode")
     }
 }
 
-fn compile_cs(device: &ID3D11Device, entry: &str) -> Result<ID3D11ComputeShader> {
-    let blob = compile_hlsl_bytecode(entry)?;
+fn create_cs(device: &ID3D11Device, entry: &str) -> Result<ID3D11ComputeShader> {
+    let code = shader_bytecode()?
+        .get(entry)
+        .with_context(|| format!("{entry} is not one of the entry points"))?;
     unsafe {
-        let bytecode = std::slice::from_raw_parts(
-            blob.GetBufferPointer() as *const u8,
-            blob.GetBufferSize(),
-        );
         let mut cs = None;
-        device.CreateComputeShader(bytecode, None, Some(&mut cs))?;
+        device.CreateComputeShader(code, None, Some(&mut cs))?;
         cs.context("CreateComputeShader returned null")
     }
 }
@@ -703,16 +755,22 @@ mod tests {
 
     #[test]
     fn all_hlsl_compute_shaders_compile_cleanly() {
-        for entry in [
-            "CS_ScrgbToP010",
-            "CS_Rgb10PqToP010",
-            "CS_BgraToP010Sdr",
-            "CS_BgraToNv12",
-        ] {
-            let blob = compile_hlsl_bytecode(entry)
-                .unwrap_or_else(|e| panic!("HLSL compilation failed for {entry}: {e:#}"));
-            assert!(unsafe { blob.GetBufferSize() } > 0);
+        let code = shader_bytecode().unwrap_or_else(|e| panic!("{e:#}"));
+        for entry in SHADER_ENTRY_POINTS {
+            assert!(!code[entry].is_empty(), "{entry}");
         }
+    }
+
+    #[test]
+    fn a_window_of_an_odd_size_loses_a_line_instead_of_being_scaled() {
+        assert_eq!(converted_part((1937, 1119), (1936, 1118)), (1936, 1118));
+        assert_eq!(converted_part((1937, 1118), (1936, 1118)), (1936, 1118));
+        assert_eq!(converted_part((1936, 1119), (1936, 1118)), (1936, 1118));
+        // Nothing to cut.
+        assert_eq!(converted_part((1936, 1118), (1936, 1118)), (1936, 1118));
+        // A recording that is meant to be smaller shows the whole picture.
+        assert_eq!(converted_part((2561, 1441), (1920, 1080)), (2561, 1441));
+        assert_eq!(converted_part((3840, 2160), (2560, 1440)), (3840, 2160));
     }
 
     fn read_p010_staging(
@@ -811,10 +869,21 @@ mod tests {
     }
 
     fn solid_bgra_texture(gpu: &GpuDeviceContext, width: u32, height: u32) -> ID3D11Texture2D {
+        bgra_texture(gpu, width, height, |_, _| 0x80)
+    }
+
+    /// A picture in shades of grey: `level` gives the sRGB value of a pixel.
+    fn bgra_texture(
+        gpu: &GpuDeviceContext,
+        width: u32,
+        height: u32,
+        level: impl Fn(u32, u32) -> u8,
+    ) -> ID3D11Texture2D {
         use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-        let pixels = vec![0x80u8; (width * height * 4) as usize];
+        let pixels: Vec<u8> =
+            (0..width * height).flat_map(|i| [level(i % width, i / width); 4]).collect();
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -854,9 +923,9 @@ mod tests {
         assert_eq!(pipe.last_converted_slot(), None, "nothing converted yet");
 
         let src = solid_bgra_texture(&gpu, 64, 64);
-        let first = pipe.convert(&src, false, false).expect("convert");
+        let first = pipe.convert(&src, ColorSpaceEpoch::SdrRec709, false).expect("convert");
         assert_eq!(pipe.last_converted_slot(), Some(first.slot_index));
-        let second = pipe.convert(&src, false, false).expect("convert");
+        let second = pipe.convert(&src, ColorSpaceEpoch::SdrRec709, false).expect("convert");
         assert_ne!(second.slot_index, first.slot_index, "the frame before must not be overwritten");
         assert_eq!(pipe.last_converted_slot(), Some(second.slot_index));
 
@@ -867,6 +936,65 @@ mod tests {
         pipe.reconfigure(128, 64, true).expect("reconfigure");
         assert_eq!(pipe.last_converted_slot(), None);
         assert_eq!(pipe.pool_textures().len(), OUTPUT_POOL_SIZE);
+    }
+
+    /// A recording of an HDR display on which SDR white has this brightness.
+    fn hdr_epoch(sdr_white_level_nits: f32) -> ColorSpaceEpoch {
+        ColorSpaceEpoch::HdrRec2020Pq { mastering_display: Default::default(), sdr_white_level_nits }
+    }
+
+    /// What Windows hands over when an SDR game has an HDR display to itself. Runs where the
+    /// recorder itself can run (an NVIDIA adapter).
+    #[test]
+    fn an_sdr_picture_in_an_hdr_recording_is_as_bright_as_windows_shows_it() {
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return;
+        };
+        let mut pipe = ColorConvertPipeline::new(gpu.clone(), 64, 64, true).expect("pipeline");
+        // Left half white, right half a middle grey.
+        let picture = bgra_texture(&gpu, 64, 64, |x, _| if x < 32 { 255 } else { 128 });
+        for white_nits in [80.0, 200.0, 480.0] {
+            let out = pipe.convert(&picture, hdr_epoch(white_nits), true).expect("convert");
+            let (y, uv) = read_p010_staging(&gpu, &out.texture, 64, 64);
+            let grey = ((128.0_f64 / 255.0 + 0.055) / 1.055).powf(2.4);
+            for (x, linear) in [(8usize, 1.0), (56, grey)] {
+                // scRGB counts in units of 80 nits.
+                let scrgb = linear * f64::from(white_nits) / 80.0;
+                let expected = expected_scrgb_bt2020_p010(scrgb, scrgb, scrgb);
+                let at = 32 * 64 + x;
+                let (cb, cr) = uv[16 * 32 + x / 2];
+                let got = (y[at] >> 6, cb >> 6, cr >> 6);
+                assert!(
+                    got.0.abs_diff(expected.0) <= 1
+                        && got.1.abs_diff(expected.1) <= 1
+                        && got.2.abs_diff(expected.2) <= 1,
+                    "SDR white at {white_nits} nits, level {linear:.3}: {got:?}, expected {expected:?}"
+                );
+            }
+            // The clip's brightness figures know this picture too.
+            let stats = pipe.drain_hdr_light_stats().expect("light stats");
+            let peak = f32::from(stats.max_cll) / white_nits;
+            assert!((0.85..=1.15).contains(&peak), "{white_nits} nits measured as {stats:?}");
+        }
+    }
+
+    /// Runs where the recorder itself can run (an NVIDIA adapter).
+    #[test]
+    fn a_picture_of_an_odd_size_is_recorded_pixel_for_pixel() {
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return;
+        };
+        let mut pipe = ColorConvertPipeline::new(gpu.clone(), 64, 48, true).expect("pipeline");
+        // A chessboard: the slightest resampling turns it grey.
+        let board = bgra_texture(&gpu, 65, 49, |x, y| if (x + y) % 2 == 0 { 255 } else { 0 });
+        let out = pipe.convert(&board, ColorSpaceEpoch::SdrRec709, false).expect("convert");
+        let (luma, _) = read_p010_staging(&gpu, &out.texture, 64, 48);
+        for (i, code) in luma.iter().enumerate() {
+            let white = (i % 64 + i / 64) % 2 == 0;
+            assert_eq!(code >> 6, if white { 940 } else { 64 }, "pixel {}, {}", i % 64, i / 64);
+        }
     }
 
     /// Runs where the recorder itself can run (an NVIDIA adapter).
@@ -882,18 +1010,18 @@ mod tests {
         let a = solid_bgra_texture(&gpu, 64, 64);
         let b = solid_bgra_texture(&gpu, 64, 64);
         for _ in 0..40 {
-            pipe.convert(&a, false, false).expect("convert a");
-            pipe.convert(&b, false, false).expect("convert b");
+            pipe.convert(&a, ColorSpaceEpoch::SdrRec709, false).expect("convert a");
+            pipe.convert(&b, ColorSpaceEpoch::SdrRec709, false).expect("convert b");
         }
         assert_eq!(pipe.srv_cache.len(), 2);
 
         // The capture changes to other textures: the old views go once they have been
         // idle long enough, and with them the last references to the old textures.
         let c = solid_bgra_texture(&gpu, 64, 64);
-        pipe.convert(&c, false, false).expect("convert c");
+        pipe.convert(&c, ColorSpaceEpoch::SdrRec709, false).expect("convert c");
         assert_eq!(pipe.srv_cache.len(), 3, "the old views are still inside their grace period");
         for _ in 0..SRV_IDLE_CONVERSIONS {
-            pipe.convert(&c, false, false).expect("convert c");
+            pipe.convert(&c, ColorSpaceEpoch::SdrRec709, false).expect("convert c");
         }
         assert_eq!(pipe.srv_cache.len(), 1);
         let a_raw = a.as_raw() as usize;
@@ -904,7 +1032,7 @@ mod tests {
             .map(|_| solid_bgra_texture(&gpu, 64, 64))
             .collect();
         for tex in &many {
-            pipe.convert(tex, false, false).expect("convert");
+            pipe.convert(tex, ColorSpaceEpoch::SdrRec709, false).expect("convert");
             assert!(pipe.srv_cache.len() <= MAX_SRV_CACHE_ENTRIES);
         }
         let newest = many.last().expect("made above").as_raw() as usize;
@@ -993,7 +1121,7 @@ mod tests {
             tex.expect("BGRA texture null")
         };
 
-        let sdr_out = pipe.convert(&bgra_tex, false, false).expect("CS_BgraToP010Sdr");
+        let sdr_out = pipe.convert(&bgra_tex, ColorSpaceEpoch::SdrRec709, false).expect("CS_BgraToP010Sdr");
         assert_eq!(sdr_out.format, DXGI_FORMAT_P010);
         let (sdr_y, sdr_uv) = read_p010_staging(&gpu, &sdr_out.texture, width, height);
 
@@ -1070,7 +1198,7 @@ mod tests {
             tex.expect("scRGB texture null")
         };
 
-        let hdr_out = pipe.convert(&scrgb_tex, true, true).expect("CS_ScrgbToP010");
+        let hdr_out = pipe.convert(&scrgb_tex, hdr_epoch(240.0), true).expect("CS_ScrgbToP010");
         assert_eq!(hdr_out.format, DXGI_FORMAT_P010);
         let (hdr_y, hdr_uv) = read_p010_staging(&gpu, &hdr_out.texture, width, height);
 

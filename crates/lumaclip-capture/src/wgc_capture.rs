@@ -897,7 +897,7 @@ mod tests {
                     new_frames += 1;
                     buffers.insert(now.as_raw() as usize);
                     // What the recorder does with a new frame: convert it for the encoder.
-                    pipe.convert(&now, cap.color_epoch().is_hdr(), false)
+                    pipe.convert(&now, cap.color_epoch(), false)
                         .expect("convert the captured frame where Windows put it");
                     let (_, px) = middle_pixel(&gpu, &now, size);
                     if px != shown {

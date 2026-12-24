@@ -47,15 +47,8 @@ pub const MAX_POINTER_SHAPE_BYTES: u32 = MAX_POINTER_SIDE * MAX_POINTER_SIDE * 4
 fn shader_bytecode() -> Result<&'static (Vec<u8>, Vec<u8>)> {
     static CODE: OnceLock<std::result::Result<(Vec<u8>, Vec<u8>), String>> = OnceLock::new();
     CODE.get_or_init(|| {
-        let compile = |entry: &str, target: &str| -> Result<Vec<u8>> {
-            let blob = compile_hlsl(SHADER_SOURCE, entry, target)?;
-            Ok(unsafe {
-                std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-            }
-            .to_vec())
-        };
-        compile("VS_Cursor", "vs_5_0")
-            .and_then(|vs| Ok((vs, compile("PS_Cursor", "ps_5_0")?)))
+        compile_hlsl(SHADER_SOURCE, "VS_Cursor", "vs_5_0")
+            .and_then(|vs| Ok((vs, compile_hlsl(SHADER_SOURCE, "PS_Cursor", "ps_5_0")?)))
             .map_err(|e| format!("{e:#}"))
     })
     .as_ref()
