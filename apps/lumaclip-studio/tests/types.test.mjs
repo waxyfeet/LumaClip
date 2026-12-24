@@ -299,7 +299,23 @@ test("clips that cannot be reached are counted, named and reported", () => {
     ["F:\\"],
     "the same drive written two ways"
   );
-  eq(m.offlineNotice(one, "f:\\").heading, "F:\\ is not connected", "the clips drive written in lower case");
+  same(
+    m.offlineNotice(one, "f:\\"),
+    {
+      heading: "F:\\ is not connected",
+      body: "3 clips are stored there. They stay in the Library and open again once the drive is back. New clips are saved to F:\\ too. Saving a clip will fail until it is reconnected or another clips folder is chosen.",
+    },
+    "the clips drive written in lower case: one drive, one spelling"
+  );
+  // Two folders: no "that name", and no claim that every clip goes at once.
+  eq(
+    m.offlineNotice(
+      m.summarizeOfflineClips(clips, { a: folder("C:\\Old"), b: folder("D:\\Other") }),
+      null
+    ).body,
+    "2 clips are in 2 folders that were not found: moved, renamed or deleted. If one of those folders appears again without its files, the clips that were in it are dropped from the Library. LumaClip can make a folder itself, for example when it saves a clip or opens the clips folder.",
+    "two folders"
+  );
   eq(m.unreachablePlaceOf({ a: drive("F:\\") }, "a").place, "F:\\", "a clip that is away");
   eq(m.unreachablePlaceOf({ a: drive("F:\\") }, "b"), null, "a clip that is not");
   eq(m.unreachablePlaceOf({}, "toString"), null, "not a property every object has");
@@ -307,7 +323,7 @@ test("clips that cannot be reached are counted, named and reported", () => {
     m.offlineNotice(moved, null),
     {
       heading: "Folder not found: C:\\Old",
-      body: "2 clips were saved there. The folder may have been moved, renamed or deleted: put it back and they open again. If a new folder of that name is made first (LumaClip makes one when it saves a clip there), these clips are dropped from the Library.",
+      body: "2 clips were saved there. The folder may have been moved, renamed or deleted: put it back and they open again. If a folder of that name appears again without the files, these clips are dropped from the Library. LumaClip can make one itself, for example when it saves a clip or opens the clips folder.",
     },
     "a folder is not called a drive, and what can go wrong is said"
   );
@@ -315,7 +331,7 @@ test("clips that cannot be reached are counted, named and reported", () => {
     m.offlineNotice(mixed, null),
     {
       heading: "Some clips cannot be reached",
-      body: "1 clip is stored on F:\\. It stays in the Library and opens again once the drive is back. 1 clip is in a folder that was not found (C:\\Old): moved, renamed or deleted. If a new folder of that name is made first (LumaClip makes one when it saves a clip there), this clip is dropped from the Library.",
+      body: "1 clip is stored on F:\\. It stays in the Library and opens again once the drive is back. 1 clip is in a folder that was not found (C:\\Old): moved, renamed or deleted. If a folder of that name appears again without the files, this clip is dropped from the Library. LumaClip can make one itself, for example when it saves a clip or opens the clips folder.",
     },
     "both at once"
   );
@@ -412,8 +428,13 @@ test("clips that cannot be reached are counted, named and reported", () => {
   eq(m.removeOfflineMessage(1, 1), "Removed 1 clip from the Library. No file was deleted.", "one");
   eq(
     m.removeOfflineMessage(3, 2),
-    "Removed 2 of 3 clips from the Library; the rest can be reached again or were already gone. No file was deleted.",
-    "some came back"
+    "Removed 2 of 3 clips from the Library; the other can be reached again or was already gone. No file was deleted.",
+    "one came back"
+  );
+  eq(
+    m.removeOfflineMessage(5, 2),
+    "Removed 2 of 5 clips from the Library; the rest can be reached again or were already gone. No file was deleted.",
+    "several came back"
   );
   eq(
     m.removeOfflineMessage(3, 0),

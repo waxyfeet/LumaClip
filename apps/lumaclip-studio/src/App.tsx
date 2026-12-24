@@ -41,6 +41,8 @@ export function App() {
   // is gone). Read apart from the list: it means asking Windows about drives.
   const [offlineState, setOfflineState] = useState<OfflineState>({ clips: {} });
   const offlineSeqRef = useRef({ started: 0, applied: 0, running: 0 });
+  // The drive state now on screen, readable at once (the state itself follows a render later).
+  const offlineShownRef = useRef<OfflineState>({ clips: {} });
   // The list now on screen, for code that runs outside a render.
   const clipsRef = useRef<ClipRecord[]>([]);
   // The listed clips that cannot be reached, counted and their places named.
@@ -110,8 +112,9 @@ export function App() {
   }, []);
 
   /**
-   * Finds out which clips cannot be reached right now. Gives the answer, or null when it
-   * could not be found out (what is on screen then stays as it was).
+   * Finds out which clips cannot be reached right now. Gives what is on screen afterwards
+   * (the answer, or a newer one that got there first), or null when it could not be found
+   * out (what is on screen then stays as it was).
    */
   const readOfflineState = useCallback(async (): Promise<OfflineState | null> => {
     const seqs = offlineSeqRef.current;
@@ -122,9 +125,10 @@ export function App() {
       // An older answer arriving late must not replace a newer one.
       if (seq > seqs.applied) {
         seqs.applied = seq;
+        offlineShownRef.current = state;
         setOfflineState(state);
       }
-      return state;
+      return offlineShownRef.current;
     } catch (e) {
       console.error(e);
       return null;
@@ -550,17 +554,13 @@ export function App() {
             // Asked now, so the answer is from after the click, and waited for below.
             const reachability = readOfflineState();
             void reconcileAndRefresh(true)
-              .then(async ({ removed, checked, list }) => {
+              .then(async ({ removed, checked }) => {
                 const seqs = librarySeqRef.current;
                 // A read that failed is on screen as an error (also when it is a newer
-                // read than the one that gave this list); no toast on top of that.
+                // read than the one that gave this list); no toast on top of that. When
+                // this read failed and a newer one put a list on screen (`list` is null
+                // then), that list is what the refresh reports.
                 if (seqs.failed > seqs.applied) return;
-                if (!list) {
-                  // This read failed, and a newer one already put a list on screen: there
-                  // is no error to see, so the refresh still has to answer.
-                  showToast("The Library could not be read just now. Try again.");
-                  return;
-                }
                 if (!checked) {
                   showToast(
                     "The Library was read again, but LumaClip could not check it against the files on disk."
@@ -574,13 +574,17 @@ export function App() {
                   reachability,
                   new Promise<"slow">((resolve) => window.setTimeout(() => resolve("slow"), 4000)),
                 ]);
+                // Looked at again after the wait: the notice describes what is on screen
+                // now, not the list from before it.
+                if (seqs.failed > seqs.applied) return;
+                const shown = clipsRef.current;
                 showToast(
                   answer === "slow"
-                    ? libraryRefreshPendingMessage(list.length, removed)
+                    ? libraryRefreshPendingMessage(shown.length, removed)
                     : libraryRefreshMessage(
-                        list.length,
+                        shown.length,
                         removed,
-                        answer ? summarizeOfflineClips(list, answer.clips) : null
+                        answer ? summarizeOfflineClips(shown, answer.clips) : null
                       )
                 );
               })
@@ -620,12 +624,12 @@ export function App() {
                 // undo that: only a question asked from now on counts.
                 const place = outcome.result === "place_is_away" ? outcome.place : null;
                 offlineSeqRef.current.applied = offlineSeqRef.current.started;
-                setOfflineState((prev) => {
-                  const clips = { ...prev.clips };
-                  if (place) clips[clip.id] = place;
-                  else delete clips[clip.id];
-                  return { ...prev, clips };
-                });
+                const corrected = { ...offlineShownRef.current.clips };
+                if (place) corrected[clip.id] = place;
+                else delete corrected[clip.id];
+                const next = { ...offlineShownRef.current, clips: corrected };
+                offlineShownRef.current = next;
+                setOfflineState(next);
                 void readOfflineState();
               }
             } catch (e) {

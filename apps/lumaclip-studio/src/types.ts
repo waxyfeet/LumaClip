@@ -177,8 +177,13 @@ export function offlineNotice(
   offline: OfflineClips,
   clipsDriveOffline: string | null | undefined
 ): { heading: string; body: string } | null {
-  const clipsAreOnIt = !!clipsDriveOffline && hasPlace(offline.drives, clipsDriveOffline);
-  const drives = clipsDriveOffline && !clipsAreOnIt ? [clipsDriveOffline, ...offline.drives] : offline.drives;
+  // One spelling of the drive throughout: the one the clips' own entries use, if any.
+  const sameDrive = clipsDriveOffline
+    ? offline.drives.find((d) => d.toLowerCase() === clipsDriveOffline.toLowerCase())
+    : undefined;
+  const clipsAreOnIt = sameDrive !== undefined;
+  const clipsDrive = sameDrive ?? clipsDriveOffline ?? null;
+  const drives = clipsDrive && !clipsAreOnIt ? [clipsDrive, ...offline.drives] : offline.drives;
   if (drives.length === 0 && offline.folders.length === 0) return null;
 
   const onlyDrives = offline.folders.length === 0;
@@ -215,16 +220,21 @@ export function offlineNotice(
               : `${offline.folders.length} folders that were not found`
           }: moved, renamed or deleted.`
     );
-    // What happens next is not safe, and the user cannot see it coming.
+    // What happens next is not safe, and the user cannot see it coming. LumaClip makes
+    // the clips folder itself in more than one place (saving a clip, the folder button,
+    // reading settings that point straight at it), so no single cause is named as the
+    // only one.
     parts.push(
-      `If a new folder of that name is made first (LumaClip makes one when it saves a clip there), ${
-        one ? "this clip is" : "these clips are"
-      } dropped from the Library.`
+      offline.folders.length === 1
+        ? `If a folder of that name appears again without the files, ${
+            one ? "this clip is" : "these clips are"
+          } dropped from the Library. LumaClip can make one itself, for example when it saves a clip or opens the clips folder.`
+        : "If one of those folders appears again without its files, the clips that were in it are dropped from the Library. LumaClip can make a folder itself, for example when it saves a clip or opens the clips folder."
     );
   }
-  if (clipsDriveOffline) {
+  if (clipsDrive) {
     parts.push(
-      `New clips are saved to ${clipsDriveOffline}${
+      `New clips are saved to ${clipsDrive}${
         clipsAreOnIt ? " too" : ""
       }. Saving a clip will fail until it is reconnected or another clips folder is chosen.`
     );
@@ -320,7 +330,11 @@ export function removeOfflineMessage(asked: number, removed: number): string {
     } can be reached again or ${asked === 1 ? "was" : "were"} already gone from the Library.`;
   }
   if (removed < asked) {
-    return `Removed ${removed} of ${clipCount(asked)} from the Library; the rest can be reached again or were already gone. No file was deleted.`;
+    const rest =
+      asked - removed === 1
+        ? "the other can be reached again or was already gone"
+        : "the rest can be reached again or were already gone";
+    return `Removed ${removed} of ${clipCount(asked)} from the Library; ${rest}. No file was deleted.`;
   }
   return `Removed ${clipCount(removed)} from the Library. No file was deleted.`;
 }

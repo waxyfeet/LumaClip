@@ -954,23 +954,30 @@ impl ClipCatalog {
         let video = Path::new(&file_path);
         match (keep_file, Self::unreachable_location(video)) {
             (false, None) => {
-                match std::fs::remove_file(video) {
-                    Ok(()) => {}
-                    // "No such file" is also what Windows answers for a file on a drive
-                    // that has just gone away. The folder is asked once more: only when
-                    // it is still there was the file really gone already.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if let Some(place) = Self::unreachable_location(video) {
-                            return Ok(ConfirmedDelete::PlaceIsAway(place));
-                        }
+                if let Err(e) = std::fs::remove_file(video) {
+                    // Whatever Windows answered: when the place is away now, that is the
+                    // reason (a card pulled a moment ago answers "no such file" or "the
+                    // device is not ready", depending on the reader).
+                    if let Some(place) = Self::unreachable_location(video) {
+                        return Ok(ConfirmedDelete::PlaceIsAway(place));
                     }
-                    Err(e) => {
+                    // "No such file" in a folder that is there: the file was gone already,
+                    // provided it really is gone. A drive that was away for an instant
+                    // gives the same answer for a file that is still there, and "deleted"
+                    // must not be said of that one.
+                    let gone_already = e.kind() == std::io::ErrorKind::NotFound
+                        && matches!(video.try_exists(), Ok(false));
+                    if !gone_already {
                         return Err(anyhow::Error::new(e)
                             .context(format!("Failed to delete file {}", video.display())));
                     }
                 }
-                // The video is gone: the thumbnail and the entry go the usual way.
-                self.delete_clip(id, true)?;
+                // The video is deleted once, here, and not asked for a second time: on a
+                // memory card (exFAT) a file that a player still has open is only marked
+                // for deletion, and a second delete is refused with "access denied", which
+                // would report a failure and keep the entry of a file that is going away.
+                self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+                Self::remove_own_thumbnail(thumb);
                 Ok(ConfirmedDelete::Deleted)
             }
             (false, Some(place)) => Ok(ConfirmedDelete::PlaceIsAway(place)),
@@ -2010,17 +2017,34 @@ mod tests {
         assert_eq!(db.delete_clip_as_confirmed("c", true).unwrap(), ConfirmedDelete::NotFound);
         assert_eq!(db.delete_clip_as_confirmed("c", false).unwrap(), ConfirmedDelete::NotFound);
 
-        // An ordinary delete: the file is there and goes with the entry.
+        // An ordinary delete: the file is there and goes with the entry and its thumbnail.
         let here = dir.join("here.mp4");
         std::fs::write(&here, b"video").unwrap();
-        db.insert_clip(&make_test_clip("h", "Here", "Game", here.clone())).unwrap();
+        let here_thumb = dir.join("here.webp");
+        std::fs::write(&here_thumb, b"thumb").unwrap();
+        let mut here_clip = make_test_clip("h", "Here", "Game", here.clone());
+        here_clip.thumbnail_path = Some(here_thumb.clone());
+        db.insert_clip(&here_clip).unwrap();
         assert_eq!(db.delete_clip_as_confirmed("h", false).unwrap(), ConfirmedDelete::Deleted);
         assert!(!here.exists());
+        assert!(!here_thumb.exists());
         assert!(db.get_clip("h").unwrap().is_none());
+
+        // A file that another program is still reading (LumaClip's own player does that)
+        // is deleted once and reported as deleted; it is gone when the reader lets go.
+        let open = dir.join("open.mp4");
+        std::fs::write(&open, b"video").unwrap();
+        db.insert_clip(&make_test_clip("o", "Open", "Game", open.clone())).unwrap();
+        let reader = std::fs::File::open(&open).unwrap();
+        assert_eq!(db.delete_clip_as_confirmed("o", false).unwrap(), ConfirmedDelete::Deleted);
+        assert!(db.get_clip("o").unwrap().is_none());
+        drop(reader);
+        assert!(!open.exists());
 
         // The folder is there and the file was already deleted by hand: still "deleted".
         db.insert_clip(&make_test_clip("m", "Missing", "Game", dir.join("missing.mp4"))).unwrap();
         assert_eq!(db.delete_clip_as_confirmed("m", false).unwrap(), ConfirmedDelete::Deleted);
+        assert!(db.get_clip("m").unwrap().is_none());
 
         // A file that cannot be deleted in a folder that is there: an error, entry kept.
         let locked = dir.join("locked.mp4");
