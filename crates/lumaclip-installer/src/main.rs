@@ -1,8 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bundle;
+mod computer;
+mod files;
 mod folders;
 mod install;
+mod leftovers;
+mod make_way;
 mod registration;
 mod running;
 #[cfg(test)]
@@ -11,27 +15,35 @@ mod uninstall;
 mod window;
 
 use crate::bundle::parse_appended_bundle;
-use crate::folders::{default_install_dir, paths_refer_same_file, resolve_uninstall_target_dir};
+use crate::computer::{Computer, ThisComputer};
+use crate::folders::{
+    choose_install_dir, choose_uninstall_dir, default_install_dir, paths_refer_same_file,
+    UserFolders,
+};
 use crate::install::{perform_install, InstallConfig};
-use crate::registration::{autostart_is_registered, read_uninstall_install_location};
+use crate::make_way::Silent;
 use crate::uninstall::perform_uninstall;
-use crate::window::{run_gui, validate_embedded_payloads};
+use crate::window::{run_gui, Task};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+use windows::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MESSAGEBOX_STYLE,
 };
 
 const APP_NAME: &str = "LumaClip";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_PUBLISHER: &str = "LumaClip";
+/// What LumaClip is and which graphics cards it needs, for the window and the shortcuts.
+const TAGLINE: &str = "Game recorder for NVIDIA RTX (AV1 on RTX 40/50, HEVC on RTX 20/30)";
+const DAMAGED_DOWNLOAD: &str =
+    "This download is incomplete or damaged. Please download LumaClipSetup.exe again.";
 const APP_EXE_NAME: &str = "LumaClip.exe";
 const FFMPEG_EXE_NAME: &str = "ffmpeg.exe";
 const FFPROBE_EXE_NAME: &str = "ffprobe.exe";
@@ -40,15 +52,16 @@ const LEGACY_STUDIO_EXE_NAME: &str = "lumaclip-studio.exe";
 const UNINSTALLER_EXE_NAME: &str = "LumaClipUninstaller.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CliOptions {
-    pub silent: bool,
-    pub uninstall: bool,
-    pub install_dir: Option<PathBuf>,
-    pub no_autostart: bool,
-    pub no_launch: bool,
-    pub no_shortcuts: bool,
-    pub portable_test: bool,
-    pub help: bool,
+struct CliOptions {
+    silent: bool,
+    uninstall: bool,
+    install_dir: Option<PathBuf>,
+    /// `--autostart` or `--no-autostart`.
+    autostart: Option<bool>,
+    no_launch: bool,
+    no_shortcuts: bool,
+    portable_test: bool,
+    help: bool,
 }
 
 /// The uninstaller is this same program without the payload. Started without `--uninstall`
@@ -71,25 +84,31 @@ fn forced_uninstall_mode(
         && (exe_name.eq_ignore_ascii_case(UNINSTALLER_EXE_NAME) || runs_from_install_dir)
 }
 
-/// Whether "start with Windows" should be on for this run. An upgrade keeps what the user
-/// has now (the app's own Settings switch writes the same registry value); only a first
-/// install uses the installer's default.
-fn autostart_choice(
-    explicitly_disabled: bool,
-    existing_install: bool,
-    currently_enabled: bool,
-    first_install_default: bool,
-) -> bool {
-    if explicitly_disabled {
-        false
-    } else if existing_install {
-        currently_enabled
-    } else {
-        first_install_default
+/// Whether LumaClip starts with Windows after this run, unless the user changes the tick. An
+/// update keeps what is set now (LumaClip's own switch writes the same registry value). A
+/// first install leaves it off, as LumaClip's settings do.
+fn autostart_choice(asked: Option<bool>, existing_install: bool, currently_enabled: bool) -> bool {
+    asked.unwrap_or(existing_install && currently_enabled)
+}
+
+/// What an install does unless the user changes it in the window. A silent run does the same.
+fn plan_install(
+    opts: &CliOptions,
+    registered_dir: Option<PathBuf>,
+    starts_with_windows: bool,
+    usual_dir: PathBuf,
+) -> InstallConfig {
+    InstallConfig {
+        create_desktop_shortcut: !opts.no_shortcuts,
+        create_start_menu_shortcuts: !opts.no_shortcuts,
+        autostart_app: autostart_choice(opts.autostart, registered_dir.is_some(), starts_with_windows),
+        launch_app: !opts.no_launch,
+        portable_test: opts.portable_test,
+        install_dir: choose_install_dir(opts.install_dir.clone(), registered_dir, usual_dir),
     }
 }
 
-pub fn parse_cli_args<I, S>(args: I) -> Result<CliOptions>
+fn parse_cli_args<I, S>(args: I) -> Result<CliOptions>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -108,8 +127,10 @@ where
             || a.eq_ignore_ascii_case("-u")
         {
             opts.uninstall = true;
+        } else if a.eq_ignore_ascii_case("--autostart") {
+            opts.autostart = Some(true);
         } else if a.eq_ignore_ascii_case("--no-autostart") {
-            opts.no_autostart = true;
+            opts.autostart = Some(false);
         } else if a.eq_ignore_ascii_case("--no-launch") {
             opts.no_launch = true;
         } else if a.eq_ignore_ascii_case("--no-shortcuts") {
@@ -155,7 +176,7 @@ fn show_message_box(hwnd: Option<HWND>, title: &str, msg: &str, flags: u32) {
             hwnd.unwrap_or_default(),
             PCWSTR(w_msg.as_ptr()),
             PCWSTR(w_title.as_ptr()),
-            windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE(flags),
+            MESSAGEBOX_STYLE(flags),
         );
     }
 }
@@ -225,33 +246,45 @@ const TRAY_WINDOW_CLASS: PCWSTR = w!("LumaClipUnifiedTrayWindow");
 const QUIT_MSG_NAME: PCWSTR = w!("LumaClipQuit");
 const ACCEPTS_QUIT_PROP: PCWSTR = w!("LumaClipAcceptsQuit");
 
+const USAGE: &str = "LumaClipSetup.exe [options]
+
+  /S, --silent       Install or uninstall without a window
+  --dir <path>       The folder for LumaClip
+  --autostart        Start LumaClip with Windows
+  --no-autostart     Do not start LumaClip with Windows
+  --no-launch        Do not start LumaClip when setup is done
+  --no-shortcuts     No shortcuts on the desktop and in the Start menu
+  --uninstall        Remove LumaClip
+
+Without these options an update keeps the folder and \"start with Windows\" as they are.";
+
+/// Says it in a window, or on the error output when nobody is there to close a window.
+fn report(silent: bool, text: &str, flags: u32) {
+    if silent {
+        eprintln!("LumaClip Setup: {text}");
+    } else {
+        show_message_box(None, "LumaClip Setup", text, MB_OK.0 | flags);
+    }
+}
+
 fn main() {
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Before anything else: setup mostly runs in the Downloads folder, and a library that
+        // lies next to it must not be loaded as a part of it.
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
 
     let opts = match parse_cli_args(std::env::args()) {
         Ok(o) => o,
         Err(e) => {
-            show_message_box(
-                None,
-                "LumaClip Setup",
-                &format!("Invalid command line option:\n{e}\n\nSupported flags:\n  /S, --silent\n  --dir <path>\n  --no-autostart\n  --no-launch\n  --uninstall"),
-                MB_OK.0 | MB_ICONERROR.0,
-            );
+            let silent = std::env::args().any(|a| a.eq_ignore_ascii_case("/S") || a == "--silent");
+            report(silent, &format!("{e}\n\n{USAGE}"), MB_ICONERROR.0);
             std::process::exit(2);
         }
     };
 
     if opts.help {
-        if !opts.silent {
-            show_message_box(
-                None,
-                "LumaClip Setup — CLI Usage",
-                "LumaClipSetup.exe [options]\n\n  /S, --silent       Non-interactive silent install/uninstall\n  --dir <path>       Custom installation directory\n  --no-autostart     Do not start LumaClip minimized in tray at Windows logon\n  --no-launch        Do not launch LumaClip after install\n  --no-shortcuts     Skip Desktop & Start Menu shortcuts\n  --uninstall        Uninstall LumaClip",
-                MB_OK.0 | MB_ICONINFORMATION.0,
-            );
-        }
+        report(opts.silent, USAGE, MB_ICONINFORMATION.0);
         return;
     }
 
@@ -259,82 +292,57 @@ fn main() {
     let Ok(_installer_mutex) =
         OwnedMutex::acquire_single_instance(w!("Local\\LumaClipInstallerMutex"))
     else {
-        if !opts.silent {
-            show_message_box(
-                None,
-                "LumaClip Setup",
-                "LumaClip Setup is already running.",
-                MB_OK.0 | MB_ICONINFORMATION.0,
-            );
-        }
+        report(opts.silent, "LumaClip Setup is already running.", MB_ICONINFORMATION.0);
         std::process::exit(3);
     };
 
-    let mut opts = opts;
-    if !opts.uninstall {
-        let exe = std::env::current_exe().ok();
-        let exe_name = exe
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let has_payload = exe.as_deref().is_some_and(|p| parse_appended_bundle(p).is_ok());
-        let runs_from_install_dir = exe
-            .as_deref()
-            .and_then(Path::parent)
-            .zip(read_uninstall_install_location())
-            .is_some_and(|(exe_dir, installed)| paths_refer_same_file(exe_dir, &installed));
-        if forced_uninstall_mode(&exe_name, has_payload, runs_from_install_dir, opts.silent) {
-            opts.uninstall = true;
-        }
+    if let Err(e) = run(&opts) {
+        report(opts.silent, &format!("{e:#}"), MB_ICONERROR.0);
+        std::process::exit(1);
     }
-    let existing_install = read_uninstall_install_location().is_some();
+}
 
-    if opts.silent {
-        let res = if opts.uninstall {
-            let dir = resolve_uninstall_target_dir(opts.install_dir.clone());
-            perform_uninstall(&dir, |_, _| {})
-        } else {
-            let cfg = InstallConfig {
-                install_dir: opts.install_dir.clone().unwrap_or_else(default_install_dir),
-                create_desktop_shortcut: !opts.no_shortcuts,
-                create_start_menu_shortcuts: !opts.no_shortcuts,
-                autostart_app: autostart_choice(
-                    opts.no_autostart,
-                    existing_install,
-                    autostart_is_registered(),
-                    true,
-                ),
-                launch_app: !opts.no_launch,
-                portable_test: opts.portable_test,
-            };
-            perform_install(&cfg, |_, _| {}).map(|_| ())
+fn run(opts: &CliOptions) -> Result<()> {
+    let computer = ThisComputer;
+    let user = UserFolders::resolve();
+    let own_exe = std::env::current_exe().context("Setup could not find its own file")?;
+    let own_dir = own_exe.parent().unwrap_or(Path::new("")).to_path_buf();
+    let exe_name = own_exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let registered_dir = computer.registered_dir();
+    let bundle = parse_appended_bundle(&own_exe).ok();
+
+    let runs_from_install_dir =
+        registered_dir.as_ref().is_some_and(|dir| paths_refer_same_file(&own_dir, dir));
+    let uninstall = opts.uninstall
+        || forced_uninstall_mode(exe_name, bundle.is_some(), runs_from_install_dir, opts.silent);
+
+    if uninstall {
+        let is_uninstaller = exe_name.eq_ignore_ascii_case(UNINSTALLER_EXE_NAME);
+        let dir = choose_uninstall_dir(
+            opts.install_dir.clone(),
+            Some(own_dir).filter(|_| is_uninstaller),
+            registered_dir,
+            default_install_dir(),
+        );
+        let Some(dir) = dir else {
+            match &opts.install_dir {
+                Some(asked) => bail!("LumaClip was not found in {}. Nothing was removed.", asked.display()),
+                None => bail!("LumaClip was not found on this PC. Nothing was removed."),
+            }
         };
-        if let Err(e) = res {
-            eprintln!("LumaClipSetup error: {e:#}");
-            std::process::exit(1);
+        if opts.silent {
+            return perform_uninstall(&dir, Some(&own_exe), &user, &computer, &mut Silent).map(|_| ());
         }
-        return;
+        return run_gui(Task::Uninstall { dir }, own_exe, user);
     }
 
-    if let Err(e) = validate_embedded_payloads() {
-        show_message_box(
-            None,
-            "LumaClip Setup Error",
-            &format!("{e:#}"),
-            MB_OK.0 | MB_ICONERROR.0,
-        );
-        std::process::exit(1);
+    let Some(bundle) = bundle else { bail!(DAMAGED_DOWNLOAD) };
+    let starts_with_windows = !computer.autostart().is_empty();
+    let is_update = registered_dir.is_some();
+    let cfg = plan_install(opts, registered_dir, starts_with_windows, default_install_dir());
+    if opts.silent {
+        return perform_install(&cfg, &own_exe, &user, &computer, &mut Silent).map(|_| ());
     }
-
-    if let Err(e) = run_gui(&opts) {
-        show_message_box(
-            None,
-            "LumaClip Setup Error",
-            &format!("{e:#}"),
-            MB_OK.0 | MB_ICONERROR.0,
-        );
-        std::process::exit(1);
-    }
+    let bytes = bundle.entries.iter().map(|e| e.uncomp_size).sum();
+    run_gui(Task::Install { cfg, is_update, bytes }, own_exe, user)
 }

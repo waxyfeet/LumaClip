@@ -1,11 +1,11 @@
 //! The files LumaClipSetup.exe carries: a ZIP appended to the program itself, with a trailer
-//! that says where it begins.
+//! that says where it begins. A signature, if there is one, comes after that.
 
-use crate::folders::{paths_refer_same_file, remove_file_if_exists};
+use crate::files::{is_plain_file_name, remove_file_if_exists};
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::DeflateDecoder;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -46,7 +46,7 @@ pub(crate) fn read_u64_le(buf: &[u8]) -> u64 {
 pub(crate) fn parse_appended_bundle(exe_path: &Path) -> Result<AppendedBundle> {
     let mut f = fs::File::open(exe_path)
         .with_context(|| format!("Failed to open installer executable {}", exe_path.display()))?;
-    let total_len = f.metadata()?.len();
+    let total_len = length_without_signature(&mut f)?;
     if total_len < BUNDLE_TRAILER_LEN + 22 {
         bail!("Installer binary is missing embedded release bundle trailer");
     }
@@ -55,14 +55,13 @@ pub(crate) fn parse_appended_bundle(exe_path: &Path) -> Result<AppendedBundle> {
     let mut trailer = [0u8; 24];
     f.read_exact(&mut trailer)?;
     if &trailer[16..24] != BUNDLE_TRAILER_MAGIC {
-        bail!(
-            "Installer payload bundle is missing. Build via scripts/build-release.ps1 to package LumaClip.exe, ffmpeg.exe, and ffprobe.exe."
-        );
+        bail!("There are no files in this setup (see scripts/build-release.ps1)");
     }
 
     let zip_offset = read_u64_le(&trailer[0..8]);
     let zip_len = read_u64_le(&trailer[8..16]);
-    if zip_len < 22 || zip_offset + zip_len + BUNDLE_TRAILER_LEN != total_len {
+    let ends_at = zip_offset.checked_add(zip_len).and_then(|n| n.checked_add(BUNDLE_TRAILER_LEN));
+    if zip_len < 22 || ends_at != Some(total_len) {
         bail!("Corrupt embedded bundle trailer offsets");
     }
 
@@ -168,17 +167,60 @@ pub(crate) fn parse_appended_bundle(exe_path: &Path) -> Result<AppendedBundle> {
     })
 }
 
-/// Licence and build notices of the bundled FFmpeg. Its GPL/LGPL terms require the licence
-/// text to accompany the binaries, so these travel in the payload and are installed next to
-/// `ffmpeg.exe`. They are the only payload entries that are not PE files.
-pub(crate) const BUNDLE_NOTICE_FILES: &[&str] = &["FFMPEG-LICENSE.txt", "FFMPEG-README.txt"];
+/// Where a signature is noted in a program file: the offset of the eight bytes with its place
+/// and size. `None` for a file that is not a program or has no room for it.
+fn signature_entry(f: &mut fs::File) -> Result<Option<u64>> {
+    const HEADERS_BEFORE_DIRECTORIES: u64 = 24 + 112; // of a 64-bit program
+    const SIGNATURE: u64 = 4;
+    let mut offset = [0u8; 4];
+    f.seek(SeekFrom::Start(0x3C))?;
+    if f.read_exact(&mut offset).is_err() {
+        return Ok(None);
+    }
+    let pe = u32::from_le_bytes(offset) as u64;
+    let mut head = [0u8; 26];
+    f.seek(SeekFrom::Start(pe))?;
+    if f.read_exact(&mut head).is_err() || &head[..4] != b"PE\0\0" || head[24..] != [0x0B, 0x02] {
+        return Ok(None);
+    }
+    Ok(Some(pe + HEADERS_BEFORE_DIRECTORIES + SIGNATURE * 8))
+}
+
+/// Where the file ended before it was signed. Signing fills it up to a multiple of eight with
+/// zeros and appends the signature.
+fn length_without_signature(f: &mut fs::File) -> Result<u64> {
+    let total_len = f.metadata()?.len();
+    let Some(entry) = signature_entry(f)? else { return Ok(total_len) };
+    let mut place = [0u8; 4];
+    f.seek(SeekFrom::Start(entry))?;
+    f.read_exact(&mut place)?;
+    let signature_at = u32::from_le_bytes(place) as u64;
+    if signature_at < BUNDLE_TRAILER_LEN || signature_at >= total_len {
+        return Ok(total_len);
+    }
+    let mut before = [0u8; 7];
+    f.seek(SeekFrom::Start(signature_at - 7))?;
+    f.read_exact(&mut before)?;
+    let zeros = before.iter().rev().take_while(|&&b| b == 0).count();
+    Ok(signature_at - zeros as u64)
+}
+
+/// The licences that have to come with the programs: LumaClip's own, those of the libraries
+/// in it, and FFmpeg's with its build notice. They are installed next to the programs and are
+/// the only files in the payload that are not programs themselves.
+pub(crate) const BUNDLE_NOTICE_FILES: &[&str] = &[
+    "LUMACLIP-LICENSE.txt",
+    "THIRD-PARTY-NOTICES.txt",
+    "FFMPEG-LICENSE.txt",
+    "FFMPEG-README.txt",
+];
 
 pub(crate) fn is_bundle_notice_file(name: &str) -> bool {
     BUNDLE_NOTICE_FILES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 pub(crate) fn is_safe_bundle_entry_name(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
+    if !is_plain_file_name(name) {
         return false;
     }
     let lower = name.to_ascii_lowercase();
@@ -283,32 +325,22 @@ pub(crate) fn extract_bundle_entry(
     res
 }
 
-pub(crate) fn write_uninstaller_stub(installer_exe: &Path, stub_len: u64, dest_path: &Path) -> Result<()> {
-    if paths_refer_same_file(installer_exe, dest_path) {
-        return Ok(());
-    }
-    let tmp_path = dest_path.with_extension("tmp");
-    let mut src = fs::File::open(installer_exe)?;
-    let mut out = fs::File::create(&tmp_path)
-        .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
-    let mut reader = Read::by_ref(&mut src).take(stub_len);
-    io::copy(&mut reader, &mut out)?;
-    out.flush()?;
-    drop(out);
-
-    for attempt in 0..8 {
-        let _ = remove_file_if_exists(dest_path);
-        match fs::rename(&tmp_path, dest_path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                if attempt == 7 {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e)
-                        .with_context(|| format!("Failed to install uninstaller {}", dest_path.display()));
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        }
+/// Writes the uninstaller: this same program without the files it carries.
+pub(crate) fn write_uninstaller_stub(
+    installer_exe: &Path,
+    stub_len: u64,
+    dest_path: &Path,
+) -> Result<()> {
+    let mut stub = Vec::new();
+    fs::File::open(installer_exe)?.take(stub_len).read_to_end(&mut stub)?;
+    fs::write(dest_path, stub)
+        .with_context(|| format!("Failed to create {}", dest_path.display()))?;
+    // Setup's signature is not in this part, so its place must not be named there either:
+    // Windows would report a damaged signature instead of none.
+    let mut out = fs::OpenOptions::new().read(true).write(true).open(dest_path)?;
+    if let Some(entry) = signature_entry(&mut out)? {
+        out.seek(SeekFrom::Start(entry))?;
+        out.write_all(&[0u8; 8])?;
     }
     Ok(())
 }

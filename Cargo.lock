@@ -830,6 +830,7 @@ dependencies = [
  "anyhow",
  "crc32fast",
  "flate2",
+ "toml",
  "windows",
  "windows-core 0.58.0",
 ]

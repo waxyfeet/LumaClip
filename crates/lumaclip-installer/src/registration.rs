@@ -1,23 +1,31 @@
 //! What Windows knows about LumaClip: its entry in Settings > Apps, start with Windows and
 //! the shortcuts.
 
-use crate::folders::{remove_file_if_exists, InstallPaths};
+use crate::files::remove_file_if_exists;
+use crate::folders::{is_path_inside_dir, InstallPaths, UserFolders};
 use crate::*;
 use std::fs;
 use windows::core::Interface;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
-pub(crate) const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub(crate) const RUN_VALUE_NAME: &str = "LumaClip";
 pub(crate) const LEGACY_RUN_VALUE_NAME: &str = "LumaClipDaemon";
-pub(crate) const UNINSTALL_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LumaClip";
+const UNINSTALL_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LumaClip";
+
+const APP_SHORTCUT: &str = "LumaClip.lnk";
+const UNINSTALL_SHORTCUT: &str = "Uninstall LumaClip.lnk";
+/// The name of the app's shortcut before the two programs became one.
+const LEGACY_SHORTCUT: &str = "LumaClip Studio.lnk";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UninstallEntry {
@@ -31,24 +39,62 @@ pub(crate) struct UninstallEntry {
     pub estimated_size_kb: u32,
 }
 
-/// True when the HKCU Run value that starts LumaClip with Windows exists.
-pub(crate) fn autostart_is_registered() -> bool {
-    let w_key = to_wide(RUN_KEY_PATH);
+/// The values in the user's Run key that start LumaClip with Windows. The one older versions
+/// wrote counts too: an install replaces it with the current one, and treating it as "off"
+/// would end autostart on that upgrade.
+pub(crate) fn read_autostart() -> Vec<(&'static str, String)> {
+    let Some(hkey) = open_key(RUN_KEY_PATH, KEY_READ) else { return Vec::new() };
+    let found = [RUN_VALUE_NAME, LEGACY_RUN_VALUE_NAME]
+        .into_iter()
+        .filter_map(|name| Some((name, read_string(hkey, name)?)))
+        .collect();
     unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w_key.as_ptr()), 0, KEY_READ, &mut hkey).is_err()
-        {
-            return false;
-        }
-        // The value older versions wrote counts too: the install replaces it with the
-        // current one, and treating it as "off" would end autostart on that upgrade.
-        let found = [RUN_VALUE_NAME, LEGACY_RUN_VALUE_NAME].iter().any(|name| {
-            let w_val = to_wide(name);
-            RegQueryValueExW(hkey, PCWSTR(w_val.as_ptr()), None, None, None, None).is_ok()
-        });
         let _ = RegCloseKey(hkey);
-        found
     }
+    found
+}
+
+fn open_key(path: &str, access: REG_SAM_FLAGS) -> Option<HKEY> {
+    let w_key = to_wide(path);
+    let mut hkey = HKEY::default();
+    unsafe {
+        RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w_key.as_ptr()), 0, access, &mut hkey)
+            .is_ok()
+            .then_some(hkey)
+    }
+}
+
+fn read_string(hkey: HKEY, name: &str) -> Option<String> {
+    let w_name = to_wide(name);
+    let w_name = PCWSTR(w_name.as_ptr());
+    let mut size = 0u32;
+    unsafe {
+        RegQueryValueExW(hkey, w_name, None, None, None, Some(&mut size)).ok().ok()?;
+        let mut bytes = vec![0u8; size as usize];
+        RegQueryValueExW(hkey, w_name, None, None, Some(bytes.as_mut_ptr()), Some(&mut size))
+            .ok()
+            .ok()?;
+        let wide: Vec<u16> = bytes[..size as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&c| c != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&wide))
+    }
+}
+
+/// The program that a command from the Run key starts.
+pub(crate) fn program_in_command(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    let program = match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        // Without quotes the path may still hold spaces, so it goes up to the ".exe".
+        None => {
+            let end = command.to_ascii_lowercase().find(".exe").map_or(command.len(), |i| i + 4);
+            &command[..end]
+        }
+    };
+    (!program.is_empty()).then(|| PathBuf::from(program))
 }
 
 pub(crate) fn autostart_command_line(app_exe: &Path) -> String {
@@ -63,7 +109,7 @@ pub(crate) fn quiet_uninstall_command_line(uninstaller_exe: &Path) -> String {
     format!("\"{}\" --uninstall /S", uninstaller_exe.display())
 }
 
-pub(crate) fn display_icon_value(app_exe: &Path) -> String {
+fn display_icon_value(app_exe: &Path) -> String {
     format!("{},0", app_exe.display())
 }
 
@@ -137,7 +183,85 @@ pub(crate) fn create_shortcut(
     Ok(())
 }
 
-pub(crate) fn reg_set_sz(hkey: HKEY, name: &str, value: &str) -> Result<()> {
+/// The file a shortcut starts, whether it still exists or not.
+pub(crate) fn shortcut_target(lnk_path: &Path) -> Option<PathBuf> {
+    if !lnk_path.is_file() {
+        return None;
+    }
+    let _com = ComApartmentGuard::new().ok()?;
+    unsafe {
+        let shell_link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = shell_link.cast().ok()?;
+        let w_lnk = to_wide(&lnk_path.to_string_lossy());
+        file.Load(PCWSTR(w_lnk.as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        shell_link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    }
+}
+
+/// Every shortcut that setup makes or has made. `true` for a name or a place that only earlier
+/// versions used.
+fn shortcut_files(user: &UserFolders) -> Vec<(PathBuf, bool)> {
+    let mut files = Vec::new();
+    for (i, desktop) in user.desktops.iter().enumerate() {
+        files.push((desktop.join(APP_SHORTCUT), i > 0));
+        files.push((desktop.join(LEGACY_SHORTCUT), true));
+    }
+    for (i, programs) in user.programs.iter().enumerate() {
+        let dir = programs.join(APP_NAME);
+        files.push((dir.join(APP_SHORTCUT), i > 0));
+        files.push((dir.join(UNINSTALL_SHORTCUT), i > 0));
+        files.push((dir.join(LEGACY_SHORTCUT), true));
+    }
+    files
+}
+
+/// Removes LumaClip's shortcuts that start something in `dir`. One that starts a LumaClip
+/// somewhere else is not touched.
+pub(crate) fn remove_shortcuts_into(dir: &Path, user: &UserFolders, only_outdated: bool) {
+    for (lnk, outdated) in shortcut_files(user) {
+        if (outdated || !only_outdated)
+            && shortcut_target(&lnk).is_some_and(|target| is_path_inside_dir(&target, dir))
+        {
+            let _ = remove_file_if_exists(&lnk);
+        }
+    }
+    for programs in &user.programs {
+        let _ = fs::remove_dir(programs.join(APP_NAME)); // only goes when it is empty
+    }
+}
+
+/// Makes the shortcuts that were asked for. False if one of them could not be made.
+pub(crate) fn make_shortcuts(
+    paths: &InstallPaths,
+    user: &UserFolders,
+    on_desktop: bool,
+    in_start_menu: bool,
+) -> bool {
+    let make = |lnk: PathBuf, exe: &Path, args: &str, description: &str| {
+        create_shortcut(&lnk, exe, args, &paths.install_dir, description, exe).is_ok()
+    };
+    let mut all_made = true;
+    if let Some(desktop) = user.desktops.first().filter(|_| on_desktop) {
+        all_made &= make(desktop.join(APP_SHORTCUT), &paths.app_exe, "", TAGLINE);
+    }
+    if let Some(programs) = user.programs.first().filter(|_| in_start_menu) {
+        let dir = programs.join(APP_NAME);
+        all_made &= make(dir.join(APP_SHORTCUT), &paths.app_exe, "", TAGLINE);
+        all_made &= make(
+            dir.join(UNINSTALL_SHORTCUT),
+            &paths.uninstaller_exe,
+            "--uninstall",
+            "Uninstall LumaClip",
+        );
+    }
+    all_made
+}
+
+fn reg_set_sz(hkey: HKEY, name: &str, value: &str) -> Result<()> {
     let w_name = to_wide(name);
     let w_val = to_wide(value);
     let bytes = unsafe {
@@ -150,7 +274,7 @@ pub(crate) fn reg_set_sz(hkey: HKEY, name: &str, value: &str) -> Result<()> {
     }
 }
 
-pub(crate) fn reg_set_dword(hkey: HKEY, name: &str, value: u32) -> Result<()> {
+fn reg_set_dword(hkey: HKEY, name: &str, value: u32) -> Result<()> {
     let w_name = to_wide(name);
     let bytes = value.to_le_bytes();
     unsafe {
@@ -160,7 +284,7 @@ pub(crate) fn reg_set_dword(hkey: HKEY, name: &str, value: u32) -> Result<()> {
     }
 }
 
-pub(crate) fn reg_delete_value_if_present(hkey: HKEY, name: &str) -> Result<()> {
+fn reg_delete_value_if_present(hkey: HKEY, name: &str) -> Result<()> {
     let w_val_name = to_wide(name);
     unsafe {
         let del_res = RegDeleteValueW(hkey, PCWSTR(w_val_name.as_ptr()));
@@ -173,52 +297,42 @@ pub(crate) fn reg_delete_value_if_present(hkey: HKEY, name: &str) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn set_autostart_registry(enabled: bool, app_exe: &Path) -> Result<()> {
+/// Lets `app_exe` start with Windows; `None` removes LumaClip from what does.
+pub(crate) fn set_autostart_registry(app_exe: Option<&Path>) -> Result<()> {
+    let Some(app_exe) = app_exe else {
+        remove_autostart(RUN_VALUE_NAME)?;
+        return remove_autostart(LEGACY_RUN_VALUE_NAME);
+    };
     let w_key = to_wide(RUN_KEY_PATH);
     unsafe {
-        if enabled {
-            let mut hkey = HKEY::default();
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(w_key.as_ptr()),
-                0,
-                None,
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
-                None,
-                &mut hkey,
-                None,
-            )
-            .ok()
-            .context("Failed to open HKCU Run registry key")?;
-            let res = (|| {
-                let _ = reg_delete_value_if_present(hkey, LEGACY_RUN_VALUE_NAME);
-                reg_set_sz(hkey, RUN_VALUE_NAME, &autostart_command_line(app_exe))
-            })();
-            let _ = RegCloseKey(hkey);
-            res
-        } else {
-            let mut hkey = HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(w_key.as_ptr()),
-                0,
-                KEY_WRITE,
-                &mut hkey,
-            )
-            .is_ok()
-            {
-                let res: Result<()> = (|| {
-                    reg_delete_value_if_present(hkey, RUN_VALUE_NAME)?;
-                    reg_delete_value_if_present(hkey, LEGACY_RUN_VALUE_NAME)?;
-                    Ok(())
-                })();
-                let _ = RegCloseKey(hkey);
-                res?;
-            }
-            Ok(())
-        }
+        let mut hkey = HKEY::default();
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(w_key.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()
+        .context("Failed to open HKCU Run registry key")?;
+        let _ = reg_delete_value_if_present(hkey, LEGACY_RUN_VALUE_NAME);
+        let res = reg_set_sz(hkey, RUN_VALUE_NAME, &autostart_command_line(app_exe));
+        let _ = RegCloseKey(hkey);
+        res
     }
+}
+
+pub(crate) fn remove_autostart(name: &str) -> Result<()> {
+    let Some(hkey) = open_key(RUN_KEY_PATH, KEY_WRITE) else { return Ok(()) };
+    let res = reg_delete_value_if_present(hkey, name);
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res
 }
 
 pub(crate) fn write_uninstall_registry(entry: &UninstallEntry) -> Result<()> {
@@ -259,50 +373,12 @@ pub(crate) fn write_uninstall_registry(entry: &UninstallEntry) -> Result<()> {
 }
 
 pub(crate) fn read_uninstall_install_location() -> Option<PathBuf> {
-    let w_key = to_wide(UNINSTALL_KEY_PATH);
-    let w_val = to_wide("InstallLocation");
+    let hkey = open_key(UNINSTALL_KEY_PATH, KEY_READ)?;
+    let location = read_string(hkey, "InstallLocation");
     unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(w_key.as_ptr()),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_err()
-        {
-            return None;
-        }
-        let mut buf_bytes = [0u8; 1024];
-        let mut size = buf_bytes.len() as u32;
-        let status = RegQueryValueExW(
-            hkey,
-            PCWSTR(w_val.as_ptr()),
-            None,
-            None,
-            Some(buf_bytes.as_mut_ptr()),
-            Some(&mut size),
-        );
         let _ = RegCloseKey(hkey);
-        if status.is_err() || size < 2 {
-            return None;
-        }
-        let u16_len = (size as usize) / 2;
-        let mut wide = Vec::with_capacity(u16_len);
-        for chunk in buf_bytes[..u16_len * 2].chunks_exact(2) {
-            wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-        }
-        while wide.last() == Some(&0) {
-            wide.pop();
-        }
-        let s = String::from_utf16_lossy(&wide);
-        if s.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(s))
-        }
     }
+    location.filter(|s| !s.trim().is_empty()).map(PathBuf::from)
 }
 
 pub(crate) fn delete_uninstall_registry() -> Result<()> {
@@ -316,15 +392,4 @@ pub(crate) fn delete_uninstall_registry() -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn remove_legacy_shortcuts(paths: &InstallPaths) {
-    if let Some(desktop_lnk) = &paths.desktop_shortcut {
-        if let Some(desktop_dir) = desktop_lnk.parent() {
-            let _ = remove_file_if_exists(&desktop_dir.join("LumaClip Studio.lnk"));
-        }
-    }
-    if let Some(sm_dir) = &paths.start_menu_dir {
-        let _ = remove_file_if_exists(&sm_dir.join("LumaClip Studio.lnk"));
-    }
 }

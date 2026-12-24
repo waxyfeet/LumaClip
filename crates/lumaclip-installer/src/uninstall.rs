@@ -1,23 +1,107 @@
 //! Uninstalling.
 
-use crate::bundle::BUNDLE_NOTICE_FILES;
-use crate::folders::{
-    is_path_inside_dir, paths_refer_same_file, remove_file_if_exists, remove_file_with_retry,
-    remove_installed_dlls, InstallPaths,
-};
-use crate::registration::{
-    delete_uninstall_registry, remove_legacy_shortcuts, set_autostart_registry,
-};
-use crate::running::stop_running_lumaclip_processes;
+use crate::computer::Computer;
+use crate::files::{mend_interrupted_setup, own_files, remove_unpacked_files, SetAside};
+use crate::folders::{is_path_inside_dir, paths_refer_same_file, system32_dir, UserFolders};
+use crate::leftovers::remove_last_minutes;
+use crate::make_way::{make_way, Front};
+use crate::registration::{program_in_command, remove_shortcuts_into};
 use crate::*;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
+/// Removes the LumaClip in `install_dir`. `own_exe` is the program that does it: its own file
+/// can only go once it has ended. Returns what the user should know.
+///
+/// What belongs to a LumaClip in another folder stays: its entry in Settings > Apps, start
+/// with Windows, its shortcuts and the replay buffer it uses.
+pub(crate) fn perform_uninstall(
+    install_dir: &Path,
+    own_exe: Option<&Path>,
+    user: &UserFolders,
+    computer: &dyn Computer,
+    front: &mut dyn Front,
+) -> Result<Vec<String>> {
+    let registered = computer.registered_dir();
+    let is_registered = registered.as_ref().is_some_and(|r| paths_refer_same_file(r, install_dir));
+
+    let mut closed = None;
+    let removed = remove_files(install_dir, own_exe, is_registered, user, computer, front, &mut closed);
+    if let Err(e) = removed {
+        if let Some(app) = closed {
+            let _ = computer.start(&app, &["--minimized"]);
+        }
+        return Err(e);
+    }
+
+    front.progress(90, "Tidying up...");
+    remove_unpacked_files(install_dir);
+    let notes = if is_registered || registered.is_none() {
+        remove_last_minutes(user)
+    } else {
+        Vec::new()
+    };
+    match own_exe.filter(|exe| is_path_inside_dir(exe, install_dir)) {
+        Some(exe) => {
+            let only_this_is_left = fs::read_dir(install_dir)
+                .map(|mut entries| {
+                    entries.all(|e| e.is_ok_and(|e| paths_refer_same_file(&e.path(), exe)))
+                })
+                .unwrap_or(false);
+            computer.remove_when_free(exe, only_this_is_left.then_some(install_dir));
+        }
+        None => {
+            let _ = fs::remove_dir(install_dir); // only goes when it is empty
+        }
+    }
+    front.progress(100, "LumaClip is removed.");
+    Ok(notes)
+}
+
+fn remove_files(
+    install_dir: &Path,
+    own_exe: Option<&Path>,
+    is_registered: bool,
+    user: &UserFolders,
+    computer: &dyn Computer,
+    front: &mut dyn Front,
+    closed: &mut Option<PathBuf>,
+) -> Result<()> {
+    front.progress(10, "Closing LumaClip...");
+    make_way(computer, &[install_dir.to_path_buf()], false, front, closed)?;
+
+    front.progress(75, "Removing LumaClip...");
+    mend_interrupted_setup(install_dir)?;
+    let mut names = own_files(install_dir);
+    names.retain(|name| {
+        !own_exe.is_some_and(|exe| paths_refer_same_file(exe, &install_dir.join(name)))
+    });
+    // Files first. A file that cannot be moved away is found out here, and then LumaClip stays
+    // as it is, with everything that belongs to it.
+    let aside = SetAside::new(install_dir, &names)?;
+
+    for (name, command) in computer.autostart() {
+        if program_in_command(&command).is_some_and(|exe| is_path_inside_dir(&exe, install_dir)) {
+            computer.remove_autostart(name)?;
+        }
+    }
+    remove_shortcuts_into(install_dir, user, false);
+    // Last: as long as anything can fail there has to be an entry in Settings > Apps to try
+    // again from.
+    if is_registered {
+        computer.unregister()?;
+    }
+    aside.finish();
+    Ok(())
+}
+
 /// The environment variables the self-delete helper reads its targets from.
-pub(crate) const SELF_DELETE_FILE_VAR: &str = "LUMACLIP_REMOVE";
-pub(crate) const SELF_DELETE_FOLDER_VAR: &str = "LUMACLIP_REMOVE_DIR";
+const SELF_DELETE_FILE_VAR: &str = "LUMACLIP_REMOVE";
+const SELF_DELETE_FOLDER_VAR: &str = "LUMACLIP_REMOVE_DIR";
+/// `ping.exe` in the system folder. It is what the helper waits with.
+const PING_VAR: &str = "LUMACLIP_PING";
 
 /// `cmd` arguments that try once a second, `tries` times, to delete the file named by
 /// [`SELF_DELETE_FILE_VAR`]. Once it is gone the helper stops; with `then_remove_folder`
@@ -40,7 +124,7 @@ pub(crate) fn self_delete_command(then_remove_folder: bool, tries: u32) -> Strin
         "exit".to_string()
     };
     format!(
-        "/V:ON /C for /L %i in (1,1,{tries}) do @(ping 127.0.0.1 -n 2 >nul & del /F /Q \"!{file}!\" 2>nul & if not exist \"!{file}!\" {when_gone})",
+        "/V:ON /C for /L %i in (1,1,{tries}) do @(\"!{PING_VAR}!\" 127.0.0.1 -n 2 >nul & del /F /Q \"!{file}!\" 2>nul & if not exist \"!{file}!\" {when_gone})",
         file = SELF_DELETE_FILE_VAR
     )
 }
@@ -48,113 +132,17 @@ pub(crate) fn self_delete_command(then_remove_folder: bool, tries: u32) -> Strin
 /// The helper process for [`self_delete_command`], ready to be started. It runs from
 /// %TEMP% so that its own working directory does not keep the install folder alive.
 pub(crate) fn self_delete_helper(file: &Path, then_remove_folder: Option<&Path>, tries: u32) -> Command {
-    let mut helper = Command::new("cmd");
+    // By their full paths: a program of the same name in the temp folder must not be started.
+    let system32 = system32_dir().unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"));
+    let mut helper = Command::new(system32.join("cmd.exe"));
     helper
         .raw_arg(self_delete_command(then_remove_folder.is_some(), tries))
         .env(SELF_DELETE_FILE_VAR, file)
+        .env(PING_VAR, system32.join("ping.exe"))
         .current_dir(std::env::temp_dir())
         .creation_flags(CREATE_NO_WINDOW.0);
     if let Some(folder) = then_remove_folder {
         helper.env(SELF_DELETE_FOLDER_VAR, folder);
     }
     helper
-}
-
-pub(crate) fn perform_uninstall<F>(install_dir: &Path, mut on_progress: F) -> Result<()>
-where
-    F: FnMut(u32, &str),
-{
-    let paths = InstallPaths::resolve(install_dir.to_path_buf());
-
-    on_progress(15, "Stopping running LumaClip processes...");
-    stop_running_lumaclip_processes(|waiting_for| on_progress(15, waiting_for))?;
-
-    on_progress(35, "Removing startup entry...");
-    set_autostart_registry(false, &paths.app_exe)?;
-
-    on_progress(55, "Removing Desktop & Start Menu shortcuts...");
-    remove_legacy_shortcuts(&paths);
-    // Also where earlier versions put them (environment-variable Desktop / Start Menu).
-    let old = InstallPaths::from_env_roots(paths.install_dir.clone());
-    remove_legacy_shortcuts(&old);
-    for lnk in [
-        &old.desktop_shortcut,
-        &old.start_menu_app_shortcut,
-        &old.start_menu_uninstall_shortcut,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let _ = remove_file_if_exists(lnk);
-    }
-    if let Some(sm_dir) = &old.start_menu_dir {
-        let _ = fs::remove_dir(sm_dir);
-    }
-    if let Some(desktop_lnk) = &paths.desktop_shortcut {
-        let _ = remove_file_if_exists(desktop_lnk);
-    }
-    if let Some(app_lnk) = &paths.start_menu_app_shortcut {
-        let _ = remove_file_if_exists(app_lnk);
-    }
-    if let Some(uninst_lnk) = &paths.start_menu_uninstall_shortcut {
-        let _ = remove_file_if_exists(uninst_lnk);
-    }
-    if let Some(sm_dir) = &paths.start_menu_dir {
-        let _ = fs::remove_dir(sm_dir);
-    }
-
-    on_progress(78, "Removing installed binaries & shared DLLs...");
-    remove_file_with_retry(&paths.app_exe)?;
-    remove_file_with_retry(&paths.ffmpeg_exe)?;
-    remove_file_with_retry(&paths.ffprobe_exe)?;
-    remove_installed_dlls(&paths.install_dir)?;
-    for notice in BUNDLE_NOTICE_FILES {
-        remove_file_with_retry(&paths.install_dir.join(notice))?;
-    }
-    remove_file_with_retry(&paths.install_dir.join(LEGACY_STUDIO_EXE_NAME))?;
-    remove_file_with_retry(&paths.install_dir.join(LEGACY_DAEMON_EXE_NAME))?;
-
-    // Only now: had this been removed first, a locked file above would leave an installed
-    // app with no entry in Settings > Apps to uninstall it from.
-    delete_uninstall_registry()?;
-
-    let current_exe = std::env::current_exe().ok();
-    let running_from_install_dir = current_exe
-        .as_ref()
-        .map(|exe| is_path_inside_dir(exe, &paths.install_dir))
-        .unwrap_or(false);
-
-    if let Some(ref exe) = current_exe {
-        if !paths_refer_same_file(exe, &paths.uninstaller_exe) {
-            let _ = remove_file_with_retry(&paths.uninstaller_exe);
-        }
-    } else {
-        let _ = remove_file_with_retry(&paths.uninstaller_exe);
-    }
-
-    on_progress(92, "Finalizing cleanup...");
-    if running_from_install_dir {
-        if let Some(self_exe) = current_exe {
-            // Check whether only `self_exe` remains inside `install_dir`.
-            let only_self_remains = fs::read_dir(&paths.install_dir)
-                .map(|entries| {
-                    entries.filter_map(|e| e.ok()).all(|e| {
-                        paths_refer_same_file(&e.path(), &self_exe)
-                    })
-                })
-                .unwrap_or(false);
-
-            // This program cannot delete itself while it runs, and in the GUI it keeps
-            // running until the user clicks Finish. Retry once a second for ten minutes
-            // instead of once after one second.
-            const TRIES: u32 = 600;
-            let folder = only_self_remains.then_some(paths.install_dir.as_path());
-            let _ = self_delete_helper(&self_exe, folder, TRIES).spawn();
-        }
-    } else if paths.install_dir.exists() {
-        let _ = fs::remove_dir(&paths.install_dir);
-    }
-
-    on_progress(100, "LumaClip has been uninstalled.");
-    Ok(())
 }

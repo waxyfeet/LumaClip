@@ -1,162 +1,166 @@
 //! Installing and updating.
 
-use crate::bundle::{extract_bundle_entry, parse_appended_bundle, write_uninstaller_stub};
-use crate::folders::{
-    normalize_install_dir, remove_file_if_exists, remove_file_with_retry, remove_installed_dlls,
-    InstallPaths,
+use crate::bundle::{extract_bundle_entry, parse_appended_bundle, write_uninstaller_stub, AppendedBundle};
+use crate::computer::Computer;
+use crate::files::{
+    holds_lumaclip, installed_list_text, mend_interrupted_setup, own_files, remove_file_with_retry,
+    NewFiles, SetAside, INSTALLED_LIST,
 };
-use crate::registration::{
-    build_uninstall_entry, create_shortcut, remove_legacy_shortcuts, set_autostart_registry,
-    write_uninstall_registry,
-};
-use crate::running::stop_running_lumaclip_processes;
-use crate::window::validate_embedded_payloads;
+use crate::folders::{normalize_install_dir, paths_refer_same_file, InstallPaths, UserFolders};
+use crate::make_way::{make_way, Front};
+use crate::registration::{build_uninstall_entry, make_shortcuts, remove_shortcuts_into};
 use crate::*;
 use std::fs;
-use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub(crate) struct InstallConfig {
-    pub install_dir: PathBuf,
-    pub create_desktop_shortcut: bool,
-    pub create_start_menu_shortcuts: bool,
-    pub autostart_app: bool,
-    pub launch_app: bool,
-    pub portable_test: bool,
+    pub(crate) install_dir: PathBuf,
+    pub(crate) create_desktop_shortcut: bool,
+    pub(crate) create_start_menu_shortcuts: bool,
+    pub(crate) autostart_app: bool,
+    pub(crate) launch_app: bool,
+    pub(crate) portable_test: bool,
 }
 
-pub(crate) fn perform_install<F>(cfg: &InstallConfig, mut on_progress: F) -> Result<InstallPaths>
-where
-    F: FnMut(u32, &str),
-{
-    validate_embedded_payloads()?;
+/// Installs the files that `setup_exe` carries. Returns what did not work out but does not
+/// keep LumaClip from working, for the user to read.
+///
+/// Until the new files are in place and registered, every failure leaves the LumaClip that
+/// was there as it was, running again if it was closed for this.
+pub(crate) fn perform_install(
+    cfg: &InstallConfig,
+    setup_exe: &Path,
+    user: &UserFolders,
+    computer: &dyn Computer,
+    front: &mut dyn Front,
+) -> Result<Vec<String>> {
     if cfg.install_dir.as_os_str().is_empty() {
-        bail!("Install directory cannot be empty");
+        bail!("Please choose a folder for LumaClip");
+    }
+    let paths = InstallPaths::new(normalize_install_dir(&cfg.install_dir));
+    // The user picked another folder than the one LumaClip is in now.
+    let moved_from = computer.registered_dir().filter(|now| {
+        !cfg.portable_test
+            && holds_lumaclip(now)
+            && !paths_refer_same_file(now, &paths.install_dir)
+    });
+
+    let mut closed = None;
+    if let Err(e) = replace_files(cfg, setup_exe, &paths, &moved_from, computer, front, &mut closed)
+    {
+        if let Some(app) = closed {
+            let _ = computer.start(&app, &["--minimized"]);
+        }
+        return Err(e);
     }
 
-    let paths = InstallPaths::resolve(normalize_install_dir(&cfg.install_dir));
-
-    // Read the embedded release before touching anything: a damaged download used to stop
-    // the running app and delete the existing FFmpeg and DLLs first, and only then fail.
-    let current_exe = std::env::current_exe().context("Failed to locate current installer exe")?;
-    let bundle = parse_appended_bundle(&current_exe)?;
-
-    on_progress(10, "Stopping running LumaClip processes...");
-    stop_running_lumaclip_processes(|waiting_for| on_progress(10, waiting_for))?;
-
-    on_progress(25, "Creating installation directory...");
-    fs::create_dir_all(&paths.install_dir)
-        .with_context(|| format!("Failed to create {}", paths.install_dir.display()))?;
-
-    on_progress(40, "Cleaning up previous binaries & DLLs...");
-    remove_file_with_retry(&paths.install_dir.join(LEGACY_DAEMON_EXE_NAME))?;
-    remove_file_with_retry(&paths.install_dir.join(LEGACY_STUDIO_EXE_NAME))?;
-    remove_file_with_retry(&paths.ffmpeg_exe)?;
-    remove_file_with_retry(&paths.ffprobe_exe)?;
-    remove_installed_dlls(&paths.install_dir)?;
-
-    let mut installed_payload_bytes = bundle.zip_offset;
-    let total_entries = bundle.entries.len().max(1);
-    for (idx, entry) in bundle.entries.iter().enumerate() {
-        let pct = 45 + ((idx * 38) / total_entries) as u32;
-        on_progress(pct, &format!("Installing {}...", entry.name));
-        let dest_path = paths.install_dir.join(&entry.name);
-        extract_bundle_entry(&current_exe, bundle.zip_offset, entry, &dest_path)?;
-        installed_payload_bytes = installed_payload_bytes.saturating_add(entry.uncomp_size);
+    let mut notes = Vec::new();
+    if let Some(old_dir) = &moved_from {
+        if !remove_old_copy(old_dir) {
+            notes.push(format!("Some files of the old LumaClip are still in {}.", old_dir.display()));
+        }
     }
-
-    on_progress(86, "Installing uninstaller...");
-    write_uninstaller_stub(&current_exe, bundle.zip_offset, &paths.uninstaller_exe)?;
-
-    on_progress(90, "Creating shortcuts & Windows integration...");
-    let mut shortcut_failed = false;
-    let mut autostart_failed = false;
     if !cfg.portable_test {
-        // Registry first: once the files are in place the app must have its Add/Remove
-        // Programs entry, whatever happens to the (optional) shortcuts below.
-        let entry = build_uninstall_entry(&paths, installed_payload_bytes);
-        write_uninstall_registry(&entry)?;
-        // Security software often blocks writes to the Run key. That must not abort an
-        // install whose files are already in place.
-        autostart_failed = set_autostart_registry(cfg.autostart_app, &paths.app_exe).is_err();
-
-        remove_legacy_shortcuts(&paths);
-        // Shortcuts that an earlier version put in the environment-variable locations.
-        let old = InstallPaths::from_env_roots(paths.install_dir.clone());
-        remove_legacy_shortcuts(&old);
-        for (old_lnk, new_lnk) in [
-            (&old.desktop_shortcut, &paths.desktop_shortcut),
-            (&old.start_menu_app_shortcut, &paths.start_menu_app_shortcut),
-            (&old.start_menu_uninstall_shortcut, &paths.start_menu_uninstall_shortcut),
-        ] {
-            if old_lnk != new_lnk {
-                if let Some(lnk) = old_lnk {
-                    let _ = remove_file_if_exists(lnk);
-                }
-            }
+        front.progress(92, "Setting up shortcuts...");
+        // Security software often blocks writes to the Run key. That must not fail an install
+        // whose files are already in place.
+        if computer.set_autostart(cfg.autostart_app.then_some(paths.app_exe.as_path())).is_err() {
+            notes.push(
+                "\"Start with Windows\" could not be changed. You can do that in LumaClip's settings.".into(),
+            );
         }
-
-        let description = "LumaClip — RTX 40+ AV1 10-bit HDR Recorder & Studio";
-        if cfg.create_desktop_shortcut {
-            if let Some(desktop_lnk) = &paths.desktop_shortcut {
-                shortcut_failed |= create_shortcut(
-                    desktop_lnk,
-                    &paths.app_exe,
-                    "",
-                    &paths.install_dir,
-                    description,
-                    &paths.app_exe,
-                )
-                .is_err();
-            }
+        remove_shortcuts_into(&paths.install_dir, user, true);
+        if let Some(old_dir) = &moved_from {
+            remove_shortcuts_into(old_dir, user, false);
         }
-
-        if cfg.create_start_menu_shortcuts {
-            if let Some(app_lnk) = &paths.start_menu_app_shortcut {
-                shortcut_failed |= create_shortcut(
-                    app_lnk,
-                    &paths.app_exe,
-                    "",
-                    &paths.install_dir,
-                    description,
-                    &paths.app_exe,
-                )
-                .is_err();
-            }
-            if let Some(uninst_lnk) = &paths.start_menu_uninstall_shortcut {
-                shortcut_failed |= create_shortcut(
-                    uninst_lnk,
-                    &paths.uninstaller_exe,
-                    "--uninstall",
-                    &paths.install_dir,
-                    "Uninstall LumaClip",
-                    &paths.uninstaller_exe,
-                )
-                .is_err();
-            }
+        if !make_shortcuts(&paths, user, cfg.create_desktop_shortcut, cfg.create_start_menu_shortcuts) {
+            notes.push("A shortcut could not be made.".into());
         }
     }
-
     if cfg.launch_app {
-        on_progress(96, "Launching LumaClip...");
-        Command::new(&paths.app_exe)
-            .current_dir(&paths.install_dir)
-            .spawn()
-            .with_context(|| format!("Failed to launch {}", paths.app_exe.display()))?;
+        front.progress(96, "Starting LumaClip...");
+        if computer.start(&paths.app_exe, &[]).is_err() {
+            notes.push(format!(
+                "LumaClip could not be started. Your security software may have stopped it. It is in {}.",
+                paths.install_dir.display()
+            ));
+        }
     }
+    front.progress(100, "LumaClip is installed.");
+    Ok(notes)
+}
 
-    on_progress(
-        100,
-        match (shortcut_failed, autostart_failed) {
-            (false, false) => "LumaClip installation complete.",
-            (true, false) => "LumaClip is installed (a shortcut could not be created).",
-            (false, true) => {
-                "LumaClip is installed (start with Windows could not be changed; use Settings in the app)."
-            }
-            (true, true) => {
-                "LumaClip is installed (a shortcut and start with Windows could not be set up)."
-            }
-        },
-    );
-    Ok(paths)
+fn replace_files(
+    cfg: &InstallConfig,
+    setup_exe: &Path,
+    paths: &InstallPaths,
+    moved_from: &Option<PathBuf>,
+    computer: &dyn Computer,
+    front: &mut dyn Front,
+    closed: &mut Option<PathBuf>,
+) -> Result<()> {
+    // Everything that can go wrong with the download, the folder or the space on the drive
+    // goes wrong here, while LumaClip is still running and nothing has been touched.
+    front.progress(2, "Preparing...");
+    let bundle = parse_appended_bundle(setup_exe).context(DAMAGED_DOWNLOAD)?;
+    let new = NewFiles::prepare(&paths.install_dir)?;
+    let size = unpack(setup_exe, &bundle, &new, front)?;
+
+    let mut folders = vec![paths.install_dir.clone()];
+    folders.extend(moved_from.clone());
+    make_way(computer, &folders, !cfg.portable_test, front, closed)?;
+
+    front.progress(80, "Putting the new files in place...");
+    mend_interrupted_setup(&paths.install_dir)?;
+    let mut old = own_files(&paths.install_dir);
+    for name in new.names() {
+        let there = paths.install_dir.join(&name).is_file();
+        if there && !old.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+            old.push(name);
+        }
+    }
+    let mut aside = SetAside::new(&paths.install_dir, &old)?;
+    aside.bring_in(&new)?;
+    // Part of this step: without the entry in Settings > Apps nobody could remove LumaClip.
+    if !cfg.portable_test {
+        computer.register(&build_uninstall_entry(paths, size))?;
+    }
+    aside.finish();
+    Ok(())
+}
+
+/// Unpacks everything that goes in the install folder and returns its size.
+fn unpack(
+    setup_exe: &Path,
+    bundle: &AppendedBundle,
+    new: &NewFiles,
+    front: &mut dyn Front,
+) -> Result<u64> {
+    let mut size = 0u64;
+    for (i, entry) in bundle.entries.iter().enumerate() {
+        front.progress(5 + (i * 60 / bundle.entries.len()) as u32, &format!("Unpacking {}...", entry.name));
+        extract_bundle_entry(setup_exe, bundle.zip_offset, entry, &new.dir().join(&entry.name))
+            .with_context(|| format!("{} could not be unpacked", entry.name))?;
+        size += entry.uncomp_size;
+    }
+    let uninstaller = new.dir().join(UNINSTALLER_EXE_NAME);
+    // A signed setup brings its uninstaller with it, since a part of itself has no signature.
+    if !uninstaller.exists() {
+        write_uninstaller_stub(setup_exe, bundle.zip_offset, &uninstaller)?;
+        size += bundle.zip_offset;
+    }
+    let mut names = new.names();
+    names.push(INSTALLED_LIST.into());
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    fs::write(new.dir().join(INSTALLED_LIST), installed_list_text(&names))
+        .context("The list of installed files could not be written")?;
+    Ok(size)
+}
+
+/// Removes LumaClip's files from the folder it was in before. False if some are left.
+fn remove_old_copy(dir: &Path) -> bool {
+    let mended = mend_interrupted_setup(dir).is_ok();
+    let removed = own_files(dir).iter().all(|name| remove_file_with_retry(&dir.join(name)).is_ok());
+    let _ = fs::remove_dir(dir); // only goes when it is empty
+    mended && removed
 }
