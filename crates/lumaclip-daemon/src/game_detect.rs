@@ -1,6 +1,8 @@
 mod names;
+mod private_windows;
 
 pub use names::{prettify_game_name, resolve_game_name, steam_title_for_path};
+pub use private_windows::{is_privacy_blocked_window, private_name, private_window_in};
 
 use lumaclip_core::PrivacyGuardConfig;
 use std::collections::HashMap;
@@ -1079,28 +1081,6 @@ fn intersection(a: RECT, b: RECT) -> RECT {
     }
 }
 
-pub fn is_privacy_blocked_window(
-    privacy: &PrivacyGuardConfig,
-    exe_name: &str,
-    window_title: &str,
-) -> bool {
-    if !privacy.enabled {
-        return false;
-    }
-    if privacy
-        .blocked_executables
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(exe_name))
-    {
-        return true;
-    }
-    let lower_title = window_title.to_ascii_lowercase();
-    privacy.blocked_title_substrings.iter().any(|sub| {
-        let sub = sub.trim();
-        !sub.is_empty() && lower_title.contains(&sub.to_ascii_lowercase())
-    })
-}
-
 /// How long a window has to look like a game, poll after poll, before it is treated as one.
 pub const GAME_QUALIFY_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1798,6 +1778,23 @@ mod tests {
         assert_eq!(NotAGame::KnownProgram.sentence("Google Chrome"), "Google Chrome is not a game.");
     }
 
+    /// Prints what is decided about the windows that are open at this moment, and how long
+    /// one look takes: `cargo test -p lumaclip-daemon what_is_open -- --ignored --nocapture`
+    #[test]
+    #[ignore = "looks at the windows that are open on this computer"]
+    fn what_is_open_right_now() {
+        let privacy = PrivacyGuardConfig::default();
+        let everywhere = RECT { left: -30_000, top: -30_000, right: 30_000, bottom: 30_000 };
+        println!("The game: {:#?}", find_active_game_window(&privacy, NO_LISTS));
+        println!("Passed over: {:#?}", why_not_a_game(&privacy, NO_LISTS));
+        println!("Private and on screen: {:?}", private_window_in(everywhere, &privacy));
+        let start = Instant::now();
+        for _ in 0..100 {
+            find_active_game_window(&privacy, NO_LISTS);
+        }
+        println!("One look at all {} windows: {:?}", open_windows().len(), start.elapsed() / 100);
+    }
+
     #[test]
     fn a_windows_program_is_read_once() {
         let t0 = Instant::now();
@@ -2017,38 +2014,6 @@ mod tests {
         assert!(is_system_app_path(&format!("{sysroot}\\System32\\cmd.exe")));
         assert!(!is_system_app_path(
             "D:\\SteamLibrary\\steamapps\\common\\Game\\Binaries\\Windows\\Game.exe"
-        ));
-    }
-
-    #[test]
-    fn privacy_guard_blocks_matching_exes_and_titles_case_insensitively() {
-        let mut privacy = PrivacyGuardConfig::default();
-        assert!(is_privacy_blocked_window(
-            &privacy,
-            "1password.exe",
-            "Vault"
-        ));
-        assert!(is_privacy_blocked_window(
-            &privacy,
-            "chrome.exe",
-            "New Tab - InPrivate"
-        ));
-        assert!(is_privacy_blocked_window(
-            &privacy,
-            "firefox.exe",
-            "My Bitwarden Vault"
-        ));
-        assert!(!is_privacy_blocked_window(
-            &privacy,
-            "eldenring.exe",
-            "ELDEN RING"
-        ));
-
-        privacy.enabled = false;
-        assert!(!is_privacy_blocked_window(
-            &privacy,
-            "1password.exe",
-            "InPrivate"
         ));
     }
 
