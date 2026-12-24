@@ -39,6 +39,11 @@ pub struct RecorderHandle {
     pub(super) runtime: Mutex<Option<PipelineRuntime>>,
     pub(super) lifecycle_lock: Mutex<()>,
     pub(super) hotkey_suspend_gen: Arc<AtomicU64>,
+    /// Written by the recorder's threads, read by [`Self::telemetry_snapshot`].
+    pub(super) vitals: Arc<Vitals>,
+    /// Clips that must not be removed now: see [`ClipsInUse`].
+    pub clips_in_use: ClipsInUse,
+    pub thumbnails: ThumbnailQueue,
 }
 
 impl RecorderHandle {
@@ -76,6 +81,9 @@ impl RecorderHandle {
             runtime: Mutex::new(None),
             lifecycle_lock: Mutex::new(()),
             hotkey_suspend_gen: Arc::new(AtomicU64::new(0)),
+            vitals: Arc::default(),
+            clips_in_use: ClipsInUse::default(),
+            thumbnails: ThumbnailQueue::default(),
         };
 
         if initial_enabled {
@@ -342,6 +350,25 @@ impl RecorderHandle {
             .context("Pipeline thread is not running")
     }
 
+    /// "Off until the next game": nothing is recorded until another game starts.
+    pub fn pause_until_next_game(&self) -> Result<()> {
+        self.set_paused(true)
+    }
+
+    /// Stops the recorder and starts it again ([`lumaclip_core::HealthFix::RestartRecorder`]).
+    pub fn restart(&self) -> Result<()> {
+        let _guard = self.lifecycle_lock.lock();
+        self.stop_pipeline_locked();
+        self.spawn_pipeline_locked()
+    }
+
+    /// Writes the last `secs` seconds of the buffer to a temporary file, for "Play the last
+    /// 10 seconds": the proof that it is recording. It does not go in the Library, and
+    /// nothing is tidied or announced.
+    pub fn proof_clip_blocking(&self, _secs: u32) -> Result<PathBuf> {
+        Err(anyhow!("not available yet"))
+    }
+
     pub fn update_config(&self, new_cfg: AppConfig) -> Result<()> {
         new_cfg.check_changed_paths(&self.config.read())?;
         new_cfg.save(&self.paths.config_file)?;
@@ -494,7 +521,21 @@ impl RecorderHandle {
         }
         // Kept apart from the rest: a save outlives the recorder thread that started it.
         tel.saves_in_progress = self.ui_notifier.saves_in_progress();
+        tel.health = self.judge_health(&tel);
         tel
+    }
+
+    /// See [`crate::health`]. The capture thread does not feed the vitals everywhere yet,
+    /// so what it does not say is taken from the status it writes.
+    fn judge_health(&self, tel: &DaemonTelemetry) -> RecorderHealth {
+        let target = self.config.read().buffer.replay_duration_secs;
+        let mut facts = self.vitals.facts(tel.replay_enabled, target, tel.buffered_secs);
+        facts.game = facts.game.or_else(|| tel.active_game.clone());
+        facts.paused |= tel.state == RecorderState::Paused;
+        if tel.state == RecorderState::PrivacyBlanked && facts.private_window.is_none() {
+            facts.private_window = Some("a private window".into());
+        }
+        judge(&facts)
     }
 
     pub fn shutdown(&self) {

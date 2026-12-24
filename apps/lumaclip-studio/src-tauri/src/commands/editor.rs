@@ -329,3 +329,52 @@ pub(crate) async fn grab_still_frame(
 pub(crate) fn default_tonemap_params() -> ToneMapParams {
     ToneMapParams::default()
 }
+
+/// What a copy of a given length would look like, for the length buttons.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LengthPlan {
+    pub(crate) secs: f64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: u32,
+    pub(crate) estimated_size_bytes: u64,
+    pub(crate) fits: bool,
+    pub(crate) soft: bool,
+    /// The longest length (seconds) that would still get the next better picture, and
+    /// that picture's height; `None` when this is the best there is.
+    pub(crate) better: Option<BetterLength>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(crate) struct BetterLength {
+    pub(crate) secs: f64,
+    pub(crate) height: u32,
+    pub(crate) fps: u32,
+}
+
+/// The plan for each of `seconds` (output seconds, after cuts and speed) of a clip at
+/// `limit_mb`, with the crop that would be applied.
+#[tauri::command]
+pub(crate) async fn plan_discord_lengths(
+    _state: State<'_, StudioState>,
+    clip_id: String,
+    seconds: Vec<f64>,
+    limit_mb: u32,
+    crop: Option<CropSettings>,
+) -> Result<Vec<LengthPlan>, String> {
+    let _ = (clip_id, seconds, limit_mb, crop);
+    Err(jobs::NOT_BUILT.into())
+}
+
+/// The frame at `at_ms` of the clip exactly as a copy for a normal screen shows it, made
+/// by the exporter itself. Returns the address of the picture.
+#[tauri::command]
+pub(crate) async fn render_friend_still(
+    _state: State<'_, StudioState>,
+    clip_id: String,
+    at_ms: u64,
+    tone: ToneMapParams,
+) -> Result<String, String> {
+    let _ = (clip_id, at_ms, tone);
+    Err(jobs::NOT_BUILT.into())
+}

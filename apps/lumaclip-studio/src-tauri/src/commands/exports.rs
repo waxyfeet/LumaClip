@@ -394,7 +394,11 @@ pub(crate) async fn save_trimmed_clip(
         tracks: new_tracks,
         markers: new_markers,
         nit_timeline: new_nit_timeline,
-        uploads: Vec::new(),
+        recorded_at: Some(clip.happened_at()),
+        origin: ClipOrigin::Edit,
+        source_id: Some(clip.id.clone()),
+        sdr_white_nits: clip.sdr_white_nits,
+        ..Default::default()
     };
 
     let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;

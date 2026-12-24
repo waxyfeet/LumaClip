@@ -480,6 +480,7 @@ mod tests {
             markers: vec![],
             nit_timeline: vec![],
             uploads: vec![],
+            ..Default::default()
         })
         .unwrap();
         drop(db);

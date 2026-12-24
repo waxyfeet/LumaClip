@@ -4,9 +4,13 @@
 compile_error!("Release builds must enable Tauri `custom-protocol` feature so frontend assets are embedded instead of loading localhost:1420.");
 
 mod autostart;
+mod catalogue_copy;
 mod commands;
 mod diagnostics;
+mod jobs;
 mod media_server;
+mod sessions;
+mod sounds;
 mod startup;
 mod state;
 mod tray;
@@ -19,7 +23,8 @@ use lumaclip_audio::{list_input_devices, AudioDeviceInfo};
 use lumaclip_capture::{probe_system_hardware, HardwareCapabilities};
 use lumaclip_core::{
     chrono, is_safe_id, resolve_storage_layout, unreachable_clips, AppConfig, AudioTrackMeta,
-    ClipCatalog, ClipCodec,
+    ClipHold, PlaySession, SessionGap,
+    ClipCatalog, ClipCodec, ClipOrigin,
     ClipOverwriteUpdate, ClipQuery, ClipRecord, ConfirmedDelete, DaemonTelemetry,
     DiscordWebhookTarget, HighlightMarker, LumaClipPaths, PerSecondNitSample, UnreachablePlace,
 };
@@ -165,8 +170,16 @@ fn main() {
         }
     };
 
-    let db = match ClipCatalog::open(&paths.db_file) {
-        Ok(catalog) => catalog,
+    let db = match catalogue_copy::open_or_recover(&paths) {
+        Ok((catalog, notes)) => {
+            for note in &notes {
+                tracing::warn!("Clip catalogue: {note}");
+            }
+            if !notes.is_empty() {
+                show_warning(&notes.join("\n\n"));
+            }
+            catalog
+        }
         Err(e) => {
             show_fatal_error(&format!(
                 "Failed to open LumaClip clip catalog ({}):\n{e:#}",
@@ -209,6 +222,8 @@ fn main() {
     };
 
     let shutting_down = Arc::new(AtomicBool::new(false));
+    catalogue_copy::spawn(&paths);
+    sessions::spawn(Arc::clone(&recorder), &paths, Arc::clone(&shutting_down));
     let tray_recorder = Arc::clone(&recorder);
     let tray_shutting_down = Arc::clone(&shutting_down);
     let ui_rx_slot = Mutex::new(Some(ui_rx));
@@ -222,6 +237,8 @@ fn main() {
             last_reconcile_ms: Arc::new(AtomicU64::new(0)),
             active_export_cancel: Mutex::new(None),
             active_upload_abort: tokio::sync::Mutex::new(None),
+            jobs: Arc::default(),
+            open_clip: Mutex::new(None),
         })
         .setup(move |app| {
             let ui_rx = ui_rx_slot
@@ -303,6 +320,39 @@ fn main() {
             commands::discord::save_discord_webhook,
             commands::discord::delete_discord_webhook,
             commands::discord::share_to_discord_webhook,
+            commands::editor::plan_discord_lengths,
+            commands::editor::render_friend_still,
+            commands::jobs::start_job,
+            commands::jobs::list_jobs,
+            commands::jobs::cancel_job,
+            commands::jobs::retry_job,
+            commands::jobs::dismiss_job,
+            commands::library::get_clip,
+            commands::library::set_clips_starred,
+            commands::library::set_clip_moment,
+            commands::library::mark_clips_reviewed,
+            commands::library::save_clip_edit,
+            commands::library::set_open_clip,
+            commands::library::delete_clips,
+            commands::library::undo_delete,
+            commands::library::get_storage_outlook,
+            commands::library::list_play_sessions,
+            commands::library::start_drag_out,
+            commands::library::copy_clip_files,
+            commands::library::find_lost_clips,
+            commands::library::add_lost_clips,
+            commands::library::list_catalogue_copies,
+            commands::library::restore_catalogue_copy,
+            commands::shell::get_autostart,
+            commands::shell::get_version_info,
+            commands::shell::open_download_page,
+            commands::shell::play_sound,
+            commands::shell::library_visible,
+            commands::shell::list_monitors,
+            commands::shell::get_recorder_report,
+            commands::shell::play_last_seconds,
+            commands::shell::pause_until_next_game,
+            commands::shell::restart_recorder,
         ]);
 
     let app = match app_builder.build(tauri::generate_context!()) {

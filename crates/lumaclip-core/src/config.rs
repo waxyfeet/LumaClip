@@ -238,7 +238,14 @@ pub struct VideoConfig {
     /// Use 10-bit P010 even for SDR capture (eliminates dark banding + ~10% better AV1 compression).
     pub ten_bit_sdr: bool,
     pub capture_cursor: bool,
+    /// Which monitor Full Monitor capture records: its place in Windows' list. Only the
+    /// fallback since [`Self::monitor_id`]: the place changes when a monitor is added,
+    /// removed or switched off.
     pub monitor_index: u32,
+    /// The monitor itself, by the device path Windows gives it (`None`: chosen by an
+    /// earlier version, or never chosen). An older LumaClip ignores it.
+    #[serde(default)]
+    pub monitor_id: Option<String>,
     /// Opt-in desktop/non-game recording. Defaults to `false` (Game-Only Standby by default).
     #[serde(default)]
     pub allow_desktop_recording: bool,
@@ -268,6 +275,7 @@ impl Default for VideoConfig {
             ten_bit_sdr: true,
             capture_cursor: false,
             monitor_index: 0,
+            monitor_id: None,
             allow_desktop_recording: false,
             ignored_game_executables: Vec::new(),
             forced_game_executables: Vec::new(),
@@ -462,6 +470,10 @@ pub struct HotkeyConfig {
     /// combination the user never chose. New installs start with [`Self::default`].
     #[serde(default)]
     pub take_screenshot: Option<String>,
+    /// Saves the last 30 seconds instead of the whole replay. Nobody has this key until
+    /// they set one, new installs included: it is a second key to learn.
+    #[serde(default)]
+    pub save_last_30: Option<String>,
 }
 
 impl Default for HotkeyConfig {
@@ -472,6 +484,27 @@ impl Default for HotkeyConfig {
             toggle_manual_record: "Alt+F8".into(),
             toggle_replay: None,
             take_screenshot: Some("Alt+F1".into()),
+            save_last_30: None,
+        }
+    }
+}
+
+/// The sounds LumaClip makes for a save: one when the key is pressed, one when the clip is
+/// safe on the disk, and one when there was nothing to save. They are played on the
+/// default output device, so they are not in the game's own sound track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundConfig {
+    pub enabled: bool,
+    /// 0 to 100.
+    pub volume: u8,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 60,
         }
     }
 }
@@ -542,7 +575,9 @@ impl Default for UploadConfig {
     fn default() -> Self {
         Self {
             discord_webhooks: Vec::new(),
-            default_discord_limit_mb: 10,
+            // What Discord takes from everybody since August 2026. Settings from before
+            // keep the limit they name.
+            default_discord_limit_mb: 20,
             default_discord_use_av1: false,
         }
     }
@@ -644,6 +679,8 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     #[serde(default)]
     pub screenshots: ScreenshotConfig,
+    #[serde(default)]
+    pub sounds: SoundConfig,
     pub privacy: PrivacyGuardConfig,
     pub upload: UploadConfig,
     /// What the Export tab starts with: the choices last made there by hand.
@@ -696,6 +733,7 @@ impl AppConfig {
             buffer: BufferConfig::with_default_clips_dir(clips_dir),
             hotkeys: HotkeyConfig::default(),
             screenshots: ScreenshotConfig::default(),
+            sounds: SoundConfig::default(),
             privacy: PrivacyGuardConfig::default(),
             upload: UploadConfig::default(),
             export_choices: OutputOptions::default(),
@@ -1566,12 +1604,27 @@ mod tests {
         let def = AppConfig::default();
         let toml_text = toml::to_string_pretty(&def).unwrap();
         let with_legacy = toml_text.replace(
-            "default_discord_limit_mb = 10",
+            "default_discord_limit_mb = 20",
             "youtube_client_id = \"legacy-oauth-client\"\ndefault_discord_limit_mb = 10",
         );
         assert!(with_legacy.contains("youtube_client_id"));
         let parsed: AppConfig = toml::from_str(&with_legacy).unwrap();
-        assert_eq!(parsed.upload.default_discord_limit_mb, def.upload.default_discord_limit_mb);
+        // 20 MB is for new installs: what a settings file names is what the user has.
+        assert_eq!(def.upload.default_discord_limit_mb, 20);
+        assert_eq!(parsed.upload.default_discord_limit_mb, 10);
+    }
+
+    #[test]
+    fn settings_from_before_the_sounds_and_the_second_key_get_their_defaults() {
+        let text = toml::to_string_pretty(&AppConfig::default()).unwrap();
+        let mut table: toml::Table = toml::from_str(&text).unwrap();
+        table.remove("sounds").expect("the sounds have a table of their own");
+        let video = table.get_mut("video").unwrap().as_table_mut().unwrap();
+        assert!(video.remove("monitor_id").is_none(), "no monitor chosen: nothing is written");
+        let old: AppConfig = toml::from_str(&toml::to_string(&table).unwrap()).unwrap();
+        assert_eq!(old.sounds, SoundConfig { enabled: true, volume: 60 });
+        assert_eq!(old.hotkeys.save_last_30, None);
+        assert_eq!(old.video.monitor_id, None);
     }
 }
 

@@ -1434,7 +1434,7 @@ mod tests {
         // A game (the answer is always "no"), polled four times a second.
         let checks = std::cell::Cell::new(0u32);
         let mut cache = UiFrameworkCache::default();
-        let mut poll = |cache: &mut UiFrameworkCache, pid: u32, path: &str, ms: u64| {
+        let poll = |cache: &mut UiFrameworkCache, pid: u32, path: &str, ms: u64| {
             cache.lookup(pid, Some(path), at(ms), || {
                 checks.set(checks.get() + 1);
                 false
@@ -1514,7 +1514,7 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let asked = std::cell::Cell::new(0u32);
         let mut gate = GameQualifier::default();
-        let mut poll = |gate: &mut GameQualifier, ms: u64, trusted: bool, still_a_game: bool| {
+        let poll = |gate: &mut GameQualifier, ms: u64, trusted: bool, still_a_game: bool| {
             gate.admit_confirmed(Some((7, 42)), trusted, at(ms), || {
                 asked.set(asked.get() + 1);
                 still_a_game

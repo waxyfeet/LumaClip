@@ -11,6 +11,9 @@ pub(crate) struct StudioState {
     pub(crate) last_reconcile_ms: Arc<AtomicU64>,
     pub(crate) active_export_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub(crate) active_upload_abort: tokio::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    pub(crate) jobs: Arc<jobs::Jobs>,
+    /// The clip in the editor.
+    pub(crate) open_clip: Mutex<Option<ClipHold>>,
 }
 
 pub(crate) fn open_url_shell(url: &str) -> anyhow::Result<()> {

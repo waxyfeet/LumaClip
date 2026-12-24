@@ -14,6 +14,7 @@ pub const HK_DROP_MARKER: i32 = 2;
 pub const HK_MANUAL_REC: i32 = 3;
 pub const HK_TOGGLE_REPLAY: i32 = 4;
 pub const HK_TAKE_SCREENSHOT: i32 = 5;
+pub const HK_SAVE_LAST_30: i32 = 6;
 
 /// Registers global hotkeys for Save Replay, Drop Highlight Pin, Toggle Manual Record,
 /// and the optional Toggle Instant Replay and Take Screenshot. Returns human-readable conflict/parse warnings
@@ -61,6 +62,14 @@ pub fn register_hotkeys(cfg: &HotkeyConfig) -> Vec<String> {
     {
         check_and_reg(HK_TAKE_SCREENSHOT, "Take Screenshot", combo);
     }
+    if let Some(combo) = cfg
+        .save_last_30
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        check_and_reg(HK_SAVE_LAST_30, "Save the last 30 seconds", combo);
+    }
     warnings
 }
 
@@ -77,6 +86,7 @@ pub fn unregister_hotkeys() {
         let _ = UnregisterHotKey(None, HK_MANUAL_REC);
         let _ = UnregisterHotKey(None, HK_TOGGLE_REPLAY);
         let _ = UnregisterHotKey(None, HK_TAKE_SCREENSHOT);
+        let _ = UnregisterHotKey(None, HK_SAVE_LAST_30);
     }
 }
 

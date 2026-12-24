@@ -272,6 +272,7 @@ fn a_crash_while_adding_a_clip_to_the_library_is_an_error_that_leaves_no_entry()
         markers: Vec::new(),
         nit_timeline: Vec::new(),
         uploads: Vec::new(),
+                ..Default::default()
     };
     let listed = |id: &str| {
         ClipCatalog::open(&paths.db_file).unwrap().get_clip(id).unwrap().is_some()

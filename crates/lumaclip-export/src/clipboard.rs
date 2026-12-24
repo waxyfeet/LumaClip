@@ -65,14 +65,22 @@ fn strip_verbatim_prefix(path: &str) -> String {
 /// Copies a local file path directly to the Windows clipboard as `CF_HDROP`
 /// so the user can literally press `Ctrl+V` into Discord to upload the clip immediately!
 pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    // Strip `\\?\` verbatim prefix which some apps (including Electron/Discord) dislike in CF_HDROP
-    let path_str = canonical.to_string_lossy();
-    let clean = strip_verbatim_prefix(&path_str);
+    copy_files_to_clipboard(&[path])
+}
 
-    // Double-null-terminated UTF-16 path list required by DROPFILES
-    let mut wide: Vec<u16> = clean.encode_utf16().collect();
-    wide.push(0);
+/// [`copy_file_to_clipboard`] for several files at once: one paste sends them all.
+pub fn copy_files_to_clipboard(paths: &[&Path]) -> Result<()> {
+    if paths.is_empty() {
+        return Err(anyhow!("There is no file to copy"));
+    }
+    // UTF-16 paths, each ended by a zero and the list by one more, as DROPFILES wants them
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Strip `\\?\` verbatim prefix which some apps (including Electron/Discord) dislike in CF_HDROP
+        wide.extend(strip_verbatim_prefix(&canonical.to_string_lossy()).encode_utf16());
+        wide.push(0);
+    }
     wide.push(0);
 
     let header_size = std::mem::size_of::<DROPFILES>();

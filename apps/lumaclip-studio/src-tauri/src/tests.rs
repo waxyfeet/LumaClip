@@ -198,6 +198,7 @@ fn preview_cache_sweep_only_removes_folders_of_clips_that_no_longer_exist() {
             markers: Vec::new(),
             nit_timeline: Vec::new(),
             uploads: Vec::new(),
+                ..Default::default()
         })
         .unwrap();
 

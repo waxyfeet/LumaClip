@@ -145,6 +145,7 @@ pub(super) fn recover_scanned_spill(
             file_path: path.to_string_lossy().into_owned(),
             game_name: "Recovered Recording".into(),
             duration_ms: dur_ms,
+            notes: Vec::new(),
         });
     };
     let scan = match scan {

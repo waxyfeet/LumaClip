@@ -5,5 +5,8 @@ pub mod clips;
 pub mod discord;
 pub mod editor;
 pub mod exports;
+pub mod jobs;
+pub mod library;
 pub mod recorder;
 pub mod settings;
+pub mod shell;

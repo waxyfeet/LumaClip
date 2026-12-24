@@ -5,7 +5,7 @@ pub mod shrink;
 pub mod still;
 pub mod tonemap;
 
-pub use clipboard::{copy_file_to_clipboard, copy_png_and_dib_to_clipboard};
+pub use clipboard::{copy_file_to_clipboard, copy_files_to_clipboard, copy_png_and_dib_to_clipboard};
 pub use discord_fit::{compute_discord_fit_plan, reduced_fps, DiscordFitPlan, MIN_OUTPUT_HEIGHT};
 pub use ffmpeg::{
     count_audio_streams, extract_audio_tracks_and_peaks, probe_video_codec_name, generate_filmstrip_frames, generate_image_thumbnail, generate_preview_proxy,

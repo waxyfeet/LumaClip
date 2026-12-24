@@ -46,9 +46,13 @@ use lumaclip_capture::{
 };
 use lumaclip_core::{
     AppConfig, CaptureMode, ClipCatalog, ClipRecord, ColorSpaceEpoch, DaemonTelemetry,
-    HdrLightStats, HighlightMarker, LumaClipPaths, MarkerKind, RecorderState, ResolutionPreset,
-    RingStorageMode, SaveInProgress, SaveKind,
+    HdrLightStats, HighlightMarker, LumaClipPaths, MarkerKind, RecorderHealth, RecorderState,
+    ResolutionPreset,
+    RingStorageMode, SaveInProgress, SaveKind, TidyReceipt,
 };
+use crate::health::{judge, Vitals};
+use crate::thumbnails::ThumbnailQueue;
+use lumaclip_core::ClipsInUse;
 use lumaclip_encode::{NvencEncoder, NvencSessionConfig, DEFAULT_GOP_SECS};
 use crate::screenshot::{make_screenshot_thumbnail, save_screenshot, ScreenshotMeta};
 use lumaclip_capture::PendingFrameGrab;

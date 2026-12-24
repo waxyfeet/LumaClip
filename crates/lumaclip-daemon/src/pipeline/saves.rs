@@ -86,6 +86,7 @@ pub(super) fn spawn_replay_save_job(
                             file_path: path.to_string_lossy().into_owned(),
                             game_name: game_name.clone(),
                             duration_ms: *dur_ms,
+                            notes: Vec::new(),
                         });
                     }
                 }
@@ -172,6 +173,7 @@ pub(super) fn spawn_manual_save_job(
                         file_path: path.to_string_lossy().into_owned(),
                         game_name,
                         duration_ms: dur_ms,
+                        notes: Vec::new(),
                     });
                 }
                 Err(e) => {
@@ -611,6 +613,7 @@ pub(super) fn finalize_saved_clip(
         file_path: mp4_path.clone(),
         thumbnail_path: None,
         created_at: now,
+        recorded_at: Some(now),
         duration_ms: mux.duration_ms,
         width: mux.width,
         height: mux.height,
@@ -624,7 +627,7 @@ pub(super) fn finalize_saved_clip(
         tracks: mux.tracks,
         markers: mux.markers,
         nit_timeline: mux.nit_timeline,
-        uploads: Vec::new(),
+        ..Default::default()
     };
 
     // The clip is saved once it is in the library. Making room for it is the caller's

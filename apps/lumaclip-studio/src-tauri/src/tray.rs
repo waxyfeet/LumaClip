@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use lumaclip_core::{DaemonTelemetry, RecorderState, SaveInProgress};
+use lumaclip_core::{DaemonTelemetry, RecorderState, SaveInProgress, TidyReceipt};
 use lumaclip_daemon::{hotkeys, DaemonUiEvent, RecorderHandle};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -68,6 +68,15 @@ pub enum RecorderEventPayload {
         file_path: String,
         game_name: String,
         duration_ms: u64,
+        notes: Vec<String>,
+    },
+    /// A save was asked for and there was nothing to save.
+    NothingToSave {
+        message: String,
+    },
+    /// The storage rule removed clips; the receipt lists them.
+    LibraryTidied {
+        receipt: TidyReceipt,
     },
     ThumbnailReady {
         clip_id: String,
@@ -294,6 +303,7 @@ pub fn spawn_tray_thread(
                                     file_path,
                                     game_name,
                                     duration_ms,
+                                    notes,
                                 } => {
                                     let balloon = show_toast.then(|| {
                                         let fname = std::path::Path::new(&file_path)
@@ -314,6 +324,7 @@ pub fn spawn_tray_thread(
                                             file_path,
                                             game_name,
                                             duration_ms,
+                                            notes,
                                         },
                                     );
                                     if let Some(body) = balloon {
@@ -323,6 +334,23 @@ pub fn spawn_tray_thread(
                                             &body,
                                         );
                                     }
+                                }
+                                DaemonUiEvent::NothingToSave { message } => {
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::NothingToSave {
+                                            message: message.clone(),
+                                        },
+                                    );
+                                    show_tray_toast(tray_hwnd, "LumaClip", &message);
+                                }
+                                DaemonUiEvent::LibraryTidied { receipt } => {
+                                    let removed = receipt.removed.len() + receipt.missing;
+                                    let _ = app_handle.emit(
+                                        "recorder-event",
+                                        RecorderEventPayload::LibraryTidied { receipt },
+                                    );
+                                    let _ = app_handle.emit("library-reconciled", removed);
                                 }
                                 // No balloon for these two: the window shows a save
                                 // that is under way, and the balloon that counts is the

@@ -23,6 +23,19 @@ pub enum DaemonUiEvent {
         file_path: String,
         game_name: String,
         duration_ms: u64,
+        /// What the user should know about this clip, in their words: "without your
+        /// voice", "0:20 of 2:00: the recording had only just started". Empty: it is what
+        /// was asked for.
+        notes: Vec<String>,
+    },
+    /// A save was asked for and there was nothing to save (nothing buffered, Instant
+    /// Replay off). Not an error: `message` says why, and the "no" sound is played.
+    NothingToSave {
+        message: String,
+    },
+    /// The storage rule removed clips after a save.
+    LibraryTidied {
+        receipt: TidyReceipt,
     },
     ThumbnailReady {
         clip_id: String,

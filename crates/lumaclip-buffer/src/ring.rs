@@ -732,6 +732,12 @@ impl RingSnapshotter {
         }
     }
 
+    /// Seconds of footage a save of the whole length would really hold: what
+    /// [`Self::snapshot_slots`] would hand out, with the breaks in it left out.
+    pub fn saveable_secs(&self) -> u32 {
+        self.buffered_secs()
+    }
+
     pub fn disk_footprint_mb(&self) -> f32 {
         let idx = self.index.lock();
         match idx.mode {

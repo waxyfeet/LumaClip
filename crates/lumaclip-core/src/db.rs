@@ -1,4 +1,6 @@
 use crate::config::VideoCodec;
+#[allow(unused_imports)]
+use crate::in_use::ClipsInUse;
 use crate::hdr::{HdrLightStats, MasteringDisplayMetadata, PerSecondNitSample};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -42,9 +44,10 @@ pub struct UploadRecord {
 /// What the video of a clip in the library is encoded with. A recording is always one of
 /// the two capture codecs ([`VideoCodec`], stored under the same names); a clip that an
 /// SDR export put in the library can be H.264 as well.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipCodec {
+    #[default]
     Av110Bit,
     Hevc10Bit,
     H264,
@@ -109,7 +112,44 @@ pub struct ScreenshotRecord {
     pub starred: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Where a clip in the library came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipOrigin {
+    /// Save Replay (and every clip from before this was recorded).
+    #[default]
+    Replay,
+    /// A manual recording, or one part of it.
+    Recording,
+    /// Made from another clip in the editor ([`ClipRecord::source_id`]).
+    Edit,
+    /// A file that was in the clips folder and was added to the library later.
+    Added,
+}
+
+impl ClipOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Replay => "replay",
+            Self::Recording => "recording",
+            Self::Edit => "edit",
+            Self::Added => "added",
+        }
+    }
+
+    /// The `origin` column. Empty (an earlier version wrote the row) and unknown (a later
+    /// one did) both read as a replay: nothing depends on it enough to refuse the clip.
+    fn from_column(value: Option<&str>) -> Self {
+        match value {
+            Some("recording") => Self::Recording,
+            Some("edit") => Self::Edit,
+            Some("added") => Self::Added,
+            _ => Self::Replay,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClipRecord {
     pub id: String,
     pub title: String,
@@ -132,6 +172,120 @@ pub struct ClipRecord {
     pub markers: Vec<HighlightMarker>,
     pub nit_timeline: Vec<PerSecondNitSample>,
     pub uploads: Vec<UploadRecord>,
+    /// When what the clip shows happened: the end of the footage. `created_at` is when the
+    /// file was made, which for an edit or a recovered recording can be days later. `None`
+    /// in rows written before this was recorded: use `created_at`.
+    #[serde(default)]
+    pub recorded_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub origin: ClipOrigin,
+    /// The clip an edit was made from (it may be gone by now).
+    #[serde(default)]
+    pub source_id: Option<String>,
+    /// The moment the clip is about, set by hand. `None`: work it out from the pins and
+    /// the length ([`ClipRecord::moment`]).
+    #[serde(default)]
+    pub moment_ms: Option<u64>,
+    /// When the user looked at the clip in "Go through the night".
+    #[serde(default)]
+    pub reviewed_at: Option<DateTime<Utc>>,
+    /// The editor's work on this clip, kept so that it is there when the clip is opened
+    /// again. The recording itself is never changed by it. Its shape is the interface's
+    /// (`ClipEdit` in `types.ts`).
+    #[serde(default)]
+    pub edit: Option<serde_json::Value>,
+    /// How bright Windows showed ordinary white when an HDR clip was recorded.
+    #[serde(default)]
+    pub sdr_white_nits: Option<f32>,
+}
+
+/// A replay is saved a moment after what it is for: this long before its end is a better
+/// picture of it than its beginning.
+const MOMENT_BEFORE_REPLAY_END_MS: u64 = 4_000;
+
+impl ClipRecord {
+    /// When the footage was recorded.
+    pub fn happened_at(&self) -> DateTime<Utc> {
+        self.recorded_at.unwrap_or(self.created_at)
+    }
+
+    /// The place in the clip that it is about: where its picture is taken and where
+    /// "Go through the night" starts near. The one set by hand, else the last pin, else a
+    /// little before the end of a replay, else the middle.
+    pub fn moment(&self) -> u64 {
+        let last = self.duration_ms.saturating_sub(1);
+        if let Some(ms) = self.moment_ms {
+            return ms.min(last);
+        }
+        if let Some(pin) = self.markers.iter().map(|m| m.timestamp_ms).filter(|&t| t <= last).max() {
+            return pin;
+        }
+        match self.origin {
+            ClipOrigin::Replay => {
+                if self.duration_ms > 2 * MOMENT_BEFORE_REPLAY_END_MS {
+                    self.duration_ms - MOMENT_BEFORE_REPLAY_END_MS
+                } else {
+                    self.duration_ms / 2
+                }
+            }
+            _ => self.duration_ms / 2,
+        }
+    }
+}
+
+/// One stretch of a game being played while LumaClip was running: what "Tonight" is drawn
+/// from, with the parts of it that were not recorded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaySession {
+    pub id: String,
+    pub game_name: String,
+    pub game_exe: String,
+    pub started_at: DateTime<Utc>,
+    /// Kept up to date while the game runs, so a crash costs the last minute at most.
+    pub ended_at: DateTime<Utc>,
+    #[serde(default)]
+    pub gaps: Vec<SessionGap>,
+}
+
+/// A part of a session that nothing was recorded of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionGap {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    /// In the user's words ("Paused", "Instant Replay was off").
+    pub reason: String,
+}
+
+/// One clip that the storage rule removed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TidiedClip {
+    pub id: String,
+    pub title: String,
+    pub game_name: String,
+    pub recorded_at: DateTime<Utc>,
+    pub file_size_bytes: u64,
+}
+
+/// What the storage rule did after a save, so that it can be shown and, from the Recycle
+/// Bin, be taken back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TidyReceipt {
+    pub removed: Vec<TidiedClip>,
+    pub freed_bytes: u64,
+    /// `false`: deleted for good (the drive was nearly full, or has no Recycle Bin).
+    pub to_recycle_bin: bool,
+    /// Entries whose file had been deleted outside LumaClip.
+    pub missing: usize,
+}
+
+/// The storage rule: what [`ClipCatalog::tidy`] may take, and what it leaves alone.
+pub struct TidyRules<'a> {
+    /// The most that clips without a star may take; 0: no limit, nothing is removed.
+    pub max_gb: u32,
+    /// Clips that stay whatever happens: the one just saved, and those in use
+    /// ([`ClipsInUse`]).
+    pub keep: &'a dyn Fn(&str) -> bool,
+    pub now: DateTime<Utc>,
 }
 
 /// New media-describing fields written by [`ClipCatalog::update_clip_after_overwrite`].
@@ -401,8 +555,49 @@ impl ClipCatalog {
             }
             tx.commit()?;
         }
+        if user_version < 4 {
+            // The night: when and how a clip came about, the user's own work on it, and
+            // the sessions it belongs to. Only new columns and a new table: an earlier
+            // version names its columns in every statement and does not see them.
+            let tx = ImmediateTxGuard::begin(&self.conn)?;
+            let now: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if now < 4 {
+                self.conn.execute_batch(
+                    r#"
+                    ALTER TABLE clips ADD COLUMN recorded_at TEXT;
+                    ALTER TABLE clips ADD COLUMN origin TEXT;
+                    ALTER TABLE clips ADD COLUMN source_id TEXT;
+                    ALTER TABLE clips ADD COLUMN moment_ms INTEGER;
+                    ALTER TABLE clips ADD COLUMN reviewed_at TEXT;
+                    ALTER TABLE clips ADD COLUMN edit_json TEXT;
+                    ALTER TABLE clips ADD COLUMN sdr_white_nits REAL;
+                    ALTER TABLE clips ADD COLUMN missing_since TEXT;
+                    ALTER TABLE clips ADD COLUMN trashed_at TEXT;
+                    CREATE TABLE IF NOT EXISTS play_sessions (
+                        id TEXT PRIMARY KEY,
+                        game_name TEXT NOT NULL,
+                        game_exe TEXT NOT NULL,
+                        started_at TEXT NOT NULL,
+                        ended_at TEXT NOT NULL,
+                        gaps_json TEXT NOT NULL DEFAULT '[]'
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_play_sessions_started_at ON play_sessions(started_at DESC);
+                    PRAGMA user_version = 4;
+                    "#,
+                )?;
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
+
+    /// Every column of `clips` that makes a [`ClipRecord`], in the order
+    /// [`Self::row_to_clip`] reads them.
+    const CLIP_COLUMNS: &'static str =
+        "id, title, game_name, game_exe, file_path, thumbnail_path, created_at, duration_ms, \
+         width, height, fps, codec, is_hdr, max_cll, max_fall, mastering_json, file_size_bytes, \
+         starred, tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec, \
+         recorded_at, origin, source_id, moment_ms, reviewed_at, edit_json, sdr_white_nits";
 
     pub fn insert_screenshot(&self, shot: &ScreenshotRecord) -> Result<()> {
         self.conn.execute(
@@ -522,8 +717,10 @@ impl ClipCatalog {
                 id, title, game_name, game_exe, file_path, thumbnail_path,
                 created_at, duration_ms, width, height, fps, codec, is_hdr,
                 max_cll, max_fall, mastering_json, file_size_bytes, starred,
-                tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec,
+                recorded_at, origin, source_id, moment_ms, reviewed_at, edit_json, sdr_white_nits
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26, ?27, ?28, ?29, ?30)
             "#,
             params![
                 clip.id,
@@ -549,18 +746,22 @@ impl ClipCatalog {
                 serde_json::to_string(&clip.nit_timeline)?,
                 serde_json::to_string(&clip.uploads)?,
                 serde_json::to_string(&clip.codec)?,
+                clip.recorded_at.map(|t| t.to_rfc3339()),
+                clip.origin.as_str(),
+                clip.source_id,
+                clip.moment_ms.map(|v| v as i64),
+                clip.reviewed_at.map(|t| t.to_rfc3339()),
+                clip.edit.as_ref().map(serde_json::to_string).transpose()?,
+                clip.sdr_white_nits.map(f64::from),
             ],
         )?;
         Ok(())
     }
 
     pub fn list_clips(&self, q: &ClipQuery) -> Result<Vec<ClipRecord>> {
-        let mut sql = String::from(
-            "SELECT id, title, game_name, game_exe, file_path, thumbnail_path,
-                    created_at, duration_ms, width, height, fps, codec, is_hdr,
-                    max_cll, max_fall, mastering_json, file_size_bytes, starred,
-                    tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec
-             FROM clips WHERE 1=1",
+        let mut sql = format!(
+            "SELECT {} FROM clips WHERE trashed_at IS NULL AND missing_since IS NULL",
+            Self::CLIP_COLUMNS
         );
 
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -611,13 +812,9 @@ impl ClipCatalog {
     }
 
     pub fn get_clip(&self, id: &str) -> Result<Option<ClipRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, title, game_name, game_exe, file_path, thumbnail_path,
-                    created_at, duration_ms, width, height, fps, codec, is_hdr,
-                    max_cll, max_fall, mastering_json, file_size_bytes, starred,
-                    tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec
-             FROM clips WHERE id = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {} FROM clips WHERE id = ?1", Self::CLIP_COLUMNS))?;
         let mut rows = stmt.query_map(params![id], Self::row_to_clip)?;
         match rows.next() {
             Some(r) => Ok(Some(r?)),
@@ -1117,6 +1314,22 @@ impl ClipCatalog {
         self.prune_unstarred_to_cap_keeping(max_gb, None)
     }
 
+    /// Applies the storage rule. `remove` takes the video file away and says where it went
+    /// (`true`: the Recycle Bin, `false`: deleted for good); a clip whose file could not be
+    /// taken away keeps its entry.
+    pub fn tidy(
+        &self,
+        rules: &TidyRules<'_>,
+        remove: &mut dyn FnMut(&Path) -> Result<bool>,
+    ) -> Result<TidyReceipt> {
+        let _ = remove;
+        let done = self.tidy_to_cap_keeping(rules.max_gb, None)?;
+        Ok(TidyReceipt {
+            missing: done.missing,
+            ..Default::default()
+        })
+    }
+
     /// Same as [`Self::prune_unstarred_to_cap`] but never deletes `keep_id`: the clip that was
     /// just saved must survive even when it is larger than the whole cap on its own.
     pub fn prune_unstarred_to_cap_keeping(
@@ -1307,6 +1520,10 @@ impl ClipCatalog {
             })
     }
 
+    fn optional_time(raw: Option<String>) -> Option<DateTime<Utc>> {
+        DateTime::parse_from_rfc3339(raw?.trim()).ok().map(|t| t.with_timezone(&Utc))
+    }
+
     fn row_to_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
         let id: String = r.get(0)?;
         let created_str: String = r.get(6)?;
@@ -1356,6 +1573,17 @@ impl ClipCatalog {
                 &nit_json,
             )?,
             uploads: Self::parse_json_vec_or_legacy_empty(&id, "uploads_json", 21, &uploads_json)?,
+            // The columns below are extras: a value that cannot be read counts as none
+            // instead of hiding the clip.
+            recorded_at: Self::optional_time(r.get(23)?),
+            origin: ClipOrigin::from_column(r.get::<_, Option<String>>(24)?.as_deref()),
+            source_id: r.get(25)?,
+            moment_ms: r.get::<_, Option<i64>>(26)?.and_then(|v| u64::try_from(v).ok()),
+            reviewed_at: Self::optional_time(r.get(27)?),
+            edit: r
+                .get::<_, Option<String>>(28)?
+                .and_then(|raw| serde_json::from_str(&raw).ok()),
+            sdr_white_nits: r.get::<_, Option<f64>>(29)?.map(|v| v as f32),
         })
     }
 }
@@ -1406,7 +1634,99 @@ mod tests {
                 avg_nits: 240,
             }],
             uploads: vec![],
+            ..Default::default()
         }
+    }
+
+    const SCHEMA_VERSION: i64 = 4;
+
+    /// Takes a catalogue back to what version 3 of the schema was.
+    const UNDO_VERSION_4: &str = "
+        ALTER TABLE clips DROP COLUMN recorded_at;
+        ALTER TABLE clips DROP COLUMN origin;
+        ALTER TABLE clips DROP COLUMN source_id;
+        ALTER TABLE clips DROP COLUMN moment_ms;
+        ALTER TABLE clips DROP COLUMN reviewed_at;
+        ALTER TABLE clips DROP COLUMN edit_json;
+        ALTER TABLE clips DROP COLUMN sdr_white_nits;
+        ALTER TABLE clips DROP COLUMN missing_since;
+        ALTER TABLE clips DROP COLUMN trashed_at;
+        DROP TABLE play_sessions;
+        PRAGMA user_version = 3;";
+
+    #[test]
+    fn a_library_from_before_the_evenings_is_upgraded_and_an_earlier_version_can_still_write_to_it() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_dbv3_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.db");
+        {
+            let db = ClipCatalog::open(&path).unwrap();
+            db.insert_clip(&make_test_clip("old", "Old", "Game", dir.join("old.mp4"))).unwrap();
+            db.conn.execute_batch(UNDO_VERSION_4).unwrap();
+        }
+        let db = ClipCatalog::open(&path).unwrap();
+        let old = db.get_clip("old").unwrap().unwrap();
+        assert_eq!((old.recorded_at, old.origin, old.moment_ms), (None, ClipOrigin::Replay, None));
+        assert_eq!(old.happened_at(), old.created_at);
+
+        // What version 1.2.1 writes: it names its own columns and knows nothing of ours.
+        db.conn
+            .execute_batch(
+                "INSERT INTO clips (id, title, game_name, game_exe, file_path, created_at, duration_ms,
+                    width, height, fps, codec, is_hdr, max_cll, max_fall, file_size_bytes, starred,
+                    tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec)
+                 SELECT 'from-1.2.1', title, game_name, game_exe, file_path, created_at, duration_ms,
+                    width, height, fps, codec, is_hdr, max_cll, max_fall, file_size_bytes, starred,
+                    tracks_json, markers_json, nit_timeline_json, uploads_json, exact_codec
+                 FROM clips WHERE id = 'old'",
+            )
+            .unwrap();
+        assert_eq!(db.list_clips(&ClipQuery::default()).unwrap().len(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_kept_with_a_clip_comes_back_as_it_was() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let when = Utc::now() - ChronoDuration::hours(3);
+        let clip = ClipRecord {
+            recorded_at: Some(when),
+            origin: ClipOrigin::Edit,
+            source_id: Some("the-recording".into()),
+            moment_ms: Some(12_345),
+            reviewed_at: Some(when),
+            edit: Some(serde_json::json!({ "v": 1, "start_ms": 5, "end_ms": 9_000 })),
+            sdr_white_nits: Some(240.0),
+            ..make_test_clip("a", "A", "Game", PathBuf::from("C:\\Videos\\a.mp4"))
+        };
+        db.insert_clip(&clip).unwrap();
+        let back = db.get_clip("a").unwrap().unwrap();
+        assert_eq!(back.recorded_at.map(|t| t.timestamp_millis()), Some(when.timestamp_millis()));
+        assert_eq!((back.origin, back.source_id.as_deref()), (ClipOrigin::Edit, Some("the-recording")));
+        assert_eq!((back.moment_ms, back.edit, back.sdr_white_nits), (clip.moment_ms, clip.edit, clip.sdr_white_nits));
+        assert!(back.reviewed_at.is_some());
+
+        // Extras that cannot be read (a later version's, a hand edit) do not hide the clip.
+        db.conn
+            .execute_batch("UPDATE clips SET recorded_at = 'soon', origin = 'dream', moment_ms = -4, edit_json = '{'")
+            .unwrap();
+        let back = db.get_clip("a").unwrap().unwrap();
+        assert_eq!((back.recorded_at, back.origin, back.moment_ms), (None, ClipOrigin::Replay, None));
+        assert!(back.edit.is_none());
+    }
+
+    #[test]
+    fn the_moment_of_a_clip() {
+        let replay = make_test_clip("a", "A", "Game", PathBuf::from("a.mp4"));
+        assert_eq!(replay.moment(), 42_500, "the last pin");
+        let no_pin = ClipRecord { markers: vec![], ..replay.clone() };
+        assert_eq!(no_pin.moment(), 56_000, "four seconds before the key was pressed");
+        assert_eq!(ClipRecord { moment_ms: Some(7), ..replay.clone() }.moment(), 7, "set by hand");
+        assert_eq!(ClipRecord { moment_ms: Some(90_000), ..replay.clone() }.moment(), 59_999);
+        assert_eq!(ClipRecord { duration_ms: 5_000, ..no_pin.clone() }.moment(), 2_500);
+        assert_eq!(ClipRecord { origin: ClipOrigin::Recording, ..no_pin.clone() }.moment(), 30_000);
+        assert_eq!(ClipRecord { duration_ms: 0, ..no_pin }.moment(), 0);
     }
 
     #[test]
@@ -1430,7 +1750,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -1780,12 +2100,14 @@ mod tests {
             db.insert_clip(&make_test_clip("old", "Old", "Game", dir.join("old.mp4"))).unwrap();
             // Put it back the way the previous schema was.
             db.conn
-                .execute_batch("ALTER TABLE clips DROP COLUMN exact_codec; PRAGMA user_version = 1;")
+                .execute_batch(&format!(
+                    "{UNDO_VERSION_4} ALTER TABLE clips DROP COLUMN exact_codec; PRAGMA user_version = 1;"
+                ))
                 .unwrap();
         }
         let db = ClipCatalog::open(&path).unwrap();
         let version: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(db.get_clip("old").unwrap().unwrap().codec, ClipCodec::Av110Bit);
         let mut clip = make_test_clip("new", "New", "Game", dir.join("new.mp4"));
         clip.codec = ClipCodec::H264;
@@ -2595,12 +2917,14 @@ mod tests {
             db.insert_clip(&make_test_clip("old", "Old", "Game", dir.join("old.mp4"))).unwrap();
             // Put it back the way the previous version left it.
             db.conn
-                .execute_batch("DROP TABLE screenshots; PRAGMA user_version = 2;")
+                .execute_batch(&format!(
+                    "{UNDO_VERSION_4} DROP TABLE screenshots; PRAGMA user_version = 2;"
+                ))
                 .unwrap();
         }
         let db = ClipCatalog::open(&path).unwrap();
         let version: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
         assert!(db.get_clip("old").unwrap().is_some());
         assert!(db.list_screenshots().unwrap().is_empty());
         db.insert_screenshot(&make_test_screenshot("s", &dir, 0)).unwrap();

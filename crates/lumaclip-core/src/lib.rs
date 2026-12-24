@@ -2,6 +2,7 @@ pub mod config;
 pub mod db;
 pub mod frame;
 pub mod hdr;
+pub mod in_use;
 pub mod ipc;
 
 use anyhow::{Context, Result};
@@ -14,6 +15,7 @@ pub use config::*;
 pub use db::*;
 pub use frame::*;
 pub use hdr::*;
+pub use in_use::*;
 pub use ipc::*;
 
 /// Validates that a clip/webhook/marker ID is safe for path construction and database keys.
