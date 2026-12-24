@@ -26,7 +26,9 @@ pub use pictures::{
     try_load_cached_filmstrip_frames, StripFrame,
 };
 pub use still::{write_still, WrittenStill};
-pub use tonemap::{ToneMapAlgorithm, ToneMapParams};
+pub use tonemap::{
+    ToneMapAlgorithm, ToneMapParams, LOOK_BRIGHTER, LOOK_NATURAL, LOOK_VIVID,
+};
 
 use anyhow::{anyhow, Context, Result};
 use lumaclip_core::ClipCodec;
