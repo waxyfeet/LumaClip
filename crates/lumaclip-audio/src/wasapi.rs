@@ -1,5 +1,5 @@
 use crate::mf_aac::{ComInitGuard, MfAacEncoder};
-use crate::process_tree::{find_root_pid_for_executable, resolve_root_pid};
+use crate::process_tree::{resolve_root_pid, running_programs};
 use crate::resampler::{AudioResampler, ChannelFormat};
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{Sender, TrySendError};
@@ -666,6 +666,10 @@ impl AudioTimelineClock {
     }
 }
 
+fn first_running(exes: &[String]) -> Option<(u32, String)> {
+    running_programs(exes).ok()?.into_iter().next()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WatchedProcessState {
     game_pid: u32,
@@ -709,7 +713,7 @@ fn open_game_render_fallback(
     track_name: &Arc<str>,
     last_warn_at: &mut Option<Instant>,
 ) -> (Result<IAudioClient>, WatchedProcessState) {
-    let voice_pid = find_root_pid_for_executable(voice_exes).map(|(p, _)| p);
+    let voice_pid = first_running(voice_exes).map(|(p, _)| p);
     if let Some(vp) = voice_pid {
         match activate_process_loopback(vp, false) {
             Ok(c) => {
@@ -832,7 +836,7 @@ fn run_track_loop(
                 }
             }
             AudioTrackTarget::VoiceApps(exes) => {
-                if let Some((root_pid, exe)) = find_root_pid_for_executable(exes) {
+                if let Some((root_pid, exe)) = first_running(exes) {
                     if last_logged_voice_pid != Some(root_pid) {
                         tracing::debug!(
                             "Track {track_name}: attached to {exe} root PID {root_pid}"
@@ -890,7 +894,7 @@ fn run_track_loop(
                 } else {
                     // DxgiMonitor / desktop standby mode: capture system loopback excluding
                     // active voice app tree (if running) or LumaClip's own PID tree.
-                    let voice_pid = find_root_pid_for_executable(&voice_exes).map(|(p, _)| p);
+                    let voice_pid = first_running(&voice_exes).map(|(p, _)| p);
                     let exclude_pid = voice_pid.unwrap_or_else(std::process::id);
                     match activate_process_loopback(exclude_pid, false) {
                         Ok(c) => (
@@ -1344,7 +1348,7 @@ fn pump_wasapi_client(
                 match target {
                     AudioTrackTarget::VoiceApps(exes) => {
                         let current_voice_pid =
-                            find_root_pid_for_executable(exes).map(|(p, _)| p);
+                            first_running(exes).map(|(p, _)| p);
                         if current_voice_pid != watched.voice_pid {
                             tracing::debug!(
                                 "Track {track_name}: voice PID changed ({:?} -> {:?}), re-attaching",
@@ -1356,7 +1360,7 @@ fn pump_wasapi_client(
                     }
                     AudioTrackTarget::OtherDesktop(_) if watched.game_pid == 0 => {
                         let current_voice_pid =
-                            find_root_pid_for_executable(voice_exes).map(|(p, _)| p);
+                            first_running(voice_exes).map(|(p, _)| p);
                         if current_voice_pid != watched.voice_pid {
                             break;
                         }
