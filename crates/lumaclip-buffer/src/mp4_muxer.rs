@@ -1,5 +1,5 @@
 use crate::replay::{whole_ms, ClipGap, PieceInfo, StreamFormat, WhiteLevels, CUT_GAP_US};
-use crate::ring::{GopChunk, StoredAudioPacket};
+use crate::ring::{GopChunk, ReplaySnapshot, StoredAudioPacket};
 use anyhow::{anyhow, Context, Result};
 use lumaclip_core::{
     AudioTrackMeta, HdrLightStats, HighlightMarker, MasteringDisplayMetadata, PerSecondNitSample,
@@ -46,6 +46,9 @@ pub struct MuxResult {
     pub gops_muxed: usize,
     /// The breaks in the recording that are cut out of the clip, oldest first.
     pub gaps: Vec<ClipGap>,
+    /// Footage of the replay that could not be read any more: the recorder had written over
+    /// it already, or the drive failed. It is missing at the beginning, or is one of `gaps`.
+    pub unreadable_ms: u64,
     /// How bright Windows showed white for most of the clip (HDR only).
     pub sdr_white_nits: Option<f32>,
     /// When the clip ends, on the clock of the time stamps.
@@ -568,9 +571,25 @@ pub fn mux_gop_reader_to_mp4<G: Borrow<GopChunk>>(
         nit_timeline: clip.nit_timeline,
         gops_muxed: clip.pieces,
         gaps: clip.clock.gaps,
+        unreadable_ms: 0,
         sdr_white_nits: clip.white_levels.longest(),
         end_pts_us: clip.clock.end_us.unwrap_or_default(),
         timings,
+    })
+}
+
+/// Writes a replay into an MP4 file. A piece that cannot be read any more is missing from it,
+/// and nothing else ([`MuxResult::unreadable_ms`]).
+pub fn mux_replay_to_mp4(
+    replay: &ReplaySnapshot,
+    aac_bitrate_kbps: u32,
+    output_path: &Path,
+) -> Result<MuxResult> {
+    let mut pieces = replay.read();
+    let result = mux_gop_reader_to_mp4(replay.len(), &mut pieces, aac_bitrate_kbps, output_path)?;
+    Ok(MuxResult {
+        unreadable_ms: pieces.unreadable_ms(),
+        ..result
     })
 }
 

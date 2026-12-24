@@ -2,10 +2,14 @@ pub mod mp4_muxer;
 mod replay;
 pub mod ring;
 
-pub use mp4_muxer::{mux_gop_reader_to_mp4, mux_gops_to_mp4, MuxResult, MuxTimings};
+pub use mp4_muxer::{
+    is_unfinished_output, mux_gop_reader_to_mp4, mux_gops_to_mp4, mux_replay_to_mp4, MuxResult,
+    MuxTimings,
+};
 pub use replay::{ClipGap, LeftOut, LeftOutWhy, ReplayNotes};
 pub use ring::{
-    count_readable_spill_gops, scan_spill_gops, SpillReadFailure, SpillScan, free_space_bytes, crc32_ieee, filter_latest_consistent_epoch, open_split, DiskSlot,
-    GopChunk, GopSpillFile,
-    GopSpillIter, ReplayRing, RingSnapshotter, RingWriter, SlotReader, StoredAudioPacket, StoredVideoPacket,
+    count_readable_spill_gops, crc32_ieee, delete_ring_files, free_space_bytes, open_split,
+    scan_spill_gops, GopChunk, GopSpillFile, GopSpillIter, ReplayOrder, ReplayPieces,
+    ReplaySnapshot, RingSnapshotter, RingWriter, SpillPart, SpillReadFailure, SpillScan,
+    StoredAudioPacket, StoredVideoPacket,
 };

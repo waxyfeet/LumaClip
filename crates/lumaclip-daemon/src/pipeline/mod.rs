@@ -35,9 +35,9 @@ use chrono::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket, LaneStatus};
 use lumaclip_buffer::{
-    free_space_bytes, mux_gop_reader_to_mp4, open_split, scan_spill_gops, GopChunk, GopSpillFile,
-    GopSpillIter, RingSnapshotter, RingWriter, SpillReadFailure, SpillScan, StoredAudioPacket,
-    StoredVideoPacket,
+    free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split, scan_spill_gops,
+    GopChunk, GopSpillFile, GopSpillIter, ReplaySnapshot, RingSnapshotter, RingWriter,
+    SpillReadFailure, SpillScan, StoredAudioPacket, StoredVideoPacket,
 };
 use crate::game_detect::{desktop_ui_framework_now, GameQualifier};
 use lumaclip_capture::{

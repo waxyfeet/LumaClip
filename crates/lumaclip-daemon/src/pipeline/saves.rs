@@ -30,6 +30,10 @@ pub(super) fn spawn_replay_save_job(
 ) -> Option<JoinHandle<()>> {
     let reply_on_spawn_err = reply.clone();
     let ui_on_spawn_err = ui_notifier.clone();
+    // Ordered here, on the thread that sends the footage off: from now on neither another
+    // game nor the end of the recorder can take it away from this save.
+    let (last_gop, timeout) = wait_for_gop.unzip();
+    let order = snapshotter.order_replay(duration_secs, last_gop);
     match thread::Builder::new()
         .name("lumaclip-save-muxer".into())
         .spawn(move || {
@@ -42,18 +46,10 @@ pub(super) fn spawn_replay_save_job(
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // The partial GOP flushed by the SaveReplay handler travels through the ring
                 // I/O thread; give it a moment to be committed so the snapshot includes it.
-                if let Some((gop_id, timeout)) = wait_for_gop {
-                    if !snapshotter.wait_for_gop(gop_id, timeout) {
-                        tracing::warn!(
-                            "Save Replay: GOP {gop_id} was not committed to the ring within {} ms; saving what is already buffered",
-                            timeout.as_millis()
-                        );
-                    }
-                }
+                let replay = order.wait(timeout.unwrap_or_default());
                 waited = requested.elapsed();
                 execute_replay_save_job(
-                    &snapshotter,
-                    duration_secs,
+                    &replay,
                     &game_name,
                     &game_exe,
                     &cfg,
@@ -293,8 +289,7 @@ pub(super) fn build_unique_clip_dest(
 }
 
 pub(super) fn execute_replay_save_job(
-    snapshotter: &RingSnapshotter,
-    duration_secs: u32,
+    replay: &ReplaySnapshot,
     game_name: &str,
     game_exe: &str,
     cfg: &AppConfig,
@@ -304,67 +299,12 @@ pub(super) fn execute_replay_save_job(
     let clip_id = Uuid::new_v4().to_string();
     let (now, mp4_path) = build_unique_clip_dest(&clip_id, game_name, cfg)?;
 
-    // Dispatch on the ring's real backend, not the configured one: after a failed disk-ring
-    // open the recorder buffers in RAM while the config still says DiskCircular.
-    let mux = match snapshotter.mode() {
-        RingStorageMode::DiskCircular => {
-            let slots = snapshotter.snapshot_slots(duration_secs)?;
-            if slots.is_empty() {
-                return Err(anyhow!(
-                    "Replay buffer is still filling — try again in 2 seconds"
-                ));
-            }
-            let mux_slots = |slots: Vec<_>| {
-                mux_newest_run(
-                    slots.len(),
-                    |start| {
-                        let mut reader = snapshotter.slot_reader()?;
-                        mux_gop_reader_to_mp4(
-                            slots.len() - start,
-                            slots[start..].iter().map(|slot| reader.read(slot)),
-                            cfg.audio.aac_bitrate_kbps,
-                            &mp4_path,
-                        )
-                    },
-                    |mux| mux.gops_muxed,
-                )
-            };
-            match mux_slots(slots) {
-                Ok(mux) => mux,
-                Err(first_err) => {
-                    // The recorder keeps writing while a save reads: on a nearly full ring
-                    // the oldest slot of the snapshot can be overwritten before it is read.
-                    // A fresh snapshot no longer contains that slot, so try once more.
-                    tracing::warn!("Replay save failed ({first_err:#}); retrying with a fresh snapshot");
-                    let slots = snapshotter.snapshot_slots(duration_secs)?;
-                    if slots.is_empty() {
-                        return Err(first_err);
-                    }
-                    mux_slots(slots)?
-                }
-            }
-        }
-        RingStorageMode::RamOnly => {
-            let gops = snapshotter.snapshot_last(duration_secs)?;
-            if gops.is_empty() {
-                return Err(anyhow!(
-                    "Replay buffer is still filling — try again in 2 seconds"
-                ));
-            }
-            mux_newest_run(
-                gops.len(),
-                |start| {
-                    mux_gop_reader_to_mp4(
-                        gops.len() - start,
-                        gops[start..].iter().map(Ok),
-                        cfg.audio.aac_bitrate_kbps,
-                        &mp4_path,
-                    )
-                },
-                |mux| mux.gops_muxed,
-            )?
-        }
-    };
+    if replay.is_empty() {
+        return Err(anyhow!(
+            "Replay buffer is still filling — try again in 2 seconds"
+        ));
+    }
+    let mux = mux_replay_to_mp4(replay, cfg.audio.aac_bitrate_kbps, &mp4_path)?;
 
     finalize_saved_clip(
         clip_id,
@@ -377,26 +317,6 @@ pub(super) fn execute_replay_save_job(
         paths,
         ui_notifier,
     )
-}
-
-/// A replay is about the newest footage. The muxer ends a file where the recording changes
-/// size, codec or HDR state, so when the buffer spans such a change the file is written
-/// again from that point, until it holds the newest run. `mux(start)` muxes the GOPs from
-/// index `start` on and `muxed` says how many of them the file took.
-pub(super) fn mux_newest_run<R>(
-    total: usize,
-    mut mux: impl FnMut(usize) -> Result<R>,
-    muxed: impl Fn(&R) -> usize,
-) -> Result<R> {
-    let mut start = 0usize;
-    loop {
-        let res = mux(start)?;
-        let taken = muxed(&res);
-        if taken == 0 || start + taken >= total {
-            return Ok(res);
-        }
-        start += taken;
-    }
 }
 
 /// Which half of saving a spill failed. Attached to the error as context.
