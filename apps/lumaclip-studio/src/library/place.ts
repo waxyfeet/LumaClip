@@ -63,6 +63,8 @@ export const memory = {
   blocks: new Map<string, string>(),
   /** Where a selection with Shift begins. */
   pickedFrom: null as string | null,
+  /** How everything stood before something was looked for; `then`: the keyboard's card after that. */
+  before: null as { scroll: number; current: string | null; then: string | null } | null,
 };
 
 /** Blocks of cards that are on the page; the others only keep their room. */
@@ -79,21 +81,32 @@ export const cardOf = (key: string) => document.querySelector<HTMLElement>(`[dat
 export const focusedCard = (): string | null =>
   document.activeElement?.closest<HTMLElement>("[data-card]")?.dataset.card ?? null;
 
-/** Gives a card the keyboard, wherever it is, and leaves the page as it stands. */
-export function giveKeyboard(key: string) {
+/** Puts a card on the page, wherever it is, and gives its element. */
+function fetchCard(key: string): HTMLElement | null {
   const block = memory.blocks.get(key);
   flushSync(() => {
     if (block && !blocks.get().has(block)) blocks.set(new Set(blocks.get()).add(block));
     move({ current: key });
   });
-  cardOf(key)?.querySelector<HTMLElement>("[data-open]")?.focus({ preventScroll: true });
+  return cardOf(key);
 }
 
-/** The same, and brings the card into sight. */
+/** Gives a card the keyboard and leaves the page as it stands. */
+export const giveKeyboard = (key: string) =>
+  fetchCard(key)?.querySelector<HTMLElement>("[data-open]")?.focus({ preventScroll: true });
+
+/** Gives a card the keyboard and brings it into sight. */
 export function goTo(key: string | null, scroll: ScrollLogicalPosition = "nearest") {
   if (!key) return;
   giveKeyboard(key);
   cardOf(key)?.scrollIntoView({ block: scroll });
+}
+
+/** Brings a card into sight. It gets the keyboard only when that is at the cards or nowhere. */
+export function showCard(key: string) {
+  const at = document.activeElement;
+  if (!at || at === document.body || at.closest(".lib-list")) goTo(key, "center");
+  else fetchCard(key)?.scrollIntoView({ block: "center" });
 }
 
 /** An arrow key: from the card with the keyboard, else from the one that had it last. */

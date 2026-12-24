@@ -9,9 +9,9 @@
 .lib-grid {
   /* What is not in sight is not drawn, and its height is known before it is. The room
      around it is for outlines and the edge of a pile, which would be cut off. */
-  --height: calc(var(--rows) * (var(--card) + 22px) - 22px + 28px);
+  --inside: calc(var(--rows) * (var(--card) + 22px) - 22px);
   content-visibility: auto;
-  contain-intrinsic-size: auto var(--height);
+  contain-intrinsic-size: auto var(--inside);
   padding: 14px;
   margin: -14px;
 }
@@ -19,7 +19,7 @@
   margin-top: -6px;
 }
 .lib-grid.is-far {
-  height: var(--height);
+  height: calc(var(--inside) + 28px);
 }
 
 .lib-card {
@@ -145,7 +145,7 @@
   height: 32px;
   padding: 0 10px;
   font-size: 13px;
-  background: rgb(9 10 12 / 0.92);
+  background: var(--ground);
 }
 .lib-over .btn:hover,
 .lib-over .btn[aria-expanded="true"] {
@@ -157,7 +157,8 @@
 .lib-over .btn.job {
   flex: 0 1 auto;
 }
-.lib-over .btn.job.working {
+/* While it works, and for what to do next, it has the whole width. */
+.lib-over .btn.job:not(.idle) {
   flex: 1;
 }
 .lib-over .btn span {
@@ -169,7 +170,6 @@
   flex: none;
   width: 32px;
   padding: 0;
-  margin-left: auto;
 }
 
 /* Below the picture: always as tall, whatever is known about the clip. */

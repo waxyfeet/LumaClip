@@ -9,13 +9,13 @@ import { Evening } from "./Evening";
 import { Find } from "./Find";
 import { KeysDialog } from "./KeysDialog";
 import { Lines } from "./Lines";
-import { giveKeyboard, memory, move, place, settle, usePlace } from "./place";
+import { giveKeyboard, isFiltered, memory, move, place, settle, showCard, usePlace } from "./place";
 import { watchPreview } from "./preview";
 import { CARD_GAP, look, useGrid } from "./sight";
 import { Side } from "./Side";
 import { useLibraryKeys } from "./useLibraryKeys";
 import { useMinute } from "./useMinute";
-import { useShelves } from "./useShelves";
+import { useShelves, type Shown } from "./useShelves";
 import "./library.css";
 import "./card.css";
 import "./side.css";
@@ -26,24 +26,21 @@ export function Library() {
   const [keys, setKeys] = useState(false);
   const now = new Date(useMinute() * 60_000);
   const today = eveningOf(now);
-  const { shelves, query, game, starred } = useShelves(today);
+  const shown = useShelves(today);
+  const { shelves, query, game, starred } = shown;
   const grid = useGrid(list);
   const pile = usePlace((p) => p.pile);
   const picking = usePlace((p) => p.picked.size > 0);
   const loaded = useLibrary((l) => l.loaded);
   const isEmpty = useLibrary((l) => l.clips.length === 0);
   const found = shelves.reduce((sum, s) => sum + s.clips.length, 0);
-  const whole = !query && !game && !starred;
+  const whole = !isFiltered(shown);
   const columns = grid?.columns ?? 0;
 
   useLibraryKeys(() => setKeys(true));
   useVisible();
   useComeBack(list, columns > 0);
-  useLayoutEffect(() => {
-    if (columns === 0) return;
-    settle(shelves, columns);
-    look();
-  }, [shelves, columns, pile]);
+  useStanding(list, shown, columns, pile);
   // The filter of a game whose last clip has gone would show nothing for ever.
   useEffect(() => {
     if (game && loaded && !library.get().clips.some((c) => c.game_name === game)) move({ game: null });
@@ -113,6 +110,42 @@ function useVisible() {
       void setLibraryVisible(false).catch(console.error);
     };
   }, []);
+}
+
+/**
+ * Keeps in step with the cards as they stand. What is looked for begins at the top. When
+ * the search is over, the list is where it was before, or at the clip that was found.
+ */
+function useStanding(
+  list: React.RefObject<HTMLElement | null>,
+  { shelves, query, game, starred }: Shown,
+  columns: number,
+  pile: readonly string[] | null
+) {
+  const filter = JSON.stringify([query, game, starred]);
+  const last = useRef(filter);
+  useLayoutEffect(() => {
+    if (columns === 0) return;
+    const { current } = place.get();
+    const { scroll } = memory;
+    settle(shelves, columns);
+    if (last.current !== filter && list.current) {
+      last.current = filter;
+      const { before } = memory;
+      const now = place.get().current;
+      if (isFiltered({ query, game, starred })) {
+        list.current.scrollTop = 0;
+        memory.before = { scroll: before?.scroll ?? scroll, current: before ? before.current : current, then: now };
+      } else if (before) {
+        memory.before = null;
+        const isFound = now !== null && now !== before.then;
+        list.current.scrollTop = before.scroll;
+        if (!isFound) move({ current: before.current });
+        else queueMicrotask(() => showCard(now));
+      }
+    }
+    look();
+  }, [list, shelves, filter, columns, pile, query, game, starred]);
 }
 
 /** Back from a clip the Library stands as it was left, with the keyboard at the same card. */

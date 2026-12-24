@@ -1,35 +1,46 @@
 // What is in sight of the list of evenings, and what is near enough to be put on the page.
 import { useLayoutEffect, useState, type RefObject } from "react";
-import { blocks, inSight, memory } from "./place";
+import { blocks, inSight, memory, place } from "./place";
 import { columnsFor } from "./shelf";
 
 /** So far above and below what is seen (in heights of the list) the cards are there already. */
 const NEAR = 1.2;
+/** And from here on they are taken off the page again: a long Library stays as light as a short one. */
+const FAR = 4;
 
 let list: HTMLElement | null = null;
 
 /** After everything that moves the list: scrolling, a jump, other clips, another size. */
 export function look() {
   if (!list) return;
-  memory.scroll = list.scrollTop;
   const { top, bottom, height } = list.getBoundingClientRect();
-  const near = height * NEAR;
-  const seen: string[] = [];
-  const come: string[] = [];
+  const isWithin = (e: Element, screens: number) => {
+    const box = e.getBoundingClientRect();
+    return box.bottom > top - screens * height && box.top < bottom + screens * height;
+  };
+  const before = blocks.get();
+  const now = new Set(before);
+  const seen = new Set<string>();
+  // The card with the keyboard and an open pile stay, wherever they are.
+  const { current, pile } = place.get();
+  const kept = [current, pile?.[0]].map((key) => key && memory.blocks.get(key));
+  for (const block of list.querySelectorAll<HTMLElement>(".lib-grid:not(.is-far)")) {
+    const id = block.dataset.block!;
+    if (!isWithin(block, FAR) && !kept.includes(id)) now.delete(id);
+  }
   for (const section of list.querySelectorAll<HTMLElement>("[data-evening]")) {
-    const box = section.getBoundingClientRect();
-    if (box.bottom < top - near) continue;
-    if (box.top > bottom + near) break;
-    if (box.bottom > top && box.top < bottom) seen.push(section.dataset.evening!);
+    if (!isWithin(section, NEAR)) continue;
+    if (isWithin(section, 0)) seen.add(section.dataset.evening!);
     for (const block of section.querySelectorAll<HTMLElement>(".is-far")) {
-      const at = block.getBoundingClientRect();
-      if (at.bottom > top - near && at.top < bottom + near) come.push(block.dataset.block!);
+      if (isWithin(block, NEAR)) now.add(block.dataset.block!);
     }
   }
-  if (come.length > 0) blocks.set(new Set([...blocks.get(), ...come]));
-  const before = inSight.get();
-  if (seen.length !== before.size || seen.some((e) => !before.has(e))) inSight.set(new Set(seen));
+  if (!isSame(now, before)) blocks.set(now);
+  if (!isSame(seen, inSight.get())) inSight.set(seen);
 }
+
+const isSame = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+  a.size === b.size && [...a].every((x) => b.has(x));
 
 /** How the cards stand, from the width of the list. The heights are for the style sheet. */
 export interface Grid {
@@ -61,6 +72,7 @@ export function useGrid(ref: RefObject<HTMLElement | null>): Grid | null {
     const scrolled = () => {
       waiting ||= requestAnimationFrame(() => {
         waiting = 0;
+        memory.scroll = element.scrollTop;
         look();
       });
     };
@@ -70,6 +82,8 @@ export function useGrid(ref: RefObject<HTMLElement | null>): Grid | null {
       cancelAnimationFrame(waiting);
       element.removeEventListener("scroll", scrolled);
       list = null;
+      // Coming back begins with what is near.
+      blocks.set(new Set());
     };
   }, [ref]);
   return grid;
