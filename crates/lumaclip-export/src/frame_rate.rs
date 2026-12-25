@@ -127,10 +127,10 @@ pub(crate) fn is_right(video: &Track, kept: &[(f64, f64)], recorded_fps: u32, sl
 
 /// The rate to state where it is not: the one the recorder was set to. A clip from elsewhere
 /// has its average there instead, and if its pictures come faster than that most of the time,
-/// some would be lost.
+/// that counts: at a lower rate some of them would have no place and be lost.
 pub(crate) fn to_state(video: &Track, kept: &[(f64, f64)], recorded_fps: u32) -> f64 {
     let recorded = recorded_fps.max(1) as f64;
-    video.usual_fps(kept).filter(|&usual| usual > recorded * 1.1).unwrap_or(recorded)
+    video.usual_fps(kept).map_or(recorded, |usual| usual.max(recorded))
 }
 
 /// For an encode of the whole track in which every picture has to keep its time, so that no
