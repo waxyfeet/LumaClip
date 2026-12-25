@@ -814,15 +814,19 @@ impl Recorder {
             let has_slept = slept - std::mem::replace(&mut self.slept_us, slept) > 1_000_000;
             self.break_off(if has_slept { "The PC was asleep" } else { "The recorder had stopped" });
         }
-        let Some(camera) = &self.camera else { return Ok(()) };
+        let Some(camera) = &mut self.camera else { return Ok(()) };
         let is_full = self.reel.pictures() >= camera.pictures_in_a_piece();
-        let is_another = camera.needs_another_encoder(&self.cfg.video);
-        if is_full || is_another {
+        let fit = camera.fit(&self.cfg.video, Instant::now());
+        if fit != Fit::Fits {
+            // The monitor has another size. From the first such picture on it has to be known
+            // what else can be seen there.
+            let area = camera.area();
+            self.watch(area.or(self.area));
+        }
+        if is_full || fit == Fit::No {
             self.end_piece(Next::PictureAt(at_us));
         }
-        if is_another {
-            let area = self.camera.as_ref().and_then(Camera::area);
-            self.watch(area.or(self.area));
+        if fit == Fit::No {
             if let (Some(camera), Some(card)) = (&mut self.camera, &self.card) {
                 camera.change_encoder(card, &self.cfg.video)?;
             }
