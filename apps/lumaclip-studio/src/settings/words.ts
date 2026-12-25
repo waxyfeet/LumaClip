@@ -108,6 +108,10 @@ export function waitingText(
   return `${what} from the next game, so that ${kept}.`;
 }
 
+/** Starting the recorder anew now would empty what it keeps of a game, or cut a recording short. */
+export const mayNotStartAgain = ({ game, recording_secs }: Pick<RecorderHealth, "game" | "recording_secs">): boolean =>
+  game !== null || recording_secs !== null;
+
 /** The row an error of the program is about, by what it names. Null: none in particular. */
 export function rowOfError(text: string): RowId | null {
   if (/start with windows/i.test(text)) return "autostart";
