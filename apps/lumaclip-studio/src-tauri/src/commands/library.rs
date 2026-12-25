@@ -9,7 +9,7 @@ use lumaclip_core::{
     on_same_drive, storage_outlook, ClipsInUse, DeletesFinished, KeptClip, StoredClip, TidyReceipt, CLIP_IS_IN_USE,
     UNDO_SECS,
 };
-use lumaclip_daemon::recycle::{self, ForGood};
+use lumaclip_daemon::recycle::{self, Bins, ForGood};
 use std::collections::HashSet;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -40,7 +40,8 @@ pub(crate) struct DeleteBatch {
     /// How many clips Undo brings back: these, and the ones deleted just before, which wait
     /// as long as these do.
     pub(crate) undo_count: u32,
-    /// So many of those will be deleted for good: there is no Recycle Bin for them.
+    /// So many of those will be deleted for good: there is no Recycle Bin for them, or it is
+    /// too small for all of them.
     pub(crate) for_good_count: u32,
     /// `false`: at least one will be deleted for good.
     pub(crate) to_recycle_bin: bool,
@@ -67,8 +68,9 @@ pub(crate) struct StorageOutlook {
     pub(crate) over_bytes: u64,
     /// So many of those are deleted for good.
     pub(crate) over_for_good: u32,
-    /// Why what goes next is deleted for good: "no_bin", "nearly_full" (by the time it goes).
-    /// `None`: it goes to the Recycle Bin, as far as Windows says.
+    /// Why what goes next is deleted for good: "no_bin", "bin_too_small" (for all of it),
+    /// "nearly_full" (by the time it goes). `None`: it goes to the Recycle Bin, as far as
+    /// Windows says.
     pub(crate) for_good: Option<&'static str>,
     /// Clips on other drives: they stay, and do not count.
     pub(crate) elsewhere: u32,
@@ -190,7 +192,8 @@ pub(crate) async fn delete_clips(
     let in_use = state.recorder.clips_in_use.clone();
     in_background(move || {
         let catalog = ClipCatalog::open(&paths.db_file)?;
-        let batch = begin_delete(&catalog, &clip_ids, &in_use, &recycle::has_recycle_bin)?;
+        let mut bins = Bins::default();
+        let batch = begin_delete(&catalog, &clip_ids, &in_use, &mut |file| bins.turns_away(file).is_some())?;
         if !batch.clip_ids.is_empty() {
             finish_when_undo_is_over(app, paths, in_use, batch.token.clone());
         }
@@ -201,12 +204,13 @@ pub(crate) async fn delete_clips(
 
 /// Takes clips out of the Library, apart from those that something is working with or whose
 /// place is away. Finds out for each what will become of its file, so that the user can be
-/// told while there is still Undo.
+/// told while there is still Undo. `goes_for_good` is asked about one file after the other
+/// and takes into account what it has said before.
 fn begin_delete(
     catalog: &ClipCatalog,
     clip_ids: &[String],
     in_use: &ClipsInUse,
-    has_recycle_bin: &dyn Fn(&Path) -> bool,
+    goes_for_good: &mut dyn FnMut(&Path) -> bool,
 ) -> anyhow::Result<DeleteBatch> {
     let wanted: HashSet<&String> = clip_ids.iter().collect();
     let mut clips = catalog.stored_clips()?;
@@ -214,6 +218,10 @@ fn begin_delete(
     let files: Vec<_> = clips.iter().map(|c| (c.id.clone(), c.file_path.clone())).collect();
     let away = unreachable_clips(&files);
 
+    // What was deleted just before goes into the same Recycle Bins, and was promised that.
+    for file in catalog.files_for_the_bin()? {
+        goes_for_good(&file);
+    }
     let mut going = Vec::new();
     let mut kept = Vec::new();
     for clip in clips {
@@ -228,7 +236,7 @@ fn begin_delete(
                 title: clip.title,
                 reason,
             }),
-            None => going.push((clip.id, !has_recycle_bin(&clip.file_path))),
+            None => going.push((clip.id, goes_for_good(&clip.file_path))),
         }
     }
     let token = Uuid::new_v4().to_string();
@@ -343,7 +351,10 @@ fn outlook(mut clips: Vec<StoredClip>, clips_dir: &Path, cap_gb: u32) -> Storage
     let (gone, why) = ask_windows(DRIVES_ANSWER_WITHIN, move || {
         // Of a drive without a bin only once: each answer about a network drive takes long.
         let there_is_one = recycle::has_recycle_bin(&a_clip);
-        deleted_for_good(&going, free_then, &|file| there_is_one && recycle::has_recycle_bin(file))
+        let mut bins = Bins::default();
+        deleted_for_good(&going, free_then, &mut |file| {
+            if there_is_one { bins.turns_away(file) } else { Some(ForGood::NoBin) }
+        })
     })
     .unwrap_or_default();
     StorageOutlook {
@@ -358,6 +369,7 @@ fn outlook(mut clips: Vec<StoredClip>, clips_dir: &Path, cap_gb: u32) -> Storage
         over_for_good: gone.min(figures.over_count),
         for_good: why.filter(|_| cap_gb > 0).map(|why| match why {
             ForGood::NoBin => "no_bin",
+            ForGood::BinTooSmall => "bin_too_small",
             ForGood::NearlyFull => "nearly_full",
         }),
         elsewhere,
@@ -367,15 +379,16 @@ fn outlook(mut clips: Vec<StoredClip>, clips_dir: &Path, cap_gb: u32) -> Storage
 }
 
 /// How many of these clips the storage rule deletes for good, in this order, and why the
-/// first of them. `free`: what is free when it begins.
+/// first of them. `free`: what is free when it begins. `turned_away`: why the Recycle Bin
+/// does not take a file; only asked about those that are to go there.
 fn deleted_for_good(
     going: &[(PathBuf, u64)],
     mut free: Option<u64>,
-    has_recycle_bin: &dyn Fn(&Path) -> bool,
+    turned_away: &mut dyn FnMut(&Path) -> Option<ForGood>,
 ) -> (u32, Option<ForGood>) {
     let (mut gone, mut why) = (0, None);
     for (file, bytes) in going {
-        if let Some(reason) = recycle::rule_deletes_for_good(free, has_recycle_bin(file)) {
+        if let Some(reason) = recycle::rule_deletes_for_good(free, true).or_else(|| turned_away(file)) {
             gone += 1;
             why = why.or(Some(reason));
             // In the Recycle Bin it would take as much room as before.
@@ -532,8 +545,9 @@ mod tests {
         home.clip("away", "folder that is away");
         let in_use = ClipsInUse::default();
         let _editor = in_use.hold("open");
-        let has_bin = |file: &Path| !file.ends_with("card.mp4");
-        let delete = |wanted: &[&str]| begin_delete(&home.catalog(), &ids(wanted), &in_use, &has_bin).unwrap();
+        let mut no_bin = |file: &Path| file.ends_with("card.mp4");
+        let mut delete =
+            |wanted: &[&str]| begin_delete(&home.catalog(), &ids(wanted), &in_use, &mut no_bin).unwrap();
 
         let first = delete(&["plain", "open", "away", "unknown"]);
         assert_eq!((&first.clip_ids, first.undo_count), (&ids(&["plain"]), 1));
@@ -562,13 +576,36 @@ mod tests {
         assert_eq!(home.library(), ids(&["away", "card", "open", "other", "plain"]));
     }
 
+    /// Windows makes room in a full Recycle Bin by throwing out what went in first.
+    #[test]
+    fn what_does_not_fit_into_the_recycle_bin_with_the_others_is_said_to_go_for_good() {
+        let home = Home::new();
+        for id in ["a", "b", "c", "d"] {
+            home.clip(id, "clips");
+        }
+        let delete = |wanted: &[&str]| {
+            let mut room = 2;
+            let mut no_room = |_: &Path| {
+                room -= 1;
+                room < 0
+            };
+            let batch = begin_delete(&home.catalog(), &ids(wanted), &ClipsInUse::default(), &mut no_room).unwrap();
+            (batch.undo_count, batch.for_good_count, batch.token)
+        };
+        let (count, for_good, token) = delete(&["a", "b", "c"]);
+        assert_eq!((count, for_good), (3, 1));
+        home.catalog().undo_delete(&token, Utc::now()).unwrap();
+        // One after the other within the time for Undo: together they are no smaller.
+        assert_eq!((delete(&["a"]).1, delete(&["b"]).1, delete(&["c"]).1, delete(&["d"]).1), (0, 0, 1, 2));
+    }
+
     #[test]
     fn what_was_prepared_for_a_clip_goes_when_its_file_does() {
         let home = Home::new();
         let gone = home.clip("gone", "clips");
         let locked = home.clip("locked", "clips");
         let batch =
-            begin_delete(&home.catalog(), &ids(&["gone", "locked"]), &ClipsInUse::default(), &|_| true).unwrap();
+            begin_delete(&home.catalog(), &ids(&["gone", "locked"]), &ClipsInUse::default(), &mut |_| false).unwrap();
         // The Library is looked at in between: Undo still needs all of it.
         assert_eq!(sweep_orphan_previews(&home.0.previews_dir, &home.catalog()), 0);
         assert!(home.picture("gone").exists());
@@ -618,15 +655,25 @@ mod tests {
     fn the_outlook_says_how_many_clips_are_deleted_for_good_and_why() {
         const GB: u64 = 1 << 30;
         let going = ["a.mp4", "b.mp4", "c.mp4"].map(|file| (PathBuf::from(file), 3 * GB));
-        let has_bin = |_: &Path| true;
-        assert_eq!(deleted_for_good(&going, Some(50 * GB), &has_bin), (0, None));
-        // Two of them make enough room for the third to go to the bin.
-        assert_eq!(deleted_for_good(&going, Some(5 * GB), &has_bin), (2, Some(ForGood::NearlyFull)));
-        assert_eq!(deleted_for_good(&going, Some(50 * GB), &|_| false), (3, Some(ForGood::NoBin)));
-        let only_b_is_too_large = |file: &Path| !file.ends_with("b.mp4");
-        assert_eq!(deleted_for_good(&going, Some(50 * GB), &only_b_is_too_large), (1, Some(ForGood::NoBin)));
+        let mut bin = |_: &Path| None;
+        assert_eq!(deleted_for_good(&going, Some(50 * GB), &mut bin), (0, None));
+        assert_eq!(deleted_for_good(&going, Some(50 * GB), &mut |_| Some(ForGood::NoBin)), (3, Some(ForGood::NoBin)));
         // Windows does not say what is free.
-        assert_eq!(deleted_for_good(&going, None, &has_bin), (0, None));
+        assert_eq!(deleted_for_good(&going, None, &mut bin), (0, None));
+
+        // A bin that has room for one of them.
+        let small_bin = |asked: &mut u32| {
+            *asked += 1;
+            (*asked > 1).then_some(ForGood::BinTooSmall)
+        };
+        let mut asked = 0;
+        let told = deleted_for_good(&going, Some(50 * GB), &mut |_| small_bin(&mut asked));
+        assert_eq!(told, (2, Some(ForGood::BinTooSmall)));
+        // On a drive that is nearly full two of them make enough room for the third to go to
+        // the bin, and take none of its own.
+        let mut asked = 0;
+        let told = deleted_for_good(&going, Some(5 * GB), &mut |_| small_bin(&mut asked));
+        assert_eq!((told, asked), ((2, Some(ForGood::NearlyFull)), 1));
     }
 
     #[test]

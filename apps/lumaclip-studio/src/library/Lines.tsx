@@ -132,7 +132,7 @@ function Receipt({ receipt }: { receipt: TidyReceipt }) {
       {shown && (
         <Dialog title="Deleted to make room" onClose={() => setShown(false)} className="lib-next">
           <p className="soft">
-            {forGood < removed.length && "They are in the Recycle Bin of Windows until it is emptied. "}
+            {forGood < removed.length && "They are in the Recycle Bin of Windows until it is emptied or full. "}
             {forGood > 0 &&
               `${forGood < removed.length ? "Not those deleted for good: their" : "Their"} drive was nearly full, or has no Recycle Bin. `}
             {over > 0 && `The clips are still ${sizeText(over)} over the limit, but they are too new to go.`}

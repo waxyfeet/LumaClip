@@ -169,11 +169,14 @@ export function soFar({ starred, kept, pile }: Pick<Tally, "starred" | "kept" | 
 export const pileText = (clips: number, bytes: number): string =>
   `${count(clips, "clip")} to delete, ${formatBytes(bytes)}`;
 
-/** What becomes of them. Some drives have no Recycle Bin; which, the program says when it deletes. */
+/**
+ * What becomes of them. Some drives have no Recycle Bin, or none that takes all of them; the
+ * program says so when it deletes.
+ */
 export const afterText = (clips: number): string =>
   clips === 1
-    ? "You can bring it back for 10 seconds. Then it goes to the Recycle Bin, if its drive has one."
-    : "You can bring them back for 10 seconds. Then they go to the Recycle Bin, if their drive has one.";
+    ? "You can bring it back for 10 seconds. Then it goes to the Recycle Bin, if its drive has one that is large enough."
+    : "You can bring them back for 10 seconds. Then they go to the Recycle Bin, if their drive has one that is large enough.";
 
 /** The evening inside a sentence: "tonight", "last night", "Wednesday". */
 export function eveningInWords(evening: string, now: Date): string {
