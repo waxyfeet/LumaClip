@@ -24,6 +24,7 @@ const CLIP = {
   sdr_white_nits: null,
   nit_timeline: [],
   edit: null,
+  origin: "replay",
   tracks: [{ index: 0, name: "Game" }, { index: 1, name: "Voice" }, { index: 2, name: "Microphone" }],
 };
 const fresh = newEdit(CLIP, TONE);
@@ -191,6 +192,7 @@ test("what replacing the recording takes away is all named", () => {
   eq(m.encodesAgain(later, CLIP), false, "so it stays as sharp");
   const early = "Up to 3 seconds from before the new start stay in the file; most players do not show them.";
   same(m.losses(later, CLIP), ["0:15.0 of it is cut away.", early], "a copy begins with a whole picture");
+  eq(m.keptBeforeStart(later, { ...CLIP, origin: "added" }), early.replace("Up to 3", "A few"), "from elsewhere");
   eq(m.keptBeforeStart({ ...later, options: { ...later.options, speed: 2 } }, CLIP), "", "not when it is encoded");
   const all = withCrop(
     {

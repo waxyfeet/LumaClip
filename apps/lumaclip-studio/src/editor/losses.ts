@@ -6,7 +6,7 @@ import { cropBox } from "../utils/exports";
 import { fineClock } from "../utils/format";
 import { laneName } from "../utils/sound";
 
-type Facts = Pick<ClipRecord, "duration_ms" | "width" | "height" | "tracks">;
+type Facts = Pick<ClipRecord, "duration_ms" | "width" | "height" | "tracks" | "origin">;
 
 /** The picture is made anew: with one piece at normal speed and in full it is copied. */
 export const encodesAgain = (edit: ClipEdit, clip: Facts): boolean =>
@@ -17,13 +17,15 @@ export const encodesAgain = (edit: ClipEdit, clip: Facts): boolean =>
 export const ENCODED_AGAIN = "The picture is encoded again, which costs a little sharpness.";
 
 /**
- * A copied picture can only begin with one that is whole in itself. Recordings have those
- * every 3 seconds: what lies between it and the new start goes along. "" when nothing does.
+ * A copied film can only begin with a picture that is whole in itself. What lies between
+ * that and the new start goes along. "" when nothing does.
  */
-export const keptBeforeStart = (edit: ClipEdit, clip: Facts): string =>
-  edit.start_ms > 0 && !encodesAgain(edit, clip)
-    ? "Up to 3 seconds from before the new start stay in the file; most players do not show them."
-    : "";
+export function keptBeforeStart(edit: ClipEdit, clip: Facts): string {
+  if (edit.start_ms === 0 || encodesAgain(edit, clip)) return "";
+  // The recorder makes one every 3 seconds. In a file from elsewhere they can be further apart.
+  const most = clip.origin === "replay" || clip.origin === "recording" ? "Up to 3" : "A few";
+  return `${most} seconds from before the new start stay in the file; most players do not show them.`;
+}
 
 const listed = (words: string[]): string =>
   words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
