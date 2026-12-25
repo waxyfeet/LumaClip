@@ -116,7 +116,8 @@ struct StripShot {
 }
 
 /// Makes `frame_count` evenly spaced pictures of the whole clip for the editor's strip
-/// (160 wide JPEGs) and returns those that could be made.
+/// (160 wide JPEGs) and returns the number of the one for each place. Where none could be
+/// made that is the one next to it, so that the others stay in their places.
 pub fn generate_filmstrip_frames(
     mp4_path: &Path,
     cache_dir: &Path,
@@ -125,12 +126,13 @@ pub fn generate_filmstrip_frames(
     max_cll: u16,
     frame_count: usize,
     ffmpeg_override: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<u64>> {
     let count = frame_count.clamp(4, 24);
+    let places = 0..count as u64;
     std::fs::create_dir_all(cache_dir)?;
     let _turn = Turn::wait(&cache_dir.join("filmstrip"));
-    if let Some(cached) = try_load_cached_filmstrip_frames(cache_dir, count) {
-        return Ok(cached);
+    if try_load_cached_filmstrip_frames(cache_dir, count).is_some() {
+        return Ok(places.collect());
     }
     let index = Mp4Index::read(mp4_path).ok();
     let secs = index.as_ref().map_or(duration_ms as f64 / 1000.0, Mp4Index::ends_at).max(0.2);
@@ -139,14 +141,12 @@ pub fn generate_filmstrip_frames(
     let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
     make_one_by_one(&ffmpeg, mp4_path, &shots, &small(160, is_hdr, max_cll));
 
-    let made: Vec<PathBuf> = (0..count as u64)
-        .map(|n| strip_file(cache_dir, n))
-        .filter(|file| is_nonempty_file(file))
-        .collect();
+    let made: Vec<u64> =
+        places.clone().filter(|&n| is_nonempty_file(&strip_file(cache_dir, n))).collect();
     if made.is_empty() {
         return Err(anyhow!("The pictures for the strip could not be made"));
     }
-    Ok(made)
+    Ok(places.filter_map(|place| made.iter().copied().min_by_key(|n| n.abs_diff(place))).collect())
 }
 
 /// Each picture stands for an equal piece of the clip: with the key frame nearest to the

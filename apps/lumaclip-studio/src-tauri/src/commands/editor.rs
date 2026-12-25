@@ -227,7 +227,7 @@ pub(crate) async fn prepare_editor_filmstrip(
 
     tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
         let cache_dir = paths.previews_dir.join(&clip.id);
-        let frames = generate_filmstrip_frames(
+        let numbers = generate_filmstrip_frames(
             &clip.file_path,
             &cache_dir,
             clip.duration_ms,
@@ -237,11 +237,12 @@ pub(crate) async fn prepare_editor_filmstrip(
             cfg.ffmpeg_path.as_deref(),
         )
         .map_err(|e| format!("Filmstrip generation failed: {e:#}"))?;
-        Ok((0..frames.len())
-            .map(|idx| {
+        Ok(numbers
+            .into_iter()
+            .map(|number| {
                 format!(
                     "{media_base}/filmstrip/{}/{}?v={}",
-                    clip.id, idx, clip.file_size_bytes
+                    clip.id, number, clip.file_size_bytes
                 )
             })
             .collect())

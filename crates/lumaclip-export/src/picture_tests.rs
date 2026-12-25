@@ -3,7 +3,7 @@
 use crate::cut_tests::{Bench, FPS};
 use crate::pictures::*;
 use crate::{run_export, ToneMapParams};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 /// The number of the picture on screen at `ms` in a test clip. The editor's times are whole
@@ -55,6 +55,7 @@ fn a_picture_file_has_the_colours_of_the_film() {
     render_sdr_still(&clip, 500, false, 0, &tone, &jpeg, &never, Some(&bench.ffmpeg)).unwrap();
     generate_tonemapped_thumbnail(&clip, &webp, 500, false, 0, Some(&bench.ffmpeg)).unwrap();
     let strip = generate_filmstrip_frames(&clip, &dir, 1_000, false, 0, 4, Some(&bench.ffmpeg)).unwrap();
+    let of_strip = dir.join(format!("filmstrip_{}.jpg", strip[0]));
     let colour = |file: &Path| {
         let mut args = vec!["-i".into(), file.to_string_lossy().into_owned()];
         args.extend(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"].map(String::from));
@@ -62,7 +63,7 @@ fn a_picture_file_has_the_colours_of_the_film() {
     };
     let film = colour(&clip);
     assert!(film[0] > 190 && film[1] < 50, "{film:?}");
-    for file in [&jpeg, &webp, &strip[0]] {
+    for file in [&jpeg, &webp, &of_strip] {
         let picture = colour(file);
         let same = film.iter().zip(&picture).all(|(a, b)| a.abs_diff(*b) <= 4);
         assert!(same, "{picture:?} in {} where the film has {film:?}", file.display());
@@ -98,7 +99,8 @@ fn the_strip_shows_different_pictures_near_their_places() {
     let clip = bench.clip("clip.mp4", 14, 0, "");
     let dir = bench.path("previews");
     let strip = || generate_filmstrip_frames(&clip, &dir, 14_000, false, 0, 12, Some(&bench.ffmpeg)).unwrap();
-    let files = strip();
+    assert_eq!(strip(), (0..12).collect::<Vec<_>>());
+    let files: Vec<PathBuf> = (0..12).map(|n| dir.join(format!("filmstrip_{n}.jpg"))).collect();
     let apart = 14.0 / 12.0;
     let numbers: Vec<u32> = files.iter().map(|file| bench.pictures(file)[0]).collect();
     for (n, &number) in numbers.iter().enumerate() {
@@ -109,8 +111,27 @@ fn the_strip_shows_different_pictures_near_their_places() {
     assert!(numbers.contains(&181) && numbers.contains(&724), "{numbers:?}");
     // They stay for the next time.
     let made = std::fs::metadata(&files[0]).unwrap().modified().unwrap();
-    assert_eq!(strip(), files);
+    assert_eq!(strip(), (0..12).collect::<Vec<_>>());
     assert_eq!(std::fs::metadata(&files[0]).unwrap().modified().unwrap(), made);
+}
+
+#[test]
+fn a_part_of_the_clip_without_a_picture_moves_none_of_the_others() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::LockFile;
+    let Some(bench) = Bench::new("hole") else { return };
+    let clip = bench.clip("clip.mp4", 14, 0, "");
+    let len = std::fs::metadata(&clip).unwrap().len() as u32;
+    // Another program may not read these bytes for as long as `held` is open.
+    let held = std::fs::File::open(&clip).unwrap();
+    unsafe { LockFile(HANDLE(held.as_raw_handle()), len / 2, 0, 20_000, 0).unwrap() };
+    let dir = bench.path("previews");
+    let strip = generate_filmstrip_frames(&clip, &dir, 14_000, false, 0, 12, Some(&bench.ffmpeg)).unwrap();
+    let there = |n: u64| dir.join(format!("filmstrip_{n}.jpg")).is_file();
+    assert!(!(0..12).all(there) && strip.iter().all(|&n| there(n)), "{strip:?}");
+    assert!(strip.len() == 12 && strip.is_sorted(), "{strip:?}");
+    assert!((0..12).filter(|&n| there(n)).all(|n| strip[n as usize] == n), "{strip:?}");
 }
 
 #[test]
