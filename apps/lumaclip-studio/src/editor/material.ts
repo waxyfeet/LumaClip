@@ -2,13 +2,8 @@
 // one, the pictures for the strip. Answers come in any order and can take long; one for a
 // clip that is not open any more changes nothing.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  prepareEditor,
-  prepareEditorSound,
-  prepareFilmstrip,
-  preparePreviewFilm,
-  prepareStripPart,
-} from "../api";
+import { prepareEditor, prepareFilmstrip, prepareStripPart } from "../api";
+import { waitForSound } from "../state/making";
 import { sentence } from "../state/toasts";
 import type { ClipRecord, PreparedAudioLane, StripPicture } from "../types";
 import { spreadOver, type StripView } from "./stripView";
@@ -53,6 +48,7 @@ export function useMaterial(clip: ClipRecord): { material: Material; again: () =
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let here = true;
+    let leave = () => {};
     const put = (part: Partial<Material>) => {
       if (here) setMaterial((now) => ({ ...now, ...part }));
     };
@@ -69,7 +65,8 @@ export function useMaterial(clip: ClipRecord): { material: Material; again: () =
       if (bundle.audio_ready && bundle.audio_tracks.length > 0) {
         put({ lanes: bundle.audio_tracks });
       } else if (here) {
-        void once(`sound ${clip.id}`, () => prepareEditorSound(clip.id)).then(
+        leave = waitForSound(
+          clip.id,
           (lanes) => put(lanes.length > 0 ? { lanes } : { lanesFailed: true }),
           (e) => {
             console.warn(e);
@@ -82,14 +79,11 @@ export function useMaterial(clip: ClipRecord): { material: Material; again: () =
     open().catch((e) => put({ failed: sentence(e) }));
     return () => {
       here = false;
+      leave();
     };
   }, [clip, attempt]);
   return { material, again: useCallback(() => setAttempt((n) => n + 1), []) };
 }
-
-/** Making a preview film takes a while; nobody makes the same one twice at a time. */
-export const previewFilm = (clipId: string): Promise<string> =>
-  once(`preview ${clipId}`, () => preparePreviewFilm(clipId));
 
 /** A part this long has 40 pictures of its own; a longer one makes do with those of the clip. */
 const LONGEST_PART_MS = 120_000;

@@ -12,6 +12,53 @@ fn clip_by_id(state: &StudioState, clip_id: &str) -> Result<ClipRecord, String> 
         .ok_or_else(|| "This clip is no longer in the Library.".to_string())
 }
 
+/// What is made for a clip only when the window asks for it. For a long recording either
+/// takes minutes, and takes from the game that runs meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Slow {
+    /// The film for normal screens.
+    Film,
+    /// The sound tracks one by one.
+    Sound,
+}
+
+type BeingMade = Vec<(Slow, String, Arc<AtomicBool>)>;
+
+/// All that is being made of these: for which clip, and the switch that stops it.
+fn being_made() -> std::sync::MutexGuard<'static, BeingMade> {
+    static BEING_MADE: Mutex<BeingMade> = Mutex::new(Vec::new());
+    BEING_MADE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Calls `make` with a switch that [`stop_making`] finds.
+fn stoppable<T>(what: Slow, clip_id: &str, make: impl FnOnce(&AtomicBool) -> T) -> T {
+    let stop = Arc::new(AtomicBool::new(false));
+    being_made().push((what, clip_id.into(), Arc::clone(&stop)));
+    let made = make(&stop);
+    being_made().retain(|(_, _, other)| !Arc::ptr_eq(other, &stop));
+    made
+}
+
+fn stop_where(is_meant: impl Fn(Slow, &str) -> bool) {
+    for (what, clip_id, stop) in being_made().iter() {
+        if is_meant(*what, clip_id) {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Nobody in the window waits for it any more.
+#[tauri::command]
+pub(crate) fn stop_making(what: Slow, clip_id: String) {
+    stop_where(|made, made_for| made == what && made_for == clip_id);
+}
+
+/// The window is gone, and with it everybody who waited.
+pub(crate) fn stop_making_anything() {
+    stop_where(|_, _| true);
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct PreparedEditorBundle {
     pub(crate) clip: ClipRecord,
@@ -202,12 +249,10 @@ pub(crate) async fn prepare_editor_audio(
         if track_count == 0 {
             return Ok(Vec::new());
         }
-        let extracted = extract_audio_tracks_and_peaks(
-            &clip.file_path,
-            &cache_dir,
-            track_count,
-            cfg.ffmpeg_path.as_deref(),
-        )
+        let ffmpeg = cfg.ffmpeg_path.as_deref();
+        let extracted = stoppable(Slow::Sound, &clip.id, |stop| {
+            extract_audio_tracks_and_peaks(&clip.file_path, &cache_dir, track_count, ffmpeg, stop)
+        })
         .map_err(|e| format!("Audio demux failed: {e:#}"))?;
         Ok(build_audio_lanes_from_previews(&clip, &media_base, extracted))
     })
@@ -310,13 +355,10 @@ pub(crate) async fn generate_hdr_preview_proxy(
 
     tokio::task::spawn_blocking(move || -> Result<String, String> {
         let proxy_path = paths.previews_dir.join(&clip.id).join("proxy.mp4");
-        generate_preview_proxy(
-            &clip.file_path,
-            &proxy_path,
-            clip.is_hdr,
-            clip.hdr_stats.max_cll,
-            cfg.ffmpeg_path.as_deref(),
-        )
+        let (file, peak, ffmpeg) = (&clip.file_path, clip.hdr_stats.max_cll, cfg.ffmpeg_path.as_deref());
+        stoppable(Slow::Film, &clip.id, |stop| {
+            generate_preview_proxy(file, &proxy_path, clip.is_hdr, peak, ffmpeg, stop)
+        })
         .map_err(|e| format!("Preview proxy failed: {e:#}"))?;
         Ok(format!(
             "{media_base}/proxy/{}?v={}",
@@ -521,6 +563,42 @@ pub(crate) async fn render_friend_still(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_nobody_waits_for_is_stopped() {
+        /// Goes on until it is stopped; false when nobody does.
+        fn begin(what: Slow, clip_id: &'static str) -> std::thread::JoinHandle<bool> {
+            let moment = || std::thread::sleep(std::time::Duration::from_millis(2));
+            let before = being_made().len();
+            let making = std::thread::spawn(move || {
+                stoppable(what, clip_id, |stop| {
+                    (0..5000).any(|_| {
+                        moment();
+                        stop.load(Ordering::Relaxed)
+                    })
+                })
+            });
+            while being_made().len() == before {
+                moment();
+            }
+            making
+        }
+        let film = begin(Slow::Film, "a");
+        let others = [begin(Slow::Sound, "a"), begin(Slow::Film, "b")];
+        stop_making(Slow::Film, "a".into());
+        assert!(film.join().unwrap());
+        // Asked for again, it is a new film.
+        let again = begin(Slow::Film, "a");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!again.is_finished() && !others.iter().any(|other| other.is_finished()));
+
+        stop_making_anything();
+        assert!(again.join().unwrap());
+        for other in others {
+            assert!(other.join().unwrap());
+        }
+        assert!(being_made().is_empty());
+    }
 
     /// "720p30", "720p30 soft", "too long": what a copy of this length looks like.
     fn seen(plan: &DiscordFitPlan) -> String {

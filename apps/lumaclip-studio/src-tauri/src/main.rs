@@ -272,7 +272,12 @@ fn main() {
             }
             Ok(())
         })
-        .on_window_event(main_window::on_event)
+        .on_window_event(|window, event| {
+            main_window::on_event(window, event);
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                commands::editor::stop_making_anything();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::recorder::get_media_base_url,
             commands::recorder::get_daemon_telemetry,
@@ -312,6 +317,7 @@ fn main() {
             commands::editor::prepare_editor_filmstrip,
             commands::editor::prepare_filmstrip_part,
             commands::editor::generate_hdr_preview_proxy,
+            commands::editor::stop_making,
             commands::editor::grab_still_frame,
             commands::editor::default_tonemap_params,
             commands::exports::copy_exported_file_to_clipboard,

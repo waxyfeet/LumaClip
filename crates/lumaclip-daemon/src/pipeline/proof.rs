@@ -42,7 +42,8 @@ fn make_film(replay: &ReplaySnapshot, film: &Path, cfg: &AppConfig) -> Result<()
     if !is_playable {
         // The film that the editor makes for the same reason. It has no sound.
         picture = film.with_extension("picture.mp4");
-        generate_preview_proxy(&recorded, &picture, mux.is_hdr, mux.hdr_stats.max_cll, ffmpeg)?;
+        let never = AtomicBool::new(false);
+        generate_preview_proxy(&recorded, &picture, mux.is_hdr, mux.hdr_stats.max_cll, ffmpeg, &never)?;
     }
     with_one_track(&picture, &recorded, mux.tracks.len(), film, &resolve_ffmpeg_binary(ffmpeg)?)
 }

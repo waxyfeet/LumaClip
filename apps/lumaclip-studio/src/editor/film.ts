@@ -2,10 +2,11 @@
 // program makes from it. That one is needed for "What friends see", and for recordings
 // that this window cannot play.
 import { useEffect, useState } from "react";
+import { waitForFilm } from "../state/making";
 import { useStore } from "../state/store";
 import { sentence } from "../state/toasts";
 import { sameTone } from "../utils/edit";
-import { previewFilm, type Material } from "./material";
+import type { Material } from "./material";
 import { useOpen } from "./open";
 import { filterOver, type LookFilter } from "./looks";
 
@@ -36,14 +37,7 @@ export function useFilm(film: HTMLVideoElement | null, material: Material, hold:
 
   useEffect(() => {
     if (!needed || preview || failed) return;
-    let here = true;
-    previewFilm(clip.id).then(
-      (url) => here && setMade(url),
-      (e) => here && setFailed(sentence(e))
-    );
-    return () => {
-      here = false;
-    };
+    return waitForFilm(clip.id, setMade, (e) => setFailed(sentence(e)));
   }, [clip, needed, preview, failed]);
   // Another click on the switch is another try.
   useEffect(() => {

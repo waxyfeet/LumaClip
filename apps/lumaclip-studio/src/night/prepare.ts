@@ -1,26 +1,27 @@
 // Getting a clip ready costs the disk and the processor something, so it is done for one
-// clip at a time, for each clip once, and only while somebody still wants it.
+// clip at a time, and only while somebody still wants it.
 
 export class Preparing {
-  private last: Promise<unknown> = Promise.resolve();
-  private readonly ready = new Map<string, Promise<unknown>>();
+  private last: Promise<void> = Promise.resolve();
 
   /**
-   * What `make` gives, made at most once for this `key`. Null when nobody wanted it any
-   * more when its turn came. What failed is tried again when it is asked for again.
+   * Calls `begin` when its turn has come. It gives back how to end what it began, and calls
+   * `over` when that is done: then the next one's turn has come. Gives back what to call
+   * when it is not wanted any more, which also makes room for the next one.
    */
-  get<T>(key: string, make: () => Promise<T>, stillWanted: () => boolean): Promise<T | null> {
-    const known = this.ready.get(key);
-    if (known) return known as Promise<T>;
-    const turn = this.last.then(() => {
-      if (!stillWanted()) return null;
-      // Someone else may have asked for the same while this one waited.
-      const now = this.ready.get(key) ?? make();
-      this.ready.set(key, now);
-      now.catch(() => this.ready.delete(key));
-      return now as Promise<T>;
+  turn(begin: (over: () => void) => () => void): () => void {
+    let isWanted = true;
+    let end = () => {};
+    let over = () => {};
+    const done = new Promise<void>((tell) => (over = tell));
+    this.last = this.last.then(() => {
+      if (isWanted) end = begin(over);
+      return done;
     });
-    this.last = turn.catch(() => undefined);
-    return turn;
+    return () => {
+      isWanted = false;
+      end();
+      over();
+    };
   }
 }

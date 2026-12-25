@@ -429,7 +429,8 @@ fn the_editor_plays_the_sound_of_a_trimmed_clip_in_step() {
     let cut = bench.path("cut.mp4");
     run_export(&bench.request(&clip, "cut.mp4", (4_321, 8_000), 2), |_| {}).unwrap();
     let folder = bench.path("lanes");
-    let lanes = extract_audio_tracks_and_peaks(&cut, &folder, 2, Some(&bench.ffmpeg)).unwrap();
+    let never = AtomicBool::new(false);
+    let lanes = extract_audio_tracks_and_peaks(&cut, &folder, 2, Some(&bench.ffmpeg), &never).unwrap();
     assert_eq!(lanes.len(), 2);
     for (n, lane) in lanes.iter().enumerate() {
         let alone = bench.sound(&lane.audio_path, 0);

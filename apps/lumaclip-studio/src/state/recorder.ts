@@ -38,6 +38,12 @@ export const useHealth = () => useStore(telemetry, (t) => t?.health ?? UNKNOWN);
 export const isRecording = (health: RecorderHealth) =>
   health.lamp === "filling" || health.lamp === "recording" || health.lamp === "missing";
 
+/** A game is running, recorded or not. What can wait should not take from it. */
+export const gameRuns = (): boolean => {
+  const health = telemetry.get()?.health;
+  return health !== undefined && health.game !== null && health.lamp !== "closed";
+};
+
 let asking = false;
 
 /** Asks the recorder. A question that is still open is not asked twice. */
