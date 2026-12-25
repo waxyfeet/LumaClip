@@ -17,7 +17,7 @@
 
 use crate::ffmpeg;
 use crate::mp4_index::{Frame, Mp4Index};
-use crate::{flush_to_drive, Route, GOP_SECS, PART_UNREADABLE};
+use crate::{drive, frame_rate, Route, GOP_SECS, PART_UNREADABLE};
 use anyhow::{anyhow, Context, Result};
 use lumaclip_core::ClipCodec;
 use serde::{Deserialize, Serialize};
@@ -269,7 +269,8 @@ fn build_shrink_args(
     // Frames keep the times they were captured at: nothing is dropped or repeated to fit a
     // constant rate, and the times are not rounded to the frame rate's grid (a recording at
     // 165 fps, or one with a late frame, is not on it; measured, the default moved frames by
-    // up to 2 ms).
+    // up to 2 ms). So the encoder cannot be told another frame rate than FFmpeg's guess, and
+    // the ceiling has to make up for that, see `frame_rate::ceiling_factor`.
     for arg in ["-fps_mode", "passthrough", "-enc_time_base", "demux"] {
         args.push(arg.into());
     }
@@ -344,7 +345,7 @@ where
     let result = shrink(req, cancel, on_progress, &mut temp_files);
     // The file that was kept has been moved to its place by now; everything else goes.
     for temp in &temp_files {
-        let _ = std::fs::remove_file(temp);
+        drive::remove(temp);
     }
     result
 }
@@ -437,6 +438,8 @@ where
         .round()
         .max(300.0) as u32;
 
+    let ceiling_factor = frame_rate::ceiling_factor(&source.video, req.src_fps);
+
     let unreadable_copy =
         || anyhow!("Could not read the shrunk copy back; the recording was not changed");
     let mut route = Route { card_decodes: true, card_tonemaps: false };
@@ -455,7 +458,7 @@ where
             req.src_is_hdr,
             req.src_fps,
             cq,
-            maxrate_kbps,
+            (maxrate_kbps as f64 * ceiling_factor).round() as u32,
         );
         // One bar for up to four encodes: each takes a smaller part of what is left, so it
         // never runs backwards and does not sit at the end when one encode was enough.
@@ -516,7 +519,7 @@ where
         let best = best_attempt(&attempts, target_video_bytes).unwrap_or(index);
         for (other, (path, _)) in files.iter().enumerate() {
             if other != best {
-                let _ = std::fs::remove_file(path);
+                drive::remove(path);
             }
         }
         next = next_attempt(&attempts, target_video_bytes, duration_secs);
@@ -585,7 +588,7 @@ where
             ));
         }
     }
-    flush_to_drive(best_file)?;
+    drive::flush(best_file)?;
     // The checks above take a moment, and the caller is about to replace the recording: a
     // cancel that arrived since the last encode still counts.
     if cancel.load(Ordering::Relaxed) {
@@ -594,8 +597,7 @@ where
     if req.output_path.exists() {
         return Err(anyhow!("{} is in the way", req.output_path.display()));
     }
-    std::fs::rename(best_file, &req.output_path)
-        .with_context(|| format!("Could not move the shrunk copy to {}", req.output_path.display()))?;
+    drive::rename(best_file, &req.output_path).map_err(drive::not_finished)?;
     on_progress(1.0);
 
     let off_by = file_size_bytes as f64 / asked_for.max(1) as f64;

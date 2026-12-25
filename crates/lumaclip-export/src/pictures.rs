@@ -8,7 +8,7 @@ use crate::ffmpeg::{
 };
 use crate::mp4_index::{Frame, Mp4Index, Track};
 use crate::tonemap::{ToneMapParams, LOOK_NATURAL};
-use crate::Route;
+use crate::{drive, Route};
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,7 +91,7 @@ fn write_webp(input: &[&str], steps: &str, dest: &Path, ffmpeg_override: Option<
     })
     .and_then(|()| finalize_tmp_file(&tmp, dest));
     if made.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        drive::remove(&tmp);
     }
     made.context("The picture for the Library could not be made")
 }
@@ -116,7 +116,8 @@ struct StripShot {
 }
 
 /// Makes `frame_count` evenly spaced pictures of the whole clip for the editor's strip
-/// (160 wide JPEGs) and returns those that could be made.
+/// (160 wide JPEGs) and returns the number of the one for each place. Where none could be
+/// made that is the one next to it, so that the others stay in their places.
 pub fn generate_filmstrip_frames(
     mp4_path: &Path,
     cache_dir: &Path,
@@ -125,12 +126,13 @@ pub fn generate_filmstrip_frames(
     max_cll: u16,
     frame_count: usize,
     ffmpeg_override: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<u64>> {
     let count = frame_count.clamp(4, 24);
+    let places = 0..count as u64;
     std::fs::create_dir_all(cache_dir)?;
     let _turn = Turn::wait(&cache_dir.join("filmstrip"));
-    if let Some(cached) = try_load_cached_filmstrip_frames(cache_dir, count) {
-        return Ok(cached);
+    if try_load_cached_filmstrip_frames(cache_dir, count).is_some() {
+        return Ok(places.collect());
     }
     let index = Mp4Index::read(mp4_path).ok();
     let secs = index.as_ref().map_or(duration_ms as f64 / 1000.0, Mp4Index::ends_at).max(0.2);
@@ -139,14 +141,12 @@ pub fn generate_filmstrip_frames(
     let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
     make_one_by_one(&ffmpeg, mp4_path, &shots, &small(160, is_hdr, max_cll));
 
-    let made: Vec<PathBuf> = (0..count as u64)
-        .map(|n| strip_file(cache_dir, n))
-        .filter(|file| is_nonempty_file(file))
-        .collect();
+    let made: Vec<u64> =
+        places.clone().filter(|&n| is_nonempty_file(&strip_file(cache_dir, n))).collect();
     if made.is_empty() {
         return Err(anyhow!("The pictures for the strip could not be made"));
     }
-    Ok(made)
+    Ok(places.filter_map(|place| made.iter().copied().min_by_key(|n| n.abs_diff(place))).collect())
 }
 
 /// Each picture stands for an equal piece of the clip: with the key frame nearest to the
@@ -296,7 +296,7 @@ fn make_together(
     for (n, file) in files.iter().enumerate() {
         let tmp = tmp(&(n + 1).to_string());
         if !all_there || finalize_tmp_file(&tmp, file).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            drive::remove(&tmp);
         }
     }
     made?;
@@ -319,7 +319,7 @@ fn make_one_by_one(ffmpeg: &Path, clip: &Path, shots: &[StripShot], steps: &str)
             args
         });
         if made.and_then(|()| finalize_tmp_file(&tmp, &shot.file)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            drive::remove(&tmp);
         }
     };
     std::thread::scope(|s| {
@@ -366,7 +366,7 @@ pub fn render_sdr_still(
     })
     .and_then(|()| finalize_tmp_file(&tmp, jpeg));
     if made.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        drive::remove(&tmp);
     }
     made
 }
@@ -398,8 +398,8 @@ pub fn grab_still_frame_to_clipboard(
         let bmp_bytes = std::fs::read(&bmp).context("The picture is missing")?;
         copy_png_and_dib_to_clipboard(&png_bytes, &bmp_bytes)
     });
-    let _ = std::fs::remove_file(&png);
-    let _ = std::fs::remove_file(&bmp);
+    drive::remove(&png);
+    drive::remove(&bmp);
     copied
 }
 

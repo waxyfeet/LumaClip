@@ -5,10 +5,12 @@
 //! whatever the length of the recording, and works without ffprobe. ffprobe reads the whole
 //! recording for the same answers: gigabytes, for a long clip.
 
+use crate::drive;
+use crate::frame_rate::Beginning;
 use anyhow::{bail, Context, Result};
 use lumaclip_core::ClipCodec;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// More than any recording has. A damaged index must not make LumaClip ask for all memory.
@@ -37,6 +39,8 @@ pub(crate) struct Frame {
 pub(crate) struct Track {
     /// The four letters the index has for its format: `hvc1`, `av01`, `avc1`, `mp4a`, ...
     pub format: [u8; 4],
+    /// Its first pictures, by which FFmpeg guesses how many a second there are.
+    pub beginning: Beginning,
     /// In the order they are shown.
     frames: Vec<Frame>,
     /// The part of the clip in which this track plays.
@@ -114,6 +118,18 @@ impl Track {
         &shown[first..last.max(first)]
     }
 
+    /// How many frames a second come in the `kept` ranges. One that stays for much longer than
+    /// the others does not count: nothing was recorded for a while then.
+    pub fn usual_fps(&self, kept: &[(f64, f64)]) -> Option<f64> {
+        let mut secs: Vec<f64> =
+            kept.iter().flat_map(|&(start, end)| self.between(start, end)).map(|f| f.secs).collect();
+        secs.sort_by(f64::total_cmp);
+        let in_the_middle = *secs.get(secs.len() / 2)?;
+        secs.retain(|&secs| secs < 2.0 * in_the_middle);
+        let all: f64 = secs.iter().sum();
+        (all > 0.0).then(|| secs.len() as f64 / all)
+    }
+
     /// The bitrate (kbit/s) of the busiest window of about one second inside the `kept`
     /// ranges. Each range is divided into equal windows of 0.75 to 1.5 s (shorter only when
     /// the range itself is), so no window is a sliver that one key frame would dominate.
@@ -146,7 +162,8 @@ impl Track {
 
 impl Mp4Index {
     pub fn read(path: &Path) -> Result<Self> {
-        let moov = read_moov(path)?;
+        let mut file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+        let (_, moov) = read_moov(&mut file, path)?;
         Self::parse(&moov).with_context(|| format!("Damaged index in {}", path.display()))
     }
 
@@ -189,9 +206,53 @@ impl Mp4Index {
     }
 }
 
-/// The contents of the file's `moov` box.
-fn read_moov(path: &Path) -> Result<Vec<u8>> {
-    let mut file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+/// Makes the picture of a file that FFmpeg has just written end at `secs`. What is shown after
+/// that stays in the file, hidden like what lies before the start: others are built on it.
+pub(crate) fn end_picture_at(path: &Path, secs: f64) -> Result<()> {
+    let mut file = drive::patiently(|| File::options().read(true).write(true).open(path))?;
+    let (start, moov) = read_moov(&mut file, path)?;
+    for (at, ticks) in picture_ends_at(&moov, secs)? {
+        file.seek(SeekFrom::Start(start + at as u64))?;
+        file.write_all(&ticks.to_be_bytes())?;
+    }
+    Ok(())
+}
+
+/// The numbers in a `moov` box that have to change for the picture to end at `secs`: where
+/// each is, and what it becomes.
+fn picture_ends_at(moov: &[u8], secs: f64) -> Result<Vec<(usize, u32)>> {
+    // Each of these boxes has a second version, for what lasts for weeks.
+    fn short<'a>(data: &'a [u8], name: &[u8; 4]) -> Result<&'a [u8]> {
+        child(data, name).and_then(|part| match part.first() {
+            Some(0) => Ok(part),
+            _ => bail!("long numbers"),
+        })
+    }
+    let place = |part: &[u8], at: usize| part.as_ptr() as usize - moov.as_ptr() as usize + at;
+    let mvhd = short(moov, b"mvhd")?;
+    // Rounded down, or the next picture would be there for a moment.
+    let ends = (secs * u32_at(mvhd, 12)? as f64) as u32;
+    let mut longest = ends;
+    let mut changes = Vec::new();
+    for (_, trak) in boxes(moov).filter(|(name, _)| *name == b"trak") {
+        let tkhd = short(trak, b"tkhd")?;
+        if child(child(trak, b"mdia")?, b"hdlr")?.get(8..12) != Some(b"vide") {
+            longest = longest.max(u32_at(tkhd, 20)?);
+            continue;
+        }
+        // The last entry is what plays. Those before it only wait.
+        let elst = short(child(trak, b"edts")?, b"elst")?;
+        let last = (u32_at(elst, 4)? as usize).checked_sub(1).context("an empty edit list")?;
+        let waits: u32 = (0..last).map(|n| u32_at(elst, 8 + n * 12)).sum::<Result<_>>()?;
+        changes.push((place(elst, 8 + last * 12), ends.saturating_sub(waits)));
+        changes.push((place(tkhd, 20), ends));
+    }
+    changes.push((place(mvhd, 16), longest));
+    Ok(changes)
+}
+
+/// The contents of the file's `moov` box and where they start.
+fn read_moov(file: &mut File, path: &Path) -> Result<(u64, Vec<u8>)> {
     let file_len = file.metadata()?.len();
     let mut at = 0u64;
     while at + 8 <= file_len {
@@ -214,7 +275,7 @@ fn read_moov(path: &Path) -> Result<Vec<u8>> {
             }
             let mut moov = vec![0u8; (size - header) as usize];
             file.read_exact(&mut moov)?;
-            return Ok(moov);
+            return Ok((at + header, moov));
         }
         at = at.saturating_add(size);
     }
@@ -243,7 +304,9 @@ fn parse_track(trak: &[u8], movie_timescale: u32) -> Result<(Track, u64)> {
 
     let mut frames: Vec<Frame> = Vec::with_capacity(count);
     let mut time = 0u64;
-    'times: for [run, step] in table::<2>(child(stbl, b"stts")?)? {
+    let times: Vec<[u32; 2]> = table(child(stbl, b"stts")?)?.collect();
+    let beginning = Beginning::of(&times, timescale);
+    'times: for [run, step] in times {
         for _ in 0..run {
             let Some(&bytes) = sizes.get(frames.len()) else { break 'times };
             frames.push(Frame { at: time as f64, secs: step as f64 / timescale, bytes, key: false });
@@ -278,7 +341,7 @@ fn parse_track(trak: &[u8], movie_timescale: u32) -> Result<(Track, u64)> {
         frame.at = (frame.at - hidden) / timescale + from;
     }
     frames.sort_by(|a, b| a.at.total_cmp(&b.at));
-    Ok((Track { format, frames, from, to: from + plays }, data_end(stbl, &sizes)?))
+    Ok((Track { format, beginning, frames, from, to: from + plays }, data_end(stbl, &sizes)?))
 }
 
 /// The edit list of a track: the silence before it (seconds), the place in the track where

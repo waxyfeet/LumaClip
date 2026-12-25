@@ -5,6 +5,8 @@ pub mod ffmpeg;
 mod cut_tests;
 #[cfg(test)]
 mod picture_tests;
+mod drive;
+mod frame_rate;
 mod mp4_index;
 mod pictures;
 mod process;
@@ -31,6 +33,7 @@ pub use tonemap::{
 };
 
 use anyhow::{anyhow, Context, Result};
+use ffmpeg::Evened;
 use lumaclip_core::ClipCodec;
 use mp4_index::{Mp4Index, Track};
 pub use lumaclip_core::{ExportCodec, ExportQuality, OutputOptions};
@@ -423,7 +426,7 @@ where
     let tmp_output = temp_mp4_path(&req.output_path);
     let result = export_through(req, &tmp_output, cancel, &mut on_progress);
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_output);
+        drive::remove(&tmp_output);
     }
     result
 }
@@ -539,8 +542,11 @@ where
         _ => (false, None, None),
     };
 
-    // Runs FFmpeg once and returns the command line that wrote the file.
-    let mut encode = |route: Route, discord_kbps: Option<u32>| -> Result<Vec<String>> {
+    // Runs FFmpeg once. Returns the command line that wrote the file, and what was done to
+    // keep to a frame rate.
+    let mut encode = |route: Route, discord_kbps: Option<u32>| -> Result<(Vec<String>, Evened)> {
+        // From the try before this one, which another program may be looking at by now.
+        drive::remove(tmp_output);
         let mut args = route.options();
         args.extend(build_export_args_for_segments(
             req,
@@ -551,14 +557,9 @@ where
             route.card_tonemaps,
             discord_kbps,
         ));
-        ffmpeg::run_ffmpeg_with_progress_cancellable(
-            &ffmpeg_bin,
-            &args,
-            effective_dur_secs,
-            cancel,
-            on_progress,
-        )?;
-        Ok(args)
+        let evened =
+            ffmpeg::run_ffmpeg(&ffmpeg_bin, &args, effective_dur_secs, cancel, on_progress)?;
+        Ok((args, evened))
     };
 
     let mut route = Route {
@@ -566,9 +567,9 @@ where
         card_tonemaps: req.src_is_hdr && !matches!(req.mode, ExportMode::LosslessHdr),
     };
     let mut fallback_cause = None;
-    let mut written_by = loop {
+    let (mut written_by, mut evened) = loop {
         let err = match encode(route, discord_plan.map(|p| p.video_bitrate_kbps)) {
-            Ok(args) => break args,
+            Ok(done) => break done,
             Err(err) if cancel.load(Ordering::Relaxed) => return Err(err),
             Err(err) => err,
         };
@@ -612,25 +613,37 @@ where
             tracing::warn!(
                 "DiscordAutoFit output ({file_size_bytes} bytes) exceeded {limit_mb} MB ({max_bytes} bytes); retry {retries} at {retry_kbps} kbps"
             );
-            written_by = encode(route, Some(retry_kbps))?;
+            (written_by, evened) = encode(route, Some(retry_kbps))?;
             current_kbps = retry_kbps;
         }
     }
 
     let wanted = Wanted::from_recording(req, source.as_ref(), &segments, speed, &written_by);
-    let written = Mp4Index::read(tmp_output).map_err(|err| {
-        tracing::warn!("The new file cannot be read back: {err:#}");
-        anyhow!("The new file could not be read back, so it was not kept. The clip is as it was.")
-    })?;
+    let read_back = || {
+        Mp4Index::read(tmp_output).map_err(|err| {
+            tracing::warn!("The new file cannot be read back: {err:#}");
+            anyhow!("The new file could not be read back, so it was not kept. The clip is as it was.")
+        })
+    };
+    let mut written = read_back()?;
+    // An encoder can store a picture before others that are shown earlier but built on it.
+    // FFmpeg copies what is needed for the last one, and then a few from after the end play.
+    if video_stream_copied && wanted.pictures.is_some_and(|wanted| written.video.shown().len() > wanted) {
+        let (start, end) = segments[0];
+        if let Err(err) = mp4_index::end_picture_at(tmp_output, end - start) {
+            tracing::warn!("The new file ends a little late: {err:#}");
+        }
+        written = read_back()?;
+    }
     let file_size_bytes = file_len(tmp_output)?;
     wanted.check(&written, file_size_bytes, &segments, speed)?;
-    if let Some(missing) = wanted.missing_pictures(&written) {
+    if let Some(missing) = wanted.missing_pictures(&written, evened) {
         tracing::warn!("{missing} pictures did not make it into {}", req.output_path.display());
         if req.replaces_original {
             return Err(anyhow!(PART_UNREADABLE));
         }
     }
-    flush_to_drive(tmp_output)?;
+    drive::flush(tmp_output)?;
 
     // Checking and flushing take a moment, and the caller may be about to replace the
     // recording: a cancel that arrived since the last encode still counts.
@@ -722,7 +735,7 @@ impl Route {
         let encoder_says =
             |text: &str| said.lines().any(|line| line.contains("nvenc") && line.contains(text));
         if has("No space left on device") || has("not enough space on the disk") {
-            Some("The drive is full. Free some space and try again. The clip is as it was.")
+            Some(drive::FULL)
         } else if has("Error during demuxing")
             || has("corrupt input packet")
             // The card's decoder can refuse what the processor's reads.
@@ -732,7 +745,7 @@ impl Route {
         } else if has("Permission denied") {
             Some("Windows did not let LumaClip open a file it needs. Close other programs that use this clip, and check that the folder for the new file is not read-only.")
         } else if has("No such file or directory") {
-            Some("The clip, or the folder for the new file, is no longer there.")
+            Some(drive::GONE)
         } else if ["No capable devices found", "unsupported device", "incompatible client key", "Cannot load", "driver", "Driver"]
             .iter()
             .any(|text| encoder_says(text))
@@ -870,8 +883,8 @@ impl Wanted {
 
     /// How many pictures of the recording are not in `written`. A decoder leaves out what it
     /// cannot make sense of, and the file is as long as it should be nevertheless.
-    fn missing_pictures(&self, written: &Mp4Index) -> Option<usize> {
-        let missing = self.pictures?.saturating_sub(written.video.shown().len());
+    fn missing_pictures(&self, written: &Mp4Index, evened: Evened) -> Option<usize> {
+        let missing = self.pictures?.saturating_sub(evened.decoded(written.video.shown().len()));
         // One may fall to rounding at the end.
         (missing > 1).then_some(missing)
     }
@@ -903,16 +916,6 @@ fn file_len(path: &Path) -> Result<u64> {
         return Err(anyhow!("The new file came out empty, so it was not kept."));
     }
     Ok(len)
-}
-
-/// Waits until a file is on the drive and not only in Windows' memory: a power cut would
-/// otherwise leave neither it nor what it replaced.
-fn flush_to_drive(path: &Path) -> Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("Could not finish writing {}", path.display()))
 }
 
 fn temp_mp4_path(dest: &Path) -> PathBuf {
@@ -1555,8 +1558,13 @@ pub(crate) fn build_export_args_for_segments(
                 ]);
                 // The new clip can be trimmed again, so it gets key frames like a recording.
                 args.extend(["-g".into(), (req.src_fps.max(1) * GOP_SECS).to_string()]);
-                if !use_av1 && req.src_is_hdr {
-                    args.extend(["-profile:v".into(), "main10".into()]);
+                if !use_av1 {
+                    // The recording's own mark for HEVC. FFmpeg's (`hev1`) is one that Apple's
+                    // players do not open.
+                    args.extend(["-tag:v".into(), "hvc1".into()]);
+                    if req.src_is_hdr {
+                        args.extend(["-profile:v".into(), "main10".into()]);
+                    }
                 }
                 if req.src_is_hdr {
                     args.extend([
@@ -1724,15 +1732,28 @@ pub(crate) fn build_export_args_for_segments(
     }
 
     let evened_out = filter_parts.last().is_some_and(|picture| picture.contains("fps="));
-    if !stream_copy_hdr && speed <= 1.01 && !evened_out {
-        // Every picture keeps the time it has in the recording. Left to itself, FFmpeg puts
-        // them on an even grid, and a picture that does not fit there is lost.
-        args.extend([
-            "-fps_mode".into(),
-            "passthrough".into(),
-            "-enc_time_base".into(),
-            "1:90000".into(),
-        ]);
+    if !stream_copy_hdr && !evened_out {
+        // In slow motion fewer pictures a second come than FFmpeg says. That would leave a
+        // copy for Discord half as large as it may be; the ceilings of the other copies are
+        // meant for the recording's own rate.
+        let slowed = (speed as f64).min(1.0);
+        let expected = if matches!(req.mode, ExportMode::DiscordAutoFit { .. }) { slowed } else { 1.0 };
+        let told_wrong = source.map(|source| &source.video).filter(|video| {
+            !frame_rate::is_right(video, segments_secs, req.src_fps, expected)
+        });
+        if let Some(video) = told_wrong {
+            let fps = frame_rate::to_state(video, segments_secs, req.src_fps) * slowed;
+            args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), format!("{fps:.3}")]);
+        } else if speed <= 1.01 {
+            // Every picture keeps the time it has in the recording. Left to itself, FFmpeg
+            // puts them on an even grid, and a picture that does not fit there is lost.
+            args.extend([
+                "-fps_mode".into(),
+                "passthrough".into(),
+                "-enc_time_base".into(),
+                "1:90000".into(),
+            ]);
+        }
     }
 
     if sound.iter().any(|track| !track.copied) {
@@ -1783,10 +1804,10 @@ fn copied_sound_filter(secs: f64) -> String {
 
 /// Replaces `dest` with `replacement` without ever leaving `dest` missing.
 ///
-/// A plain rename-over is tried first (atomic on NTFS). If that is refused, the original is
-/// parked next to itself, the replacement is moved in, and the parked original is restored
-/// should that second step fail. On any error `dest` still holds its original content and
-/// `replacement` is left in place for the caller to clean up.
+/// A plain rename-over is tried first (atomic on NTFS), for up to a second. If that is
+/// refused, the original is parked next to itself, the replacement is moved in, and the parked
+/// original is restored should that second step fail. On any error `dest` still holds its
+/// original content and `replacement` is left in place for the caller to clean up.
 pub fn replace_file_with_rollback(replacement: &Path, dest: &Path) -> Result<()> {
     if !replacement.is_file() {
         return Err(anyhow!(
@@ -1794,46 +1815,45 @@ pub fn replace_file_with_rollback(replacement: &Path, dest: &Path) -> Result<()>
             replacement.display()
         ));
     }
-    flush_to_drive(replacement)?;
-    if !dest.exists() {
-        return std::fs::rename(replacement, dest)
-            .with_context(|| format!("Failed to move file into place: {}", dest.display()));
-    }
-    let direct_err = match std::fs::rename(replacement, dest) {
+    drive::flush(replacement)?;
+    let direct_err = match drive::rename(replacement, dest) {
         Ok(()) => return Ok(()),
+        Err(e) if !dest.exists() => return Err(drive::not_finished(e)),
         Err(e) => e,
     };
 
     let mut parked = dest.as_os_str().to_owned();
     parked.push(".lumaclip-old");
     let parked = PathBuf::from(parked);
-    let _ = std::fs::remove_file(&parked);
-    std::fs::rename(dest, &parked).with_context(|| {
-        format!(
-            "Failed to replace {} (is it open in another program?): {direct_err}",
-            dest.display()
-        )
+    drive::remove(&parked);
+    drive::rename(dest, &parked).map_err(|e| {
+        tracing::warn!("'{}' was not replaced: {direct_err}", dest.display());
+        match drive::is_in_use(&e) {
+            true => anyhow::Error::new(e).context("Another program has this clip open, so it was not replaced. Close that program and try again. The clip is as it was."),
+            false => drive::not_finished(e),
+        }
     })?;
+    // Tried once: it had its second above, and until this is done there is no clip here.
     if let Err(e) = std::fs::rename(replacement, dest) {
         // Put the original back so the clip is never lost.
-        let restore = std::fs::rename(&parked, dest);
-        return Err(match restore {
-            Ok(()) => anyhow!("Failed to move the new file into place ({e}); the original was restored"),
+        return Err(match drive::rename(&parked, dest) {
+            Ok(()) => drive::not_finished(e),
             Err(restore_err) => anyhow!(
-                "Failed to move the new file into place ({e}) and could not restore the original ({restore_err}); it is preserved at {}",
+                "The new file could not be moved into place ({e}), and the clip could not be put back ({restore_err}). Nothing is lost: the clip is now called {}",
                 parked.display()
             ),
         });
     }
-    let _ = std::fs::remove_file(&parked);
+    drive::remove(&parked);
     Ok(())
 }
 
 pub fn delete_original_after_trim(original: &Path) -> Result<()> {
-    if original.exists() {
-        std::fs::remove_file(original)?;
+    match drive::patiently(|| std::fs::remove_file(original)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::Error::new(e)
+            .context("The new clip is saved, but the old one could not be deleted. Another program may have it open.")),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2347,10 +2367,11 @@ mod tests {
             .map(|track_index| TrackMixSetting { track_index, muted: false, gain: 1.0, noise_reduction: false })
             .collect();
         let wanted = Wanted::from_recording(&req, Some(&source), &segments, 1.0, &[]);
+        let as_they_came = Evened::default();
         let check = |fps, secs, lanes: &[(u32, u32)]| {
             let written = recording(fps, secs, lanes);
             let result = wanted.check(&written, 1 << 30, &segments, 1.0);
-            (result.map_err(|err| err.to_string()), wanted.missing_pictures(&written))
+            (result.map_err(|err| err.to_string()), wanted.missing_pictures(&written, as_they_came))
         };
         // The second lane has nothing in the second piece, so it may end with the first.
         assert_eq!(check(60, 6, &[(0, 6_000), (0, 6_000)]), (Ok(()), None));
@@ -2364,8 +2385,11 @@ mod tests {
         assert!(check(60, 7, &[(0, 6_000), (0, 6_000)]).0.unwrap_err().contains("longer than"));
         // Every second picture is gone, though the length is right.
         assert_eq!(check(30, 6, &[(0, 6_000), (0, 6_000)]), (Ok(()), Some(180)));
-        // The index promises more than there is in the file.
+        // As many as there should be, but only because the one before the gap was repeated.
         let whole = recording(60, 6, &[(0, 6_000), (0, 6_000)]);
+        assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 30, left_out: 0 }), Some(30));
+        assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 30, left_out: 30 }), None);
+        // The index promises more than there is in the file.
         assert!(wanted.check(&whole, whole.bytes_needed, &segments, 1.0).is_ok());
         assert!(wanted.check(&whole, whole.bytes_needed - 1, &segments, 1.0).is_err());
 
@@ -2454,6 +2478,21 @@ mod tests {
         let mut req = sdr_req(None);
         req.src_video = Some(SourceVideo { peak_kbps: 9_000, codec: ClipCodec::Av110Bit });
         assert!(sdr_args(&req).contains("-maxrate 58500k -bufsize 58500k"));
+    }
+
+    #[test]
+    fn an_edited_hevc_clip_is_marked_like_a_recording() {
+        let mut req = sample_req(ExportMode::LosslessHdr);
+        req.edits.speed = 1.5;
+        for src_is_hdr in [true, false] {
+            req.src_is_hdr = src_is_hdr;
+            req.supports_av1_hw = false;
+            let hevc = sdr_args(&req);
+            assert!(hevc.contains("-c:v hevc_nvenc ") && hevc.contains(" -tag:v hvc1 "), "{hevc}");
+            req.supports_av1_hw = true;
+            let av1 = sdr_args(&req);
+            assert!(av1.contains("-c:v av1_nvenc ") && !av1.contains("-tag:v"), "{av1}");
+        }
     }
 
     #[test]
@@ -2799,6 +2838,24 @@ mod tests {
         let fresh_dest = dir.join("new.mp4");
         replace_file_with_rollback(&tmp, &fresh_dest).unwrap();
         assert_eq!(std::fs::read(&fresh_dest).unwrap(), b"fresh");
+
+        // A clip that a player has open stays as it is.
+        std::fs::write(&tmp, b"newer").unwrap();
+        let player = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(&dest).unwrap()
+        };
+        let err = replace_file_with_rollback(&tmp, &dest).unwrap_err();
+        assert!(err.to_string().starts_with("Another program has this clip open"), "{err:#}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"trimmed");
+        assert!(!dir.join("clip.mp4.lumaclip-old").exists());
+        assert!(delete_original_after_trim(&dest).unwrap_err().to_string().contains("could not be deleted"));
+        drop(player);
+        replace_file_with_rollback(&tmp, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
+        delete_original_after_trim(&dest).unwrap();
+        delete_original_after_trim(&dest).unwrap();
+        assert!(!dest.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

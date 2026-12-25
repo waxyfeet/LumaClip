@@ -1,6 +1,6 @@
 use crate::mp4_index::Mp4Index;
 use crate::tonemap::LOOK_NATURAL;
-use crate::{process, Route};
+use crate::{drive, process, Route};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -227,20 +227,13 @@ pub(crate) fn finalize_tmp_file(tmp_path: &Path, dest_path: &Path) -> Result<()>
         .with_context(|| format!("Missing FFmpeg temp output {}", tmp_path.display()))?
         .len();
     if len == 0 {
-        let _ = std::fs::remove_file(tmp_path);
+        drive::remove(tmp_path);
         return Err(anyhow!(
             "FFmpeg produced empty output file {}",
             dest_path.display()
         ));
     }
-    std::fs::rename(tmp_path, dest_path).with_context(|| {
-        format!(
-            "Failed to atomically rename {} -> {}",
-            tmp_path.display(),
-            dest_path.display()
-        )
-    })?;
-    Ok(())
+    drive::rename(tmp_path, dest_path).map_err(drive::not_finished)
 }
 
 pub fn run_ffmpeg_with_progress<F>(
@@ -266,6 +259,36 @@ pub fn run_ffmpeg_with_progress_cancellable<F>(
 where
     F: FnMut(f32),
 {
+    run_ffmpeg(ffmpeg_bin, args, total_duration_secs, cancel, on_progress).map(|_| ())
+}
+
+/// What FFmpeg did to keep to a frame rate that was stated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Evened {
+    /// So many times a picture was shown once more, because the next one was not there yet.
+    pub repeated: usize,
+    /// So many were left out, because the next one was there already.
+    pub left_out: usize,
+}
+
+impl Evened {
+    /// How many pictures were decoded, if `written` of them are in the new file.
+    pub(crate) fn decoded(self, written: usize) -> usize {
+        (written + self.left_out).saturating_sub(self.repeated)
+    }
+}
+
+pub(crate) fn run_ffmpeg<F>(
+    ffmpeg_bin: &Path,
+    args: &[String],
+    total_duration_secs: f64,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<Evened>
+where
+    F: FnMut(f32),
+{
+    let mut evened = Evened::default();
     if cancel.load(Ordering::Relaxed) {
         return Err(anyhow!("Export cancelled"));
     }
@@ -317,11 +340,17 @@ where
                     }
                     break;
                 }
-                if let Some(us_str) = line.strip_prefix("out_time_us=") {
-                    if let Ok(us) = us_str.trim().parse::<f64>() {
-                        let frac = (us / 1_000_000.0 / total_duration_secs.max(0.1)).clamp(0.0, 0.99);
-                        on_progress(frac as f32);
+                let Some((name, value)) = line.split_once('=') else { continue };
+                match name {
+                    "out_time_us" => {
+                        if let Ok(us) = value.trim().parse::<f64>() {
+                            let frac = (us / 1_000_000.0 / total_duration_secs.max(0.1)).clamp(0.0, 0.99);
+                            on_progress(frac as f32);
+                        }
                     }
+                    "dup_frames" => evened.repeated = value.trim().parse().unwrap_or(evened.repeated),
+                    "drop_frames" => evened.left_out = value.trim().parse().unwrap_or(evened.left_out),
+                    _ => {}
                 }
             }
         }
@@ -359,7 +388,7 @@ where
         // It passes over damage in the input and still reports success.
         tracing::warn!("FFmpeg had complaints but went on: {}", stderr_text.trim());
     }
-    Ok(())
+    Ok(evened)
 }
 
 /// Runs FFmpeg with what `args` gives for a route, and by the next one if that fails for a
@@ -459,7 +488,7 @@ fn demux_single_audio_track(ffmpeg: &Path, mp4_path: &Path, m4a_path: &Path, idx
         .arg(&tmp_path);
     let ok = process::output(&mut command).is_ok_and(|out| out.status.success());
     if !ok || finalize_tmp_file(&tmp_path, m4a_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+        drive::remove(&tmp_path);
         return false;
     }
     true
@@ -576,12 +605,12 @@ pub fn extract_audio_tracks_and_peaks(
             for (idx, tmp_path, final_path) in tmp_targets {
                 if let Err(e) = finalize_tmp_file(&tmp_path, &final_path) {
                     tracing::warn!("Skipping empty/corrupt audio track {idx}: {e:#}");
-                    let _ = std::fs::remove_file(&tmp_path);
+                    drive::remove(&tmp_path);
                 }
             }
         } else {
             for (_, tmp_path, _) in tmp_targets {
-                let _ = std::fs::remove_file(&tmp_path);
+                drive::remove(&tmp_path);
             }
             if stop.load(Ordering::Relaxed) {
                 return Err(anyhow!("Nobody waits for the sound tracks any more"));
@@ -643,8 +672,8 @@ pub fn extract_audio_tracks_and_peaks(
     if let Ok(json) = serde_json::to_string(&cached_payload) {
         let peaks_file = cache_dir.join("peaks.json");
         let tmp_peaks = tmp_path_with_ext(&peaks_file, "json");
-        if std::fs::write(&tmp_peaks, json).is_ok() {
-            let _ = finalize_tmp_file(&tmp_peaks, &peaks_file);
+        if std::fs::write(&tmp_peaks, json).is_err() || finalize_tmp_file(&tmp_peaks, &peaks_file).is_err() {
+            drive::remove(&tmp_peaks);
         }
     }
 
