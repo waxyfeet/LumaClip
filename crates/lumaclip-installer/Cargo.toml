@@ -10,3 +10,6 @@ flate2 = { version = "1.1.11", default-features = false, features = ["rust_backe
 toml.workspace = true
 windows = { workspace = true, features = ["Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_UI_Controls"] }
 windows-core.workspace = true
+
+[dev-dependencies]
+windows = { workspace = true, features = ["Win32_UI_Accessibility"] }
