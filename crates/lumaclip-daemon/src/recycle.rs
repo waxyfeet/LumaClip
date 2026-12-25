@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -139,16 +140,50 @@ fn usual_bin_bytes(drive_bytes: u64) -> u64 {
 
 /// Whether `path` goes to the Recycle Bin when it is deleted.
 pub fn has_recycle_bin(path: &Path) -> bool {
-    let was_refused = REFUSED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|p| p == path);
-    !was_refused && facts_about(path).is_some_and(goes_to_the_bin)
+    Bins::default().turns_away(path).is_none()
 }
 
-fn facts_about(path: &Path) -> Option<Facts> {
+/// The Recycle Bins, asked about files that are deleted together. Windows makes room in a
+/// full bin by throwing out what went in first, and that would be the first of these files.
+/// So one that does not fit in with those before it is deleted for good, and they stay.
+#[derive(Debug, Default)]
+pub struct Bins {
+    /// By drive: how much of its bin the files take that were let in.
+    taken: HashMap<String, u64>,
+}
+
+impl Bins {
+    /// Why `path` is deleted for good. `None`: it goes to the bin of its drive, and takes its
+    /// room there.
+    pub fn turns_away(&mut self, path: &Path) -> Option<ForGood> {
+        let was_refused = REFUSED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|p| p == path);
+        match facts_about(path) {
+            Some((drive, facts)) if !was_refused => self.let_in(drive, facts).err(),
+            _ => Some(ForGood::NoBin),
+        }
+    }
+
+    fn let_in(&mut self, drive: String, facts: Facts) -> Result<(), ForGood> {
+        if !goes_to_the_bin(Facts { file_bytes: 0, ..facts }) {
+            return Err(ForGood::NoBin);
+        }
+        let taken = self.taken.entry(drive).or_default();
+        let together = taken.saturating_add(facts.file_bytes);
+        if !goes_to_the_bin(Facts { file_bytes: together, ..facts }) {
+            return Err(ForGood::BinTooSmall);
+        }
+        *taken = together;
+        Ok(())
+    }
+}
+
+/// The drive's name for its bin, and what decides about the file.
+fn facts_about(path: &Path) -> Option<(String, Facts)> {
     let drive = Drive::of(path)?;
     let bin = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", drive.id);
     let policies = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
     let is_set = |hive, key, name| read_number(hive, key, name).is_some_and(|n| n != 0);
-    Some(Facts {
+    let facts = Facts {
         is_a_disk: drive.is_a_disk,
         is_switched_off: is_set(HKEY_CURRENT_USER, &bin, w!("NukeOnDelete"))
             || is_set(HKEY_CURRENT_USER, policies, w!("NoRecycleFiles"))
@@ -157,7 +192,8 @@ fn facts_about(path: &Path) -> Option<Facts> {
             .map_or(usual_bin_bytes(drive.bytes), |mb| u64::from(mb) << 20),
         file_bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
         path_length: for_the_shell(path).len() - 1,
-    })
+    };
+    Some((drive.id, facts))
 }
 
 struct Drive {
@@ -472,12 +508,14 @@ pub fn delete_for_good(path: &Path) -> Result<Removal> {
 /// takes as much room as before, and the next recording needs it.
 const NEARLY_FULL: u64 = 10 << 30;
 
-/// Why the storage rule deletes a file for good.
+/// Why a file is deleted for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForGood {
     /// There is no Recycle Bin for it.
     NoBin,
-    /// The drive is nearly full.
+    /// It does not fit into the bin, or not together with the others.
+    BinTooSmall,
+    /// The drive is nearly full, which counts for the storage rule only.
     NearlyFull,
 }
 
@@ -487,9 +525,11 @@ const PATIENCE: [Duration; 3] =
     [Duration::from_millis(200), Duration::from_millis(500), Duration::from_millis(1000)];
 
 /// Removes the file of a clip that the user deletes, the way he was told: into the Recycle
-/// Bin, or (`for_good`) for good when there is none for it. Says whether it is in the bin.
+/// Bin or (`for_good`) not, even if it would have room for this one: then others that were
+/// promised to it would have to go. Says whether the file is in the bin.
 pub fn remove_as_told(path: &Path, for_good: bool) -> Result<bool> {
-    remove(path, has_recycle_bin(path), for_good, &mut to_recycle_bin, &mut delete_for_good)
+    let use_bin = !for_good && has_recycle_bin(path);
+    remove(path, use_bin, for_good, &mut to_recycle_bin, &mut delete_for_good)
 }
 
 /// Removes the file of a clip for the storage rule and says whether it is in the Recycle
@@ -637,6 +677,31 @@ mod tests {
         }
         assert_eq!(usual_bin_bytes(20 * GB), 2 * GB);
         assert_eq!(usual_bin_bytes(1000 * GB), 52 * GB);
+
+        // Deleted together. Windows would throw the first ones out again for the last.
+        let mut bins = Bins::default();
+        for (drive, gb, facts, turned_away) in [
+            ("{C}", 20, usual, None),
+            ("{C}", 20, usual, None),
+            ("{C}", 20, usual, Some(ForGood::BinTooSmall)),
+            ("{D}", 20, usual, None),
+            ("{C}", 10, usual, None),
+            ("{C}", 1, usual, Some(ForGood::BinTooSmall)),
+            ("{D}", 51, usual, Some(ForGood::BinTooSmall)),
+            ("{E}", 1, Facts { is_switched_off: true, ..usual }, Some(ForGood::NoBin)),
+        ] {
+            let facts = Facts { file_bytes: gb * GB, ..facts };
+            assert_eq!(bins.let_in(drive.into(), facts).err(), turned_away, "{gb} GB on {drive}");
+        }
+    }
+
+    /// It is small enough for any bin, but the user was told otherwise.
+    #[test]
+    fn a_file_that_was_to_go_for_good_does_not_take_room_in_the_bin() {
+        let dir = TestDir::new();
+        let file = dir.file("clip.mp4");
+        assert!(!remove_as_told(&file, true).unwrap());
+        assert!(!file.exists());
     }
 
     #[test]

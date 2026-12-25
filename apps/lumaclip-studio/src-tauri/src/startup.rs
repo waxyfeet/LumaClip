@@ -105,7 +105,8 @@ pub(crate) fn acquire_single_instance_mutex(wake_existing: bool) -> Option<Owned
 }
 
 /// Removes per-clip editor cache folders (audio previews, filmstrip, proxy video) whose clip
-/// is no longer in the catalog - auto-cleanup and files deleted in Explorer left them behind.
+/// is no longer in the catalog - auto-cleanup and files deleted in Explorer left them behind -
+/// and in the others what was made of an earlier file of the clip.
 pub(crate) fn sweep_orphan_previews(previews_dir: &Path, catalog: &ClipCatalog) -> usize {
     let Ok(known_ids) = catalog.all_clip_ids() else {
         return 0;
@@ -116,9 +117,36 @@ pub(crate) fn sweep_orphan_previews(previews_dir: &Path, catalog: &ClipCatalog) 
     entries
         .flatten()
         .filter(|e| e.path().is_dir())
-        .filter(|e| !known_ids.contains(e.file_name().to_string_lossy().as_ref()))
-        .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
+        .filter(|e| {
+            let id = e.file_name().to_string_lossy().into_owned();
+            if known_ids.contains(&id) {
+                return sweep_earlier_versions(&e.path(), &id, catalog);
+            }
+            std::fs::remove_dir_all(e.path()).is_ok()
+        })
         .count()
+}
+
+/// Version 1 put what it made straight into the clip's folder: that belongs to no file any
+/// more. Whether anything went.
+fn sweep_earlier_versions(folder: &Path, clip_id: &str, catalog: &ClipCatalog) -> bool {
+    // This list first: what is made of a new recording meanwhile is not on it.
+    let there: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let Ok(Some(clip)) = catalog.get_clip(clip_id) else {
+        // Undo can still bring it back.
+        return false;
+    };
+    let version = commands::editor::version_of(&clip);
+    let mut went = false;
+    for path in there {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // The picture of "What friends see" is made again for every look.
+        if name != version && !name.starts_with("friend.") {
+            let gone = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            went |= gone.is_ok();
+        }
+    }
+    went
 }
 
 /// Corrects the codec label of Library entries from earlier versions, in the background,

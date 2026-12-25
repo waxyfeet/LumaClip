@@ -14,7 +14,9 @@ pub mod shrink;
 pub mod still;
 pub mod tonemap;
 
-pub use clipboard::{copy_file_to_clipboard, copy_files_to_clipboard, copy_png_and_dib_to_clipboard};
+pub use clipboard::{
+    clipboard_number, copy_files_to_clipboard, copy_files_to_clipboard_if, copy_png_and_dib_to_clipboard,
+};
 pub use discord_fit::{compute_discord_fit_plan, reduced_fps, DiscordFitPlan, MIN_OUTPUT_HEIGHT};
 pub use ffmpeg::{
     count_audio_streams, extract_audio_tracks_and_peaks, generate_preview_proxy,
@@ -576,7 +578,8 @@ where
     if let Some(missing) = wanted.missing_pictures(&written, evened) {
         tracing::warn!("{missing} pictures did not make it into {}", req.output_path.display());
         if req.replaces_original {
-            return Err(anyhow!(PART_UNREADABLE));
+            let all_left_out = missing == evened.left_out;
+            return Err(anyhow!(if all_left_out { PICTURES_LEFT_OUT } else { PART_UNREADABLE }));
         }
     }
     drive::flush(tmp_output)?;
@@ -684,6 +687,9 @@ impl Route {
 }
 
 const PART_UNREADABLE: &str = "Part of this clip cannot be read, so the new file was not kept. The clip is as it was. You can still save the part that plays as a new clip.";
+
+/// Every picture was there, but there was no place for some of them at the frame rate.
+const PICTURES_LEFT_OUT: &str = "The new file would lack some pictures of this clip, so it was not kept. The clip is as it was. You can still save it as a new clip.";
 
 /// The kept ranges (milliseconds) in seconds, moved to the pictures they show: each starts
 /// with the one that is on screen at its first moment and ends where its last one does. So
@@ -810,9 +816,13 @@ impl Wanted {
     /// How many pictures of the recording are not in `written`. A decoder leaves out what it
     /// cannot make sense of, and the file is as long as it should be nevertheless.
     fn missing_pictures(&self, written: &Mp4Index, evened: Evened) -> Option<usize> {
-        let missing = self.pictures?.saturating_sub(evened.decoded(written.video.shown().len()));
+        let wanted = self.pictures?;
+        let unread = wanted.saturating_sub(evened.decoded(written.video.shown().len()));
         // One may fall to rounding at the end.
-        (missing > 1).then_some(missing)
+        let unread = if unread > 1 { unread } else { 0 };
+        // Nobody misses one of two pictures that came a few milliseconds apart.
+        let left_out = if evened.left_out * 100 > wanted { evened.left_out } else { 0 };
+        Some(unread + left_out).filter(|&missing| missing > 0)
     }
 }
 
@@ -2247,7 +2257,10 @@ mod tests {
         // As many as there should be, but only because the one before the gap was repeated.
         let whole = recording(60, 6, &[(0, 6_000), (0, 6_000)]);
         assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 30, left_out: 0 }), Some(30));
-        assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 30, left_out: 30 }), None);
+        // Some were left out to keep to the frame rate: a few in 360 are not missed, more are.
+        assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 3, left_out: 3 }), None);
+        assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 4, left_out: 4 }), Some(4));
+        assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 30, left_out: 4 }), Some(30));
         // The index promises more than there is in the file.
         assert!(wanted.check(&whole, whole.bytes_needed, &segments, 1.0).is_ok());
         assert!(wanted.check(&whole, whole.bytes_needed - 1, &segments, 1.0).is_err());

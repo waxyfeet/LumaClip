@@ -54,7 +54,7 @@ fn a_picture_file_has_the_colours_of_the_film() {
     let (tone, never) = (ToneMapParams::default(), AtomicBool::new(false));
     render_sdr_still(&clip, 500, false, 0, &tone, &jpeg, &never, Some(&bench.ffmpeg)).unwrap();
     generate_tonemapped_thumbnail(&clip, &webp, 500, false, 0, Some(&bench.ffmpeg)).unwrap();
-    let strip = generate_filmstrip_frames(&clip, &dir, 1_000, false, 0, 4, Some(&bench.ffmpeg)).unwrap();
+    let strip = generate_filmstrip_frames(&clip, &dir, 1_000, false, 0, 4, Some(&bench.ffmpeg), &never).unwrap();
     let of_strip = dir.join(format!("filmstrip_{}.jpg", strip[0]));
     let colour = |file: &Path| {
         let mut args = vec!["-i".into(), file.to_string_lossy().into_owned()];
@@ -98,7 +98,9 @@ fn the_strip_shows_different_pictures_near_their_places() {
     // Shorter apart than the key frames are, so that some places need another picture.
     let clip = bench.clip("clip.mp4", 14, 0, "");
     let dir = bench.path("previews");
-    let strip = || generate_filmstrip_frames(&clip, &dir, 14_000, false, 0, 12, Some(&bench.ffmpeg)).unwrap();
+    let never = AtomicBool::new(false);
+    let strip =
+        || generate_filmstrip_frames(&clip, &dir, 14_000, false, 0, 12, Some(&bench.ffmpeg), &never).unwrap();
     assert_eq!(strip(), (0..12).collect::<Vec<_>>());
     let files: Vec<PathBuf> = (0..12).map(|n| dir.join(format!("filmstrip_{n}.jpg"))).collect();
     let apart = 14.0 / 12.0;
@@ -113,6 +115,13 @@ fn the_strip_shows_different_pictures_near_their_places() {
     let made = std::fs::metadata(&files[0]).unwrap().modified().unwrap();
     assert_eq!(strip(), (0..12).collect::<Vec<_>>());
     assert_eq!(std::fs::metadata(&files[0]).unwrap().modified().unwrap(), made);
+
+    // One that is stopped is an error, not a strip with holes.
+    let (stopped, dir) = (AtomicBool::new(true), bench.path("stopped"));
+    let ffmpeg = Some(bench.ffmpeg.as_path());
+    assert!(generate_filmstrip_frames(&clip, &dir, 14_000, false, 0, 12, ffmpeg, &stopped).is_err());
+    assert!(generate_filmstrip_part(&clip, &dir, 0, 9_000, false, 0, ffmpeg, &stopped).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
 
 #[test]
@@ -126,8 +135,9 @@ fn a_part_of_the_clip_without_a_picture_moves_none_of_the_others() {
     // Another program may not read these bytes for as long as `held` is open.
     let held = std::fs::File::open(&clip).unwrap();
     unsafe { LockFile(HANDLE(held.as_raw_handle()), len / 2, 0, 20_000, 0).unwrap() };
-    let dir = bench.path("previews");
-    let strip = generate_filmstrip_frames(&clip, &dir, 14_000, false, 0, 12, Some(&bench.ffmpeg)).unwrap();
+    let (dir, never) = (bench.path("previews"), AtomicBool::new(false));
+    let strip =
+        generate_filmstrip_frames(&clip, &dir, 14_000, false, 0, 12, Some(&bench.ffmpeg), &never).unwrap();
     let there = |n: u64| dir.join(format!("filmstrip_{n}.jpg")).is_file();
     assert!(!(0..12).all(there) && strip.iter().all(|&n| there(n)), "{strip:?}");
     assert!(strip.len() == 12 && strip.is_sorted(), "{strip:?}");
@@ -140,8 +150,9 @@ fn a_part_of_the_strip_gets_a_picture_for_each_key_frame() {
     let clip = bench.clip("clip.mp4", 20, 1, "");
     // A folder may have a sign in its name that means something to FFmpeg.
     let dir = bench.path("100%d");
+    let never = AtomicBool::new(false);
     let part = |from_ms, to_ms| {
-        generate_filmstrip_part(&clip, &dir, from_ms, to_ms, false, 0, Some(&bench.ffmpeg)).unwrap()
+        generate_filmstrip_part(&clip, &dir, from_ms, to_ms, false, 0, Some(&bench.ffmpeg), &never).unwrap()
     };
     let picture = |frame: &StripFrame| bench.pictures(&dir.join(format!("filmstrip_{}.jpg", frame.number)))[0];
 

@@ -225,8 +225,21 @@ fn preview_cache_sweep_only_removes_folders_of_clips_that_no_longer_exist() {
         })
         .unwrap();
 
-    assert_eq!(sweep_orphan_previews(&previews, &catalog), 1);
-    assert!(previews.join("kept-clip").is_dir());
+    // Of the clip that is still there: what version 1 left, what was made of an earlier file,
+    // and what belongs to the present one.
+    let kept = previews.join("kept-clip");
+    for version in ["99-60000", "1-1000"] {
+        std::fs::create_dir_all(kept.join(version)).unwrap();
+        std::fs::write(kept.join(version).join("track_0.m4a"), b"x").unwrap();
+    }
+    std::fs::write(kept.join("friend.jpg"), b"x").unwrap();
+
+    assert_eq!(sweep_orphan_previews(&previews, &catalog), 2);
+    let mut left: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, ["1-1000", "friend.jpg"]);
+    assert!(kept.join("1-1000").join("track_0.m4a").is_file());
+    assert_eq!(sweep_orphan_previews(&previews, &catalog), 0);
     assert!(!previews.join("deleted-clip").exists());
     assert!(previews.join("loose-file.txt").is_file(), "only folders are swept");
     // Windows keeps the folder for as long as the catalogue in it is open.

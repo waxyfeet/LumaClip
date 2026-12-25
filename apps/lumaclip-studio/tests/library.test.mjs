@@ -255,6 +255,8 @@ test("it is said beforehand that clips are deleted for good, and why", () => {
   eq(rule(now), "At the next save 3 clips are deleted for good: the drive is nearly full.");
   eq(rule({ ...now, over_for_good: 2 }), "At the next save 3 clips go, 2 of them for good: the drive is nearly full.");
   eq(rule({ ...now, over_count: 1, over_for_good: 1 }), "At the next save 1 clip is deleted for good: the drive is nearly full.");
+  const tooMany = { for_good: "bin_too_small", over_count: 40, over_for_good: 14 };
+  eq(rule(tooMany), "At the next save 40 clips go, 14 of them for good: the Recycle Bin of that drive is too small.");
 
   eq(next(), "When the limit is reached, the first of these goes to the Recycle Bin. Clips with a star stay.");
   eq(next({ over_count: 1 }), "At the next save the first of these goes to the Recycle Bin. Clips with a star stay.");

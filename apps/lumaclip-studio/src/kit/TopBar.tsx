@@ -5,7 +5,7 @@
 // what counts up keeps its width.
 import { useRef, useState } from "react";
 import { useConfig } from "../state/config";
-import { cancel, dismiss, jobs, openJobs, tryAgain } from "../state/jobs";
+import { cancel, copyNow, dismiss, jobs, openJobs, tryAgain } from "../state/jobs";
 import { useLibrary } from "../state/library";
 import { recordOrStop, saveNow, useHealth } from "../state/recorder";
 import { useStore } from "../state/store";
@@ -13,6 +13,7 @@ import { toast } from "../state/toasts";
 import { openSettings, showRecorder, useView } from "../state/view";
 import type { JobInfo } from "../types";
 import { clock } from "../utils/format";
+import { copyNowText, doneMessage, isToCopy } from "../utils/jobs";
 import { whyNothing } from "../utils/lamp";
 import { replaySaveUnderWay } from "../utils/pendingSaves";
 import { jobStage } from "./controls";
@@ -121,11 +122,16 @@ export function SettingsButton() {
 function jobsText(open: readonly JobInfo[]): string {
   const running = open.find((j) => j.state === "running");
   if (running) {
-    const more = open.filter((j) => j.state !== "failed").length - 1;
+    const more = open.filter((j) => j.state === "waiting").length;
     return jobStage(running).replace(/ (\d) %$/, " \u2007$1 %") + (more > 0 ? `, ${more} more` : "");
   }
-  const failed = open.filter((j) => j.state === "failed").length;
-  return failed > 0 ? `${failed} did not work` : `${open.length} waiting`;
+  const unsure = open.filter((j) => j.unsure).length;
+  const failed = open.filter((j) => j.state === "failed").length - unsure;
+  const ready = open.filter(isToCopy).length;
+  if (failed > 0) return `${failed} did not work`;
+  if (unsure > 0) return `${unsure} may not have arrived`;
+  if (ready > 0) return ready === 1 ? "A copy is ready" : `${ready} copies are ready`;
+  return `${open.length} waiting`;
 }
 
 /** Copies, posts and files that are being made, wherever they were started. */
@@ -172,6 +178,8 @@ function OpenJobs({ open }: { open: JobInfo[] }) {
 
 function JobRow({ job }: { job: JobInfo }) {
   const failed = job.state === "failed";
+  const ready = isToCopy(job);
+  const over = failed || ready;
   return (
     <li>
       <span className="cut" title={job.title}>
@@ -183,12 +191,17 @@ function JobRow({ job }: { job: JobInfo }) {
             Try again
           </button>
         )}
-        <button type="button" className="link" onClick={() => void (failed ? dismiss : cancel)(job.id)}>
-          {failed ? "Remove" : "Stop"}
+        {ready && (
+          <button type="button" className="link" onClick={() => void copyNow(job)}>
+            {copyNowText(job)}
+          </button>
+        )}
+        <button type="button" className="link" onClick={() => void (over ? dismiss : cancel)(job.id)}>
+          {over ? "Remove" : "Stop"}
         </button>
       </span>
       <small className={failed ? "bad selectable" : "soft"}>
-        {failed ? job.error : job.state === "waiting" ? "Waiting" : jobStage(job)}
+        {failed ? job.error : ready ? doneMessage(job) : job.state === "waiting" ? "Waiting" : jobStage(job)}
       </small>
       {job.state === "running" && job.progress !== null && (
         <div className="meter">

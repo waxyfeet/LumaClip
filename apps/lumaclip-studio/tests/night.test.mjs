@@ -124,9 +124,9 @@ test("what it comes to", () => {
   eq(n.soFar(r.sum()), "1 starred, 2 kept, 1 to delete");
   eq(n.pileText(1, sum.pileBytes), "1 clip to delete, 1.20 GB");
   eq(n.pileText(3, 5 * 1024 ** 2), "3 clips to delete, 5.0 MB");
-  // Not every drive has a Recycle Bin, and which have one is not known here.
-  eq(n.afterText(1), "You can bring it back for 10 seconds. Then it goes to the Recycle Bin, if its drive has one.");
-  eq(n.afterText(3), "You can bring them back for 10 seconds. Then they go to the Recycle Bin, if their drive has one.");
+  // Not every drive has a Recycle Bin that takes them all, and which have one is not known here.
+  eq(n.afterText(1), "You can bring it back for 10 seconds. Then it goes to the Recycle Bin, if its drive has one that is large enough.");
+  eq(n.afterText(3), "You can bring them back for 10 seconds. Then they go to the Recycle Bin, if their drive has one that is large enough.");
   r.change((round) => n.gotName(round, "c"));
   eq(r.sum().named, 1, "a name on the pile does not count");
 });

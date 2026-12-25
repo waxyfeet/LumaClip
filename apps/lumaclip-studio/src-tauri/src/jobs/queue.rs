@@ -27,6 +27,9 @@ pub(crate) enum Failure {
     Cancelled,
     /// `why` is for the user. `can_retry`: a second try could end differently.
     Failed { why: String, can_retry: bool },
+    /// It may have worked all the same, and that cannot be found out from here. It is not done
+    /// a second time: `why` tells the user where to look.
+    Unsure { why: String },
 }
 
 impl Failure {
@@ -46,6 +49,18 @@ pub(crate) trait Work: Send {
 
     /// The job is not going to be done any more: what it has finished goes, too.
     fn throw_away(&mut self) {}
+
+    /// Of these the last one that is asked for decides, because each takes the place of the
+    /// one before it: copies for the clipboard.
+    fn last_one_counts(&self) -> bool {
+        false
+    }
+
+    /// What to do with every press: when the job is asked for, once more while it is under way,
+    /// and to try it again. The job can be running at that time.
+    fn on_press(&self) -> Box<dyn Fn() + Send> {
+        Box::new(|| ())
+    }
 }
 
 /// What somebody asks for.
@@ -62,6 +77,9 @@ pub(crate) struct NewJob {
 struct Job {
     info: JobInfo,
     request: String,
+    /// See [`Work::last_one_counts`].
+    last_one_counts: bool,
+    on_press: Box<dyn Fn() + Send>,
     cancel: Arc<AtomicBool>,
     /// `None` while it runs, and when there is nothing to try again.
     work: Option<Box<dyn Work>>,
@@ -89,6 +107,14 @@ struct List {
 impl List {
     fn job(&mut self, id: &str) -> Option<&mut Job> {
         self.jobs.iter_mut().find(|job| job.info.id == id)
+    }
+
+    /// Of those of which only the last one counts, the one that comes last as things are.
+    fn last_that_counts(&self) -> Option<&Job> {
+        let waiting = self.waiting.iter().rev().filter_map(|id| self.jobs.iter().find(|job| job.info.id == *id));
+        let running = self.jobs.iter().filter(|job| job.info.state == JobState::Running);
+        // One that is being stopped does not come any more.
+        waiting.chain(running).find(|job| job.last_one_counts && !job.cancel.load(Ordering::Relaxed))
     }
 
     /// In the order in which the jobs were asked for.
@@ -120,9 +146,24 @@ impl Queue {
 
     pub(crate) fn add(self: &Arc<Self>, new: NewJob) -> Result<JobInfo, String> {
         let mut list = self.list.lock();
-        if let Some(same) = list.jobs.iter().find(|j| !j.is_over() && j.request == new.request) {
+        let last_one_counts = new.work.last_one_counts();
+        let same = match last_one_counts {
+            // When another one was asked for since, this one has to come after it.
+            true => list.last_that_counts().filter(|job| job.request == new.request),
+            false => list.jobs.iter().find(|j| !j.is_over() && j.request == new.request),
+        };
+        if let Some(same) = same {
+            (same.on_press)();
             return Ok(same.info.clone());
         }
+        let on_press = new.work.on_press();
+        on_press();
+        // Something else is wanted of these clips now.
+        let is_given_up = |job: &&Job| {
+            let of_the_same = in_order(&job.info.clip_ids) == in_order(&new.clip_ids);
+            last_one_counts && job.last_one_counts && !job.is_over() && of_the_same && job.request != new.request
+        };
+        let given_up: Vec<String> = list.jobs.iter().filter(is_given_up).map(|job| job.info.id.clone()).collect();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         // The window sorts by this.
         list.last_created_ms = now.max(list.last_created_ms + 1);
@@ -137,12 +178,15 @@ impl Queue {
             result: None,
             error: None,
             can_retry: false,
+            unsure: false,
             created_ms: list.last_created_ms,
         };
         let id = info.id.clone();
         list.jobs.push(Job {
             info,
             request: new.request,
+            last_one_counts,
+            on_press,
             cancel: Arc::default(),
             work: Some(new.work),
             holds: Vec::new(),
@@ -150,7 +194,11 @@ impl Queue {
         let started = self.line_up(&mut list, &id);
         if started.is_err() {
             list.jobs.retain(|j| j.info.id != id);
+            return started;
         }
+        let gone = given_up.iter().flat_map(|id| self.stop(&mut list, id)).collect();
+        drop(list);
+        throw_all_away(gone);
         started
     }
 
@@ -161,6 +209,7 @@ impl Queue {
         if !job.info.can_retry || job.work.is_none() {
             return Err("This cannot be tried again.".into());
         }
+        (job.on_press)();
         self.line_up(&mut list, id)
     }
 
@@ -236,6 +285,11 @@ impl Queue {
                 (job.info.error, job.info.can_retry) = (Some(why), can_retry);
                 job.work = Some(work);
             }
+            // What was made for it stays, as after a job that is done.
+            Err(Failure::Unsure { why }) => {
+                job.info.state = JobState::Failed;
+                (job.info.error, job.info.unsure) = (Some(why), true);
+            }
         }
         (self.tell)(&job.info);
         list.jobs.push(job);
@@ -244,8 +298,9 @@ impl Queue {
         throw_all_away(gone);
     }
 
-    /// Takes out what has been over for longest, so that [`KEPT`] stay.
-    fn the_oldest(list: &mut List) -> Vec<Job> {
+    /// Takes out what has been over for longest, so that [`KEPT`] stay. Gives what is to be
+    /// thrown away for it.
+    fn the_oldest(list: &mut List) -> Vec<Box<dyn Work>> {
         let mut too_many = list.jobs.iter().filter(|j| j.is_over()).count().saturating_sub(KEPT);
         let (gone, stay) = std::mem::take(&mut list.jobs).into_iter().partition(|job| {
             let goes = job.is_over() && too_many > 0;
@@ -253,17 +308,27 @@ impl Queue {
             goes
         });
         list.jobs = stay;
-        gone
+        gone.into_iter().filter_map(|job: Job| job.work).collect()
+    }
+
+    pub(crate) fn cancel(&self, id: &str) -> Result<(), String> {
+        let mut list = self.list.lock();
+        if list.job(id).is_none() {
+            return Err("This is not in the list any more.".into());
+        }
+        let gone = self.stop(&mut list, id);
+        drop(list);
+        throw_all_away(gone);
+        Ok(())
     }
 
     /// Takes a waiting job off, stops a running one: that takes a moment, and it says so
-    /// itself when it is over.
-    pub(crate) fn cancel(&self, id: &str) -> Result<(), String> {
-        let mut list = self.list.lock();
+    /// itself when it is over. Gives what is to be thrown away for it.
+    fn stop(&self, list: &mut List, id: &str) -> Vec<Box<dyn Work>> {
         let was_waiting = list.waiting.iter().any(|w| w == id);
         list.waiting.retain(|w| w != id);
         let Some(at) = list.jobs.iter().position(|j| j.info.id == id) else {
-            return Err("This is not in the list any more.".into());
+            return Vec::new();
         };
         if !was_waiting {
             let job = &mut list.jobs[at];
@@ -271,7 +336,7 @@ impl Queue {
                 (job.info.stage, job.info.progress) = ("Stopping".into(), None);
                 (self.tell)(&job.info);
             }
-            return Ok(());
+            return Vec::new();
         }
         let mut job = list.jobs.remove(at);
         job.holds.clear();
@@ -280,13 +345,7 @@ impl Queue {
         (self.tell)(&job.info);
         let work = job.work.take();
         list.jobs.push(job);
-        let gone = Self::the_oldest(&mut list);
-        drop(list);
-        if let Some(mut work) = work {
-            throw_away(work.as_mut());
-        }
-        throw_all_away(gone);
-        Ok(())
+        work.into_iter().chain(Self::the_oldest(list)).collect()
     }
 
     /// Takes a job that is over off the list, with what a failed one has left.
@@ -300,7 +359,7 @@ impl Queue {
         }
         let job = list.jobs.remove(at);
         drop(list);
-        throw_all_away(vec![job]);
+        throw_all_away(job.work.into_iter().collect());
         Ok(())
     }
 
@@ -347,10 +406,17 @@ fn throw_away(work: &mut dyn Work) {
     let _ = catch_unwind(AssertUnwindSafe(|| work.throw_away()));
 }
 
-fn throw_all_away(gone: Vec<Job>) {
-    for mut work in gone.into_iter().filter_map(|job| job.work) {
+fn throw_all_away(gone: Vec<Box<dyn Work>>) {
+    for mut work in gone {
         throw_away(work.as_mut());
     }
+}
+
+/// The same clips chosen in another order are the same clips.
+fn in_order(clip_ids: &[String]) -> Vec<&String> {
+    let mut ids: Vec<&String> = clip_ids.iter().collect();
+    ids.sort();
+    ids
 }
 
 /// What the work of a job hears and says while it runs.
@@ -405,6 +471,7 @@ mod tests {
         /// Which try it is, from 1.
         tries: u32,
         thrown_away: Arc<AtomicBool>,
+        is_copy: bool,
     }
 
     impl Work for Task {
@@ -415,6 +482,10 @@ mod tests {
 
         fn throw_away(&mut self) {
             self.thrown_away.store(true, Ordering::Relaxed);
+        }
+
+        fn last_one_counts(&self) -> bool {
+            self.is_copy
         }
     }
 
@@ -435,9 +506,22 @@ mod tests {
             Self { queue, in_use, told }
         }
 
+        /// A copy of these clips: "all", or another part of them.
+        fn copy(&self, clips: &[&str], part: &str, doing: impl FnMut(&Running, u32) -> Result<JobResult, Failure> + Send + 'static) -> String {
+            let work = Task { doing: Box::new(doing), tries: 0, thrown_away: Arc::default(), is_copy: true };
+            let job = NewJob {
+                kind: "copy_for_discord".into(),
+                clip_ids: clips.iter().map(|clip| clip.to_string()).collect(),
+                title: String::new(),
+                request: format!("{part} of {clips:?}"),
+                work: Box::new(work),
+            };
+            self.queue.add(job).unwrap().id
+        }
+
         fn add(&self, name: &str, doing: impl FnMut(&Running, u32) -> Result<JobResult, Failure> + Send + 'static) -> (String, Arc<AtomicBool>) {
             let thrown_away = Arc::new(AtomicBool::new(false));
-            let work = Task { doing: Box::new(doing), tries: 0, thrown_away: Arc::clone(&thrown_away) };
+            let work = Task { doing: Box::new(doing), tries: 0, thrown_away: Arc::clone(&thrown_away), is_copy: false };
             let job = NewJob {
                 kind: "save_file".into(),
                 clip_ids: vec![format!("clip-{name}")],
@@ -550,6 +634,17 @@ mod tests {
     }
 
     #[test]
+    fn what_may_have_worked_is_not_done_again_and_what_it_made_stays() {
+        let bench = Bench::new();
+        let (id, thrown_away) = bench.add("post", |_, _| Err(Failure::Unsure { why: "Look there.".into() }));
+        let ended = bench.until(&id, JobState::Failed).pop().unwrap();
+        assert_eq!((ended.error.as_deref(), ended.unsure, ended.can_retry), (Some("Look there."), true, false));
+        assert!(bench.queue.retry(&id).is_err());
+        bench.queue.dismiss(&id).unwrap();
+        assert!(!thrown_away.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn the_queue_goes_on_after_a_crash_inside_a_job() {
         let bench = Bench::new();
         let (crashed, _) = bench.add("crashes", |_, tries| match tries {
@@ -576,6 +671,67 @@ mod tests {
         bench.until(&first, JobState::Done);
         let (third, _) = bench.add("post it", |_, _| fine());
         assert_ne!(first, third);
+    }
+
+    /// Which jobs ended like this, in the order in which they did.
+    fn ended(told: Vec<JobInfo>, state: JobState) -> Vec<String> {
+        told.into_iter().filter(|job| job.state == state).map(|job| job.id).collect()
+    }
+
+    #[test]
+    fn of_several_copies_the_one_that_was_asked_for_last_comes_last() {
+        let bench = Bench::new();
+        let (open, wait) = gate();
+        let made_already = |_: &Running, _| panic!("this one is being made");
+        let first = bench.copy(&["a"], "all", wait);
+        assert_eq!(bench.copy(&["a"], "all", made_already), first);
+        let second = bench.copy(&["b"], "all", |_, _| fine());
+        // As things are, b would lie on the clipboard in the end.
+        let third = bench.copy(&["a"], "all", |_, _| fine());
+        assert_ne!(third, first);
+        assert_eq!(bench.copy(&["a"], "all", made_already), third);
+        open.send(()).unwrap();
+        assert_eq!(ended(bench.until(&third, JobState::Done), JobState::Done), [first, second, third]);
+    }
+
+    #[test]
+    fn something_else_of_the_same_clips_takes_the_place_of_the_copy_under_way() {
+        let bench = Bench::new();
+        let (_open, wait) = gate();
+        let all = bench.copy(&["a", "b"], "all", wait);
+        let (_open_too, wait) = gate();
+        let end = bench.copy(&["a", "b"], "the end", wait);
+        let (post, _) = bench.add("a", |_, _| fine());
+        let one = bench.copy(&["a"], "the end", |_, _| fine());
+        // In another order they are still these two.
+        let start = bench.copy(&["b", "a"], "the start", |_, _| fine());
+        let told = bench.until(&start, JobState::Done);
+        assert_eq!(ended(told.clone(), JobState::Done), [post, one, start]);
+        let mut stopped = ended(told, JobState::Cancelled);
+        stopped.sort();
+        assert_eq!(stopped, sorted([all, end]));
+    }
+
+    #[test]
+    fn a_copy_that_is_being_stopped_does_not_take_a_new_press_with_it() {
+        let bench = Bench::new();
+        let (stop_seen, may_end) = channel::<()>();
+        let slow_to_stop = move |on: &Running, _| {
+            let _ = may_end.recv_timeout(Duration::from_secs(10));
+            on.go_on().and_then(|()| fine())
+        };
+        let first = bench.copy(&["a"], "all", slow_to_stop);
+        bench.until(&first, JobState::Running);
+        bench.queue.cancel(&first).unwrap();
+        let again = bench.copy(&["a"], "all", |_, _| fine());
+        assert_ne!(again, first);
+        stop_seen.send(()).unwrap();
+        assert_eq!(ended(bench.until(&again, JobState::Done), JobState::Cancelled), [first]);
+    }
+
+    fn sorted(mut ids: [String; 2]) -> [String; 2] {
+        ids.sort();
+        ids
     }
 
     #[test]
@@ -668,7 +824,7 @@ mod tests {
             clip_ids: Vec::new(),
             title: String::new(),
             request: "late".into(),
-            work: Box::new(Task { doing: Box::new(|_, _| fine()), tries: 0, thrown_away }),
+            work: Box::new(Task { doing: Box::new(|_, _| fine()), tries: 0, thrown_away, is_copy: false }),
         };
         assert_eq!(bench.queue.add(late).unwrap_err(), "LumaClip is closing.");
         // Nothing to wait for the second time.

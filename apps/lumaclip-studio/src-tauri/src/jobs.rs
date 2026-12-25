@@ -157,6 +157,8 @@ pub(crate) struct JobInfo {
     pub(crate) result: Option<JobResult>,
     pub(crate) error: Option<String>,
     pub(crate) can_retry: bool,
+    /// With `Failed`: it may have arrived all the same, and `error` says where to look.
+    pub(crate) unsure: bool,
     pub(crate) created_ms: u64,
 }
 
@@ -332,7 +334,8 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
                 return Err(format!("The text is too long. Discord takes {LONGEST_CAPTION} characters."));
             }
             let channel = upload.discord_webhooks.iter().find(|channel| channel.id == *webhook_id);
-            Some(channel.ok_or("This channel is no longer in Settings.")?.name.clone())
+            let channel = channel.ok_or("This channel is no longer in Settings.")?;
+            Some(format!("#{}", channel.name.trim_start_matches('#')))
         }
         _ => None,
     };
@@ -349,7 +352,8 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
     let work: Box<dyn Work> = match request {
         CopyForDiscord { limit_mb, .. } => Box::new(sending::CopyForDiscord::new(desk, asked, limit(limit_mb))),
         PostToChannel { limit_mb, webhook_id, caption, .. } => {
-            Box::new(sending::PostToChannel::new(desk, asked, limit(limit_mb), webhook_id, caption))
+            let channel = sending::Channel { id: webhook_id, name: channel.unwrap_or_default() };
+            Box::new(sending::PostToChannel::new(desk, asked, limit(limit_mb), channel, caption))
         }
         SaveFile { output, keep_hdr, .. } => Box::new(saving::SaveFile { desk, clip: first, output, keep_hdr }),
         SaveAsClip { keep_hdr, .. } => Box::new(saving::SaveAsClip { desk, clip: first, keep_hdr }),
@@ -364,8 +368,10 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
 /// setting as for a saved clip). That a copy waits on the clipboard is always worth it.
 fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
     let result = job.result.as_ref();
+    let is_several = result.is_some_and(|result| result.paths.len() > 1);
     let title = match (job.state, job.kind.as_str()) {
         (JobState::Failed, "copy_for_discord") => "The copy was not made",
+        (JobState::Failed, "post_to_channel") if job.unsure => "Not sure that it arrived",
         (JobState::Failed, "post_to_channel") => "It was not posted",
         (JobState::Failed, "save_file") => "The file was not made",
         (JobState::Failed, "save_as_clip") => "The clip was not made",
@@ -373,7 +379,8 @@ fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
         (JobState::Done, "copy_for_discord") if result.is_some_and(|result| result.copied) => {
             "Copied. Press Ctrl+V in Discord"
         }
-        (JobState::Done, "copy_for_discord") => "The copy is ready, but not on the clipboard",
+        (JobState::Done, "copy_for_discord") if is_several => "The copies are ready",
+        (JobState::Done, "copy_for_discord") => "The copy is ready",
         (JobState::Done, _) if !good_news => return None,
         (JobState::Done, "post_to_channel") => "Posted",
         (JobState::Done, "save_file") => "The file is ready",
@@ -383,7 +390,13 @@ fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
         _ => return None,
     };
     // A balloon has little room, and what is new comes first.
-    let news = job.error.clone().into_iter().chain(result.map(|result| result.notes.join(" ")));
-    let body = news.filter(|news| !news.is_empty()).chain([job.title.clone()]).collect::<Vec<_>>().join("\n");
-    Some((title.into(), body))
+    let mut news: Vec<&str> = job.error.as_deref().into_iter().collect();
+    news.extend(result.iter().flat_map(|result| result.notes.iter().map(String::as_str)));
+    if job.kind == "copy_for_discord" && result.is_some_and(|result| !result.copied) {
+        // After the reason: there it can be copied by hand.
+        let to_do = if is_several { "Open LumaClip to copy them." } else { "Open LumaClip to copy it." };
+        news.insert(news.len().min(1), to_do);
+    }
+    let body = [news.join(" "), job.title.clone()].into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>();
+    Some((title.into(), body.join("\n")))
 }

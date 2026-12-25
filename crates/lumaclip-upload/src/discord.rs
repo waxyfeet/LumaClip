@@ -102,9 +102,8 @@ impl fmt::Display for DiscordError {
             Self::BrokenOff(_) => {
                 f.write_str("The connection broke off before all of it was sent, so nothing was posted. Try again.")
             }
-            Self::MaybePosted(_) => f.write_str(
-                "Discord did not confirm it. The clip may be in the channel all the same: look there before you post it again.",
-            ),
+            // Whoever knows the channel's name says where to look.
+            Self::MaybePosted(_) => f.write_str("Discord did not confirm the post."),
             Self::AddressGone => {
                 f.write_str("The address of this channel no longer works. Remove it in Settings and add it again.")
             }
@@ -608,7 +607,6 @@ mod tests {
             let (done, requests) = posted(vec![then, Then::Answer(200, TAKEN)]);
             assert!(matches!(done, Err(DiscordError::MaybePosted(_))), "{done:?}");
             assert_eq!(requests, 1);
-            assert!(done.unwrap_err().to_string().contains("look there before you post it again"));
         }
     }
 

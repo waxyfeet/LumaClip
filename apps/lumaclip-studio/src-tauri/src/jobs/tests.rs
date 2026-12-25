@@ -4,6 +4,7 @@
 
 use super::desk::Outside;
 use super::*;
+use crate::commands::editor::{make_of, Slow};
 use chrono::Utc;
 use lumaclip_core::{ClipsInUse, MarkerKind};
 use lumaclip_export::shrink::{ShrinkRequest, ShrinkResult};
@@ -11,7 +12,9 @@ use lumaclip_export::{run_export_cancellable, CutRangeMs, ExportMode, ExportRequ
 use lumaclip_upload::{DiscordError, Posted, Sending};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::os::windows::fs::OpenOptionsExt;
 use std::process::Command;
+use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -29,6 +32,7 @@ struct World {
     copies_made: Mutex<Vec<ExportRequest>>,
     clipboard: Mutex<Vec<PathBuf>>,
     clipboard_is_taken: AtomicBool,
+    clipboard_number: AtomicU32,
     channel_is_gone: AtomicBool,
     /// How the next posts end; those after them work.
     answers: Mutex<VecDeque<DiscordError>>,
@@ -48,6 +52,12 @@ impl World {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(())
+    }
+
+    /// Something that has nothing to do with LumaClip.
+    fn somebody_copies(&self) {
+        self.clipboard.lock().unwrap().clear();
+        self.clipboard_number.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -115,10 +125,23 @@ impl Outside for Arc<World> {
         })
     }
 
-    fn put_on_clipboard(&self, files: &[&Path]) -> anyhow::Result<()> {
+    fn clipboard_number(&self) -> u32 {
+        self.clipboard_number.load(Ordering::Relaxed)
+    }
+
+    fn put_on_clipboard(&self, files: &[&Path], may: &dyn Fn(u32) -> bool) -> anyhow::Result<Option<(u32, u32)>> {
+        anyhow::ensure!(files.iter().all(|file| file.is_file()), "a file is not there");
         anyhow::ensure!(!self.clipboard_is_taken.load(Ordering::Relaxed), "OpenClipboard failed");
+        let before = self.clipboard_number();
+        if !may(before) {
+            return Ok(None);
+        }
         *self.clipboard.lock().unwrap() = files.iter().map(|file| file.to_path_buf()).collect();
-        Ok(())
+        if before != 0 {
+            // Emptying it counts as well.
+            self.clipboard_number.fetch_add(2, Ordering::Relaxed);
+        }
+        Ok(Some((before, self.clipboard_number())))
     }
 
     fn address_of(&self, channel_id: &str) -> anyhow::Result<Option<String>> {
@@ -213,7 +236,8 @@ impl Bench {
         let channel_in_settings = DiscordWebhookTarget { id: "clips".into(), name: "clips".into(), has_secret: true };
         config.upload.discord_webhooks.push(channel_in_settings);
         config.save(&paths.config_file).unwrap();
-        let world = Arc::new(World { config: Mutex::new(config), ..Default::default() });
+        let clipboard_number = AtomicU32::new(10);
+        let world = Arc::new(World { config: Mutex::new(config), clipboard_number, ..Default::default() });
         let db = Arc::new(Mutex::new(ClipCatalog::open(&paths.db_file).unwrap()));
         let desk = Arc::new(Desk::new(paths.clone(), Arc::clone(&db), Box::new(Arc::clone(&world))));
         let (tx, told) = channel();
@@ -450,9 +474,107 @@ fn a_clipboard_that_is_taken_does_not_lose_the_copy() {
     bench.world.clipboard_is_taken.store(true, Ordering::Relaxed);
     let done = bench.done(copy(&["escape"]));
     assert!(!done.copied && Path::new(&done.paths[0]).is_file());
+    assert_eq!(done.notes, ["Another program is using the clipboard."]);
     bench.world.clipboard_is_taken.store(false, Ordering::Relaxed);
     assert!(bench.done(copy(&["escape"])).copied);
     assert_eq!(bench.world.copies_made.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn what_somebody_copied_since_the_press_stays_on_the_clipboard() {
+    let bench = Bench::new();
+    bench.clip("escape");
+    let somebody_copies = || {
+        let world = Arc::clone(&bench.world);
+        Box::new(move || world.somebody_copies())
+    };
+    bench.world.meanwhile.lock().unwrap().replace(somebody_copies());
+    let done = bench.done(copy(&["escape"]));
+    assert_eq!((done.copied, done.notes), (false, vec!["You copied something else meanwhile.".to_string()]));
+    assert!(bench.world.clipboard.lock().unwrap().is_empty() && Path::new(&done.paths[0]).is_file());
+    // Asking for it once more is a new press.
+    assert!(bench.done(copy(&["escape"])).copied);
+    assert_eq!(bench.world.copies_made.lock().unwrap().len(), 1);
+
+    // Also while it is being made, and to try it again.
+    bench.clip("boss");
+    bench.world.is_slow.store(true, Ordering::Relaxed);
+    let id = bench.ask(copy(&["boss"])).unwrap();
+    bench.world.somebody_copies();
+    assert_eq!(bench.ask(copy(&["boss"])).unwrap(), id);
+    bench.world.is_slow.store(false, Ordering::Relaxed);
+    assert!(bench.end(&id).result.unwrap().copied);
+    let away = bench.read("escape").file_path;
+    std::fs::rename(&away, away.with_extension("away")).unwrap();
+    let last = JobRequest::CopyForDiscord {
+        clip_ids: vec!["escape".into()],
+        last_secs: Some(5),
+        edit: None,
+        limit_mb: None,
+    };
+    let id = bench.failed(last).id;
+    std::fs::rename(away.with_extension("away"), &away).unwrap();
+    bench.world.somebody_copies();
+    bench.queue.retry(&id).unwrap();
+    assert!(bench.end(&id).result.unwrap().copied);
+}
+
+#[test]
+fn copies_of_other_jobs_are_nothing_that_somebody_copied() {
+    let bench = Bench::new();
+    let files = ["a", "b"].map(|id| bench.clip(id).file_path);
+    let put = |n: usize, since| bench.desk.put_on_clipboard(&[&files[n]], since).unwrap();
+    let pressed = bench.desk.clipboard_number();
+    assert!(put(0, pressed) && put(1, pressed), "both were asked for before the first was there");
+    let later = bench.desk.clipboard_number();
+    bench.world.somebody_copies();
+    assert!(!put(0, pressed) && !put(0, later));
+    assert!(put(0, bench.desk.clipboard_number()));
+    assert!(!put(1, pressed), "it does not become ours by that");
+    // Windows does not say.
+    assert!(put(1, 0));
+    bench.world.clipboard_number.store(0, Ordering::Relaxed);
+    assert!(put(0, pressed));
+}
+
+#[test]
+fn a_copy_stays_where_it_was_made_when_another_clips_folder_is_chosen_meanwhile() {
+    let bench = Bench::new();
+    bench.clip("a");
+    bench.clip("b");
+    let elsewhere = bench.paths.data_dir.join("elsewhere");
+    let choose_elsewhere = {
+        let (world, clips_dir) = (Arc::clone(&bench.world), elsewhere.clone());
+        move || world.config.lock().unwrap().buffer.clips_dir = clips_dir
+    };
+    bench.world.meanwhile.lock().unwrap().replace(Box::new(choose_elsewhere));
+    let done = bench.done(copy(&["a", "b"]));
+    let new_folder = resolve_storage_layout(&elsewhere).exports_dir;
+    let files = [&bench.exports_dir(), &new_folder].map(|exports| exports.join("For Discord"));
+    let files = [files[0].join("The a.mp4"), files[1].join("The b.mp4")];
+    assert!(done.copied && files.iter().all(|file| file.is_file()));
+    assert_eq!(*bench.world.clipboard.lock().unwrap(), files);
+    assert_eq!(done.paths, files.map(|file| file.to_string_lossy().into_owned()));
+}
+
+#[test]
+fn a_copy_that_is_gone_again_is_not_called_copied() {
+    let bench = Bench::new();
+    bench.clip("a");
+    bench.clip("b");
+    bench.done(copy(&["a"]));
+    let first = bench.exports_dir().join("For Discord").join("The a.mp4");
+    let take_away = {
+        let first = first.clone();
+        move || std::fs::remove_file(first).unwrap()
+    };
+    bench.world.meanwhile.lock().unwrap().replace(Box::new(take_away));
+    let job = bench.failed(copy(&["a", "b"]));
+    assert_eq!(job.error.as_deref(), Some("A finished copy is not in its folder any more. Try again."));
+    bench.queue.retry(&job.id).unwrap();
+    assert!(bench.end(&job.id).result.unwrap().copied && first.is_file());
+    // The one that was there is not made again.
+    assert_eq!(bench.world.copies_made.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -512,7 +634,26 @@ fn a_post_that_failed_is_sent_again_without_making_the_copy_again() {
 }
 
 #[test]
-fn a_double_click_is_one_job_and_a_change_in_between_is_another() {
+fn a_post_that_may_have_arrived_is_only_sent_again_when_somebody_posts_it_again() {
+    let bench = Bench::new();
+    bench.clip("escape");
+    bench.world.answers.lock().unwrap().push_back(DiscordError::MaybePosted("no answer".into()));
+    let job = bench.failed(post(&["escape"], "gg"));
+    let why = "Discord did not confirm the post. Look in #clips before you post it again.";
+    assert_eq!((job.unsure, job.can_retry, job.error.as_deref()), (true, false, Some(why)));
+    assert!(bench.queue.retry(&job.id).is_err());
+    let (title, body) = told_by_balloon(&job, false).unwrap();
+    assert_eq!((title.as_str(), body), ("Not sure that it arrived", format!("{why}\nPost in #clips: The escape")));
+
+    // It is a new post, and takes the copy that is there.
+    bench.done(post(&["escape"], "gg"));
+    bench.queue.dismiss(&job.id).unwrap();
+    assert_eq!(bench.world.posts.lock().unwrap().len(), 1);
+    assert_eq!(bench.world.copies_made.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_double_click_is_one_copy_and_after_a_change_the_new_one_takes_its_place() {
     let bench = Bench::new();
     let mut clip = bench.clip("escape");
     bench.world.is_slow.store(true, Ordering::Relaxed);
@@ -522,11 +663,27 @@ fn a_double_click_is_one_job_and_a_change_in_between_is_another() {
     bench.catalogue().insert_clip(&clip).unwrap();
     let second = bench.ask(copy(&["escape"])).unwrap();
     assert_ne!(second, first);
+    assert_eq!(bench.end(&first).state, JobState::Cancelled);
     bench.world.is_slow.store(false, Ordering::Relaxed);
-    bench.end(&second);
+    let done = bench.end(&second).result.unwrap();
     let made: Vec<(u64, u64)> =
         bench.world.copies_made.lock().unwrap().iter().map(|r| (r.start_ms, r.end_ms)).collect();
-    assert_eq!(made, [(0, 10_000), (2_000, 9_000)]);
+    assert_eq!(made, [(2_000, 9_000)]);
+    assert_eq!(bench.world.clipboard.lock().unwrap()[0].to_string_lossy(), done.paths[0]);
+    assert_eq!(names(&bench.exports_dir().join("For Discord")), [".copies.json", "The escape.mp4"]);
+}
+
+#[test]
+fn the_copy_that_was_asked_for_last_lies_on_the_clipboard_in_the_end() {
+    let bench = Bench::new();
+    bench.clip("a");
+    bench.clip("b");
+    bench.world.is_slow.store(true, Ordering::Relaxed);
+    let [_, _, last] = ["a", "b", "a"].map(|id| bench.ask(copy(&[id])).unwrap());
+    bench.world.is_slow.store(false, Ordering::Relaxed);
+    bench.end(&last);
+    assert!(bench.world.clipboard.lock().unwrap()[0].ends_with("The a.mp4"));
+    assert_eq!(bench.world.copies_made.lock().unwrap().len(), 2, "the finished one is taken");
 }
 
 #[test]
@@ -724,6 +881,27 @@ fn a_smaller_recording_keeps_the_edit_and_the_jobs_that_wait() {
 }
 
 #[test]
+fn the_editor_lets_go_of_a_recording_that_is_replaced_and_goes_on_with_the_new_one() {
+    let bench = Bench::new();
+    let before = bench.clip("read-by-the-editor").file_size_bytes;
+    let db = Arc::clone(&bench.db);
+    let clip = move || Ok(db.lock().unwrap().get_clip("read-by-the-editor").unwrap().unwrap());
+    // As FFmpeg has it open for minutes: nobody can move it meanwhile.
+    let make = move |clip: &ClipRecord, stop: &AtomicBool| {
+        let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(&clip.file_path).unwrap();
+        while clip.file_size_bytes == before && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(file.metadata().unwrap().len())
+    };
+    let making = std::thread::spawn(move || make_of(Slow::Sound, "read-by-the-editor", clip, make));
+    let start = Instant::now();
+    bench.done(shrink(&["read-by-the-editor"]));
+    assert!(start.elapsed() < Duration::from_secs(4), "nobody had to wait for the editor");
+    assert_eq!(making.join().unwrap(), Ok(before / 2));
+}
+
+#[test]
 fn a_job_that_waits_does_not_cut_a_recording_that_was_replaced() {
     let bench = Bench::new();
     let Some(clip) = bench.film("escape") else { return };
@@ -815,6 +993,7 @@ fn a_balloon_says_how_a_job_ended() {
         result,
         error: error.map(str::to_string),
         can_retry: false,
+        unsure: false,
         created_ms: 0,
     };
     let says = |job: &JobInfo, good_news| told_by_balloon(job, good_news).map(|(title, body)| format!("{title} | {body}"));
@@ -822,8 +1001,20 @@ fn a_balloon_says_how_a_job_ended() {
     let copy = job("copy_for_discord", JobState::Done, None, copied(true));
     let copied_text = "Copied. Press Ctrl+V in Discord | Copy for Discord: Hades II, the last 30 s";
     assert_eq!(says(&copy, false).unwrap(), copied_text);
-    let not_there = says(&job("copy_for_discord", JobState::Done, None, copied(false)), false).unwrap();
-    assert!(not_there.starts_with("The copy is ready, but not on the clipboard"));
+    let ready = |paths: &[&str], notes: &[&str]| JobResult {
+        paths: paths.iter().map(|path| path.to_string()).collect(),
+        notes: notes.iter().map(|note| note.to_string()).collect(),
+        ..Default::default()
+    };
+    let not_there = |result| says(&job("copy_for_discord", JobState::Done, None, Some(result)), false).unwrap();
+    assert_eq!(
+        not_there(ready(&["a"], &["You copied something else meanwhile.", "It looks soft."])),
+        "The copy is ready | You copied something else meanwhile. Open LumaClip to copy it. It looks soft.\n\
+         Copy for Discord: Hades II, the last 30 s"
+    );
+    let several = not_there(ready(&["a", "b"], &["Another program is using the clipboard."]));
+    let text = "The copies are ready | Another program is using the clipboard. Open LumaClip to copy them.\n";
+    assert!(several.starts_with(text), "{several}");
     let failed = job("copy_for_discord", JobState::Failed, Some("Too long for 20 MB."), None);
     let why = "The copy was not made | Too long for 20 MB.\nCopy for Discord: Hades II, the last 30 s";
     assert_eq!(says(&failed, false).unwrap(), why);

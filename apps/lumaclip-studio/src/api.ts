@@ -168,9 +168,9 @@ export const canExportAv1 = () => invoke<boolean>("supports_av1_export");
 export const rememberExportChoices = (choices: OutputOptions) =>
   invoke<OutputOptions>("remember_export_choices", { choices });
 export const openYoutubeStudio = () => invoke<void>("open_youtube_studio");
-/** A finished file from the Exports folder on the clipboard, as a file. */
-export const copyExportedFile = (filePath: string) =>
-  invoke<void>("copy_exported_file_to_clipboard", { filePath });
+/** Finished files from the Exports folder on the clipboard, as files. */
+export const copyExportedFiles = (filePaths: string[]) =>
+  invoke<void>("copy_exported_file_to_clipboard", { filePaths });
 /** Shows a finished file in the Explorer. */
 export const showInFolder = (path: string) => invoke<void>("reveal_exported_file", { path });
 

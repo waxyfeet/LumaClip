@@ -162,7 +162,7 @@ export interface DeleteBatch {
   undo_secs: number;
   /** What Undo brings back: these, and the ones deleted just before. */
   undo_count: number;
-  /** So many of those will be deleted for good: there is no Recycle Bin for them. */
+  /** So many of those will be deleted for good: no Recycle Bin for them, or one that is too small. */
   for_good_count: number;
   /** False: at least one will be deleted for good. */
   to_recycle_bin: boolean;
@@ -186,7 +186,7 @@ export interface StorageOutlook {
   /** So many of those are deleted for good. */
   over_for_good: number;
   /** Why what goes next is deleted for good; null: it goes to the Recycle Bin. */
-  for_good: "no_bin" | "nearly_full" | null;
+  for_good: "no_bin" | "bin_too_small" | "nearly_full" | null;
   /** Clips on other drives: they stay, and do not count. */
   elsewhere: number;
   drive: string;
@@ -502,6 +502,8 @@ export interface JobInfo {
   result: JobResult | null;
   error: string | null;
   can_retry: boolean;
+  /** With "failed": it may have arrived all the same, and `error` says where to look. */
+  unsure: boolean;
   created_ms: number;
 }
 

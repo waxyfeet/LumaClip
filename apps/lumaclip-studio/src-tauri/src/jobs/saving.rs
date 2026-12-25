@@ -7,6 +7,7 @@ use super::part::{name_of, picture_of, stamp_of, why};
 use super::queue::{Failure, Running, Work};
 use super::sending::{none_worked, some_failed};
 use super::{ClipEdit, JobResult};
+use crate::commands::editor::leave_alone;
 use crate::commands::exports::{
     exported_library_codec, library_audio_tracks, library_codec_of_encoder, probed_codec_name, remap_markers,
     remap_nit_timeline,
@@ -223,6 +224,7 @@ impl Work for ReplaceOriginal {
             })
         };
         on.step("Replacing the recording");
+        let _until_all_is_done = leave_alone(&clip.id, on.cancel());
         let before = replace(&clip.file_path, new, on.cancel(), confirm).map_err(not_replaced)?;
 
         // The recording is replaced. What fails from here on is not worth an error: an edit
@@ -289,6 +291,7 @@ impl Shrink {
             desk.mark_as_shrunk(id, was, is);
             Ok(())
         };
+        let _until_all_is_done = leave_alone(id, on.cancel());
         replace(&clip.file_path, new, on.cancel(), confirm).map_err(not_replaced)?;
         let now = desk.catalogue(|db| {
             let mut now = db.get_clip(id)?.context("The clip is not in the Library")?;

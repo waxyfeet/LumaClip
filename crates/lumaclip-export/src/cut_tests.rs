@@ -585,6 +585,10 @@ fn a_picture_that_came_late_is_not_lost_when_the_frame_rate_is_stated() {
         ("N/112+mod(N*7919,97)*0.000004", 120, 8..=11),
         // From elsewhere, where nothing was recorded while nothing moved: 46 is the average.
         ("N/60+floor(N/12)*3.5/60", 46, 14..=20),
+        // The same with one pause, so that the average is not far from what it is without.
+        ("N/60+eq(N,10)*0.0077+gte(N,145)*0.15", 57, 0..=1),
+        ("N/60+eq(N,10)*0.0077+gte(N,150)*0.28", 55, 0..=1),
+        ("N/120+eq(N,30)*0.004+gte(N,330)*0.25", 110, 0..=1),
     ] {
         let clip = clip_with_times(&bench, times);
         let mut req = bench.request(&clip, "copy.mp4", (0, 1_500), 1);

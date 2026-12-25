@@ -139,7 +139,8 @@ export function Night({ evening }: { evening: string }) {
               (c) =>
                 c && (
                   <Player
-                    key={c.id}
+                    // With a new recording, film and sound of the old one go.
+                    key={`${c.id} ${c.file_size_bytes} ${c.duration_ms}`}
                     clip={c}
                     current={c === clip}
                     // The clip that is on is needed now. The next one waits until no game needs the PC.

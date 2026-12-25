@@ -1702,7 +1702,7 @@ impl ClipCatalog {
     /// delete. [`Self::undo_delete`] takes it back, [`Self::finish_deletes`] completes it.
     ///
     /// `clips`: ids, each with whether the user is told that the file will be deleted for
-    /// good because its drive has no Recycle Bin. `batch` names them all together. A clip
+    /// good because the Recycle Bin does not take it. `batch` names them all together. A clip
     /// that is not in the library any more is not taken out.
     ///
     /// The user has one Undo for everything he has deleted in the last seconds. So earlier
@@ -1751,6 +1751,19 @@ impl ClipCatalog {
         )?;
         tx.commit()?;
         Ok(DeleteBegun { taken_out, undo_count, for_good_count })
+    }
+
+    /// The files of deletes that are not carried out yet, as far as the user was told that
+    /// they go to the Recycle Bin.
+    pub fn files_for_the_bin(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_path FROM clips WHERE trash_batch IS NOT NULL AND missing_since IS NULL \
+             AND COALESCE(trash_for_good, 0) = 0",
+        )?;
+        let files = stmt
+            .query_map([], |r| Ok(PathBuf::from(r.get::<_, String>(0)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(files)
     }
 
     /// Takes a delete back and returns the clips that are in the library again: the ones
@@ -3647,8 +3660,11 @@ mod tests {
         db.insert_clip(&make_test_clip("away", "Away", "Game", away.clone())).unwrap();
         let batch: Vec<(String, bool)> =
             listed(&db).into_iter().map(|id| (id.clone(), id == "no-bin")).collect();
+        assert!(db.files_for_the_bin().unwrap().is_empty());
         let asked_for = db.begin_delete("batch", &batch, Utc::now()).unwrap();
         assert_eq!((asked_for.taken_out.len(), asked_for.undo_count, asked_for.for_good_count), (6, 6, 1));
+        let promised = db.files_for_the_bin().unwrap();
+        assert!(promised.len() == 5 && !promised.contains(&dir.file("no-bin")), "{promised:?}");
         assert!(listed(&db).is_empty(), "out of the Library at once");
         assert!(dir.file("ordinary").exists() && dir.picture("ordinary").exists(), "the files stay for now");
         assert_eq!(db.begin_delete("again", &batch, Utc::now()).unwrap(), DeleteBegun::default());

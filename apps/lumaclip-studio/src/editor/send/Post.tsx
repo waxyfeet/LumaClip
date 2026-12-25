@@ -6,6 +6,7 @@ import { useDiscordLimit } from "../../kit/DiscordLimit";
 import { Icon } from "../../kit/icons";
 import { Menu, Popover } from "../../kit/Popover";
 import { useConfig } from "../../state/config";
+import { jobs } from "../../state/jobs";
 import { openSettings } from "../../state/view";
 import type { DiscordWebhookTarget } from "../../types";
 import { ownName } from "../../utils/clips";
@@ -93,6 +94,8 @@ function PostPanel({ channel }: { channel: DiscordWebhookTarget }) {
         className="btn main"
         icon="send"
         done="Posted"
+        // Told while this panel was closed.
+        known={jobs.get().filter((j) => j.unsure && j.clip_ids.includes(clip.id)).at(-1)?.id}
         request={() => ({
           kind: "post_to_channel",
           clip_ids: [clip.id],

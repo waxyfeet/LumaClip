@@ -102,7 +102,9 @@ struct StripShot {
 
 /// Makes `frame_count` evenly spaced pictures of the whole clip for the editor's strip
 /// (160 wide JPEGs) and returns the number of the one for each place. Where none could be
-/// made that is the one next to it, so that the others stay in their places.
+/// made that is the one next to it, so that the others stay in their places. `stop` ends it,
+/// with an error.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_filmstrip_frames(
     mp4_path: &Path,
     cache_dir: &Path,
@@ -111,6 +113,7 @@ pub fn generate_filmstrip_frames(
     max_cll: u16,
     frame_count: usize,
     ffmpeg_override: Option<&Path>,
+    stop: &AtomicBool,
 ) -> Result<Vec<u64>> {
     let count = frame_count.clamp(4, 24);
     let places = 0..count as u64;
@@ -124,7 +127,8 @@ pub fn generate_filmstrip_frames(
     let mut shots = whole_strip(index.as_ref(), secs, count, cache_dir);
     shots.retain(|shot| !is_nonempty_file(&shot.file));
     let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
-    make_one_by_one(&ffmpeg, mp4_path, &shots, &small(160, is_hdr, max_cll));
+    make_one_by_one(&ffmpeg, mp4_path, &shots, &small(160, is_hdr, max_cll), stop);
+    unless_stopped(stop)?;
 
     let made: Vec<u64> =
         places.clone().filter(|&n| is_nonempty_file(&strip_file(cache_dir, n))).collect();
@@ -132,6 +136,10 @@ pub fn generate_filmstrip_frames(
         return Err(anyhow!("The pictures for the strip could not be made"));
     }
     Ok(places.filter_map(|place| made.iter().copied().min_by_key(|n| n.abs_diff(place))).collect())
+}
+
+fn unless_stopped(stop: &AtomicBool) -> Result<()> {
+    (!stop.load(Ordering::Relaxed)).then_some(()).context("Nobody waits for the strip's pictures any more")
 }
 
 /// Each picture stands for an equal piece of the clip: with the key frame nearest to the
@@ -174,7 +182,9 @@ const PART_NUMBERS_FROM: u64 = 1000;
 /// Makes the pictures for the strip when it shows only a part of the clip: one for each key
 /// frame, which a recording has every three seconds, but at most one a second and at most 40.
 /// The first is the last one at or before `from_ms`, so it can lie a little before the part.
-/// A clip from elsewhere can have fewer key frames, and then gets fewer pictures.
+/// A clip from elsewhere can have fewer key frames, and then gets fewer pictures. `stop` ends
+/// it, with an error.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_filmstrip_part(
     mp4_path: &Path,
     cache_dir: &Path,
@@ -183,6 +193,7 @@ pub fn generate_filmstrip_part(
     is_hdr: bool,
     max_cll: u16,
     ffmpeg_override: Option<&Path>,
+    stop: &AtomicBool,
 ) -> Result<Vec<StripFrame>> {
     let index = match Mp4Index::read(mp4_path) {
         Ok(index) => index,
@@ -210,7 +221,8 @@ pub fn generate_filmstrip_part(
             let files: Vec<PathBuf> =
                 to_do.iter().map(|frame| strip_file(cache_dir, number(frame))).collect();
             let seek = first.at - index.starts_at() + 0.001;
-            if let Err(err) = make_together(&ffmpeg, mp4_path, seek, &places, &files, &steps) {
+            if let Err(err) = make_together(&ffmpeg, mp4_path, seek, &places, &files, &steps, stop) {
+                unless_stopped(stop)?;
                 tracing::warn!("Making the strip's pictures one by one: {err:#}");
             }
             to_do.retain(|frame| missing(&frame));
@@ -223,7 +235,8 @@ pub fn generate_filmstrip_part(
                 key_frame: true,
             })
             .collect();
-        make_one_by_one(&ffmpeg, mp4_path, &shots, &steps);
+        make_one_by_one(&ffmpeg, mp4_path, &shots, &steps, stop);
+        unless_stopped(stop)?;
     }
     Ok(chosen
         .into_iter()
@@ -262,13 +275,14 @@ fn make_together(
     places: &[usize],
     files: &[PathBuf],
     steps: &str,
+    stop: &AtomicBool,
 ) -> Result<()> {
     let tmp = |n: &str| files[0].with_file_name(format!("filmstrip_part{n}.tmp.jpg"));
     let picked: Vec<String> = places.iter().map(|place| format!("eq(n,{place})")).collect();
     // FFmpeg puts the number where the "%d" is, and reads "%%" as one "%".
     let folder = files[0].parent().unwrap_or(Path::new("")).to_string_lossy().replace('%', "%%");
     let pattern = Path::new(&folder).join("filmstrip_part%d.tmp.jpg");
-    let made = run_by_route(ffmpeg, Route::PROCESSOR, &NEVER, |_| {
+    let made = run_by_route(ffmpeg, Route::PROCESSOR, stop, |_| {
         let mut args = from_key_frame(seek, clip);
         args.extend(strings(["-map", "0:v:0", "-frames:v", &places.len().to_string(), "-vf"]));
         args.push(format!("select='{}',{steps},{AS_JPEG}", picked.join("+")));
@@ -289,10 +303,10 @@ fn make_together(
 }
 
 /// One FFmpeg run for each picture, two at a time. One that cannot be made is left out.
-fn make_one_by_one(ffmpeg: &Path, clip: &Path, shots: &[StripShot], steps: &str) {
+fn make_one_by_one(ffmpeg: &Path, clip: &Path, shots: &[StripShot], steps: &str, stop: &AtomicBool) {
     let make = |shot: &StripShot| {
         let tmp = tmp_path_with_ext(&shot.file, "jpg");
-        let made = run_by_route(ffmpeg, Route::PROCESSOR, &NEVER, |_| {
+        let made = run_by_route(ffmpeg, Route::PROCESSOR, stop, |_| {
             let mut args = if shot.key_frame {
                 from_key_frame(shot.seek, clip)
             } else {

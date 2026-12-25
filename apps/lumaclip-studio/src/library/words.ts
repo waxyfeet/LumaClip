@@ -40,6 +40,7 @@ export const sizeText = (bytes: number): string =>
 /** Why the storage rule deletes for good what goes next. Null: the Recycle Bin takes it. */
 export function whyForGood({ for_good, over_count }: StorageOutlook): string | null {
   if (for_good === "no_bin") return "that drive has no Recycle Bin";
+  if (for_good === "bin_too_small") return "the Recycle Bin of that drive is too small";
   if (for_good === null) return null;
   return over_count > 0 ? "the drive is nearly full" : "the drive will be nearly full by then";
 }
@@ -114,8 +115,10 @@ export function receiptText({ removed }: TidyReceipt, now: Date): string {
 export function goingText({ undo_count: n, for_good_count: forGood }: DeleteBatch): string {
   const clips = count(n, "clip");
   if (forGood === 0) return `${clips} ${n === 1 ? "goes" : "go"} to the Recycle Bin.`;
-  if (forGood === n) return `${clips} will be deleted for good: that drive has no Recycle Bin.`;
-  return `${clips} will be deleted, ${forGood} of them for good: that drive has no Recycle Bin.`;
+  // There is none, it is switched off, or it is too small for all of them.
+  const why = `Windows cannot put ${forGood === 1 ? "it" : "them"} into the Recycle Bin.`;
+  if (forGood === n) return `${clips} will be deleted for good: ${why}`;
+  return `${clips} will be deleted, ${forGood} of them for good: ${why}`;
 }
 
 /** So many clips are named for each reason. */

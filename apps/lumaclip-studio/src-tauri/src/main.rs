@@ -42,7 +42,7 @@ use lumaclip_daemon::{
 };
 use lumaclip_export::{
     compute_crop_rect, compute_discord_fit_plan,
-    copy_file_to_clipboard, count_audio_streams,
+    count_audio_streams,
     extract_audio_tracks_and_peaks, probe_video_codec_name, resolve_ffmpeg_binary,
     generate_filmstrip_frames, generate_preview_proxy,
     grab_still_frame_to_clipboard, probe_ffmpeg_status,

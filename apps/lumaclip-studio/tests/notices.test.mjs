@@ -74,8 +74,8 @@ test("clips that stayed are told of in one notice", async () => {
 test("Undo is true for all clips that it names", async () => {
   const text = (undo_count, for_good_count) => goingText({ undo_count, for_good_count });
   same(text(1, 0), "1 clip goes to the Recycle Bin.");
-  same(text(2, 2), "2 clips will be deleted for good: that drive has no Recycle Bin.");
-  same(text(5, 1), "5 clips will be deleted, 1 of them for good: that drive has no Recycle Bin.");
+  same(text(2, 2), "2 clips will be deleted for good: Windows cannot put them into the Recycle Bin.");
+  same(text(5, 1), "5 clips will be deleted, 1 of them for good: Windows cannot put it into the Recycle Bin.");
 
   // As the program does it: what was deleted in the last ten seconds goes with this delete.
   let waiting = [];

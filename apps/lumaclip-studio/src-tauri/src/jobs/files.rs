@@ -14,8 +14,8 @@ use uuid::Uuid;
 const PARKED: &str = ".lumaclip-old";
 /// Half-written files start with one of these, followed by 32 digits and letters.
 const MAKING: [&str; 3] = [".making_", ".overwrite_", ".shrink_"];
-/// How long a recording that another program has open is waited for. The editor's own
-/// FFmpeg, which looks at the clip that is open, is through with it by then.
+/// How long a recording that another program has open is waited for, or our own FFmpeg that
+/// makes one picture of it. What takes longer has ended by then (`leave_alone`).
 const PATIENCE: Duration = Duration::from_secs(6);
 
 /// The files that the jobs of this run are at work on. Clearing up leaves them alone.
