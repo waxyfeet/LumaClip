@@ -27,6 +27,11 @@ pub(crate) fn version_of(clip: &ClipRecord) -> String {
     format!("{bytes}-{}", clip.duration_ms)
 }
 
+/// The same as far as the Library knows, which is nearly always right.
+pub(crate) fn listed_version_of(clip: &ClipRecord) -> String {
+    format!("{}-{}", clip.file_size_bytes, clip.duration_ms)
+}
+
 /// Where that lies which is prepared of this version of a clip.
 pub(crate) fn prepared_in(paths: &LumaClipPaths, clip_id: &str, version: &str) -> PathBuf {
     paths.previews_dir.join(clip_id).join(version)

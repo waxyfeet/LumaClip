@@ -131,20 +131,25 @@ pub(crate) fn sweep_orphan_previews(previews_dir: &Path, catalog: &ClipCatalog) 
 /// more. Whether anything went.
 fn sweep_earlier_versions(folder: &Path, clip_id: &str, catalog: &ClipCatalog) -> bool {
     // This list first: what is made of a new recording meanwhile is not on it.
-    let there: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let mut there: Vec<_> = std::fs::read_dir(folder).into_iter().flatten().flatten().collect();
     let Ok(Some(clip)) = catalog.get_clip(clip_id) else {
         // Undo can still bring it back.
         return false;
     };
+    // The picture of "What friends see" is made again for every look.
+    let listed = commands::editor::listed_version_of(&clip);
+    there.retain(|e| !e.file_name().to_string_lossy().starts_with("friend.") && e.file_name() != listed.as_str());
+    // Mostly nothing is left. Only otherwise the recording itself is asked: its drive can take
+    // long to answer, and this is done for every clip that was ever open in the editor.
+    if there.is_empty() {
+        return false;
+    }
     let version = commands::editor::version_of(&clip);
     let mut went = false;
-    for path in there {
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        // The picture of "What friends see" is made again for every look.
-        if name != version && !name.starts_with("friend.") {
-            let gone = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-            went |= gone.is_ok();
-        }
+    for old in there.into_iter().filter(|e| e.file_name() != version.as_str()) {
+        let path = old.path();
+        let gone = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        went |= gone.is_ok();
     }
     went
 }
