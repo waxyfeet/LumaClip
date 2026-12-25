@@ -75,9 +75,10 @@ impl Recorder {
             let blind = self.camera.as_ref().filter(|camera| {
                 self.is_blind && camera.saw_at.elapsed() >= NO_FRAME_IS_WRONG_AFTER
             });
-            let why_blind = blind.and_then(Camera::why_blind);
+            let shut_out = self.second_look.is_shut_out().then_some(NoPicture::ExclusiveAccess);
+            let no_picture = blind.and_then(Camera::why_blind).cloned().or(shut_out);
             failures.extend(self.retry.trouble().cloned());
-            failures.extend(why_blind.map(|why| why_not_recording(&anyhow::Error::msg(why.clone()))));
+            failures.extend(no_picture.map(|why| why_not_recording(&anyhow::Error::msg(why))));
         }
         failures.truncate(1);
         failures.extend(self.folders.clips_away.as_ref().map(|away| {

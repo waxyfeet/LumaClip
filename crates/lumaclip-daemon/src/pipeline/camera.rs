@@ -162,6 +162,22 @@ pub(super) fn monitor_of(hwnd_raw: isize) -> Option<RECT> {
     }
 }
 
+/// The monitor that this window is on, to be asked whether the game goes on there.
+pub(super) fn monitor_beside(card: &Card, hwnd_raw: isize, video: &VideoConfig) -> Result<Monitor> {
+    let number = Source::MonitorOf(hwnd_raw).monitor(card, video)?;
+    let mut monitor = DxgiOutputCapturer::new(card.gpu.clone(), number, false)?;
+    Ok(Box::new(move || {
+        let has_changed = monitor.has_changed().unwrap_or(false);
+        if monitor.no_picture_reason() == Some(&NoPicture::ExclusiveAccess) {
+            Beside::Taken
+        } else if has_changed {
+            Beside::SomethingNew
+        } else {
+            Beside::Nothing
+        }
+    }))
+}
+
 pub(super) enum Capture {
     Window(WgcWindowCapturer),
     Monitor(DxgiOutputCapturer),
@@ -300,6 +316,9 @@ pub(super) struct Camera {
     /// When there was a picture last, or when the capture began.
     pub(super) saw_at: Instant,
     pub(super) has_seen: bool,
+    /// The number of the newest picture, and since when it is the newest.
+    newest: u64,
+    pub(super) same_since: Instant,
     pub(super) repeated: u64,
     pub(super) skipped: u64,
     pub(super) convert_ms: f32,
@@ -328,6 +347,8 @@ impl Camera {
             skipped_in_a_row: 0,
             saw_at: Instant::now(),
             has_seen: false,
+            newest: 0,
+            same_since: Instant::now(),
             repeated: 0,
             skipped: 0,
             convert_ms: 0.0,
@@ -381,6 +402,10 @@ impl Camera {
         let picture = self.capture.newest_picture()?;
         if picture.is_some() {
             (self.saw_at, self.has_seen) = (Instant::now(), true);
+            let number = self.capture.picture_number();
+            if std::mem::replace(&mut self.newest, number) != number {
+                self.same_since = self.saw_at;
+            }
         }
         Ok(picture)
     }
@@ -487,6 +512,7 @@ impl Camera {
         self.pacer.reset();
         self.conversion.clear_histogram();
         (self.converted, self.owes_light) = (None, false);
+        self.same_since = Instant::now();
     }
 
     /// Shows the mouse pointer from now on, or not any more, as the settings say.

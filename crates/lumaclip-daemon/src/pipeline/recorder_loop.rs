@@ -140,7 +140,7 @@ struct NoWindow {
     hwnd_raw: isize,
     since: Instant,
     tried_at: Instant,
-    /// It could be asked for, but nothing ever came.
+    /// It could be asked for, but nothing ever came, or nothing more.
     is_blank: bool,
 }
 
@@ -200,6 +200,7 @@ struct Recorder {
     begin_at_us: i64,
     slept_us: i64,
     no_window: Option<NoWindow>,
+    second_look: SecondLook,
     retry: Retry,
 
     sound: Sound,
@@ -267,6 +268,7 @@ impl Recorder {
             begin_at_us: 0,
             slept_us: 0,
             no_window: None,
+            second_look: SecondLook::default(),
             retry: Retry::default(),
             sound: Sound::new(&cfg.audio),
             reel: Reel::new(Store::new(Arc::clone(&shared.vitals), before)),
@@ -669,6 +671,7 @@ impl Recorder {
 
     /// There are no more pictures for a while, because of `why`.
     fn break_off(&mut self, why: &str) {
+        self.second_look.end();
         self.note_break(why);
         self.end_piece(Next::Nothing);
     }
@@ -804,7 +807,31 @@ impl Recorder {
         }
         self.photograph(&picture, at_us);
         self.make_room_for(at_us)?;
-        self.record(&picture, at_us)
+        self.record(&picture, at_us)?;
+        self.doubt_the_window();
+        Ok(())
+    }
+
+    /// A window that shows nothing new can be a game that is paused, or one whose pictures
+    /// Windows does not hand out any more. Then the monitor is recorded in its place, as it is
+    /// for a window that has never shown anything.
+    fn doubt_the_window(&mut self) {
+        let (Some(camera), Some(card)) = (&self.camera, &self.card) else { return };
+        let Source::Window(hwnd_raw) = camera.source else { return };
+        // Only then the monitor shows what the window should.
+        let is_alone = self.look.game_is_in_front && self.look.game_fills_its_screen;
+        let same_for = if is_alone { camera.same_since.elapsed() } else { Duration::ZERO };
+        let (now, video) = (Instant::now(), &self.cfg.video);
+        if self.second_look.finds_it_stuck(same_for, now, || monitor_beside(card, hwnd_raw, video)) {
+            self.window_is_stuck(hwnd_raw);
+        }
+    }
+
+    fn window_is_stuck(&mut self, hwnd_raw: isize) {
+        tracing::warn!("The game goes on, but Windows hands out no more pictures of its window");
+        let now = Instant::now();
+        self.no_window = Some(NoWindow { hwnd_raw, since: now, tried_at: now, is_blank: true });
+        self.has_news = true;
     }
 
     /// Ends the piece when it is full, or when what comes now does not fit to it.

@@ -388,6 +388,40 @@ fn a_recording_can_be_stopped_while_nothing_is_recorded() {
     }
 }
 
+/// In exclusive full screen Windows can stop handing out a game's window, and take the monitor
+/// away from everyone who looks at it.
+#[test]
+fn a_game_that_nobody_gets_a_picture_of_is_told_with_what_helps() {
+    let mut stage = Stage::new(|_| {});
+    let minecraft = game(7, "Minecraft");
+    let look = Look { game_fills_its_screen: true, ..playing(&minecraft) };
+    let subject = Subject::Game(minecraft);
+    stage.see(look.clone());
+    stage.film(&subject, 9);
+    let start = Instant::now();
+    for step in 0..30 {
+        let now = start + Duration::from_millis(100) * step;
+        let ask = || Ok(Box::new(|| Beside::Taken) as Monitor);
+        assert!(!stage.recorder.second_look.finds_it_stuck(Duration::from_secs(9), now, ask));
+    }
+    let light = stage.light();
+    assert_eq!((light.lamp, light.title.as_str()), (Lamp::Stopped, "Not recording"));
+    assert_eq!(light.problems[0].code, "screen_taken");
+    assert!(light.line.ends_with("Choose borderless or windowed in the game's settings"), "{}", light.line);
+    // It may be a menu that stands still: its window is recorded as before.
+    assert_eq!(stage.recorder.source_of(&subject), Source::Window(1));
+
+    // Once the monitor has shown that the game goes on, it is recorded in the window's place.
+    stage.recorder.window_is_stuck(1);
+    assert_eq!(stage.recorder.source_of(&subject), Source::MonitorOf(1));
+    stage.see(look.clone());
+    assert_eq!(stage.recorder.obstacle, None);
+    // The whole screen shows more than the game.
+    stage.see(Look { game_is_in_front: false, ..look });
+    assert_eq!(stage.recorder.obstacle, Some(Obstacle::InBackground));
+    stage.end();
+}
+
 #[test]
 fn a_card_that_cannot_be_used_says_why_where_that_is_known() {
     let mut stage = Stage::new(|_| {});
