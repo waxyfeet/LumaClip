@@ -237,7 +237,7 @@ export const ROWS = [
     id: "discord-size",
     part: "sharing",
     name: "My Discord takes",
-    note: "Copies for Discord are made to fit this, and kept for 14 days",
+    note: "Copies for Discord are made to fit this, and deleted when not used for 14 days",
     words: "limit mb megabytes file size upload nitro boost free",
     fields: ["upload.default_discord_limit_mb"],
     normal: "20 MB",

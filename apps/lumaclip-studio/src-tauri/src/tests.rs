@@ -206,6 +206,8 @@ fn preview_cache_sweep_only_removes_folders_of_clips_that_no_longer_exist() {
     assert!(previews.join("kept-clip").is_dir());
     assert!(!previews.join("deleted-clip").exists());
     assert!(previews.join("loose-file.txt").is_file(), "only folders are swept");
+    // Windows keeps the folder for as long as the catalogue in it is open.
+    drop(catalog);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
