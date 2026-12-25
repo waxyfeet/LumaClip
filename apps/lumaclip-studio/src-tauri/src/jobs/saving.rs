@@ -40,6 +40,19 @@ fn for_the_library(desk: &Desk, clip: &ClipRecord, part: &ClipEdit, output: &Pat
     }
 }
 
+/// From this much on it is worth a word that a file holds more than it shows.
+const LEAD_TO_TELL_MS: u64 = 100;
+
+/// What to say about a new file. What it holds from before its start is said about clips in
+/// the Library as well: they are passed on as they are.
+fn notes_on(done: &ExportResult) -> Vec<String> {
+    let lead = (done.hidden_lead_ms > LEAD_TO_TELL_MS).then(|| {
+        let secs = done.hidden_lead_ms as f64 / 1000.0;
+        format!("The file still holds {secs:.1} seconds from before its start. Most players do not show them.")
+    });
+    lead.into_iter().chain(colour_note(done)).collect()
+}
+
 pub(crate) struct SaveFile {
     pub(crate) desk: Arc<Desk>,
     pub(crate) clip: Asked,
@@ -47,9 +60,6 @@ pub(crate) struct SaveFile {
     /// Nothing is converted, only cut: for a clip without HDR as well.
     pub(crate) keep_hdr: bool,
 }
-
-/// From this much on it is worth a word that a file holds more than it shows.
-const LEAD_TO_TELL_MS: u64 = 100;
 
 impl Work for SaveFile {
     fn run(&mut self, on: &Running) -> Result<JobResult, Failure> {
@@ -70,17 +80,13 @@ impl Work for SaveFile {
         let fps = facts.filter(|_| !done.video_stream_copied).map_or(clip.fps, |f| f.fps);
         let place = file.keep_as(&folder, &format!("{}.mp4", name_of(&clip))).map_err(no_place)?;
         desk.mark_as_made(&place);
-        let lead = (done.hidden_lead_ms > LEAD_TO_TELL_MS).then(|| {
-            let secs = done.hidden_lead_ms as f64 / 1000.0;
-            format!("The file still holds {secs:.1} seconds from before its start. Players do not show them.")
-        });
         Ok(JobResult {
             paths: vec![place.to_string_lossy().into_owned()],
             file_size_bytes: done.file_size_bytes,
             width,
             height,
             fps,
-            notes: lead.into_iter().chain(colour_note(&done)).collect(),
+            notes: notes_on(&done),
             ..Default::default()
         })
     }
@@ -142,7 +148,7 @@ impl Work for SaveAsClip {
             return Err(Failure::try_again(why));
         }
         desk.outside.ask_for_picture(&new.id);
-        Ok(result_of(new, colour_note(&done)))
+        Ok(result_of(new, notes_on(&done)))
     }
 }
 
@@ -153,14 +159,14 @@ fn codec_of(desk: &Desk, clip: &ClipRecord, done: &ExportResult, file: &Path) ->
     })
 }
 
-fn result_of(clip: ClipRecord, notes: impl IntoIterator<Item = String>) -> JobResult {
+fn result_of(clip: ClipRecord, notes: Vec<String>) -> JobResult {
     JobResult {
         paths: vec![clip.file_path.to_string_lossy().into_owned()],
         file_size_bytes: clip.file_size_bytes,
         width: clip.width,
         height: clip.height,
         fps: clip.fps,
-        notes: notes.into_iter().collect(),
+        notes,
         clip: Some(clip),
         ..Default::default()
     }
@@ -232,7 +238,7 @@ impl Work for ReplaceOriginal {
         drop_editor_cache(&desk.paths, &clip.id);
         desk.outside.ask_for_picture(&clip.id);
         let now = desk.catalogue(|db| db.get_clip(&clip.id)).unwrap_or_default().unwrap_or(clip);
-        Ok(result_of(now, None))
+        Ok(result_of(now, notes_on(&done)))
     }
 }
 
