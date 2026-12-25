@@ -18,7 +18,7 @@ import {
 } from "../../utils/exports";
 import { clock, fineClock, formatBytes } from "../../utils/format";
 import { pictureSize } from "../../utils/jobs";
-import { encodesAgain } from "../losses";
+import { ENCODED_AGAIN, encodesAgain, keptBeforeStart } from "../losses";
 import { useOpen } from "../open";
 import { makeTall } from "./destination";
 
@@ -115,7 +115,9 @@ function Recorded({ children }: { children?: React.ReactNode }) {
       <Result size={pictureSize(size.width, size.height)} say={`${played(clip, edit.options.speed, null)} fps${clip.is_hdr ? ", HDR" : ""}`}>
         {!again && copiedSize(clip, edit)}
       </Result>
-      <p className="soft">{again ? "Encoded once more, in the best quality." : "The picture is copied as it is, so nothing gets worse."}</p>
+      <p className="soft">
+        {again ? ENCODED_AGAIN : "The picture is copied as it is, so nothing gets worse."} {keptBeforeStart(edit, clip)}
+      </p>
       {children}
     </>
   );

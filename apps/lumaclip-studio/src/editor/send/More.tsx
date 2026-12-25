@@ -14,7 +14,7 @@ import { openLibrary } from "../../state/view";
 import type { JobRequest, ShrinkStrength } from "../../types";
 import { sameEdit } from "../../utils/edit";
 import { formatBytes } from "../../utils/format";
-import { losses } from "../losses";
+import { keptBeforeStart, losses } from "../losses";
 import { clipNow, useOpen, type OpenClip } from "../open";
 
 export function More() {
@@ -23,6 +23,7 @@ export function More() {
   const button = useRef<HTMLButtonElement>(null);
   const [shown, setShown] = useState<"menu" | "smaller" | null>(null);
   const untouched = useStore(session.edit, (e) => sameEdit(e, session.untouched));
+  const kept = useStore(session.edit, (e) => keptBeforeStart(e, clip));
   return (
     <>
       <button ref={button} type="button" className="btn" aria-haspopup="menu" aria-expanded={shown === "menu"} onClick={() => setShown(shown ? null : "menu")}>
@@ -40,7 +41,7 @@ export function More() {
             {
               label: "Save as a clip of its own",
               icon: "film",
-              note: "In the Library, HDR and sound tracks as they are",
+              note: `In the Library, HDR and sound tracks as they are${kept && `. ${kept}`}`,
               run: () => void begin({ kind: "save_as_clip", clip_id: clip.id, edit: session.now, keep_hdr: true }),
             },
             {

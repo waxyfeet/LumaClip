@@ -178,8 +178,12 @@ test("a look is laid over the preview film as a difference", () => {
 
 test("what replacing the recording takes away is all named", () => {
   same(m.losses(fresh, CLIP), [], "nothing");
-  same(m.losses({ ...fresh, start_ms: 15000 }, CLIP), ["0:15.0 of it is cut away."], "a trim is copied, not encoded");
-  eq(m.encodesAgain({ ...fresh, start_ms: 15000 }, CLIP), false, "so it stays as sharp");
+  same(m.losses({ ...fresh, end_ms: fresh.end_ms - 15000 }, CLIP), ["0:15.0 of it is cut away."], "a trim is copied, not encoded");
+  const later = { ...fresh, start_ms: 15000 };
+  eq(m.encodesAgain(later, CLIP), false, "so it stays as sharp");
+  const early = "Up to 3 seconds from before the new start stay in the file; most players do not show them.";
+  same(m.losses(later, CLIP), ["0:15.0 of it is cut away.", early], "a copy begins with a whole picture");
+  eq(m.keptBeforeStart({ ...later, options: { ...later.options, speed: 2 } }, CLIP), "", "not when it is encoded");
   const all = withCrop(
     {
       ...fresh,

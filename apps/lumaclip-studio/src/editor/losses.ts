@@ -1,4 +1,5 @@
-// What cannot be brought back when the edit takes the place of the recording.
+// What becomes of the recording in a file that is made of it, and what cannot be brought
+// back when that file takes its place.
 import type { ClipEdit, ClipRecord } from "../types";
 import { isWhole, keptMs, shapeOf } from "../utils/edit";
 import { cropBox } from "../utils/exports";
@@ -13,14 +14,26 @@ export const encodesAgain = (edit: ClipEdit, clip: Facts): boolean =>
   Math.abs(edit.options.speed - 1) > 0.01 ||
   cropBox(clip.width, clip.height, edit.options.crop) !== null;
 
+export const ENCODED_AGAIN = "The picture is encoded again, which costs a little sharpness.";
+
+/**
+ * A copied picture can only begin with one that is whole in itself. Recordings have those
+ * every 3 seconds: what lies between it and the new start goes along. "" when nothing does.
+ */
+export const keptBeforeStart = (edit: ClipEdit, clip: Facts): string =>
+  edit.start_ms > 0 && !encodesAgain(edit, clip)
+    ? "Up to 3 seconds from before the new start stay in the file; most players do not show them."
+    : "";
+
 const listed = (words: string[]): string =>
   words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
 
-/** One sentence for each thing that is lost for good, the biggest first. */
+/** One sentence for each thing that is lost for good, the biggest first, and what is not as it looks. */
 export function losses(edit: ClipEdit, clip: Facts): string[] {
   const said: string[] = [];
   const cutAway = clip.duration_ms - keptMs(edit) * edit.options.speed;
   if (!isWhole(edit, clip.duration_ms)) said.push(`${fineClock(cutAway)} of it is cut away.`);
+  if (keptBeforeStart(edit, clip)) said.push(keptBeforeStart(edit, clip));
   if (cropBox(clip.width, clip.height, edit.options.crop)) {
     const shape = { ratio9x16: "tall", ratio1x1: "square", ratio16x9: "wide", original: "" };
     said.push(`Of the picture only the ${shape[shapeOf(edit)]} part stays.`);
@@ -28,7 +41,7 @@ export function losses(edit: ClipEdit, clip: Facts): string[] {
   if (Math.abs(edit.options.speed - 1) > 0.01) {
     said.push(`It plays at ${edit.options.speed}x for good.`);
   }
-  if (encodesAgain(edit, clip)) said.push("The picture is encoded again, which costs a little sharpness.");
+  if (encodesAgain(edit, clip)) said.push(ENCODED_AGAIN);
   const name = (index: number) =>
     laneName(clip.tracks.find((t) => t.index === index)?.name ?? `Track ${index + 1}`);
   // A track at volume 0 is left out of the file just like one that is off.
