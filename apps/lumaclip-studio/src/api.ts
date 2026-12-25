@@ -125,6 +125,7 @@ export const openClipsFolder = () => invoke<void>("open_clips_folder");
 
 export const prepareEditor = (clipId: string) =>
   invoke<PreparedEditorBundle>("prepare_clip_editor", { clipId });
+/** Reads the whole recording; `waitForSound` asks for it. */
 export const prepareEditorSound = (clipId: string) =>
   invoke<PreparedAudioLane[]>("prepare_editor_audio", { clipId });
 export const prepareFilmstrip = (clipId: string) =>
@@ -132,9 +133,15 @@ export const prepareFilmstrip = (clipId: string) =>
 /** More pictures, for a part of the clip that fills the strip: about one every 3 seconds. */
 export const prepareStripPart = (clipId: string, fromMs: number, toMs: number) =>
   invoke<StripPicture[]>("prepare_filmstrip_part", { clipId, fromMs, toMs });
-/** A film of the clip as a normal screen shows it; also for clips the page cannot play. */
+/**
+ * A film of the clip as a normal screen shows it; also for clips the page cannot play. Can
+ * take minutes; `waitForFilm` asks for it.
+ */
 export const preparePreviewFilm = (clipId: string) =>
   invoke<string>("generate_hdr_preview_proxy", { clipId });
+/** Ends what `preparePreviewFilm` or `prepareEditorSound` makes: it fails then, and leaves nothing. */
+export const stopMaking = (what: "film" | "sound", clipId: string) =>
+  invoke<void>("stop_making", { what, clipId });
 /** While a clip is open it is neither deleted nor tidied away. */
 export const setOpenClip = (clipId: string | null) => invoke<void>("set_open_clip", { clipId });
 export const saveClipEdit = (clipId: string, edit: ClipEdit | null) =>

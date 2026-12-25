@@ -107,9 +107,10 @@
   display: flex;
   gap: 2px;
 }
+/* A step is as wide as its name wants, for six of them have to stand in a small window. */
 .ed-ladder li {
   position: relative;
-  flex: 1 1 0;
+  flex: 1 1 auto;
   height: 24px;
   margin-bottom: 18px;
   background: var(--lifted);

@@ -284,6 +284,7 @@
 }
 .menu small {
   display: block;
+  max-width: 320px;
   font-size: 13px;
   color: var(--soft);
 }

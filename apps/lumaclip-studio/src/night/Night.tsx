@@ -1,9 +1,8 @@
 // "Go through the night": the clips of one evening one after another, and four keys that
 // say what becomes of each.
 import { useEffect, useRef, useState } from "react";
-import { useInFront } from "../kit/front";
 import { useKeys } from "../kit/keys";
-import { telemetry } from "../state/recorder";
+import { gameRuns, telemetry } from "../state/recorder";
 import { useStore } from "../state/store";
 import { openLibrary } from "../state/view";
 import { ownName, playedAt } from "../utils/clips";
@@ -27,12 +26,6 @@ const SAID: Record<Mark | "name", string> = {
 /** "M" is the key for the sound and the first letter of many names. Typed faster than this it was the letter. */
 const LETTER_MS = 500;
 
-/** The clip that is on is needed now. Anything for later waits until no game needs the PC. */
-const gameRuns = () => {
-  const health = telemetry.get()?.health;
-  return health !== undefined && health.game !== null && health.lamp !== "closed";
-};
-
 /** A key that types something. AltGr counts as Ctrl and Alt at once. */
 const types = (e: KeyboardEvent) =>
   e.key.length === 1 &&
@@ -46,7 +39,6 @@ export function Night({ evening }: { evening: string }) {
   const [soundOn, setSoundOn] = useState(true);
   /** The clip that runs and needs nothing more. */
   const [ready, setReady] = useState<string | null>(null);
-  const front = useInFront();
   const busy = useStore(telemetry, gameRuns);
   const main = useRef<HTMLElement>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -150,7 +142,8 @@ export function Night({ evening }: { evening: string }) {
                     key={c.id}
                     clip={c}
                     current={c === clip}
-                    mayPrepare={front && (c === clip || (ready === clip.id && !busy))}
+                    // The clip that is on is needed now. The next one waits until no game needs the PC.
+                    mayPrepare={c === clip || (ready === clip.id && !busy)}
                     preparing={preparing}
                     soundOn={soundOn}
                     onSound={() => setSoundOn(!soundOn)}

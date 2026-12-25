@@ -9,24 +9,40 @@ import { whyForGood } from "../library/words";
 import { FormProvider, useSettingsForm, type Form } from "../settings/form";
 import { useOutlook } from "../settings/StoragePart";
 import { readConfig, useHardware } from "../state/config";
-import { startRecorderAgain, useHealth } from "../state/recorder";
+import { agreesToLimit } from "../settings/Settings";
+import { mayNotStartAgain } from "../settings/words";
+import { startRecorderAgain, telemetry, useHealth } from "../state/recorder";
+import { useStore } from "../state/store";
 import { sentence, toastError } from "../state/toasts";
 import { showStart } from "../state/view";
+import type { RecorderHealth } from "../types";
 import { chosenScreen } from "../utils/recording";
 import { waitsForNextGame } from "../utils/settings";
 import { Choices } from "./Choices";
 import { NoCard, NoFfmpeg, foundText, useFfmpeg } from "./Missing";
-import { Proof } from "./Proof";
+import { Proof, type Waiting } from "./Proof";
 import { sentences, type PartId } from "./sentences";
 import { useProof } from "./useProof";
 import "../settings/settings.css";
 import "./start.css";
 
-/** Every change counts at once: what is tried below is what is set. Gives back why one did not. */
-function useSavedAtOnce(form: Form | null, save: () => Promise<void>, afterwards: () => Promise<void>) {
+const isStillOn = ({ game }: Waiting, health: RecorderHealth): boolean =>
+  mayNotStartAgain(health) && health.game === game;
+
+/**
+ * Every change counts at once: what is tried below is what is set. Gives back why one did
+ * not, and what has to wait for the next game. `anew` lets the recorder begin again.
+ */
+export function useSavedAtOnce(form: Form | null, save: () => Promise<void>, anew: () => Promise<void>) {
   const [refused, setRefused] = useState<string | null>(null);
+  const [waiting, setWaiting] = useState<Waiting | null>(null);
   const running = useRef<Promise<void>>(Promise.resolve());
   const tried = useRef("");
+  // The next game, also the same one started again, is recorded with what is set now.
+  const isOver = useStore(telemetry, (t) => waiting !== null && !!t && !isStillOn(waiting, t.health));
+  useEffect(() => {
+    if (isOver) setWaiting(null);
+  }, [isOver]);
   useEffect(() => {
     if (!form || form.changed.length === 0) return;
     const { saved, draft, change } = form;
@@ -34,19 +50,24 @@ function useSavedAtOnce(form: Form | null, save: () => Promise<void>, afterwards
     if (tried.current === wanted) return;
     tried.current = wanted;
     const isForNextGame = waitsForNextGame(saved, draft);
+    const putBack = () => change((d) => Object.assign(d, structuredClone(saved)));
     const saveIt = async () => {
       try {
+        if (!(await agreesToLimit(form))) return putBack();
         await save();
         setRefused(null);
-        if (isForNextGame) await afterwards();
+        if (!isForNextGame) return;
+        const health = telemetry.get()?.health;
+        if (!health || !mayNotStartAgain(health)) return await anew();
+        setWaiting((was) => (was && isStillOn(was, health) ? was : { game: health.game, before: saved }));
       } catch (e) {
         setRefused(sentence(e));
-        change((d) => Object.assign(d, structuredClone(saved)));
+        putBack();
       }
     };
     running.current = saveIt().finally(() => (tried.current = ""));
-  }, [form, save, afterwards]);
-  return { refused, running };
+  }, [form, save, anew]);
+  return { refused, waiting, running };
 }
 
 export function FirstStart() {
@@ -59,12 +80,12 @@ export function FirstStart() {
   const cannotRecord = problem !== null || (card !== null && !card.supports_av1_10bit && !card.supports_hevc_10bit);
   const proof = useProof(form !== null && card !== null && !cannotRecord);
   const { ask } = proof;
-  // The recorder would only change its picture or its length with the next game.
+  // By itself the recorder changes its picture and its length only with the next game.
   const anew = useRef(async () => {
     await startRecorderAgain();
     await ask();
   });
-  const { refused, running } = useSavedAtOnce(form, save, anew.current);
+  const { refused, waiting, running } = useSavedAtOnce(form, save, anew.current);
   const ffmpeg = useFfmpeg(form?.saved.ffmpeg_path ?? null);
   const room = form?.saved.buffer;
   const outlook = useOutlook(room?.max_unstarred_storage_gb ?? 0, room?.clips_dir ?? "");
@@ -169,7 +190,7 @@ export function FirstStart() {
             })}
           </div>
         </main>
-        <Proof proof={proof} refused={refused} onDone={() => void leave()} />
+        <Proof proof={proof} refused={refused} waiting={waiting} onDone={() => void leave()} />
       </div>
     </FormProvider>
   );

@@ -1,8 +1,8 @@
 // What a clip needs to be watched here: a film that the page can play, and its sound
 // tracks as files of their own (a page plays only the first track of a film).
 import { useEffect, useState } from "react";
-import { prepareEditorSound, preparePreviewFilm } from "../api";
 import { useLibrary } from "../state/library";
+import { waitForFilm, waitForSound } from "../state/making";
 import { sentence } from "../state/toasts";
 import type { ClipRecord, PreparedAudioLane } from "../types";
 import { awayText, unreachablePlaceOf } from "../utils/offline";
@@ -46,43 +46,47 @@ export function usePlayable(clip: ClipRecord, wanted: boolean, preparing: Prepar
   const makeFilm = wanted && film === "getting";
   useEffect(() => {
     if (!makeFilm) return;
-    let on = true;
-    preparing.get(`film ${id}`, () => preparePreviewFilm(id), () => on).then(
-      (address) => {
-        if (!on || address === null) return;
-        setPreview(address);
-        setFilm("preview");
-      },
-      (e) => {
-        if (!on) return;
-        setTrouble(sentence(e));
-        setFilm("failed");
-      }
+    return preparing.turn((over) =>
+      waitForFilm(
+        id,
+        (address) => {
+          over();
+          setPreview(address);
+          setFilm("preview");
+        },
+        (e) => {
+          over();
+          setTrouble(sentence(e));
+          setFilm("failed");
+        }
+      )
     );
-    return () => {
-      on = false;
-    };
   }, [makeFilm, id, preparing]);
 
   const severalTracks = clip.tracks.length > 1;
   const makeSound = wanted && severalTracks && lanes === null && !soundFailed;
   useEffect(() => {
     if (!makeSound) return;
-    let on = true;
+    let leave = () => {};
     const timer = window.setTimeout(() => {
-      preparing.get(`sound ${id}`, () => prepareEditorSound(id), () => on).then(
-        (got) => {
-          if (on && got) setLanes(got);
-        },
-        (e) => {
-          console.error(e);
-          if (on) setSoundFailed(true);
-        }
+      leave = preparing.turn((over) =>
+        waitForSound(
+          id,
+          (got) => {
+            over();
+            setLanes(got);
+          },
+          (e) => {
+            over();
+            console.error(e);
+            setSoundFailed(true);
+          }
+        )
       );
     }, SETTLE_MS);
     return () => {
-      on = false;
       window.clearTimeout(timer);
+      leave();
     };
   }, [makeSound, id, preparing]);
 

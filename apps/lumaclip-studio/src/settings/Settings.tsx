@@ -14,7 +14,7 @@ import { count } from "../utils/format";
 import { roughSize } from "../utils/recording";
 import { pathProblem } from "./controls";
 import { findRows } from "./find";
-import { FormProvider, useSettingsForm, type Form } from "./form";
+import { FormProvider, useSaveButton, useSettingsForm, type Form } from "./form";
 import { KeysPart } from "./KeysPart";
 import { Nav } from "./Nav";
 import { PrivacyPart } from "./PrivacyPart";
@@ -61,7 +61,7 @@ export function Settings({ part, row }: { part: SettingsPart | null; row: string
   const [isRareOpen, setRareOpen] = useState(false);
   const [isMarked, setMarked] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
-  const [saving, setSaving] = useState<"no" | "waits" | "yes">("no");
+  const [isSaving, setSaving] = useState(false);
   const [goal, setGoal] = useState<{ part: SettingsPart; row: RowId | null } | null>(null);
   const isReady = form !== null;
 
@@ -106,29 +106,35 @@ export function Settings({ part, row }: { part: SettingsPart | null; row: string
 
   const tell = (wrong: Problem) => {
     setProblem(wrong);
-    setSaving("no");
+    setSaving(false);
     if (!wrong.row) return;
     setQuery("");
     setGoal({ part: rowOf(wrong.row).part, row: wrong.row });
   };
 
-  /** `now`: also what would wait for the next game, at the price of what is kept ready. */
-  const saveAll = async (now: boolean) => {
-    if (!form || saving !== "no") return;
-    if (form.isChecking) return setSaving("waits");
+  /**
+   * `now`: also what would wait for the next game, at the price of what is kept ready.
+   * `missing`: why a program that was typed is not on its list.
+   */
+  const saveAll = async (now: boolean, missing: string | null) => {
+    if (!form || isSaving) return;
     const wrong = typedProblem(form.draft);
     if (wrong) return tell(wrong);
-    setSaving("yes");
+    setSaving(true);
     setProblem(null);
     try {
-      if (!(await agreesToLimit(form))) return setSaving("no");
+      if (!(await agreesToLimit(form))) return setSaving(false);
       await save();
     } catch (e) {
       const text = sentence(e);
       return tell({ row: rowOfError(text), text });
     }
-    closeSettings();
-    toast("Settings saved");
+    if (missing) {
+      tell({ row: null, text: `Everything is saved, except the program you typed: ${missing}` });
+    } else {
+      closeSettings();
+      toast("Settings saved");
+    }
     if (now) void startRecorderAgain();
     if (form.draft.start_with_windows && !form.saved.start_with_windows) {
       const { blocked_by_windows } = await getAutostart();
@@ -140,18 +146,13 @@ export function Settings({ part, row }: { part: SettingsPart | null; row: string
       }
     }
   };
-  // A program that was typed is looked at first. When it is not there, its list says so.
-  const isChecking = form?.isChecking;
-  useEffect(() => {
-    if (saving !== "waits" || isChecking) return;
-    setSaving("no");
-    if (!form?.checkFailed) window.setTimeout(() => void latestSave.current(false));
-  }, [saving, isChecking, form?.checkFailed]);
-  const latestSave = useRef(saveAll);
-  latestSave.current = saveAll;
+  const button = useSaveButton(form?.isChecking ?? false, (now, waited) =>
+    void saveAll(now, waited ? (form?.checkFailed ?? null) : null)
+  );
 
   const leave = async (then: () => void = closeSettings) => {
-    if (saving === "yes") return;
+    if (isSaving) return;
+    button.forget();
     const names = (form?.changed ?? []).map((id) => rowOf(id).name);
     const goes =
       names.length === 0 ||
@@ -254,8 +255,8 @@ export function Settings({ part, row }: { part: SettingsPart | null; row: string
       <Foot
         form={form}
         problem={problem}
-        saving={saving !== "no"}
-        onSave={(now) => void saveAll(now)}
+        saving={isSaving || button.waits}
+        onSave={button.press}
         onCancel={() => void leave()}
       />
     </Dialog>
@@ -312,3 +313,6 @@ function Foot({ form, problem, saving, onSave, onCancel }: FootProps) {
     </footer>
   );
 }
+
+/** The first start asks the same. */
+export { agreesToLimit };

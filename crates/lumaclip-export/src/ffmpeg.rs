@@ -389,12 +389,15 @@ pub(crate) fn run_by_route(
 /// Makes the 1080p H.264 film that the editor plays when the window cannot play the
 /// recording itself. An HDR clip is shown the way an SDR copy with the usual look comes out
 /// ([`LOOK_NATURAL`]), whatever look is chosen later, so this is not the original.
+///
+/// For a long recording that takes minutes. `stop` ends it at once, and nothing is left.
 pub fn generate_preview_proxy(
     mp4_path: &Path,
     proxy_path: &Path,
     is_hdr: bool,
     max_cll: u16,
     ffmpeg_override: Option<&Path>,
+    stop: &AtomicBool,
 ) -> Result<()> {
     let _turn = Turn::wait(proxy_path);
     if is_nonempty_file(proxy_path) {
@@ -429,7 +432,7 @@ pub fn generate_preview_proxy(
         args
     };
     let route = Route { card_decodes: true, card_tonemaps: is_hdr };
-    let made = run_by_route(&ffmpeg, route, &AtomicBool::new(false), args).and_then(|()| {
+    let made = run_by_route(&ffmpeg, route, stop, args).and_then(|()| {
         // It is kept for as long as the clip, so half a film must not get there.
         let film = Mp4Index::read(&tmp_path)?;
         if film.bytes_needed > std::fs::metadata(&tmp_path)?.len() {
@@ -518,11 +521,14 @@ pub fn try_load_cached_audio_tracks_and_peaks(
 
 /// Demuxes audio tracks in a single multi-output FFmpeg pass (with parallel fallback) and computes
 /// 200 normalized RMS waveform buckets across all tracks in parallel, caching `peaks.json`.
+///
+/// The whole recording is read for that. `stop` ends the reading.
 pub fn extract_audio_tracks_and_peaks(
     mp4_path: &Path,
     cache_dir: &Path,
     track_count: usize,
     ffmpeg_override: Option<&Path>,
+    stop: &AtomicBool,
 ) -> Result<Vec<AudioTrackPreview>> {
     let _turn = Turn::wait(&cache_dir.join("peaks.json"));
     if let Some(cached) = try_load_cached_audio_tracks_and_peaks(cache_dir, track_count) {
@@ -563,8 +569,8 @@ pub fn extract_audio_tracks_and_peaks(
             tmp_targets.push((idx, tmp_path, final_path));
         }
 
-        let multi_ok = process::output(Command::new(&ffmpeg).args(&args))
-            .is_ok_and(|out| out.status.success());
+        let multi_ok =
+            run_ffmpeg_with_progress_cancellable(&ffmpeg, &args, 1.0, stop, &mut |_| {}).is_ok();
 
         if multi_ok {
             for (idx, tmp_path, final_path) in tmp_targets {
@@ -576,6 +582,9 @@ pub fn extract_audio_tracks_and_peaks(
         } else {
             for (_, tmp_path, _) in tmp_targets {
                 let _ = std::fs::remove_file(&tmp_path);
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err(anyhow!("Nobody waits for the sound tracks any more"));
             }
             // Parallel per-track fallback if any stream index was absent
             std::thread::scope(|s| {
@@ -664,6 +673,62 @@ mod tests {
             second.join().unwrap();
         });
         drop(Turn::wait(this));
+    }
+
+    /// Stands in for an FFmpeg that is in the middle of a long recording: half a file is
+    /// there, and there is no end to it.
+    fn endless_ffmpeg(dir: &Path) -> PathBuf {
+        let script = [
+            "@echo off",
+            ":next",
+            "if \"%~2\"==\"\" goto last",
+            "shift",
+            "goto next",
+            ":last",
+            "echo half>\"%~1\"",
+            ":on",
+            "goto on",
+        ];
+        let program = dir.join("ffmpeg.cmd");
+        std::fs::write(&program, script.join("\r\n")).unwrap();
+        program
+    }
+
+    #[test]
+    fn what_nobody_waits_for_any_more_is_stopped_and_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_stopped_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = endless_ffmpeg(&dir);
+        let stopped_at = |half: &str, make: &(dyn Fn(&AtomicBool) -> Result<()> + Sync)| {
+            let half = dir.join(half);
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let making = s.spawn(|| make(&stop));
+                for _ in 0..4000 {
+                    if is_nonempty_file(&half) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let is_under_way = is_nonempty_file(&half) && !making.is_finished();
+                stop.store(true, Ordering::Relaxed);
+                assert!(making.join().unwrap().is_err());
+                assert!(is_under_way);
+            });
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, ["ffmpeg.cmd"]);
+            // Asked for in vain: it does not even begin.
+            assert!(make(&stop).is_err());
+            assert!(!half.exists());
+        };
+        let clip = Path::new("clip.mp4");
+        stopped_at("proxy.tmp.mp4", &|stop| {
+            generate_preview_proxy(clip, &dir.join("proxy.mp4"), true, 1000, Some(&ffmpeg), stop)
+        });
+        stopped_at("track_1.tmp.m4a", &|stop| {
+            extract_audio_tracks_and_peaks(clip, &dir, 2, Some(&ffmpeg), stop).map(drop)
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
