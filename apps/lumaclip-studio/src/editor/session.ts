@@ -1,16 +1,39 @@
 // The edit of the clip that is open: what is on screen of it, its undo steps, and keeping
 // it with the clip. Nothing says "saved"; only a failure is told.
 import { saveClipEdit } from "../api";
-import { patchClips } from "../state/library";
+import { patchClips, telling } from "../state/library";
 import { createStore, type Store } from "../state/store";
 import { sentence, toast } from "../state/toasts";
 import type { ClipEdit, ClipRecord, ToneMapParams } from "../types";
 import { cutOut, newEdit, openEdit, storedEdit, tidy } from "../utils/edit";
 import { redo, startHistory, step, undo, type History } from "./history";
 
-const KEEP_AFTER_MS = 500;
+/** After this long without a call a change is kept at once: the window may be closed next. */
+const QUIET_MS = 500;
+/** Of a quick series, as when a slider moves, the program gets no more than one in this time. */
+const SERIES_MS = 200;
 /** Changes of one kind that follow each other this quickly are one step. */
 const SAME_STEP_MS = 900;
+
+/** For each clip the last call that is not answered yet, also after the clip was left. */
+const calls = new Map<string, Promise<void>>();
+
+/**
+ * On screen at once, and told to the program. One call after the other for each clip: two
+ * at the same time could overtake each other, and the older edit would stay.
+ */
+function keep(id: string, edit: ClipEdit | null): Promise<void> {
+  patchClips([id], { edit });
+  const send = () => saveClipEdit(id, edit);
+  const before = calls.get(id);
+  const call = telling(before ? before.then(send, send) : send());
+  calls.set(id, call);
+  const over = () => {
+    if (calls.get(id) === call) calls.delete(id);
+  };
+  call.then(over, over);
+  return call;
+}
 
 /** A piece that is being chosen to be cut out; `to` is null while its end is awaited. */
 export interface Marked {
@@ -28,6 +51,9 @@ export class EditSession {
 
   private unsaved = false;
   private timer = 0;
+  private sentAt = 0;
+  /** Is over when the newest edit has been kept, or could not be. */
+  private kept: Promise<void> = Promise.resolve();
   private last = { kind: "", at: 0 };
 
   constructor(
@@ -96,23 +122,25 @@ export class EditSession {
     return null;
   }
 
-  /** Keeps what has not been kept yet, now: the screen or the window goes away. */
-  async save() {
+  /** Keeps what has not been kept yet, now. Is over when the program has all of it. */
+  save(): Promise<void> {
     window.clearTimeout(this.timer);
-    if (!this.unsaved) return;
+    this.timer = 0;
+    if (!this.unsaved) return this.kept;
     this.unsaved = false;
-    const edit = storedEdit(this.now, this.untouched);
-    patchClips([this.clip.id], { edit });
-    try {
-      await saveClipEdit(this.clip.id, edit);
-    } catch (e) {
+    this.sentAt = Date.now();
+    const kept: Promise<void> = keep(this.clip.id, storedEdit(this.now, this.untouched)).catch((e) => {
+      // A newer one is on its way, with everything that this one had.
+      if (this.kept !== kept) return;
       this.unsaved = true;
       toast(`Your changes to this clip could not be kept: ${sentence(e)}`, {
         bad: true,
         key: "edit",
         action: { label: "Try again", run: () => void this.save() },
       });
-    }
+    });
+    this.kept = kept;
+    return kept;
   }
 
   private put(history: History) {
@@ -121,7 +149,7 @@ export class EditSession {
     this.edit.set(history.now);
     if (!changed) return;
     this.unsaved = true;
-    window.clearTimeout(this.timer);
-    this.timer = window.setTimeout(() => void this.save(), KEEP_AFTER_MS);
+    if (Date.now() - this.sentAt >= QUIET_MS) void this.save();
+    else this.timer ||= window.setTimeout(() => void this.save(), SERIES_MS);
   }
 }
