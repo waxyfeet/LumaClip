@@ -55,6 +55,12 @@ pub(crate) fn remove(path: &Path) {
     }
 }
 
+/// Gives a file of our own another name, in the place of what is called that already.
+pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let never = AtomicBool::new(false);
+    patiently(Duration::from_secs(2), &never, || std::fs::rename(from, to))
+}
+
 /// A file that is being made. It is gone together with this, whatever happens, a crash
 /// included, unless it has got its place before.
 pub(crate) struct Unfinished {
@@ -88,9 +94,8 @@ impl Unfinished {
     /// Gives the finished file its name, or this name with a number when there is one
     /// already: nothing is ever written over.
     pub(crate) fn keep_as(self, folder: &Path, file_name: &str) -> std::io::Result<PathBuf> {
-        let never = AtomicBool::new(false);
         let place = crate::state::unique_export_path(folder, file_name);
-        patiently(Duration::from_secs(2), &never, || std::fs::rename(&self.path, &place))?;
+        rename(&self.path, &place)?;
         Ok(place)
     }
 }
@@ -281,7 +286,7 @@ fn bring_back(parked: &Path, known: &dyn Fn(&Path) -> Option<u64>) {
     };
     match settle(parked_size, size(&recording), known(&recording)) {
         Parked::Goes => remove(parked),
-        Parked::GoesBack => match std::fs::rename(parked, &recording) {
+        Parked::GoesBack => match rename(parked, &recording) {
             Ok(()) => tracing::info!("'{}' is back: replacing it was not finished", recording.display()),
             Err(e) => tracing::warn!("'{}' could not be put back: {e}", parked.display()),
         },
@@ -459,6 +464,21 @@ mod tests {
         drop(scanner);
         clear_up(&HashSet::from([folder.0.clone()]), &|_| Some("new".len() as u64));
         assert_eq!(folder.holds(), files(&[("clip.mp4", "new")]));
+    }
+
+    #[test]
+    fn a_recording_comes_back_also_when_something_looks_at_the_files_right_then() {
+        let folder = Folder::new();
+        let parked = folder.write("clip.mp4.lumaclip-old", "old");
+        let half = folder.write("clip.mp4", "a new one");
+        let scanners = [open_as_ffmpeg_does(&parked), open_as_ffmpeg_does(&half)];
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(scanners);
+        });
+        clear_up(&HashSet::from([folder.0.clone()]), &|_| Some("old".len() as u64));
+        later.join().unwrap();
+        assert_eq!(folder.holds(), files(&[("clip.mp4", "old")]));
     }
 
     #[test]

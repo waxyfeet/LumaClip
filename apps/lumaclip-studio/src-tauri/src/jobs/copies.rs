@@ -1,7 +1,7 @@
 //! The folder "For Discord": copies that have been made to fit, and the small list by which
 //! LumaClip knows its own. What is not on that list belongs to the user.
 
-use super::files::{remove, Unfinished};
+use super::files::{remove, rename, Unfinished};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -84,7 +84,7 @@ impl Copies {
             let written = serde_json::to_vec_pretty(&copies)
                 .map_err(std::io::Error::from)
                 .and_then(|text| std::fs::write(&new, text))
-                .and_then(|()| std::fs::rename(&new, &list));
+                .and_then(|()| rename(&new, &list));
             if let Err(e) = written {
                 tracing::warn!("The list of copies in '{}' could not be written: {e}", self.folder.display());
             }

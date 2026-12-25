@@ -659,6 +659,24 @@ fn the_edit_becomes_the_recording() {
 }
 
 #[test]
+fn what_a_file_still_holds_from_before_its_start_is_told_wherever_it_stays() {
+    let bench = Bench::new();
+    let Some(clip) = bench.film("escape") else { return };
+    // Half a second after a picture that stands for itself, so it has to begin with that one.
+    let edit = ClipEdit { start_ms: 2_500, options: EditOptions::default(), ..an_edit(&clip) };
+    let (clip_id, kept) = ("escape".to_string(), Some(edit.clone()));
+    let output = OutputOptions::default();
+    for request in [
+        JobRequest::SaveFile { clip_id: clip_id.clone(), edit: kept.clone(), output, keep_hdr: true },
+        JobRequest::SaveAsClip { clip_id: clip_id.clone(), edit: kept, keep_hdr: true },
+        JobRequest::ReplaceOriginal { clip_id, edit, keep_hdr: true },
+    ] {
+        let told = "The file still holds 0.5 seconds from before its start. Most players do not show them.";
+        assert_eq!(bench.done(request).notes, [told]);
+    }
+}
+
+#[test]
 fn a_recording_that_the_catalogue_does_not_take_is_back_as_it_was() {
     let bench = Bench::new();
     let Some(clip) = bench.film("escape") else { return };
