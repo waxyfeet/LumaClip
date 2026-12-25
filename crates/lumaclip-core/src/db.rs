@@ -592,27 +592,6 @@ impl UnreachablePlace {
     }
 }
 
-/// What [`ClipCatalog::delete_clip_as_confirmed`] did. The user confirms a delete with one
-/// of two questions - "delete the file?" or, for a clip that cannot be reached, "remove it
-/// from the Library? the file stays" - and whatever has changed since the question was
-/// put, the answer is only ever carried out as it was given.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmedDelete {
-    /// The clip is gone and so is the video file (removed now, or missing already).
-    Deleted,
-    /// The entry is gone; the file was left where it is, in a place that cannot be reached.
-    EntryRemoved(UnreachablePlace),
-    /// Nothing was changed. The user was told the file would stay because its place could
-    /// not be reached, and it can be reached again: removing only the entry would orphan a
-    /// file they can now have, and deleting the file is not what they agreed to.
-    PlaceIsBack,
-    /// Nothing was changed. The user was told the file would be deleted, and its place
-    /// cannot be reached.
-    PlaceIsAway(UnreachablePlace),
-    /// There is no such clip.
-    NotFound,
-}
-
 /// How long the user can take a delete back before the file goes.
 pub const UNDO_SECS: u32 = 10;
 
@@ -673,8 +652,6 @@ impl Reconciled {
 enum By<'a> {
     /// The user, with a delete that waits in this batch.
     Batch(&'a str),
-    /// The user, at once.
-    TheUser,
     /// The storage rule. What it did is noted for the user.
     TheRule,
 }
@@ -1350,26 +1327,28 @@ impl ClipCatalog {
     /// Library never describes the file that used to be there. While the file was being
     /// replaced there was none for an instant, and the clip may have been hidden for that.
     pub fn update_clip_after_overwrite(&self, id: &str, upd: &ClipOverwriteUpdate<'_>) -> Result<()> {
-        self.conn.execute(
-            "UPDATE clips SET duration_ms = ?2, width = ?3, height = ?4, file_size_bytes = ?5, \
-             tracks_json = ?6, thumbnail_path = ?7, codec = ?8, is_hdr = ?9, markers_json = ?10, \
-             nit_timeline_json = ?11, exact_codec = ?12, missing_since = NULL WHERE id = ?1",
-            params![
-                id,
-                upd.duration_ms as i64,
-                upd.width as i64,
-                upd.height as i64,
-                upd.file_size_bytes as i64,
-                serde_json::to_string(upd.tracks)?,
-                upd.thumbnail_path.map(|p| p.to_string_lossy().into_owned()),
-                serde_json::to_string(&upd.codec.legacy_column_value())?,
-                upd.is_hdr as i32,
-                serde_json::to_string(upd.markers)?,
-                serde_json::to_string(upd.nit_timeline)?,
-                serde_json::to_string(&upd.codec)?,
-            ],
-        )?;
-        Ok(())
+        self.surely_written(|| {
+            self.conn.execute(
+                "UPDATE clips SET duration_ms = ?2, width = ?3, height = ?4, file_size_bytes = ?5, \
+                 tracks_json = ?6, thumbnail_path = ?7, codec = ?8, is_hdr = ?9, markers_json = ?10, \
+                 nit_timeline_json = ?11, exact_codec = ?12, missing_since = NULL WHERE id = ?1",
+                params![
+                    id,
+                    upd.duration_ms as i64,
+                    upd.width as i64,
+                    upd.height as i64,
+                    upd.file_size_bytes as i64,
+                    serde_json::to_string(upd.tracks)?,
+                    upd.thumbnail_path.map(|p| p.to_string_lossy().into_owned()),
+                    serde_json::to_string(&upd.codec.legacy_column_value())?,
+                    upd.is_hdr as i32,
+                    serde_json::to_string(upd.markers)?,
+                    serde_json::to_string(upd.nit_timeline)?,
+                    serde_json::to_string(&upd.codec)?,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// Records that a clip's file was replaced by a more compressed copy of itself: only
@@ -1377,17 +1356,19 @@ impl ClipCatalog {
     /// [`Self::update_clip_after_overwrite`]). Everything else in the row is left as it is,
     /// including what may have been written to it while the copy was being made.
     pub fn update_clip_after_shrink(&self, id: &str, file_size_bytes: u64, codec: ClipCodec) -> Result<()> {
-        self.conn.execute(
-            "UPDATE clips SET file_size_bytes = ?2, codec = ?3, exact_codec = ?4, missing_since = NULL \
-             WHERE id = ?1",
-            params![
-                id,
-                file_size_bytes as i64,
-                serde_json::to_string(&codec.legacy_column_value())?,
-                serde_json::to_string(&codec)?,
-            ],
-        )?;
-        Ok(())
+        self.surely_written(|| {
+            self.conn.execute(
+                "UPDATE clips SET file_size_bytes = ?2, codec = ?3, exact_codec = ?4, missing_since = NULL \
+                 WHERE id = ?1",
+                params![
+                    id,
+                    file_size_bytes as i64,
+                    serde_json::to_string(&codec.legacy_column_value())?,
+                    serde_json::to_string(&codec)?,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// Notes where a clip was posted, also for one that was deleted or whose file went away
@@ -1942,7 +1923,7 @@ impl ClipCatalog {
         let _one_at_a_time = one_removal_at_a_time();
         let batch = match by {
             By::Batch(batch) => Some(batch),
-            By::TheUser | By::TheRule => None,
+            By::TheRule => None,
         };
         // Two entries can name the same file (a copy of the catalogue was put back after the
         // file had been added again). Then only this entry goes: the file belongs to the
@@ -2060,61 +2041,6 @@ impl ClipCatalog {
         Ok(())
     }
 
-    /// Deletes a clip the way the user confirmed it, at once and without Undo. `keep_file`
-    /// is what they were told: `false` for "the video file is deleted", `true` for "the clip
-    /// cannot be reached, so only its Library entry is removed and the file stays".
-    ///
-    /// Whether the clip can be reached is looked at again here, and when that no longer
-    /// fits what the user was told, nothing is changed (see [`ConfirmedDelete`]). In
-    /// particular a `keep_file` delete never deletes a video file: the card may have been
-    /// put back since the question was asked.
-    ///
-    /// `remove` takes the file away, as for [`Self::tidy`]. A file that cannot be removed
-    /// although its folder is there (open in another program, access denied) is an error,
-    /// and the clip stays.
-    pub fn delete_clip_as_confirmed(
-        &self,
-        id: &str,
-        keep_file: bool,
-        remove: &mut dyn FnMut(&Path) -> Result<bool>,
-    ) -> Result<ConfirmedDelete> {
-        // Only the path column: a row whose JSON columns cannot be decoded must still be
-        // deletable.
-        let file: Option<String> = self
-            .conn
-            .query_row(
-                &format!("SELECT file_path FROM clips WHERE id = ?1 AND {}", Self::IN_LIBRARY),
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(file) = file else {
-            return Ok(ConfirmedDelete::NotFound);
-        };
-        let video = Path::new(&file);
-        match (keep_file, Self::unreachable_location(video)) {
-            (false, None) => match self.take_file_away(id, video, By::TheUser, Utc::now(), remove)? {
-                Taken::Changed => Ok(ConfirmedDelete::NotFound),
-                Taken::Removed { .. } | Taken::GoneAlready => Ok(ConfirmedDelete::Deleted),
-                // Whatever Windows answered: when the place is away now, that is the reason
-                // (a card pulled a moment ago answers "no such file" or "the device is not
-                // ready", depending on the reader).
-                Taken::Kept(e) => match Self::unreachable_location(video) {
-                    Some(place) => Ok(ConfirmedDelete::PlaceIsAway(place)),
-                    None => Err(e),
-                },
-            },
-            (false, Some(place)) => Ok(ConfirmedDelete::PlaceIsAway(place)),
-            (true, None) => Ok(ConfirmedDelete::PlaceIsBack),
-            (true, Some(place)) => {
-                if self.remove_unreachable_entries(&[id.to_string()])?.is_empty() {
-                    return Ok(ConfirmedDelete::PlaceIsBack);
-                }
-                Ok(ConfirmedDelete::EntryRemoved(place))
-            }
-        }
-    }
-
     /// Removes the thumbnail of an entry that has just been removed. Thumbnails are
     /// LumaClip's own files, kept with its data; one that cannot be removed is left.
     fn remove_own_thumbnail(thumb: Option<String>) {
@@ -2207,19 +2133,6 @@ impl ClipCatalog {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<_, _>>()?;
         Ok(ids)
-    }
-
-    /// Returns total storage used by unstarred clips in bytes, reachable or not.
-    pub fn unstarred_storage_bytes(&self) -> Result<u64> {
-        let bytes: i64 = self.conn.query_row(
-            &format!(
-                "SELECT COALESCE(SUM(file_size_bytes), 0) FROM clips WHERE starred = 0 AND {}",
-                Self::IN_LIBRARY
-            ),
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(bytes.max(0) as u64)
     }
 
     /// Every clip in the library, as the storage rule sees it.
@@ -3302,111 +3215,6 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_is_carried_out_only_as_the_user_confirmed_it() {
-        let dir = std::env::temp_dir().join(format!("lumaclip_confirmed_del_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = ClipCatalog::open(&dir.join("clips.db")).unwrap();
-        let card = dir.join("card");
-        let mut remove = |file: &Path| Ok(std::fs::remove_file(file).map(|()| false)?);
-
-        // The clip is on a "card" that is away. Its thumbnail is with LumaClip's own data.
-        let on_card = card.join("clip.mp4");
-        let thumb = dir.join("clip.webp");
-        std::fs::write(&thumb, b"thumb").unwrap();
-        let mut clip = make_test_clip("c", "Clip", "Game", on_card.clone());
-        clip.thumbnail_path = Some(thumb.clone());
-        db.insert_clip(&clip).unwrap();
-
-        // "Delete the file?" was confirmed, and the file cannot be reached: nothing changes.
-        assert_eq!(
-            db.delete_clip_as_confirmed("c", false, &mut remove).unwrap(),
-            ConfirmedDelete::PlaceIsAway(folder_place(&card))
-        );
-        assert!(db.get_clip("c").unwrap().is_some());
-        assert!(thumb.exists());
-
-        // The card is put back before the user answers "remove from the Library? the file
-        // stays". The file must not be deleted, and the entry of a clip that is available
-        // again is not thrown away either: nothing changes.
-        std::fs::create_dir_all(&card).unwrap();
-        std::fs::write(&on_card, b"video").unwrap();
-        assert_eq!(db.delete_clip_as_confirmed("c", true, &mut remove).unwrap(), ConfirmedDelete::PlaceIsBack);
-        assert!(on_card.exists(), "the file the user was told would stay is still there");
-        assert!(db.get_clip("c").unwrap().is_some());
-        assert!(thumb.exists());
-
-        // The card is away again: the entry goes, with LumaClip's own thumbnail.
-        std::fs::remove_dir_all(&card).unwrap();
-        assert_eq!(
-            db.delete_clip_as_confirmed("c", true, &mut remove).unwrap(),
-            ConfirmedDelete::EntryRemoved(folder_place(&card))
-        );
-        assert!(db.get_clip("c").unwrap().is_none());
-        assert!(!thumb.exists());
-        assert_eq!(db.delete_clip_as_confirmed("c", true, &mut remove).unwrap(), ConfirmedDelete::NotFound);
-        assert_eq!(db.delete_clip_as_confirmed("c", false, &mut remove).unwrap(), ConfirmedDelete::NotFound);
-
-        // An ordinary delete: the file is there and goes with the entry and its thumbnail.
-        let here = dir.join("here.mp4");
-        std::fs::write(&here, b"video").unwrap();
-        let here_thumb = dir.join("here.webp");
-        std::fs::write(&here_thumb, b"thumb").unwrap();
-        let mut here_clip = make_test_clip("h", "Here", "Game", here.clone());
-        here_clip.thumbnail_path = Some(here_thumb.clone());
-        db.insert_clip(&here_clip).unwrap();
-        assert_eq!(db.delete_clip_as_confirmed("h", false, &mut remove).unwrap(), ConfirmedDelete::Deleted);
-        assert!(!here.exists());
-        assert!(!here_thumb.exists());
-        assert!(db.get_clip("h").unwrap().is_none());
-
-        // A file that another program is still reading (LumaClip's own player does that)
-        // is deleted once and reported as deleted; it is gone when the reader lets go.
-        let open = dir.join("open.mp4");
-        std::fs::write(&open, b"video").unwrap();
-        db.insert_clip(&make_test_clip("o", "Open", "Game", open.clone())).unwrap();
-        let reader = std::fs::File::open(&open).unwrap();
-        assert_eq!(db.delete_clip_as_confirmed("o", false, &mut remove).unwrap(), ConfirmedDelete::Deleted);
-        assert!(db.get_clip("o").unwrap().is_none());
-        drop(reader);
-        assert!(!open.exists());
-
-        // The folder is there and the file was already deleted by hand: still "deleted".
-        db.insert_clip(&make_test_clip("m", "Missing", "Game", dir.join("missing.mp4"))).unwrap();
-        assert_eq!(db.delete_clip_as_confirmed("m", false, &mut remove).unwrap(), ConfirmedDelete::Deleted);
-        assert!(db.get_clip("m").unwrap().is_none());
-
-        // A file that cannot be deleted in a folder that is there: an error, entry kept.
-        let locked = dir.join("locked.mp4");
-        std::fs::create_dir_all(&locked).unwrap();
-        db.insert_clip(&make_test_clip("l", "Locked", "Game", locked)).unwrap();
-        assert!(db.delete_clip_as_confirmed("l", false, &mut remove).is_err());
-        assert!(db.get_clip("l").unwrap().is_some());
-
-        // A whole drive that is gone.
-        if let Some(letter) = unused_drive_letter() {
-            let gone = PathBuf::from(format!("{letter}:\\LumaClip\\Clips\\a.mp4"));
-            db.insert_clip(&make_test_clip("g", "Gone", "Game", gone)).unwrap();
-            let drive = UnreachablePlace {
-                place: format!("{letter}:\\"),
-                is_drive: true,
-            };
-            assert_eq!(
-                db.delete_clip_as_confirmed("g", false, &mut remove).unwrap(),
-                ConfirmedDelete::PlaceIsAway(drive.clone())
-            );
-            assert!(db.get_clip("g").unwrap().is_some());
-            assert_eq!(
-                db.delete_clip_as_confirmed("g", true, &mut remove).unwrap(),
-                ConfirmedDelete::EntryRemoved(drive)
-            );
-            assert!(db.get_clip("g").unwrap().is_none());
-        }
-
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn removing_unreachable_entries_takes_only_the_confirmed_clips_that_are_still_away() {
         let dir = std::env::temp_dir().join(format!("lumaclip_offline_bulk_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3468,7 +3276,6 @@ mod tests {
         // Two clips that are here: well under the limit on their own.
         dir.add_clip(&db, "here1", 30, GB * 3 / 10);
         dir.add_clip(&db, "here2", 29, GB * 3 / 10);
-        assert_eq!(db.unstarred_storage_bytes().unwrap(), 3 * GB + 2 * (GB * 3 / 10));
 
         let nothing = |_: &str| false;
         let mut remove = |file: &Path| dir.recycle(file);
@@ -4267,7 +4074,6 @@ mod tests {
         for id in ["undo-is-offered", "in-the-bin", "missing"] {
             assert!(db.get_clip(id).unwrap().is_none(), "{id}");
         }
-        assert_eq!(db.unstarred_storage_bytes().unwrap(), GB);
         assert_eq!(db.library_files().unwrap().len(), 1);
         assert_eq!(db.stored_clips().unwrap().len(), 1);
         assert_eq!(db.clips_missing_exact_codec().unwrap().len(), 1);
@@ -4872,7 +4678,7 @@ mod tests {
         assert!(db.get_clip("newer").unwrap().is_none());
         assert!(db.get_screenshot("clip").unwrap().is_none());
         // Screenshots do not count towards the cap that deletes old unstarred clips.
-        assert_eq!(db.unstarred_storage_bytes().unwrap(), clip.file_size_bytes);
+        assert_eq!(db.stored_clips().unwrap().len(), 1);
 
         db.update_screenshot_thumbnail("older", Some(&dir.join("older.webp"))).unwrap();
         assert_eq!(
