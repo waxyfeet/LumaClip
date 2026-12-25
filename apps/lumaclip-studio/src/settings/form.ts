@@ -18,8 +18,8 @@ export interface Form {
   change: (edit: (draft: AppConfig) => void) => void;
   /** Something that was typed is still being looked at: Save waits for it. */
   isChecking: boolean;
-  /** The last thing that was looked at is not there. */
-  checkFailed: boolean;
+  /** Why something of that did not get onto its list. */
+  checkFailed: string | null;
   checkWith: <T>(work: Promise<T>) => Promise<T>;
   /** Start with Windows as Windows sees it; null while that is not known. */
   autostart: AutostartState | null;
@@ -38,6 +38,24 @@ export function useForm(): Form {
 export function useField<T>(read: (c: AppConfig) => T, write: (draft: AppConfig, value: T) => void) {
   const { draft, change } = useForm();
   return [read(draft), (value: T) => change((d) => write(d, value))] as const;
+}
+
+/**
+ * Save, also when it is pressed while something that was typed is still being looked at:
+ * then it comes after that, however it ends, once the page has the outcome.
+ */
+export function useSaveButton(isChecking: boolean, save: (now: boolean, waited: boolean) => void) {
+  const [wish, setWish] = useState<{ now: boolean } | null>(null);
+  useEffect(() => {
+    if (!wish || isChecking) return;
+    setWish(null);
+    save(wish.now, true);
+  });
+  return {
+    waits: wish !== null,
+    press: (now: boolean) => (isChecking ? setWish({ now }) : save(now, false)),
+    forget: () => setWish(null),
+  };
 }
 
 /** Without the spaces around what was typed, and without a path where none was typed. */
@@ -97,13 +115,14 @@ export function useSettingsForm() {
     });
   }, []);
 
-  const [checks, setChecks] = useState({ running: 0, failed: false });
+  const [checks, setChecks] = useState({ running: 0, failed: null as string | null });
   const checkWith = useCallback(<T,>(work: Promise<T>) => {
-    setChecks(({ running }) => ({ running: running + 1, failed: false }));
-    const ended = (failed: boolean) => setChecks((c) => ({ running: c.running - 1, failed }));
+    setChecks((c) => ({ running: c.running + 1, failed: c.running > 0 ? c.failed : null }));
+    const ended = (failed: string | null) =>
+      setChecks((c) => ({ running: c.running - 1, failed: failed ?? c.failed }));
     work.then(
-      () => ended(false),
-      () => ended(true)
+      () => ended(null),
+      (e) => ended(sentence(e))
     );
     return work;
   }, []);
