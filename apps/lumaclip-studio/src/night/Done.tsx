@@ -1,4 +1,4 @@
-// The end of a round: what it came to, and the pile for the bin. Until the button here is
+// The end of a round: what it came to, and the clips to delete. Until the button here is
 // pressed nothing has been deleted.
 import { useEffect, useRef } from "react";
 import { Icon } from "../kit/icons";
@@ -8,7 +8,7 @@ import type { ClipRecord } from "../types";
 import { ownName, playedAt } from "../utils/clips";
 import { timeOfDay } from "../utils/evenings";
 import { clock, count, formatBytes } from "../utils/format";
-import { eveningInWords, pileText, type Tally } from "./round";
+import { afterText, eveningInWords, pileText, type Tally } from "./round";
 
 /** Enter kept the last clip a moment ago. The same key must not delete by accident. */
 const DEAF_MS = 700;
@@ -84,7 +84,7 @@ export function Done({ evening, sum, leaving, onTakeBack, onFinish, onBack }: Do
         )}
         <div className="row night-buttons">
           <button type="button" className="btn main big" disabled={leaving} onClick={onFinish}>
-            {pile.length > 0 ? `Move ${pile.length} to the Recycle Bin` : "Back to the Library"}
+            {pile.length > 0 ? `Delete ${count(pile.length, "clip")}` : "Back to the Library"}
             <kbd>↵</kbd>
           </button>
           {pile.length > 0 && (
@@ -102,6 +102,7 @@ export function Done({ evening, sum, leaving, onTakeBack, onFinish, onBack }: Do
             Back to the clips <kbd>Esc</kbd>
           </button>
         </div>
+        {pile.length > 0 && <p className="soft small night-after">{afterText(pile.length)}</p>}
       </div>
     </main>
   );

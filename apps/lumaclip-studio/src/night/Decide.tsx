@@ -11,7 +11,7 @@ import { soFar, type Mark, type Tally } from "./round";
 const ACTS: { mark: Mark; key: string; icon: IconName; label: string; note: string }[] = [
   { mark: "star", key: "ArrowUp", icon: "arrowUp", label: "Star it", note: "never cleaned up" },
   { mark: "keep", key: "Enter", icon: "enter", label: "Keep", note: "next clip" },
-  { mark: "bin", key: "ArrowDown", icon: "arrowDown", label: "Bin", note: "Recycle Bin" },
+  { mark: "bin", key: "ArrowDown", icon: "arrowDown", label: "Delete", note: "at the end" },
 ];
 
 interface DecideProps {

@@ -64,7 +64,7 @@ function leftOutText({ ids, drives, folders }: ReturnType<typeof summarizeOfflin
 }
 
 export interface Round {
-  /** To be moved to the Recycle Bin at the end. */
+  /** To be deleted at the end. */
   pile: ReadonlySet<string>;
   /** Decided about, now or in an earlier round. */
   decided: ReadonlySet<string>;
@@ -155,19 +155,25 @@ export function tally(round: Round, clips: readonly ClipRecord[]): Tally {
   return sum;
 }
 
-/** "2 starred, 3 kept, 1 for the bin"; empty while there is nothing to tell. */
+/** "2 starred, 3 kept, 1 to delete"; empty while there is nothing to tell. */
 export function soFar({ starred, kept, pile }: Pick<Tally, "starred" | "kept" | "pile">): string {
   const parts = [
     starred > 0 && `${starred} starred`,
     kept > 0 && `${kept} kept`,
-    pile.length > 0 && `${pile.length} for the bin`,
+    pile.length > 0 && `${pile.length} to delete`,
   ];
   return parts.filter(Boolean).join(", ");
 }
 
-/** "3 clips go to the Recycle Bin, 1.20 GB" */
+/** "3 clips to delete, 1.20 GB" */
 export const pileText = (clips: number, bytes: number): string =>
-  `${count(clips, "clip")} ${clips === 1 ? "goes" : "go"} to the Recycle Bin, ${formatBytes(bytes)}`;
+  `${count(clips, "clip")} to delete, ${formatBytes(bytes)}`;
+
+/** What becomes of them. Some drives have no Recycle Bin; which, the program says when it deletes. */
+export const afterText = (clips: number): string =>
+  clips === 1
+    ? "You can bring it back for 10 seconds. Then it goes to the Recycle Bin, if its drive has one."
+    : "You can bring them back for 10 seconds. Then they go to the Recycle Bin, if their drive has one.";
 
 /** The evening inside a sentence: "tonight", "last night", "Wednesday". */
 export function eveningInWords(evening: string, now: Date): string {
