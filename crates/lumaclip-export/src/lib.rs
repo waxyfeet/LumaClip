@@ -1555,8 +1555,13 @@ pub(crate) fn build_export_args_for_segments(
                 ]);
                 // The new clip can be trimmed again, so it gets key frames like a recording.
                 args.extend(["-g".into(), (req.src_fps.max(1) * GOP_SECS).to_string()]);
-                if !use_av1 && req.src_is_hdr {
-                    args.extend(["-profile:v".into(), "main10".into()]);
+                if !use_av1 {
+                    // The recording's own mark for HEVC. FFmpeg's (`hev1`) is one that Apple's
+                    // players do not open.
+                    args.extend(["-tag:v".into(), "hvc1".into()]);
+                    if req.src_is_hdr {
+                        args.extend(["-profile:v".into(), "main10".into()]);
+                    }
                 }
                 if req.src_is_hdr {
                     args.extend([
@@ -2454,6 +2459,21 @@ mod tests {
         let mut req = sdr_req(None);
         req.src_video = Some(SourceVideo { peak_kbps: 9_000, codec: ClipCodec::Av110Bit });
         assert!(sdr_args(&req).contains("-maxrate 58500k -bufsize 58500k"));
+    }
+
+    #[test]
+    fn an_edited_hevc_clip_is_marked_like_a_recording() {
+        let mut req = sample_req(ExportMode::LosslessHdr);
+        req.edits.speed = 1.5;
+        for src_is_hdr in [true, false] {
+            req.src_is_hdr = src_is_hdr;
+            req.supports_av1_hw = false;
+            let hevc = sdr_args(&req);
+            assert!(hevc.contains("-c:v hevc_nvenc ") && hevc.contains(" -tag:v hvc1 "), "{hevc}");
+            req.supports_av1_hw = true;
+            let av1 = sdr_args(&req);
+            assert!(av1.contains("-c:v av1_nvenc ") && !av1.contains("-tag:v"), "{av1}");
+        }
     }
 
     #[test]
