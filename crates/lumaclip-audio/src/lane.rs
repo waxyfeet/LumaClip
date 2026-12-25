@@ -362,7 +362,7 @@ enum LaneKind {
 struct Source {
     stream: Stream,
     clock: SourceClock,
-    /// For the user: "Discord", "Headset (Realtek)", "the whole PC".
+    /// "Discord", "Headset (Realtek)", "the whole PC". A name in it is [`named`].
     name: String,
     /// The program that is listened to, or left out. 0 for a device.
     pid: u32,
@@ -396,7 +396,7 @@ impl Source {
         let device = Device::default(false)
             .map_err(|_| "No speakers or headphones are connected.".to_string())?;
         let stream =
-            Stream::of_device(&device).map_err(|e| cannot_open(&device.name, false, &e))?;
+            Stream::of_device(&device).map_err(|e| cannot_open(&named(&device.name), false, &e))?;
         Ok(Self {
             watch: Some(watch),
             ..Self::new(stream, "the whole PC")
@@ -605,7 +605,7 @@ impl Lane {
         let voice = self.voice.running().into_iter().next();
         let without_voice = voice.and_then(|(pid, exe_name)| {
             let stream = Stream::of_program(pid, false).ok()?;
-            let name = format!("everything except {}", program_name(&exe_name));
+            let name = format!("everything except {}", named(&program_name(&exe_name)));
             Some(Source {
                 pid,
                 ..Source::new(stream, name)
@@ -623,21 +623,22 @@ impl Lane {
         let watch = EndpointWatch::new(true, chosen);
         let (device, missing) = match chosen.map(Device::microphone) {
             Some(Some((device, true))) => (Some(device), None),
-            Some(Some((device, false))) => (Device::default(true).ok(), Some(device.name)),
+            Some(Some((device, false))) => (Device::default(true).ok(), Some(named(&device.name))),
             Some(None) => (Device::default(true).ok(), Some("The chosen microphone".to_string())),
             None => (Device::default(true).ok(), None),
         };
         let Some(device) = device else {
             return Err(microphone_missing(missing.as_deref(), None));
         };
+        let name = named(&device.name);
         let stream = Stream::of_device(&device).map_err(|e| {
-            self.warn(format!("{} cannot be opened: {e:#}", device.name));
-            cannot_open(&device.name, true, &e)
+            self.warn(format!("{name} cannot be opened: {e:#}"));
+            cannot_open(&name, true, &e)
         })?;
-        self.problem = missing.map(|missing| microphone_missing(Some(&missing), Some(&device.name)));
+        self.problem = missing.map(|missing| microphone_missing(Some(&missing), Some(&name)));
         Ok(Source {
             watch: Some(watch),
-            ..Source::new(stream, device.name)
+            ..Source::new(stream, name)
         })
     }
 
@@ -672,7 +673,9 @@ impl Lane {
     /// voice chat has a track of its own, and LumaClip's own sounds belong in no clip.
     fn left_out_without_a_game(&self) -> (u32, String) {
         match self.voice.running().into_iter().next() {
-            Some((pid, exe_name)) => (pid, format!("everything except {}", program_name(&exe_name))),
+            Some((pid, exe_name)) => {
+                (pid, format!("everything except {}", named(&program_name(&exe_name))))
+            }
             None => (std::process::id(), "the whole PC".to_string()),
         }
     }
@@ -689,7 +692,7 @@ impl Lane {
             if self.sources.iter().any(|source| source.pid == pid) {
                 continue;
             }
-            let name = program_name(&exe_name);
+            let name = named(&program_name(&exe_name));
             if !self.refused.iter().any(|(refused, _)| *refused == pid) {
                 match Stream::of_program(pid, true) {
                     Ok(stream) => {
@@ -700,14 +703,15 @@ impl Lane {
                         continue;
                     }
                     Err(e) => {
-                        self.warn(format!("the sound of {exe_name} cannot be opened: {e:#}"));
+                        self.warn(format!("the sound of {} cannot be opened: {e:#}", named(&exe_name)));
                         self.refused.push((pid, Instant::now()));
                     }
                 }
             }
             refused.push(name);
         }
-        let too_many: Vec<String> = too_many.iter().map(|(_, exe)| program_name(exe)).collect();
+        let too_many: Vec<String> =
+            too_many.iter().map(|(_, exe)| named(&program_name(exe))).collect();
         self.problem = voice_problem(&refused, &too_many);
     }
 
@@ -757,27 +761,29 @@ impl Lane {
         } else {
             self.problem.clone()
         };
+        let now = (source.as_deref().map(for_the_user), problem.as_deref().map(for_the_user));
         let before = {
+            let now = now.clone();
             // The recorder's thread may be waiting to read this: nothing slow in here.
             let mut status = self.out.shown.status.lock();
             status.recording = source.is_some() && !self.out.is_broken;
             (
-                std::mem::replace(&mut status.source, source.clone()),
-                std::mem::replace(&mut status.problem, problem.clone()),
+                std::mem::replace(&mut status.source, now.0),
+                std::mem::replace(&mut status.problem, now.1),
             )
         };
-        if before.0 != source || before.1 != problem {
+        if before != now {
             tracing::info!(
                 "Track {}: listening to {}. {}",
                 self.out.track_name,
-                source.as_deref().unwrap_or("nothing"),
-                problem.as_deref().unwrap_or_default(),
+                for_the_log(source.as_deref().unwrap_or("nothing")),
+                for_the_log(problem.as_deref().unwrap_or_default()),
             );
         }
     }
 
     fn warn(&mut self, message: String) {
-        warn_throttled(&mut self.last_warn, &self.out.track_name, &message);
+        warn_throttled(&mut self.last_warn, &self.out.track_name, &for_the_log(&message));
     }
 }
 
@@ -794,6 +800,24 @@ fn warn_throttled(last: &mut LastWarn, track_name: &str, message: &str) {
         tracing::warn!("Track {track_name}: {message}");
         *last = Some((Instant::now(), message.to_string()));
     }
+}
+
+/// Stands before and after a name in the sentences that are made here.
+const MARK: char = '\u{1}';
+
+/// The name of a device or a program as it goes into a sentence. Such a name can be the
+/// user's own ("Mira's AirPods"), so in the log it stands between quotes: what is quoted
+/// there is left out of the report about a problem.
+fn named(name: &str) -> String {
+    format!("{MARK}{name}{MARK}")
+}
+
+fn for_the_user(sentence: &str) -> String {
+    sentence.replace(MARK, "")
+}
+
+fn for_the_log(sentence: &str) -> String {
+    sentence.replace(MARK, "\"")
 }
 
 /// What players call a program: "Discord" for Discord.exe.
@@ -1176,6 +1200,21 @@ mod tests {
             voice_problem(&[], &names(&["Mumble", "Skype"])).unwrap(),
             "Only 4 voice programs fit on this track. Left out: Mumble, Skype."
         );
+    }
+
+    #[test]
+    fn a_name_is_quoted_in_the_log_and_not_for_the_user() {
+        let both = |sentence: &str| (for_the_user(sentence), for_the_log(sentence));
+        let (headset, webcam) = (named("Headset (Mira's AirPods)"), named("Webcam"));
+        let (user, log) = both(&microphone_missing(Some(&headset), Some(&webcam)));
+        assert_eq!(user, "Headset (Mira's AirPods) is not connected. Webcam is recorded instead.");
+        assert_eq!(log, "\"Headset (Mira's AirPods)\" is not connected. \"Webcam\" is recorded instead.");
+        let (user, log) = both(&game_not_alone(&format!("everything except {}", named("Discord"))));
+        assert!(user.ends_with("Everything except Discord is recorded instead."), "{user}");
+        assert!(log.ends_with("Everything except \"Discord\" is recorded instead."), "{log}");
+        // Without a name there is nothing to hide.
+        let (user, log) = both(&game_not_alone("the whole PC"));
+        assert_eq!(user, log);
     }
 
     #[test]
