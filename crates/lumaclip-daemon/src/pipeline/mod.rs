@@ -74,7 +74,7 @@ use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender as UiSender;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -96,6 +96,18 @@ struct Footage {
     began: Option<DateTime<Utc>>,
     /// Taken on the page of the first start, to see that it works.
     trial: bool,
+    /// Of a recording: known as soon as its save is over.
+    outcome: Arc<OnceLock<Outcome>>,
+}
+
+/// What became of a recording after it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Saved,
+    /// Some of it at least waits in its file for another try.
+    NotYet,
+    /// There was no footage in it.
+    Nothing,
 }
 
 #[cfg(test)]

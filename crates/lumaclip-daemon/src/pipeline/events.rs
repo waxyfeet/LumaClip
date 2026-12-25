@@ -1,7 +1,6 @@
 //! What the recorder tells the interface, and the ticket that says a save is under way.
 
 use super::*;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct SavedReplayInfo {

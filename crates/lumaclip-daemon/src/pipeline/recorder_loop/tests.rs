@@ -316,12 +316,13 @@ fn a_recording_that_cannot_go_on_ends_with_a_word_and_the_replay_does_not() {
     stage.recorder.look_after_recording();
     assert!(!stage.recorder.is_recording());
     let drive = in_a_sentence(&drive_name(&stage.folder));
+    let why = format!("The recording stopped at 0:00, because {drive} is almost full.");
     let ended = stage.light().problems[0].clone();
-    let expected =
-        format!("The recording stopped at 0:00, because {drive} is almost full. The part until then is saved.");
-    assert_eq!((ended.code.as_str(), ended.text), ("recording_ended", expected));
+    assert_eq!(ended.code, "recording_ended");
+    assert!(ended.text.starts_with(&why), "{}", ended.text);
     assert!(stage.recorder.has_footage());
     stage.wait_for_saves();
+    assert_eq!(stage.light().problems[0].text, format!("{why} The part until then is saved."));
     let told: Vec<_> = stage.events.try_iter().collect();
     let count = |is_it: fn(&DaemonUiEvent) -> bool| told.iter().filter(|event| is_it(event)).count();
     assert_eq!(count(|e| matches!(e, DaemonUiEvent::ManualRecordToggled { recording: false })), 1);
@@ -340,7 +341,16 @@ fn a_recording_that_cannot_go_on_ends_with_a_word_and_the_replay_does_not() {
         stage.recorder.look_after_recording();
     }
     assert_eq!(recording(&stage), [false]);
-    assert_eq!(stage.light().problems[0].code, "recording_ended");
+    stage.wait_for_saves();
+    let ended = stage.light().problems[0].clone();
+    assert_eq!(ended.code, "recording_ended");
+    assert!(ended.text.ends_with(". Nothing of it was recorded."), "{}", ended.text);
+
+    // As long as nobody knows, nothing is promised.
+    let ended = EndedByItself { why: "It stopped.".into(), outcome: Arc::default() };
+    assert_eq!(ended.told().text, "It stopped. The part until then is being saved.");
+    ended.outcome.set(Outcome::NotYet).unwrap();
+    assert_eq!(ended.told().text, "It stopped. The part until then is not saved yet.");
     stage.end();
 }
 

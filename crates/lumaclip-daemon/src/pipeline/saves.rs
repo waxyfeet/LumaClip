@@ -276,12 +276,15 @@ pub(super) fn spawn_manual_save_job(
     // Said here, on the thread that stopped the recording: its save is on the way.
     let ticket = ui_notifier.begin_save(SaveKind::Recording, &footage.game_name);
     let ui_on_spawn_err = ui_notifier.clone();
-    let spawned = thread::Builder::new()
-        .name("lumaclip-save-muxer".into())
-        .spawn(move || save_ended_recording(recording, &footage, &cfg, &paths, &ui_notifier, ticket));
+    let outcome = Arc::clone(&footage.outcome);
+    let spawned = thread::Builder::new().name("lumaclip-save-muxer".into()).spawn(move || {
+        let outcome = save_ended_recording(recording, &footage, &cfg, &paths, &ui_notifier, ticket);
+        let _ = footage.outcome.set(outcome);
+    });
     match spawned {
         Ok(h) => Some(h),
         Err(e) => {
+            let _ = outcome.set(Outcome::NotYet);
             // The ticket went with the thread that never ran. The recording is still in its
             // file, and whatever was not written yet is on its way there.
             tracing::error!("Could not start saving the manual recording: {e}");
@@ -303,12 +306,13 @@ fn save_ended_recording(
     paths: &LumaClipPaths,
     ui: &UiNotifier,
     ticket: SaveTicket,
-) {
+) -> Outcome {
     let spill_path = recording.path().to_path_buf();
     let nothing_recorded = |why: String| {
         ui.notify(DaemonUiEvent::PipelineError {
             message: format!("Nothing was recorded: {why}"),
-        })
+        });
+        Outcome::Nothing
     };
     let FinishedSpill { file, failure } = match recording.finish() {
         Ok(finished) => finished,
@@ -323,7 +327,8 @@ fn save_ended_recording(
             ui.notify(DaemonUiEvent::PipelineError {
                 message: format!("{e} LumaClip saves what there is of it."),
             });
-            return ui.waiting.look();
+            ui.waiting.look();
+            return Outcome::NotYet;
         }
     };
     let parts = file.parts().to_vec();
@@ -333,12 +338,13 @@ fn save_ended_recording(
     if parts.is_empty() {
         drop(ticket);
         remove_spill_and_notes(&spill_path);
-        return match failure {
-            Some(why) => nothing_recorded(why),
-            None => ui.notify(DaemonUiEvent::NothingToSave {
-                message: format!("Nothing was recorded: {}.", notes::why_empty(footage)),
-            }),
-        };
+        if let Some(why) = failure {
+            return nothing_recorded(why);
+        }
+        ui.notify(DaemonUiEvent::NothingToSave {
+            message: format!("Nothing was recorded: {}.", notes::why_empty(footage)),
+        });
+        return Outcome::Nothing;
     }
 
     let about = AboutFootage::now(&footage.game_name, &footage.game_exe);
@@ -359,9 +365,11 @@ fn save_ended_recording(
         }
         None => drop(ticket),
     }
+    let outcome = if error.is_none() { Outcome::Saved } else { Outcome::NotYet };
     if let Some(e) = error {
         if e.is::<LumaClipCloses>() {
-            return tracing::info!("The recording {} is saved at the next start", spill_path.display());
+            tracing::info!("The recording {} is saved at the next start", spill_path.display());
+            return outcome;
         }
         // The file is the only copy of the footage. It stays until a later try has saved it.
         tracing::error!(
@@ -378,6 +386,7 @@ fn save_ended_recording(
     if !clips.is_empty() && !footage.trial {
         make_room_after_save(cfg, paths, &clips, ui, &mut remove_by_the_rule);
     }
+    outcome
 }
 
 /// So long after LumaClip was told to close, a recording that has just ended may still become

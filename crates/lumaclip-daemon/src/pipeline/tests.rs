@@ -603,9 +603,11 @@ fn failed_manual_save_keeps_the_spill_file() {
     std::fs::write(&cfg.buffer.clips_dir, b"").unwrap();
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let footage = elden_ring();
+    let outcome = Arc::clone(&footage.outcome);
     let handle = spawn_manual_save_job(
         recording,
-        elden_ring(),
+        footage,
         cfg,
         paths,
         UiNotifier::new(Some(ui_tx)),
@@ -614,6 +616,7 @@ fn failed_manual_save_keeps_the_spill_file() {
     handle.join().unwrap();
 
     assert!(spill_path.exists(), "failed save must not delete the recording");
+    assert_eq!(outcome.get(), Some(&Outcome::NotYet));
     // The save was announced, then called off, then explained.
     let save_id = match ui_rx.try_recv().unwrap() {
         DaemonUiEvent::SaveStarted { save_id, kind, game_name } => {

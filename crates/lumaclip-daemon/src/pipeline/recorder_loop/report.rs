@@ -13,6 +13,18 @@ pub(super) struct Counted {
     card_memory_mb: f32,
 }
 
+impl EndedByItself {
+    pub(super) fn told(&self) -> HealthProblem {
+        let part = match self.outcome.get() {
+            None => "The part until then is being saved.",
+            Some(Outcome::Saved) => "The part until then is saved.",
+            Some(Outcome::NotYet) => "The part until then is not saved yet.",
+            Some(Outcome::Nothing) => "Nothing of it was recorded.",
+        };
+        problem("recording_ended", "", format!("{} {part}", self.why), None)
+    }
+}
+
 impl Recorder {
     /// Once a second: what went to the drives, what the graphics card holds for LumaClip,
     /// which pictures are missing, and what the sound tracks do.
@@ -93,7 +105,7 @@ impl Recorder {
 
     /// What is not in the recording, or not as it should be. The worst first.
     fn missing(&self) -> Vec<HealthProblem> {
-        let mut missing: Vec<_> = self.recording_ended.iter().cloned().collect();
+        let mut missing: Vec<_> = self.recording_ended.iter().map(EndedByItself::told).collect();
         if self.camera.is_none() {
             return missing;
         }

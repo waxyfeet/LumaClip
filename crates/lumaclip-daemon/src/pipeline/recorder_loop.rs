@@ -156,6 +156,13 @@ impl NoWindow {
     }
 }
 
+/// A recording that did not end because somebody wanted it to.
+struct EndedByItself {
+    /// "The recording stopped at 1:20, because drive D: is almost full."
+    why: String,
+    outcome: Arc<OnceLock<Outcome>>,
+}
+
 /// The last session whose footage is in the replay, after it is over.
 struct Kept {
     session: Session,
@@ -217,8 +224,7 @@ struct Recorder {
     is_ending: bool,
     /// Its game has closed.
     recording_ends_at: Option<Instant>,
-    /// Why it ended by itself.
-    recording_ended: Option<HealthProblem>,
+    recording_ended: Option<EndedByItself>,
     /// With the time each was asked for, oldest first.
     waiting: VecDeque<(Instant, Waiting)>,
     /// When the key was pressed last, for how much, and which save that became.
