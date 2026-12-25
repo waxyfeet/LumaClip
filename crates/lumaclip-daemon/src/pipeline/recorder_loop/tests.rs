@@ -598,6 +598,33 @@ fn nothing_is_recorded_while_windows_is_locked() {
     stage.end();
 }
 
+/// It stayed in the light when something else was in the way after unlocking: a monitor that
+/// had been unplugged, for example. Then nobody was told that nothing is recorded.
+#[test]
+fn the_light_says_that_windows_is_locked_only_for_as_long_as_that_is_true() {
+    let mut stage = Stage::new(|_| {});
+    let nightline = game(1, "Nightline GT");
+    let title = |stage: &mut Stage| stage.light().title;
+    stage.recorder.source = Some(Source::Window(1));
+    stage.see(playing(&nightline));
+    stage.recorder.begin_session(Subject::Game(Arc::clone(&nightline)), Source::Window(1));
+    stage.recorder.failed(&anyhow::Error::msg(NoPicture::LockScreen));
+    assert_eq!(title(&mut stage), "Windows is locked");
+
+    stage.see(Look { game_is_minimised: true, ..playing(&nightline) });
+    assert_eq!(title(&mut stage), "Nightline GT is in the background");
+    stage.see(playing(&nightline));
+
+    let unplugged = anyhow::Error::msg(NoPicture::MonitorGone("The chosen monitor".into()));
+    for _ in 0..4 {
+        stage.recorder.failed(&unplugged);
+        assert_ne!(title(&mut stage), "Windows is locked");
+    }
+    let light = stage.light();
+    assert_eq!((light.lamp, light.title.as_str()), (Lamp::Stopped, "Not recording"));
+    stage.end();
+}
+
 #[test]
 fn a_moment_is_as_loud_as_the_settings_say() {
     // Levels in the settings of earlier versions count as the nearest of today's three.

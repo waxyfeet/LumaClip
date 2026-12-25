@@ -556,6 +556,7 @@ impl Recorder {
                 self.listen();
             }
             Ok(None) => {
+                self.is_locked = false;
                 self.be_quiet();
                 self.patience = LOOK_AGAIN_EVERY;
             }
@@ -627,8 +628,8 @@ impl Recorder {
             self.card = None;
         }
         let now = Instant::now();
-        if no_picture == Some(&NoPicture::LockScreen) {
-            self.is_locked = true;
+        self.is_locked = no_picture == Some(&NoPicture::LockScreen);
+        if self.is_locked {
             self.retry.not_yet(DEAF_AFTER, now);
         } else {
             let mut why = why_not_recording(error);
