@@ -18,6 +18,8 @@
   position: relative;
   display: flex;
   flex: 1 1 0;
+  /* Next to a light with much to say: that is cut instead, and whole in its panel. */
+  min-width: 240px;
   justify-content: center;
 }
 .lib-find .search {
