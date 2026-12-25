@@ -5,6 +5,7 @@ import { loadWindow, openPage } from "./window.mjs";
 
 const page = openPage();
 const m = await loadWindow(`
+  export { JobButton } from "./kit/controls";
   export { startKeys } from "./kit/keys";
   export { Menu } from "./kit/Popover";
   export { copyRecordings } from "./library/actions";
@@ -12,6 +13,7 @@ const m = await loadWindow(`
   export { blocks, goTo, memory, move, openPile, pick, place, settle } from "./library/place";
   export { rowsOf, shelvesOf } from "./library/shelf";
   export { useLibraryKeys } from "./library/useLibraryKeys";
+  export { jobChanged, jobs } from "./state/jobs";
   export { library, removeClips } from "./state/library";
   export { dismissToast, toasts } from "./state/toasts";
 `);
@@ -74,6 +76,8 @@ beforeEach(() => {
     list_clips: () => m.library.get().clips,
     get_offline_state: () => m.library.get().offline,
     delete_clips: ({ clipIds }) => ({ token: "t", clip_ids: clipIds, undo_secs: 10, to_recycle_bin: true, kept: [] }),
+    plan_discord_lengths: ({ seconds }) =>
+      seconds.map((secs) => ({ secs, width: 1280, height: 720, fps: 60, estimated_size_bytes: 1000, fits: true, soft: false })),
   };
 });
 
@@ -195,4 +199,51 @@ test("a clip that cannot be reached is not copied, and that is said", async () =
   eq(await copyFiles(3, there, away, moved), "3 recordings on the clipboard, as files.");
   eq(await copyFiles(2, there, away, moved), "2 recordings on the clipboard, as files. 1 could not be reached.");
   eq(await copyFiles(1, there, away, moved), "1 recording on the clipboard, as a file. 2 could not be reached.");
+});
+
+test("\"Try again\" does the failed job once more and leaves no failed one behind", async () => {
+  const job = (id, state, more = {}) => ({
+    id, kind: "copy_for_discord", clip_ids: ["a"], title: "A copy", state, stage: "Waiting", progress: null, result: null,
+    error: null, can_retry: false, created_ms: Number(id), ...more,
+  });
+  openLibrary();
+  let nr = 0;
+  Object.assign(page.answers, {
+    start_job: () => job(`${++nr}`, "waiting"),
+    retry_job: ({ jobId }) => job(jobId, "waiting"),
+  });
+  const list = () => m.jobs.get().map((j) => `${j.id} ${j.state}`);
+  let secs = 15;
+  const button = m.draw(m.JobButton, {
+    request: () => ({ kind: "copy_for_discord", clip_ids: ["a"], last_secs: secs }),
+    icon: "copy", done: "Copied", children: "Copy",
+  });
+  const press = async (words) => {
+    button.again();
+    button.find("button", words)[0].props.onClick();
+    await settled();
+    button.again();
+  };
+  /** The program says that the job did not work. */
+  const fail = (id, can_retry) => m.jobChanged(job(id, "failed", { error: "The drive is full.", can_retry }));
+
+  await press("Copy");
+  fail("1", true);
+  await press("Did not work. Try again");
+  same(told("retry_job"), [{ jobId: "1" }]);
+  same(list(), ["1 waiting"], "no second one beside it");
+  fail("1", true);
+  secs = 30;
+  await press("Did not work. Try again");
+  eq(told("start_job").at(-1).request.last_secs, 30, "never what was wanted before");
+  same(list(), ["2 waiting"], "in the place of the failed one");
+  fail("2", false);
+  await press("Did not work. Try again");
+  same(list(), ["3 waiting"], "this one could not be done again");
+  same([told("start_job").length, told("retry_job").length], [3, 1]);
+  same(told("dismiss_job"), [{ jobId: "1" }, { jobId: "2" }], "what they left on the disk goes, too");
+  m.jobChanged(job("3", "done"));
+  button.again();
+  eq(button.find("button", "Copied").length, 1);
+  button.leave();
 });

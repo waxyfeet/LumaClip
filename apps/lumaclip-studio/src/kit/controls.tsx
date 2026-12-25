@@ -1,6 +1,6 @@
 // The small controls that every screen uses the same way.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { begin, useJob, watchJob } from "../state/jobs";
+import { begin, dismiss, tryAgain, useJob, watchJob } from "../state/jobs";
 import type { JobInfo, JobRequest } from "../types";
 import { Icon, type IconName } from "./icons";
 
@@ -70,6 +70,8 @@ const DONE_MS = 4500;
 export function useJobButton(request: () => JobRequest | null) {
   const [id, setId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  /** What that job was asked to do. */
+  const asked = useRef("");
   const job = useJob(id);
   const working = starting || job?.state === "waiting" || job?.state === "running";
 
@@ -84,8 +86,15 @@ export function useJobButton(request: () => JobRequest | null) {
   const run = async () => {
     const wanted = working ? null : request();
     if (!wanted) return;
+    const failed = job?.state === "failed" ? job : null;
+    const before = asked.current;
+    asked.current = JSON.stringify(wanted);
     setStarting(true);
-    const started = await begin(wanted);
+    // The same once more is that job again. When something else is wanted by now, or it
+    // cannot be done again, a new one takes its place.
+    const isAgain = failed?.can_retry && before === asked.current;
+    const started = await (isAgain ? tryAgain(failed.id) : begin(wanted));
+    if (failed && started && started.id !== failed.id) void dismiss(failed.id);
     setStarting(false);
     setId(started?.id ?? null);
   };
