@@ -589,6 +589,12 @@ mod tests {
         let told = why_not_recording(&gone.context("Failed to start"));
         assert_eq!(told.code, "monitor_gone");
         assert_eq!(told.text, "DELL AW3423DW is switched off or not connected.");
+        let told = why_not_recording(&anyhow::Error::msg(NoPicture::ExclusiveAccess));
+        assert_eq!(told.code, "screen_taken");
+        assert_eq!(
+            told.text,
+            "LumaClip gets no picture of this game. Choose borderless or windowed in the game's settings."
+        );
         let taken = anyhow::anyhow!("{}", lumaclip_encode::EVERY_ENCODER_IS_TAKEN);
         assert_eq!(why_not_recording(&taken).code, "encoder_taken");
         let other = anyhow::anyhow!("out of memory").context("Failed to create a texture");
