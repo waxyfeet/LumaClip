@@ -7,6 +7,7 @@
 
 use crate::ring::{crc32_ieee, GopChunk};
 use lumaclip_core::{ColorSpaceEpoch, VideoCodec};
+use std::ops::Range;
 
 /// A break in the recording longer than this (Pause, a private window, an outage) is cut
 /// out of a clip. In a shorter one the last picture stands still, and the sound goes on.
@@ -141,7 +142,8 @@ pub enum LeftOutWhy {
     LongGap,
 }
 
-/// Older footage that a replay of the length asked for would have reached.
+/// Older footage that a replay of the length asked for would have reached, and that is in
+/// none of its clips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeftOut {
     pub footage_ms: u64,
@@ -166,10 +168,41 @@ pub struct ReplayNotes {
     pub end_pts_us: i64,
 }
 
+/// Footage from before the picture changed is a clip of its own when there is, and when it
+/// takes, this much of it. Less is only a window that had another size for a moment.
+const WORTH_A_CLIP_US: i64 = 2_000_000;
+
+/// The clips that a replay of `asked_us` is saved as, the newest first: which pieces each of
+/// them has, and what there is to say about it. As a rule it is one. What was recorded before
+/// that in another format, within the length asked for, cannot be in the same file, and gets
+/// one of its own.
+pub(crate) fn clips_of_a_replay(
+    pieces: &[PieceInfo],
+    asked_us: i64,
+) -> Vec<(Range<usize>, ReplayNotes)> {
+    let mut clips = Vec::new();
+    let (mut end, mut missing_us) = (pieces.len(), asked_us);
+    while end > 0 && (clips.is_empty() || missing_us >= WORTH_A_CLIP_US) {
+        let (count, notes) = newest_footage(pieces[..end].iter(), missing_us);
+        let begin = end - count;
+        let has_older = notes.left_out.is_some_and(|rest| rest.why == LeftOutWhy::OtherFormat);
+        let footage_us = notes.footage_ms as i64 * 1000;
+        missing_us -= footage_us;
+        if clips.is_empty() || footage_us >= WORTH_A_CLIP_US {
+            clips.push((begin..end, notes));
+        }
+        if !has_older {
+            break;
+        }
+        end = begin;
+    }
+    clips
+}
+
 /// Goes back from the newest piece until there are `asked_us` of footage, or until one file
 /// cannot go on. `pieces` are in the order they were recorded in. Returns how many of the
 /// newest belong to the replay, and what there is to say about them.
-pub(crate) fn newest_footage<'a>(
+fn newest_footage<'a>(
     pieces: impl DoubleEndedIterator<Item = &'a PieceInfo>,
     asked_us: i64,
 ) -> (usize, ReplayNotes) {
@@ -192,10 +225,10 @@ pub(crate) fn newest_footage<'a>(
     while footage_us < asked_us {
         let Some(piece) = older.next() else { break };
         let gap_us = begins_us - piece.until_us;
-        let ends_here = if !format.take_in(&piece.format) {
-            Some(LeftOutWhy::OtherFormat)
-        } else if gap_us > LONGEST_GAP_US {
+        let ends_here = if gap_us > LONGEST_GAP_US {
             Some(LeftOutWhy::LongGap)
+        } else if !format.take_in(&piece.format) {
+            Some(LeftOutWhy::OtherFormat)
         } else {
             None
         };
@@ -369,6 +402,61 @@ mod tests {
                 "{other:?}"
             );
         }
+    }
+
+    /// For each clip: how many pieces it has, and what else of them is in none.
+    fn clips(pieces: &[PieceInfo], asked_secs: i64) -> Vec<(usize, Option<LeftOutWhy>)> {
+        let clips = clips_of_a_replay(pieces, asked_secs * SEC);
+        let mut end = pieces.len();
+        for (range, _) in &clips {
+            assert!(range.end <= end, "{clips:?}");
+            end = range.start;
+        }
+        clips.iter().map(|(range, notes)| (range.len(), notes.left_out.map(|rest| rest.why))).collect()
+    }
+
+    /// The game has gone from full screen to a window: what came before is not lost.
+    #[test]
+    fn what_was_recorded_before_the_picture_changed_is_a_clip_of_its_own() {
+        const OTHER: Option<LeftOutWhy> = Some(LeftOutWhy::OtherFormat);
+        let small = StreamFormat { width: 1280, height: 720, ..FORMAT };
+        let mut pieces = with_gaps(&[0; 9]);
+        for piece in &mut pieces[8..] {
+            piece.format = small;
+        }
+        assert_eq!(clips(&pieces, 30), [(2, OTHER), (8, None)]);
+        // Together they have what was asked for, and not more.
+        assert_eq!(clips(&pieces, 15), [(2, OTHER), (3, None)]);
+        assert_eq!(clips(&pieces, 6), [(2, None)]);
+        // For a second that is missing nobody gets another clip.
+        assert_eq!(clips(&pieces, 7), [(2, OTHER)]);
+        assert_eq!(clips(&[], 30), []);
+
+        // Back and forth: whatever has a length is a clip.
+        pieces[3].format = small;
+        assert_eq!(clips(&pieces, 30), [(2, OTHER), (4, OTHER), (1, OTHER), (3, None)]);
+        // A size that was there for a moment only is no clip, and nothing ends there.
+        pieces[3].until_us = pieces[3].from_us + SEC;
+        assert_eq!(clips(&pieces, 30), [(2, OTHER), (4, OTHER), (3, None)]);
+        // But the newest is always saved: the key was pressed for it.
+        pieces.truncate(9);
+        pieces[8].until_us = pieces[8].from_us + SEC / 2;
+        assert_eq!(clips(&pieces, 30)[0], (1, OTHER));
+    }
+
+    #[test]
+    fn what_was_recorded_long_before_the_picture_changed_is_left_out() {
+        let mut pieces = with_gaps(&[0, 0, 300 * SEC + 1, 0]);
+        for piece in &mut pieces[..3] {
+            piece.format.width = 1280;
+        }
+        assert_eq!(clips(&pieces, 60), [(2, Some(LeftOutWhy::LongGap))]);
+        // Not so after a break that a clip would jump over.
+        let mut pieces = with_gaps(&[0, 0, 300 * SEC, 0]);
+        for piece in &mut pieces[..3] {
+            piece.format.width = 1280;
+        }
+        assert_eq!(clips(&pieces, 60), [(2, Some(LeftOutWhy::OtherFormat)), (3, None)]);
     }
 
     #[test]

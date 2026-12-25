@@ -171,6 +171,58 @@ fn save_by_key(order: ReplayOrder, cfg: &AppConfig, paths: &LumaClipPaths) -> Ve
     save_events(&heard)
 }
 
+/// The game went from full screen to a window a second ago: the moment before that is what
+/// the key was pressed for, and it is in the Library too.
+#[test]
+fn a_replay_whose_picture_has_changed_becomes_two_clips() {
+    let (root, paths, cfg) = temp_paths("two_parts_replay");
+    let _cleanup = RemoveFolder(root);
+    let order = replay_of([tiny_gop(0), tiny_gop(1), tiny_gop(2), larger(3)], &paths);
+    let events = save_by_key(order, &cfg, &paths);
+
+    let mut clips = all_clips(&paths);
+    clips.sort_by_key(|clip| clip.recorded_at);
+    let made: Vec<_> = clips.iter().map(|clip| (clip.width, clip.duration_ms)).collect();
+    assert_eq!(made, [(1920, 3_000), (2560, 1_000)]);
+    let apart = clips[1].recorded_at.unwrap() - clips[0].recorded_at.unwrap();
+    assert_eq!(apart.num_milliseconds(), 1_000);
+    assert!(clips.iter().all(|clip| clip.file_path.is_file()));
+    assert!(clips.iter().all(|clip| clip.origin == ClipOrigin::Replay));
+    // One save, one word: with the longer one, and how much there is of both.
+    match events.as_slice() {
+        [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: Some(made), .. }, DaemonUiEvent::ReplaySaved { clip_id, duration_ms, notes, .. }] =>
+        {
+            assert_eq!((made, clip_id), (&clips[0].id, &clips[0].id));
+            assert_eq!(*duration_ms, 3_000);
+            let more = "and 1 more clip: the picture settings changed on the way";
+            assert_eq!(notes, &["0:04 of 0:30", more]);
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
+}
+
+#[test]
+fn when_the_part_before_cannot_be_saved_the_newest_is_and_the_player_is_told() {
+    let (root, paths, cfg) = temp_paths("second_part_replay");
+    let _cleanup = RemoveFolder(root);
+    let before = [without_header(0), without_header(1), without_header(2)];
+    let order = replay_of(before.into_iter().chain([tiny_gop(3)]), &paths);
+    let events = save_by_key(order, &cfg, &paths);
+
+    let clips = all_clips(&paths);
+    assert_eq!(clips.iter().map(|clip| clip.duration_ms).collect::<Vec<_>>(), [1_000]);
+    assert_eq!(files_in(&clips_folder(&cfg)).len(), 1, "a failed part leaves no file");
+    match events.as_slice() {
+        [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: Some(_), .. }, DaemonUiEvent::ReplaySaved { clip_id, notes, .. }, DaemonUiEvent::PipelineError { message }] =>
+        {
+            assert_eq!(clip_id, &clips[0].id);
+            assert_eq!(notes, &["0:01 of 0:30"]);
+            assert!(message.starts_with("The part before the picture changed was not saved: "), "{message}");
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
+}
+
 /// The buffer goes on, so this file may soon be the only copy of the footage.
 #[test]
 fn a_replay_that_the_library_cannot_take_keeps_its_file_and_says_where_it_is() {
@@ -345,11 +397,11 @@ fn a_clip_knows_when_it_was_recorded_where_it_comes_from_and_its_moment() {
     let (ui, _heard) = listener();
     let replay = replay_of(pieces(), &paths).wait(Duration::ZERO);
     let before = Utc::now();
-    let saved = save_replay(&replay, &elden_ring(), &cfg, &paths, &ui).unwrap();
+    let (saved, _) = save_replay(&replay, &elden_ring(), &cfg, &paths, &ui).unwrap();
     let row = |id: &str| {
         ClipCatalog::open(&paths.db_file).unwrap().get_clip(id).unwrap().expect("in the library")
     };
-    let clip = row(&saved.id);
+    let clip = row(&saved[0].id);
     assert_eq!((clip.game_name.as_str(), clip.game_exe.as_str()), ("Elden Ring", "eldenring.exe"));
     assert_eq!(clip.origin, ClipOrigin::Replay);
     assert!(clip.created_at >= before);
@@ -583,8 +635,16 @@ fn the_notes_say_what_is_not_as_the_player_expects() {
         ),
     ];
     for (clip, footage, replay, expected) in cases {
-        assert_eq!(notes::on_a_replay(&clip, 120, &footage, &replay), expected, "{clip:?}");
+        assert_eq!(notes::on_a_replay(&[clip.clone()], 120, &footage, &replay), expected, "{clip:?}");
     }
+    // Two clips are as long as they are together.
+    let in_two = [clip_of(5, &[]), SavedClip { ended_at: secs_before_end(5), ..clip_of(115, &[]) }];
+    let more = "and 1 more clip: the picture settings changed on the way";
+    assert_eq!(notes::on_a_replay(&in_two, 120, &began(4_000), &plain()), [more]);
+    let shorter = "0:05 of 2:00: the recording had only just started";
+    assert_eq!(notes::on_a_replay(&in_two[..1], 120, &began(6), &plain()), [shorter]);
+    let shorter = "2:00 of 3:00: the recording had only just started";
+    assert_eq!(notes::on_a_replay(&in_two, 180, &began(121), &plain()), [shorter, more]);
 
     let clips = [clip_of(600, &[]), clip_of(60, &[]), clip_of(60, &[])];
     assert_eq!(notes::on_a_recording(&clips[..1], &nothing_special(), None), Vec::<String>::new());

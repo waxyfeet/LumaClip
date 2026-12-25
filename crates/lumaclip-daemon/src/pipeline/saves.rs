@@ -112,7 +112,8 @@ fn earlier(at: DateTime<Utc>, ms: u64) -> DateTime<Utc> {
 const WAIT_FOR_NEWEST: Duration = Duration::from_millis(1_500);
 
 /// Saves the footage that was ordered for a replay of `asked_secs` seconds. How that went is
-/// told with an event (`notify_event`) or to whoever waits for the `reply`.
+/// told with an event (`notify_event`) or to whoever waits for the `reply`. When it became
+/// more than one clip, they are told as one: the longest, with a note on the others.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_replay_save_job(
     order: ReplayOrder,
@@ -139,11 +140,12 @@ pub(super) fn spawn_replay_save_job(
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let replay = order.wait(WAIT_FOR_NEWEST);
                 waited = requested.elapsed();
-                let clip = save_replay(&replay, &footage, &cfg, &paths, &ui_notifier)?;
-                let notes = notes::on_a_replay(&clip, asked_secs, &footage, &replay.notes);
-                Ok((clip, notes))
+                let (clips, error) = save_replay(&replay, &footage, &cfg, &paths, &ui_notifier)?;
+                let notes = notes::on_a_replay(&clips, asked_secs, &footage, &replay.notes);
+                let clip = clips.iter().max_by_key(|clip| clip.duration_ms).cloned();
+                Ok((clip.context(NothingRecorded)?, clips, notes, error))
             }));
-            let (clip, notes) = match attempt.unwrap_or_else(|payload| Err(crashed(payload))) {
+            let (clip, clips, notes, error) = match attempt.unwrap_or_else(|payload| Err(crashed(payload))) {
                 Ok(saved) => saved,
                 Err(e) => {
                     drop(ticket);
@@ -164,13 +166,15 @@ pub(super) fn spawn_replay_save_job(
             };
             // The times before the arrow: the diagnostics export cuts such a line off at the
             // path (a clip's file name is a window title).
-            tracing::info!(
-                "Saved replay {} ({asked_secs} s asked for) in {} ms ({} ms of it until the newest frames were in the buffer) -> {}",
-                clip.id,
-                requested.elapsed().as_millis(),
-                waited.as_millis(),
-                clip.path.display()
-            );
+            for clip in &clips {
+                tracing::info!(
+                    "Saved replay {} ({asked_secs} s asked for) in {} ms ({} ms of it until the newest frames were in the buffer) -> {}",
+                    clip.id,
+                    requested.elapsed().as_millis(),
+                    waited.as_millis(),
+                    clip.path.display()
+                );
+            }
             // The "saving" sign comes down first, naming the clip that takes its place; then
             // the clip is announced.
             ticket.saved(&clip.id);
@@ -182,12 +186,17 @@ pub(super) fn spawn_replay_save_job(
             if let Some(tx) = reply {
                 let _ = tx.send(Ok((clip.id.clone(), clip.path.clone())));
             }
+            if let Some(e) = error {
+                tracing::error!("What was recorded before the picture changed is not saved: {e:#}");
+                let message = about_a_failed("part before the picture changed", &e, &cfg);
+                ui_notifier.notify(DaemonUiEvent::PipelineError { message });
+            }
             // What was in the way of an earlier recording may be gone.
             ui_notifier.waiting.look();
             // Last, with everyone told: this looks at every clip's file, and nobody should
             // have to wait for that to learn that their clip is saved.
             if !footage.trial {
-                make_room_after_save(&cfg, &paths, &[clip], &ui_notifier, &mut remove_by_the_rule);
+                make_room_after_save(&cfg, &paths, &clips, &ui_notifier, &mut remove_by_the_rule);
             }
         }) {
         Ok(h) => Some(h),
@@ -582,10 +591,30 @@ impl<'a> NewClip<'a> {
     }
 }
 
-/// Makes a clip of `replay`.
+/// Makes a clip of `replay`, and then one of each part that was recorded before it with
+/// another picture. The error is of such a part: what the key was pressed for is saved.
 pub(super) fn save_replay(
     replay: &ReplaySnapshot,
     footage: &Footage,
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    ui: &UiNotifier,
+) -> Result<(Vec<SavedClip>, Option<anyhow::Error>)> {
+    let about = AboutFootage::now(&footage.game_name, &footage.game_exe);
+    let mut clips = vec![save_footage(replay, &about, cfg, paths, ui)?];
+    for part in &replay.before {
+        let save = std::panic::AssertUnwindSafe(|| save_footage(part, &about, cfg, paths, ui));
+        match std::panic::catch_unwind(save).unwrap_or_else(|payload| Err(crashed(payload))) {
+            Ok(clip) => clips.push(clip),
+            Err(e) => return Ok((clips, Some(e))),
+        }
+    }
+    Ok((clips, None))
+}
+
+fn save_footage(
+    replay: &ReplaySnapshot,
+    about: &AboutFootage,
     cfg: &AppConfig,
     paths: &LumaClipPaths,
     ui: &UiNotifier,
@@ -594,8 +623,7 @@ pub(super) fn save_replay(
         return Err(anyhow::Error::msg(NothingRecorded));
     }
     check_room(replay.size_bytes(), cfg)?;
-    let about = AboutFootage::now(&footage.game_name, &footage.game_exe);
-    let new = NewClip::new(ClipOrigin::Replay, &about, about.wall, cfg)?;
+    let new = NewClip::new(ClipOrigin::Replay, about, about.wall, cfg)?;
     let path = new.path.clone();
     let mux = mux_replay_to_mp4(replay, cfg.audio.track_kbps(), &path)?;
     new.enter(mux, paths, ui).map_err(|e| {
