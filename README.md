@@ -86,6 +86,7 @@ The installer is not signed, so Windows may say "Windows protected your PC" when
 
 - **OS**: Windows 11 (64-bit) with Edge WebView2 Runtime (built into Windows 11)
 - **GPU**: NVIDIA GeForce RTX 40/50-series recommended for AV1 10-bit; **RTX 20/30-series** supported via automatic HEVC 10-bit fallback
+- **Games**: borderless or windowed. A game in *exclusive* full screen can keep its picture from every other program; the light then turns red and says so
 
 ---
 
