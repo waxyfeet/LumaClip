@@ -160,6 +160,22 @@ pub(crate) fn as_menu_text(text: &str, key: Option<&str>) -> String {
     }
 }
 
+/// What the icon says after Quit, until the last films are written and LumaClip is gone.
+pub(crate) fn finishing() -> RecorderHealth {
+    RecorderHealth {
+        lamp: Lamp::Off,
+        title: "LumaClip".into(),
+        line: "Finishing ...".into(),
+        ..Default::default()
+    }
+}
+
+/// The answer to whoever wants something from it meanwhile, a second start for example.
+pub(crate) const STILL_FINISHING: (&str, &str) = (
+    "LumaClip is still finishing",
+    "It closes by itself in a moment. You can start it again after that.",
+);
+
 /// The tooltip has room for 127 characters as Windows counts them.
 pub(crate) fn tooltip(health: &RecorderHealth) -> String {
     status_text(health, "\n", 127)
