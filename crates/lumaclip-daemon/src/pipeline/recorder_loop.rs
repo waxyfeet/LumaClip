@@ -20,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 mod report;
 mod requests;
+#[cfg(test)]
+mod tests;
 
 use report::Counted;
 use requests::{Shots, TestClip, Waiting};
@@ -607,14 +609,17 @@ impl Recorder {
 
     /// Something that a new try can put right has gone wrong.
     fn failed(&mut self, error: &anyhow::Error) {
-        tracing::error!("The recording broke off: {error:#}");
+        let no_picture = error.downcast_ref::<NoPicture>();
+        if no_picture.is_none() {
+            tracing::error!("The recording broke off: {error:#}");
+        }
         let is_lost = self.card.as_ref().is_some_and(|card| card.gpu.is_lost_by(error));
         self.stop_camera("The recorder had stopped");
         if is_lost {
             self.card = None;
         }
         let now = Instant::now();
-        if matches!(error.downcast_ref(), Some(NoPicture::LockScreen)) {
+        if no_picture == Some(&NoPicture::LockScreen) {
             self.is_locked = true;
             self.retry.not_yet(DEAF_AFTER, now);
         } else if self.card.is_none() {

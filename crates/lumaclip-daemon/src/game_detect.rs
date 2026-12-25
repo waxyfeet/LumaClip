@@ -1287,8 +1287,10 @@ impl NotAGame {
     /// For the user, about a program that fills the screen.
     fn sentence(self, name: &str) -> String {
         match self {
-            NotAGame::Private => format!("Privacy Guard hides {name}."),
-            NotAGame::Ignored => format!("{name} is on your list of apps that are not games."),
+            NotAGame::Private => {
+                format!("{name} is on your list \"Leave the picture out while these are in front\".")
+            }
+            NotAGame::Ignored => format!("{name} is on your list \"Never record these games\"."),
             NotAGame::PartOfWindows => format!("{name} is a part of Windows."),
             NotAGame::Nameless => "Windows does not say which program this is.".into(),
             NotAGame::Launcher => format!("{name} starts a game. The game itself is not open yet."),

@@ -27,7 +27,8 @@ impl Retry {
             self.failures = 0;
         }
         let wait = WAITS_SECS[self.failures.min(WAITS_SECS.len() - 1)];
-        tracing::warn!("Not recording ({}): {} Next try in {wait} s.", why.code, why.text);
+        // Without its text: that can hold the name of a monitor.
+        tracing::warn!("Not recording ({}). Next try in {wait} s.", why.code);
         self.failures += 1;
         self.next = Some(now + Duration::from_secs(wait));
         self.why = Some(why);

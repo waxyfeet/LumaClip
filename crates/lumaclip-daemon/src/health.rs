@@ -137,7 +137,7 @@ pub fn judge(f: &Facts) -> RecorderHealth {
             let restart = Some(HealthFix::RestartRecorder);
             failures.insert(0, problem("no_frames", "", "No pictures are arriving.", restart));
         } else if silent(f.since_piece, NO_PIECE_IS_WRONG_AFTER) {
-            let text = "The recording cannot be written to the replay buffer.";
+            let text = "The recorded pictures cannot be stored.";
             let restart = Some(HealthFix::RestartRecorder);
             failures.insert(0, problem("nothing_stored", "", text, restart));
         }

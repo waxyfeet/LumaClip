@@ -279,7 +279,7 @@ impl Finder {
             path: found.full_path,
         };
         if self.current.as_ref().map(|current| &*current.game) != Some(&game) {
-            tracing::info!("The game is '{}' ({}, PID {})", game.name, game.exe, game.pid);
+            tracing::info!("The game is '{}' ('{}', PID {})", game.name, game.exe, game.pid);
             self.current = Some(Current {
                 game: Arc::new(game),
                 is_known: found.is_known_game,

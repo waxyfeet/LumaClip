@@ -26,7 +26,8 @@ pub(super) struct ScreenshotInFlight {
 /// Reports a screenshot that was not taken: to whoever waits for it, or, for a hotkey, as
 /// a UI event, so the key never does nothing without saying why.
 pub(super) fn fail_screenshot(reply: ScreenshotReply, ui_notifier: &UiNotifier, why: &str) {
-    tracing::info!("No screenshot taken: {why}");
+    // In quotes, because it can hold the name of a program: see the report about a problem.
+    tracing::info!("No screenshot taken: \"{why}\"");
     match reply {
         Some(tx) => {
             let _ = tx.send(Err(anyhow!("{why}")));

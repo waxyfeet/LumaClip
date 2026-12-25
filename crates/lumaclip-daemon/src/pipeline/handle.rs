@@ -176,7 +176,7 @@ impl RecorderHandle {
                 };
                 mark_pipeline_dead(&shared, &stop, why);
             })
-            .context("Failed to spawn capture pipeline thread")?;
+            .context("The recorder could not be started")?;
 
         *self.runtime.lock() = Some(PipelineRuntime {
             cmd_tx,

@@ -150,7 +150,7 @@ impl Recorder {
 
     fn refuse_save(&mut self, reply: SaveReply) {
         let message = nothing_to_save(&self.facts());
-        tracing::info!("Nothing to save: {message}");
+        tracing::info!("Nothing to save ({:?})", self.shared.telemetry.read().state);
         match reply {
             Some(reply) => {
                 let _ = reply.send(Err(anyhow!(message)));
@@ -259,8 +259,9 @@ impl Recorder {
             return self.stop_recording();
         }
         if let Err(why) = self.start_recording() {
+            // The reason can hold the name of a program.
+            tracing::info!("The recording did not start ({:?})", self.shared.telemetry.read().state);
             let message = format!("The recording did not start: {why}");
-            tracing::info!("{message}");
             self.shared.ui.notify(DaemonUiEvent::PipelineError { message });
         }
     }
@@ -347,7 +348,7 @@ impl Recorder {
             clock(recording.since.elapsed().as_secs() as u32),
             in_a_sentence(&why)
         );
-        tracing::error!("{text}");
+        tracing::error!("The recording has ended by itself: {why}");
         self.recording_ended = Some(problem("recording_ended", "", text, None));
         self.stop_recording();
     }

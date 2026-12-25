@@ -907,7 +907,7 @@ impl AppConfig {
         }
         if self.buffer.ring_dir != current.buffer.ring_dir {
             if let Some(dir) = self.buffer.ring_dir.as_deref() {
-                check("The buffer folder", r"D:\LumaClipBuffer", dir)?;
+                check("The replay folder", r"D:\LumaClip Replay", dir)?;
             }
         }
         if self.ffmpeg_path != current.ffmpeg_path {
@@ -1239,7 +1239,7 @@ mod tests {
             assert!(format!("{err}").starts_with("The clips folder"), "{bad}: {err}");
         }
         let err = with(&|c| c.buffer.ring_dir = Some(PathBuf::from("buffer"))).unwrap_err();
-        assert!(format!("{err}").starts_with("The buffer folder"), "{err}");
+        assert!(format!("{err}").starts_with("The replay folder"), "{err}");
         let err = with(&|c| c.ffmpeg_path = Some(PathBuf::from("ffmpeg.exe"))).unwrap_err();
         assert!(format!("{err}").starts_with("The FFmpeg location"), "{err}");
 
