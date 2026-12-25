@@ -7,6 +7,7 @@ const page = openPage();
 const m = await loadWindow(`
   export { JobButton } from "./kit/controls";
   export { startKeys } from "./kit/keys";
+  export { JobsButton } from "./kit/TopBar";
   export { Menu } from "./kit/Popover";
   export { copyRecordings } from "./library/actions";
   export { Evening } from "./library/Evening";
@@ -201,11 +202,12 @@ test("a clip that cannot be reached is not copied, and that is said", async () =
   eq(await copyFiles(1, there, away, moved), "1 recording on the clipboard, as a file. 2 could not be reached.");
 });
 
+const job = (id, state, more = {}) => ({
+  id, kind: "copy_for_discord", clip_ids: ["a"], title: "A copy", state, stage: "Waiting", progress: null, result: null,
+  error: null, can_retry: false, created_ms: Number(id), ...more,
+});
+
 test("\"Try again\" does the failed job once more and leaves no failed one behind", async () => {
-  const job = (id, state, more = {}) => ({
-    id, kind: "copy_for_discord", clip_ids: ["a"], title: "A copy", state, stage: "Waiting", progress: null, result: null,
-    error: null, can_retry: false, created_ms: Number(id), ...more,
-  });
   openLibrary();
   let nr = 0;
   Object.assign(page.answers, {
@@ -246,4 +248,21 @@ test("\"Try again\" does the failed job once more and leaves no failed one behin
   button.again();
   eq(button.find("button", "Copied").length, 1);
   button.leave();
+});
+
+test("the list of jobs that was open does not open by itself for the next job", () => {
+  const bar = m.draw(m.JobsButton);
+  /** Whether the list is open while these jobs are under way; null: there is no button for it. */
+  const isOpen = (...jobs) => {
+    m.jobs.set(jobs);
+    bar.again();
+    return bar.find("button").find((b) => b.props.className.includes("jobsbtn"))?.props["aria-expanded"] ?? null;
+  };
+  eq(isOpen(job("1", "running")), false);
+  bar.find("button", "Waiting")[0].props.onClick();
+  eq(isOpen(job("1", "running")), true);
+  eq(isOpen(job("2", "waiting")), true, "it stays open while there is something in it");
+  eq(isOpen(), null);
+  eq(isOpen(job("3", "waiting")), false);
+  bar.leave();
 });
