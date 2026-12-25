@@ -19,7 +19,7 @@ use crate::computer::{Computer, ThisComputer};
 use crate::files::holds_lumaclip;
 use crate::folders::{
     choose_install_dir, choose_uninstall_dir, default_install_dir, paths_refer_same_file,
-    UserFolders,
+    whole_path, UserFolders,
 };
 use crate::install::{perform_install, InstallConfig};
 use crate::make_way::Silent;
@@ -148,7 +148,7 @@ where
             if trimmed.is_empty() {
                 bail!("--dir path cannot be empty");
             }
-            opts.install_dir = Some(PathBuf::from(trimmed));
+            opts.install_dir = Some(whole_path(Path::new(trimmed))?);
         } else if let Some(rest) = a
             .strip_prefix("--dir=")
             .or_else(|| a.strip_prefix("--DIR="))
@@ -157,7 +157,7 @@ where
             if trimmed.is_empty() {
                 bail!("--dir= path cannot be empty");
             }
-            opts.install_dir = Some(PathBuf::from(trimmed));
+            opts.install_dir = Some(whole_path(Path::new(trimmed))?);
         } else {
             bail!("Unknown installer argument: {a}");
         }
@@ -240,17 +240,19 @@ impl Drop for OwnedMutex {
     }
 }
 
-/// LumaClip's tray window, the message that asks it to quit, and the window property by
-/// which a LumaClip that understands the message is recognised. The same three names are
-/// in the app (`tray.rs`); a test there compares them.
+/// LumaClip's tray window, the message that asks it to quit, the window property by which a
+/// LumaClip that understands the message is recognised, and the one that holds how many
+/// exports and posts are waiting or running. The same names are in the app (`tray.rs`); a test
+/// there compares them.
 const TRAY_WINDOW_CLASS: PCWSTR = w!("LumaClipUnifiedTrayWindow");
 const QUIT_MSG_NAME: PCWSTR = w!("LumaClipQuit");
 const ACCEPTS_QUIT_PROP: PCWSTR = w!("LumaClipAcceptsQuit");
+const UNFINISHED_JOBS_PROP: PCWSTR = w!("LumaClip.UnfinishedJobs");
 
 const USAGE: &str = "LumaClipSetup.exe [options]
 
   /S, --silent       Install or uninstall without a window
-  --dir <path>       The folder for LumaClip
+  --dir <path>       The folder for LumaClip, with its drive (D:\\LumaClip)
   --autostart        Start LumaClip with Windows
   --no-autostart     Do not start LumaClip with Windows
   --no-launch        Do not start LumaClip when setup is done

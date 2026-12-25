@@ -10,6 +10,7 @@ fn the_installer_asks_the_tray_window_to_quit_by_the_names_the_app_uses() {
         ("TRAY_WINDOW_CLASS", "LumaClipUnifiedTrayWindow"),
         ("QUIT_MSG_NAME", "LumaClipQuit"),
         ("ACCEPTS_QUIT_PROP", "LumaClipAcceptsQuit"),
+        ("UNFINISHED_JOBS_PROP", "LumaClip.UnfinishedJobs"),
     ] {
         let app_line = format!("pub const {constant}: PCWSTR = w!(\"{value}\");");
         let installer_line = format!("const {constant}: PCWSTR = w!(\"{value}\");");

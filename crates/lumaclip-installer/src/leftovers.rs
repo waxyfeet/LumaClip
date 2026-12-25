@@ -10,12 +10,20 @@ use std::io::Read;
 /// The replay buffer's file and how it begins, as `lumaclip-buffer` writes it. A file of that
 /// name with something else in it is not LumaClip's.
 pub(crate) const BUFFER_FILE: &str = "ring.luma";
+/// The names it gets while a save still reads the buffer from before. After a power cut a file
+/// can be left under each of them.
+const MORE_BUFFER_FILES: [&str; 3] = ["ring-1.luma", "ring-2.luma", "ring-3.luma"];
 pub(crate) const BUFFER_BEGINS_WITH: &[u8; 8] = b"LUMA_RNG";
 /// The films of "Play the last 10 seconds" in LumaClip's cache folder. LumaClip itself empties
 /// it at every start.
 const SHORT_FILMS_DIR: &str = "proof";
-/// Recordings that were cut off, or that could not be saved yet. They are the user's.
+/// In a folder that recordings are made in: those that LumaClip has given up on, and damaged
+/// ones that it has read all it could from. They are the user's, like those that still wait in
+/// the folder itself.
 const UNSAVED_DIR: &str = "unsaved-recordings";
+/// In LumaClip's cache folder: the other folders with recordings, which can have been chosen
+/// in the settings before. One on each line.
+const RECORDING_FOLDERS_FILE: &str = "unsaved-recordings-folders.txt";
 
 /// Deletes the replay buffer, where the settings say it is and where it is without them, and
 /// the short films made from it. Returns what the user should know.
@@ -26,18 +34,19 @@ pub(crate) fn remove_last_minutes(user: &UserFolders) -> Vec<String> {
     folders.extend(chosen_buffer_dirs(user));
 
     for folder in &folders {
-        let file = folder.join(BUFFER_FILE);
-        if is_replay_buffer(&file) {
+        let names = std::iter::once(BUFFER_FILE).chain(MORE_BUFFER_FILES);
+        for file in names.map(|name| folder.join(name)).filter(|file| is_replay_buffer(file)) {
             if remove_file_with_retry(&file).is_err() {
                 notes.push(format!(
                     "The replay buffer with the last minutes of your game could not be deleted: {}",
                     file.display()
                 ));
             }
-        } else if is_on_missing_drive(folder) {
+        }
+        if is_on_missing_drive(folder) {
             notes.push(format!(
                 "The replay buffer is on a drive that is not connected. You can delete it there yourself: {}",
-                file.display()
+                folder.join(BUFFER_FILE).display()
             ));
         }
     }
@@ -50,13 +59,60 @@ pub(crate) fn remove_last_minutes(user: &UserFolders) -> Vec<String> {
         }
         let _ = fs::remove_dir(&films);
     }
-    if let Some(folder) = folders.iter().find(|folder| holds_unsaved_recording(folder)) {
+    notes.extend(about_unsaved_recordings(folders, &own_caches));
+    notes
+}
+
+/// Says where recordings are that LumaClip has not saved, or not all of what is in them. They
+/// are in folders that nobody looks into. `folders`: where recordings are made now.
+fn about_unsaved_recordings(mut folders: Vec<PathBuf>, own_caches: &[PathBuf]) -> Vec<String> {
+    let before: Vec<PathBuf> = own_caches.iter().flat_map(|cache| remembered_folders(cache)).collect();
+    for folder in &before {
+        if !folders.contains(folder) {
+            folders.push(folder.clone());
+        }
+    }
+    let places: Vec<PathBuf> =
+        folders.iter().flat_map(|folder| [folder.clone(), folder.join(UNSAVED_DIR)]).collect();
+    let places_with = |ending| in_words(places.iter().filter(|place| holds_recording(place, ending)));
+
+    let mut notes = Vec::new();
+    if let Some(places) = places_with(".luma") {
         notes.push(format!(
-            "A recording that was not saved yet is still in {}. LumaClip can save it if you install it again.",
-            folder.display()
+            "Recordings that are not saved yet are still in {places}. LumaClip can try again when you install it again."
+        ));
+    }
+    if let Some(places) = places_with(".luma.damaged") {
+        notes.push(format!(
+            "Damaged recordings are still in {places}. What LumaClip could read from them is in your clips."
+        ));
+    }
+    if let Some(places) = in_words(before.iter().filter(|folder| is_on_missing_drive(folder))) {
+        notes.push(format!(
+            "Recordings that are not saved yet may be on a drive that is not connected: {places}"
         ));
     }
     notes
+}
+
+/// "A, B and C". `None` when there are none.
+fn in_words<'a>(folders: impl Iterator<Item = &'a PathBuf>) -> Option<String> {
+    let mut names: Vec<String> = folders.map(|folder| folder.display().to_string()).collect();
+    let last = names.pop()?;
+    Some(if names.is_empty() { last } else { format!("{} and {last}", names.join(", ")) })
+}
+
+/// The folders in [`RECORDING_FOLDERS_FILE`]. Up to 1.2.1 it named the subfolder.
+fn remembered_folders(cache: &Path) -> Vec<PathBuf> {
+    let text = fs::read_to_string(cache.join(RECORDING_FOLDERS_FILE)).unwrap_or_default();
+    text.lines()
+        .map(|line| PathBuf::from(line.trim()))
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| match folder.parent() {
+            Some(parent) if folder.ends_with(UNSAVED_DIR) => parent.to_path_buf(),
+            _ => folder,
+        })
+        .collect()
 }
 
 /// LumaClip's cache folder, and the one it uses when that cannot be written to.
@@ -97,11 +153,9 @@ fn is_on_missing_drive(folder: &Path) -> bool {
     folder.ancestors().last().is_some_and(|drive| !drive.exists())
 }
 
-fn holds_unsaved_recording(folder: &Path) -> bool {
-    [folder.to_path_buf(), folder.join(UNSAVED_DIR)].iter().any(|dir| {
-        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            name.starts_with("manual_") && name.ends_with(".luma")
-        })
+fn holds_recording(folder: &Path, ending: &str) -> bool {
+    fs::read_dir(folder).into_iter().flatten().flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("manual_") && name.ends_with(ending)
     })
 }

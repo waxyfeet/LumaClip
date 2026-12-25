@@ -14,15 +14,16 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, GetStockObject, InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DRAW_TEXT_FORMAT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HPEN, NULL_BRUSH,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    DRAW_TEXT_FORMAT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
+    FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HPEN, NULL_BRUSH, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW};
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::{
-    CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYPOSTPAINT, NMCUSTOMDRAW, NMHDR,
-    NM_CUSTOMDRAW,
+    ShowScrollBar, CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYPOSTPAINT,
+    EM_POSFROMCHAR, EM_SETMARGINS, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -33,20 +34,22 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW,
-    LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
-    BN_DOUBLECLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    ES_READONLY, GWLP_USERDATA, HICON, HMENU, HWND_TOP, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW,
-    IDOK, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_APP, WM_CHANGEUISTATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
-    WM_SETICON, WM_USER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW, LoadCursorW, LoadImageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
+    BN_CLICKED, BN_DOUBLECLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW,
+    DLGC_HASSETSEL, DLGC_WANTARROWS, DLGC_WANTCHARS, EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, HWND_TOP,
+    ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDOK, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SB_VERT,
+    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
+    WM_CHANGEUISTATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_GETDLGCODE, WM_NOTIFY, WM_PAINT,
+    WM_QUERYENDSESSION, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_USER, WNDCLASSW, WNDPROC, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 /// Number of the icon in the resources of this program (see build.rs).
@@ -56,7 +59,6 @@ const BST_CHECKED_VAL: isize = 1;
 const ODS_SELECTED_FLAG: u32 = 0x0001;
 const ODS_DISABLED_FLAG: u32 = 0x0004;
 const ODS_FOCUS_FLAG: u32 = 0x0010;
-const SS_NOPREFIX: u32 = 0x0080;
 /// How the keyboard handling of dialogs asks which button Enter presses.
 const DM_GETDEFID: u32 = WM_USER;
 const DC_HASDEFID: isize = 0x534B;
@@ -86,6 +88,7 @@ const IDC_CHK_AUTOSTART: i32 = 105;
 const IDC_CHK_LAUNCH: i32 = 106;
 const IDC_LABEL_DIR: i32 = 107;
 const IDC_STATUS: i32 = 108;
+const IDC_ABOUT: i32 = 109;
 
 // Custom window messages
 const WM_APP_PROGRESS: u32 = WM_APP + 10;
@@ -118,6 +121,22 @@ impl Task {
             Task::Uninstall { .. } => "Uninstall",
         }
     }
+
+    /// What it does and what becomes of the things the user has, with a name for that.
+    fn about(&self) -> (&'static str, String) {
+        match self {
+            Task::Install { is_update, bytes, .. } => {
+                let size = (bytes / 1_048_576).max(1);
+                let stays = if *is_update { "\nYour clips and settings stay as they are." } else { "" };
+                let text = format!("LumaClip and FFmpeg, which it exports clips with. About {size} MB.{stays}");
+                ("What is installed", text)
+            }
+            Task::Uninstall { .. } => (
+                "What is removed and what stays",
+                "Removes LumaClip, its shortcuts and the replay buffer with the last minutes of your game.\nYour clips, settings and Library stay on this PC.".into(),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,13 +158,13 @@ impl Phase {
         match self {
             Phase::Ready => ((verb, true), ("Cancel", true)),
             Phase::Working => ((verb, false), ("Cancel", false)),
-            Phase::InTheWay(Busy::Exporting) => (("Stop the export", true), ("Cancel", true)),
+            Phase::InTheWay(Busy::Exporting) => (("Stop it now", true), ("Cancel", true)),
             Phase::InTheWay(Busy::Saving) => (("Close it now", true), ("Cancel", true)),
             Phase::Done => (("Finish", true), ("", false)),
         }
     }
 
-    /// The button that gets the keyboard. Where something could be lost, Enter does not do it.
+    /// The button that Enter stands for. Where something could be lost, it is the harmless one.
     fn first_button(self) -> i32 {
         match self {
             Phase::InTheWay(_) => IDC_BTN_CANCEL,
@@ -154,12 +173,12 @@ impl Phase {
     }
 }
 
-/// Enter presses the button that has the keyboard, and the one on the right from everywhere
-/// else (the folder box, a tick).
-fn button_for_enter(focused: i32) -> i32 {
+/// Enter presses the button that has the keyboard, and [`Phase::first_button`] from everywhere
+/// else (a text, the folder box, a tick).
+fn button_for_enter(focused: i32, phase: Phase) -> i32 {
     match focused {
-        IDC_BTN_CANCEL | IDC_BTN_BROWSE => focused,
-        _ => IDC_BTN_PRIMARY,
+        IDC_BTN_PRIMARY | IDC_BTN_CANCEL | IDC_BTN_BROWSE => focused,
+        _ => phase.first_button(),
     }
 }
 
@@ -173,6 +192,8 @@ struct Shared {
     in_the_way: Option<Busy>,
     /// The user's answer, with the question it was given to.
     answer: Option<(Busy, Answer)>,
+    /// The old files are out and the new ones not all in.
+    swapping: bool,
     result: Option<Result<Vec<String>>>,
 }
 
@@ -218,6 +239,10 @@ impl Front for WindowFront {
             self.post(WM_APP_PROGRESS);
         }
         Answer::Wait
+    }
+
+    fn swapping(&mut self, now: bool) {
+        lock(&self.shared).swapping = now;
     }
 }
 
@@ -299,11 +324,12 @@ impl Window {
             RegisterClassW(&wc);
 
             let is_install = matches!(task, Task::Install { .. });
-            let title = if is_install { w!("LumaClip Setup") } else { w!("LumaClip Uninstaller") };
+            let name = if is_install { "Setup" } else { "Uninstaller" };
+            let title = to_wide(&format!("LumaClip {APP_VERSION} {name}"));
             let hwnd = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 class_name,
-                title,
+                PCWSTR(title.as_ptr()),
                 WINDOW_LOOK,
                 100,
                 100,
@@ -364,7 +390,8 @@ impl Window {
     }
 
     /// The order here is the order of Tab, and a label names the control after it for screen
-    /// readers.
+    /// readers. A screen reader reads out what gets the keyboard, and finds nothing that is only
+    /// painted. So whatever has to be read is in a text box.
     fn add_controls(&self, hinst: HINSTANCE) {
         let add = |class: PCWSTR, text: &str, style: u32, at: RECT, id: i32, font: HFONT| unsafe {
             let w_text = to_wide(text);
@@ -389,8 +416,23 @@ impl Window {
         let (label, edit, button) = (w!("STATIC"), w!("EDIT"), w!("BUTTON"));
         let push_button = WS_TABSTOP.0 | BS_OWNERDRAW as u32;
         let edit_box = WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32;
+        let text_box = |name: &str, text: &str, at: RECT, id: i32| unsafe {
+            // Everybody else sees what it is, so the label has no size.
+            add(label, name, 0, RECT::default(), 0, self.font_small);
+            let style = WS_TABSTOP.0 | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
+            let control = add(edit, &text.replace('\n', "\r\n"), style, at, id, self.font_small);
+            // No space to the left and right, so that it is in line with the rest.
+            let sides = WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize);
+            SendMessageW(control, EM_SETMARGINS, sides, LPARAM(0));
+            SetWindowLongPtrW(control, GWLP_USERDATA, GetWindowLongPtrW(control, GWLP_WNDPROC));
+            SetWindowLongPtrW(control, GWLP_WNDPROC, text_box_proc as *const () as isize);
+        };
         let folder = self.layout.folder;
 
+        let (name, text) = self.task.about();
+        let card_height = self.layout.card_bottom - CARD_TOP;
+        let in_card = self.rect(MARGIN + 14, CARD_TOP + 11, INNER - 28, card_height - 16);
+        text_box(name, &text, in_card, IDC_ABOUT);
         match &self.task {
             Task::Install { cfg, .. } => {
                 let dir = cfg.install_dir.to_string_lossy();
@@ -421,7 +463,8 @@ impl Window {
         }
         let below_bar = self.layout.bar + 20;
         let status = self.rect(MARGIN, below_bar, INNER, self.layout.buttons - 18 - below_bar);
-        add(label, "", SS_NOPREFIX, status, IDC_STATUS, self.font_small);
+        text_box("Status", "", status, IDC_STATUS);
+        self.say("");
         let y = self.layout.buttons;
         add(button, "", push_button, self.rect(WIDTH - MARGIN - 268, y, 100, 38), IDC_BTN_CANCEL, self.font_body);
         add(button, "", push_button, self.rect(WIDTH - MARGIN - 156, y, 156, 38), IDC_BTN_PRIMARY, self.font_bold);
@@ -482,8 +525,42 @@ impl Window {
     }
 
     fn say(&self, text: &str) {
-        // The control breaks lines at \r\n only.
-        self.set_text(IDC_STATUS, &text.replace('\n', "\r\n"));
+        let status = self.control(IDC_STATUS);
+        unsafe {
+            let _ = ShowScrollBar(status, SB_VERT, false);
+            // The control breaks lines at \r\n only.
+            self.set_text(IDC_STATUS, &text.replace('\n', "\r\n"));
+            // Tab does not stop where there is nothing to read.
+            self.set_enabled(IDC_STATUS, !text.is_empty());
+            // The notes at the end can be longer than the place for them.
+            if !self.fits(status) {
+                let _ = ShowScrollBar(status, SB_VERT, true);
+            }
+        }
+    }
+
+    /// Whether all of the text in a box can be seen.
+    fn fits(&self, text_box: HWND) -> bool {
+        let mut place = RECT::default();
+        let last_line = unsafe {
+            let _ = GetClientRect(text_box, &mut place);
+            let last = GetWindowTextLengthW(text_box).max(1) as usize - 1;
+            SendMessageW(text_box, EM_POSFROMCHAR, WPARAM(last), LPARAM(0)).0 >> 16
+        };
+        last_line as i16 as i32 + self.scale(16) <= place.bottom
+    }
+
+    /// What gets the keyboard. A screen reader reads it out then, so where there is something to
+    /// read it is that, and else the button.
+    fn first_control(&self) -> HWND {
+        let status = self.control(IDC_STATUS);
+        let has_news = unsafe { GetWindowTextLengthW(status) } > 0;
+        match (self.phase.get(), &self.task) {
+            (Phase::Working, _) => self.hwnd, // the text changes too fast for reading along
+            _ if has_news => status,
+            (_, Task::Install { .. }) => self.control(IDC_BTN_PRIMARY),
+            (_, Task::Uninstall { .. }) => self.control(IDC_ABOUT),
+        }
     }
 
     fn enter(&self, phase: Phase) {
@@ -516,8 +593,10 @@ impl Window {
             let show = if phase == Phase::Done { SW_HIDE } else { SW_SHOW };
             let _ = ShowWindow(self.control(IDC_BTN_CANCEL), show);
             let _ = InvalidateRect(self.hwnd, None, false);
+            // Its colour changes with the phase.
+            let _ = InvalidateRect(self.control(IDC_STATUS), None, true);
         }
-        self.focus(self.control(phase.first_button()));
+        self.focus(self.first_control());
     }
 
     /// Gives a control the keyboard. While the user is in another window it is only noted.
@@ -592,7 +671,7 @@ impl Window {
                     if !cfg.install_dir.as_os_str().is_empty() {
                         // A folder that holds other things gets a LumaClip subfolder. The box
                         // shows the folder that is really used.
-                        cfg.install_dir = normalize_install_dir(&cfg.install_dir);
+                        cfg.install_dir = normalize_install_dir(&cfg.install_dir)?;
                         lock(&front.shared).folder = Some(cfg.install_dir.clone());
                     }
                     perform_install(&cfg, &own_exe, &user, &ThisComputer, front)
@@ -612,6 +691,19 @@ impl Window {
         });
     }
 
+    /// Waits for the second in which files are being swapped. None are swapped after that for as
+    /// long as the answer is kept.
+    fn after_swapping(&self) -> MutexGuard<'_, Shared> {
+        loop {
+            let shared = lock(&self.shared);
+            if !shared.swapping {
+                return shared;
+            }
+            drop(shared);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn on_progress(&self) {
         let mut shared = lock(&self.shared);
         let folder = shared.folder.take();
@@ -629,10 +721,10 @@ impl Window {
             Some(what) => {
                 self.say(match what {
                     Busy::Exporting => {
-                        "LumaClip is exporting a clip. This goes on when the export is done, or stop it now. The clip itself stays."
+                        "LumaClip is still making copies or posting.\nThis goes on when it is done. If you stop it now, the unfinished ones are lost. Your clips stay."
                     }
                     Busy::Saving => {
-                        "LumaClip is still saving. This goes on when it is done. If you close it now, what it is saving can be lost."
+                        "LumaClip is still saving.\nThis goes on when it is done. If you close it now, what it is saving can be lost."
                     }
                 });
                 self.enter(Phase::InTheWay(what));
@@ -704,18 +796,6 @@ impl Window {
 
             let card_height = self.layout.card_bottom - CARD_TOP;
             self.draw_box(hdc, self.rect(MARGIN, CARD_TOP, INNER, card_height), 10);
-            let about = match &self.task {
-                Task::Install { is_update, bytes, .. } => format!(
-                    "LumaClip and FFmpeg, which it exports clips with. About {} MB.{}",
-                    (bytes / 1_048_576).max(1),
-                    if *is_update { "\nYour clips and settings stay as they are." } else { "" }
-                ),
-                Task::Uninstall { .. } => String::from(
-                    "Removes LumaClip, its shortcuts and the replay buffer with the last minutes of your game.\nYour clips, settings and Library stay on this PC.",
-                ),
-            };
-            let inside = self.rect(MARGIN + 14, CARD_TOP + 11, INNER - 28, card_height - 16);
-            draw_text(hdc, &about, inside, self.font_small, COLOR_TEXT_SUBTLE, DT_LEFT | DT_WORDBREAK);
 
             let bar = self.bar();
             self.draw_box(hdc, bar, 6);
@@ -820,19 +900,24 @@ impl Window {
         CDRF_DODEFAULT
     }
 
-    /// The colours of labels, ticks and the read-only folder box.
+    /// The colours of labels, ticks and the boxes that can only be read.
     fn color_static(&self, hdc: HDC, control: HWND) -> HBRUSH {
-        let is_status = unsafe { GetDlgCtrlID(control) } == IDC_STATUS;
-        let color = match (is_status, self.phase.get()) {
-            (true, _) if self.failed.get() => COLOR_DANGER,
-            (true, Phase::Working) => COLOR_TEXT_SUBTLE,
+        let id = unsafe { GetDlgCtrlID(control) };
+        let color = match (id, self.phase.get()) {
+            (IDC_ABOUT, _) => COLOR_TEXT_SUBTLE,
+            (IDC_STATUS, _) if self.failed.get() => COLOR_DANGER,
+            (IDC_STATUS, Phase::Working) => COLOR_TEXT_SUBTLE,
             _ => COLOR_TEXT_PRIMARY,
+        };
+        let (behind, brush) = match id {
+            IDC_ABOUT => (COLOR_SURFACE, self.brush_surface),
+            _ => (COLOR_BG, self.brush_bg),
         };
         unsafe {
             SetTextColor(hdc, color);
-            SetBkColor(hdc, COLOR_BG);
+            SetBkColor(hdc, behind);
         }
-        self.brush_bg
+        brush
     }
 }
 
@@ -939,6 +1024,21 @@ fn pick_install_folder_dialog(owner: HWND) -> Option<PathBuf> {
     }
 }
 
+/// A text box with several lines keeps Tab, Enter and Esc for itself. In this window they do what
+/// they do in a box with one line.
+unsafe extern "system" fn text_box_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_GETDLGCODE {
+        return LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS | DLGC_HASSETSEL) as isize);
+    }
+    let of_windows: WNDPROC = std::mem::transmute(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    CallWindowProcW(of_windows, hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -979,7 +1079,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         DM_GETDEFID => {
-            let button = button_for_enter(GetDlgCtrlID(GetFocus()));
+            let button = button_for_enter(GetDlgCtrlID(GetFocus()), window.phase.get());
             LRESULT(DC_HASDEFID << 16 | button as isize)
         }
         WM_COMMAND => {
@@ -1005,7 +1105,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETFOCUS => {
             let last = window.last_focus.get();
-            if IsWindowEnabled(last).as_bool() {
+            if last != hwnd && IsWindowEnabled(last).as_bool() {
                 let _ = SetFocus(last);
             }
             LRESULT(0)
@@ -1025,6 +1125,22 @@ unsafe extern "system" fn wnd_proc(
             window.cancel_pressed();
             LRESULT(0)
         }
+        // The user signs out or shuts the PC down. Windows ends setup right after the second
+        // message, and in the middle of swapping the files that would leave no LumaClip that
+        // starts. So the answer to it waits until they are swapped.
+        WM_QUERYENDSESSION => {
+            // Windows shows this if it takes more than a few seconds, and goes on waiting.
+            let _ = ShutdownBlockReasonCreate(hwnd, w!("Putting LumaClip's files in place"));
+            LRESULT(1)
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            let _nothing_begins = window.after_swapping();
+            std::process::exit(0)
+        }
+        WM_ENDSESSION => {
+            let _ = ShutdownBlockReasonDestroy(hwnd); // the user stays after all
+            LRESULT(0)
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -1037,7 +1153,7 @@ pub(crate) fn run_gui(task: Task, own_exe: PathBuf, user: UserFolders) -> Result
     let window = Window::create(task, own_exe, user)?;
     unsafe {
         let _ = ShowWindow(window.hwnd, SW_SHOW);
-        window.focus(window.control(IDC_BTN_PRIMARY));
+        window.focus(window.first_control());
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

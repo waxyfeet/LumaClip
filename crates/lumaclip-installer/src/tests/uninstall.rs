@@ -108,6 +108,22 @@ fn an_uninstall_that_fails_leaves_everything_as_it_was() {
     assert_eq!(world.computer.done().last(), Some(&restarted));
 }
 
+/// Security software often does not let the entry for "Start with Windows" be changed.
+#[test]
+fn a_protected_start_with_windows_does_not_stop_the_uninstall() {
+    let mut world = World::new("protected");
+    let dir = world.dir.join("LumaClip");
+    world.install(&dir).unwrap();
+    world.computer.set_autostart(Some(&dir.join(APP_EXE_NAME))).unwrap();
+    world.computer.autostart_is_protected.set(true);
+
+    let notes = world.uninstall(&dir).unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("\"Start with Windows\" could not be turned off"), "{notes:?}");
+    assert_eq!(names_in(&dir), [UNINSTALLER_EXE_NAME], "it goes when it has ended");
+    assert_eq!(world.computer.registered_dir(), None);
+}
+
 #[test]
 fn an_export_stops_an_uninstall_before_anything_is_gone() {
     let mut world = World::new("remove_export");
@@ -137,9 +153,12 @@ fn the_last_minutes_of_picture_and_microphone_go_with_lumaclip() {
     let picture = write(cache.join(r"thumbnails\1.jpg"), "a clip's picture");
     write(settings.clone(), &settings_text);
     let chosen_buffer = put_buffer_in(&chosen);
+    let after_a_power_cut = chosen.join("ring-1.luma");
+    fs::copy(&chosen_buffer, &after_a_power_cut).unwrap();
     let other = write(chosen.join("ring.txt"), "x");
     assert_eq!(world.uninstall(&dir).unwrap(), Vec::<String>::new());
     assert!(!default_buffer.exists() && !chosen_buffer.exists() && !film.exists());
+    assert!(!after_a_power_cut.exists());
     assert!(picture.exists() && other.exists() && settings.exists());
 
     // Something else under that name is not LumaClip's.
@@ -179,6 +198,59 @@ fn what_cannot_be_deleted_or_was_not_saved_is_named() {
     }
 }
 
+/// They can be in every folder that was chosen for recordings at some time.
+#[test]
+fn every_folder_with_a_recording_that_is_not_saved_is_named() {
+    let mut world = World::new("recordings");
+    let dir = world.usual_dir();
+    world.install(&dir).unwrap();
+    let place = |name: &str| world.dir.join(name);
+    let cache = place(r"Local\LumaClip\LumaClip\cache");
+    let settings = format!("[buffer]\nring_dir = '{}'\n", place("Now").display());
+    write(place(r"Roaming\LumaClip\LumaClip\config\config.toml"), settings);
+    let away = (b'D'..=b'Z')
+        .map(|letter| format!("{}:\\Away", letter as char))
+        .find(|folder| !Path::new(&folder[..3]).exists());
+    let listed = [
+        place("Before").display().to_string(),
+        place(r"Long before\unsaved-recordings").display().to_string(), // as up to 1.2.1
+        place("Empty").display().to_string(),
+        away.clone().unwrap_or_default(),
+        "not a folder".into(),
+    ];
+    write(cache.join("unsaved-recordings-folders.txt"), listed.join("\r\n"));
+    let unsaved = [
+        cache.join("manual_1.luma"),
+        place(r"Now\manual_2.luma"),
+        place(r"Before\unsaved-recordings\manual_3.luma"),
+        place(r"Long before\manual_4.luma"),
+        place(r"Long before\unsaved-recordings\manual_5.luma"),
+    ];
+    let damaged = place(r"Before\unsaved-recordings\manual_6.luma.damaged");
+    unsaved.iter().chain([&damaged]).for_each(|file| drop(write(file.clone(), "a recording")));
+    write(place(r"Empty\manual_7.luma.about"), "what is known about a recording that is gone");
+
+    let notes = world.uninstall(&dir).unwrap();
+    let folders = unsaved.each_ref().map(|file| file.parent().unwrap().display().to_string());
+    let mut expected = vec![
+        format!(
+            "Recordings that are not saved yet are still in {} and {}. LumaClip can try again when you install it again.",
+            folders[..4].join(", "),
+            folders[4]
+        ),
+        format!(
+            "Damaged recordings are still in {}. What LumaClip could read from them is in your clips.",
+            damaged.parent().unwrap().display()
+        ),
+    ];
+    expected.extend(away.map(|folder| {
+        format!("Recordings that are not saved yet may be on a drive that is not connected: {folder}")
+    }));
+    assert_eq!(notes, expected);
+    assert!(unsaved.iter().chain([&damaged]).all(|file| file.exists()));
+    assert!(cache.join("unsaved-recordings-folders.txt").exists(), "for the next LumaClip");
+}
+
 #[test]
 fn the_buffers_folder_is_read_from_the_settings() {
     let read = buffer_dir_in_settings;
@@ -206,9 +278,18 @@ fn the_recorder_still_uses_the_names_that_the_uninstaller_looks_for() {
     let magic = format!("b\"{}\"", String::from_utf8_lossy(BUFFER_BEGINS_WITH));
     let buffer_file = format!("\"{BUFFER_FILE}\"");
     for (name, texts) in [
-        ("lumaclip-buffer", vec![magic.as_str()]),
+        ("lumaclip-buffer", vec![magic.as_str(), "(1..4)", "\"{stem}-{n}.{extension}\""]),
         ("lumaclip-core", vec![&buffer_file, "\"proof\"", "ring_dir", "\"config.toml\""]),
-        ("lumaclip-daemon", vec![&buffer_file, "\"unsaved-recordings\"", "\"manual_{}.luma\""]),
+        (
+            "lumaclip-daemon",
+            vec![
+                &buffer_file,
+                "\"unsaved-recordings\"",
+                "\"unsaved-recordings-folders.txt\"",
+                "\"manual_{}.luma\"",
+                "\".damaged\"",
+            ],
+        ),
     ] {
         let mut text = String::new();
         sources(&crates.join(name).join("src"), &mut text);

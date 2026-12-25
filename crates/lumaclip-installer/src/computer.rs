@@ -16,6 +16,8 @@ pub(crate) struct Running {
     /// The file it runs from. `None` when Windows does not say, because it has more rights
     /// than setup or belongs to another user.
     pub(crate) path: Option<PathBuf>,
+    /// The number of the program that started it, which may be gone by now.
+    pub(crate) parent: u32,
     /// How long it has been running.
     pub(crate) age: Duration,
 }
@@ -26,6 +28,9 @@ pub(crate) trait Computer {
     /// Asks the LumaClip of this session to quit, as "Quit" in its tray menu does, if it
     /// understands the request and `may_ask` allows its process. Returns that process.
     fn ask_to_quit(&self, may_ask: &dyn Fn(u32) -> bool) -> Option<u32>;
+    /// How many exports and posts are waiting or running in the LumaClip of this session, if
+    /// `may_ask` allows its process. One up to 1.2.1 does not tell, which counts as none.
+    fn unfinished_jobs(&self, may_ask: &dyn Fn(u32) -> bool) -> usize;
     fn close_windows(&self, programs: &[Running]);
     fn end(&self, program: &Running);
     fn wait(&self, time: Duration);
@@ -55,6 +60,10 @@ impl Computer for ThisComputer {
 
     fn ask_to_quit(&self, may_ask: &dyn Fn(u32) -> bool) -> Option<u32> {
         running::request_graceful_quit(TRAY_WINDOW_CLASS, may_ask)
+    }
+
+    fn unfinished_jobs(&self, may_ask: &dyn Fn(u32) -> bool) -> usize {
+        running::unfinished_jobs(TRAY_WINDOW_CLASS, may_ask)
     }
 
     fn close_windows(&self, programs: &[Running]) {

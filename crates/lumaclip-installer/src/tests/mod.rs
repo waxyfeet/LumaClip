@@ -142,20 +142,27 @@ fn write_setup(path: &Path, files: &[(&str, Vec<u8>)]) {
     write(path.to_path_buf(), setup);
 }
 
+#[derive(Clone)]
 struct Program {
     is: Running,
+    started_at: Duration,
     /// How long it takes to quit when it is asked to. `None`: it does not understand that.
     quits_after: Option<Duration>,
     /// Closing its windows, or ending it, works.
     can_be_closed: bool,
     gone_at: Option<Duration>,
+    /// How often the LumaClip that started it starts it again when it was ended.
+    tries_left: u32,
 }
 
 #[derive(Default)]
 struct StandIn {
     programs: RefCell<Vec<Program>>,
+    /// The exports and posts that a LumaClip has: its number, and when each is done.
+    jobs: RefCell<Vec<(u32, Duration)>>,
     registered: RefCell<Option<PathBuf>>,
     autostart: RefCell<Vec<(&'static str, String)>>,
+    autostart_is_protected: Cell<bool>,
     registering_fails: Cell<bool>,
     starting_fails: Cell<bool>,
     /// What was done to programs and with programs, in this order.
@@ -169,10 +176,18 @@ impl StandIn {
         let mut programs = self.programs.borrow_mut();
         let pid = 100 + programs.len() as u32;
         programs.push(Program {
-            is: Running { pid, name: name.into(), path: path.map(Into::into), age: Duration::ZERO },
+            is: Running {
+                pid,
+                name: name.into(),
+                path: path.map(Into::into),
+                parent: 0,
+                age: Duration::ZERO,
+            },
+            started_at: Duration::ZERO,
             quits_after: None,
             can_be_closed: false,
             gone_at: None,
+            tries_left: 0,
         });
         pid
     }
@@ -185,6 +200,7 @@ impl StandIn {
     fn run_lumaclip(&self, dir: &Path) -> u32 {
         let pid = self.run(Some(&dir.join(APP_EXE_NAME)), APP_EXE_NAME);
         self.change(pid, |p| {
+            p.is.age = Duration::from_secs(3600);
             p.quits_after = Some(Duration::from_millis(300));
             p.can_be_closed = true;
         });
@@ -202,6 +218,11 @@ impl StandIn {
         pid
     }
 
+    fn is_running(&self, pid: u32) -> bool {
+        let now = self.clock.get();
+        self.programs.borrow().iter().any(|p| p.is.pid == pid && p.runs_at(now))
+    }
+
     fn done(&self) -> Vec<String> {
         self.done.borrow().clone()
     }
@@ -211,14 +232,20 @@ impl StandIn {
     }
 }
 
+impl Program {
+    fn runs_at(&self, time: Duration) -> bool {
+        self.started_at <= time && self.gone_at.is_none_or(|gone| gone > time)
+    }
+}
+
 impl Computer for StandIn {
     fn running(&self, names: &[&str]) -> Result<Vec<Running>> {
         let now = self.clock.get();
         let programs = self.programs.borrow();
-        let running = programs.iter().filter(|p| p.gone_at.is_none_or(|gone| gone > now));
-        Ok(running
-            .filter(|p| names.iter().any(|n| n.eq_ignore_ascii_case(&p.is.name)))
-            .map(|p| Running { age: p.is.age + now, ..p.is.clone() })
+        Ok(programs
+            .iter()
+            .filter(|p| p.runs_at(now) && names.iter().any(|n| n.eq_ignore_ascii_case(&p.is.name)))
+            .map(|p| Running { age: p.is.age + now - p.started_at, ..p.is.clone() })
             .collect())
     }
 
@@ -226,9 +253,20 @@ impl Computer for StandIn {
         let now = self.clock.get();
         let mut programs = self.programs.borrow_mut();
         let asked = programs.iter_mut().find(|p| p.quits_after.is_some() && may_ask(p.is.pid))?;
-        asked.gone_at = Some(now + asked.quits_after?);
-        self.note(format!("asked {}", asked.is.pid));
-        Some(asked.is.pid)
+        let (pid, gone_at) = (asked.is.pid, now + asked.quits_after?);
+        asked.gone_at = Some(gone_at);
+        self.note(format!("asked {pid}"));
+        // One that counts its jobs also ends them. Up to 1.2.1 an export goes on.
+        if self.jobs.borrow().iter().any(|&(of, _)| of == pid) {
+            programs.iter_mut().filter(|p| p.is.parent == pid).for_each(|p| p.gone_at = Some(gone_at));
+        }
+        Some(pid)
+    }
+
+    fn unfinished_jobs(&self, may_ask: &dyn Fn(u32) -> bool) -> usize {
+        let now = self.clock.get();
+        let jobs = self.jobs.borrow();
+        jobs.iter().filter(|&&(of, done)| done > now && may_ask(of) && self.is_running(of)).count()
     }
 
     fn close_windows(&self, programs: &[Running]) {
@@ -237,12 +275,25 @@ impl Computer for StandIn {
 
     fn end(&self, program: &Running) {
         let now = self.clock.get();
+        let mut ended = None;
         self.change(program.pid, |p| {
             if p.can_be_closed {
                 p.gone_at = Some(now);
+                ended = Some(p.clone());
             }
         });
         self.note(format!("ended {}", program.pid));
+        if let Some(p) = ended.filter(|p| p.tries_left > 0 && self.is_running(p.is.parent)) {
+            let mut programs = self.programs.borrow_mut();
+            let pid = 100 + programs.len() as u32;
+            programs.push(Program {
+                is: Running { pid, age: Duration::ZERO, ..p.is },
+                started_at: now + Duration::from_millis(400),
+                gone_at: None,
+                tries_left: p.tries_left - 1,
+                ..p
+            });
+        }
     }
 
     fn wait(&self, time: Duration) {
@@ -293,6 +344,9 @@ impl Computer for StandIn {
     }
 
     fn remove_autostart(&self, name: &str) -> Result<()> {
+        if self.autostart_is_protected.get() {
+            bail!("the registry said no");
+        }
         self.autostart.borrow_mut().retain(|(n, _)| *n != name);
         Ok(())
     }
@@ -302,6 +356,9 @@ impl Computer for StandIn {
 struct User {
     answers: Option<(Duration, Answer)>,
     was_asked: Vec<Busy>,
+    /// A program file, and what was in it when files began to be swapped and when that was done.
+    watched: PathBuf,
+    swaps: Vec<(bool, Vec<u8>)>,
 }
 
 impl Front for User {
@@ -318,6 +375,10 @@ impl Front for User {
             Some((after, answer)) if waited >= after => answer,
             _ => Answer::Wait,
         }
+    }
+
+    fn swapping(&mut self, now: bool) {
+        self.swaps.push((now, fs::read(&self.watched).unwrap_or_default()));
     }
 }
 
@@ -350,7 +411,8 @@ impl World {
             local: Some(dir.join("Local")),
         };
         write_setup(&dir.join("LumaClipSetup.exe"), &PAYLOAD.map(|name| (name, program("new"))));
-        let front = User { answers: None, was_asked: Vec::new() };
+        let front =
+            User { answers: None, was_asked: Vec::new(), watched: PathBuf::new(), swaps: Vec::new() };
         Self { dir, computer: StandIn::default(), folders, front }
     }
 

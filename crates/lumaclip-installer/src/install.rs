@@ -11,6 +11,7 @@ use crate::make_way::{make_way, Front};
 use crate::registration::{build_uninstall_entry, make_shortcuts, remove_shortcuts_into};
 use crate::*;
 use std::fs;
+use std::io::Write;
 
 #[derive(Debug, Clone)]
 pub(crate) struct InstallConfig {
@@ -37,7 +38,7 @@ pub(crate) fn perform_install(
     if cfg.install_dir.as_os_str().is_empty() {
         bail!("Please choose a folder for LumaClip");
     }
-    let paths = InstallPaths::new(normalize_install_dir(&cfg.install_dir));
+    let paths = InstallPaths::new(normalize_install_dir(&cfg.install_dir)?);
     // The user picked another folder than the one LumaClip is in now.
     let moved_from = computer.registered_dir().filter(|now| {
         !cfg.portable_test
@@ -111,6 +112,20 @@ fn replace_files(
     make_way(computer, &folders, !cfg.portable_test, front, closed)?;
 
     front.progress(80, "Putting the new files in place...");
+    front.swapping(true);
+    let swapped = swap_files(cfg, paths, &new, size, computer);
+    front.swapping(false);
+    swapped
+}
+
+/// Every failure in here puts the old files back.
+fn swap_files(
+    cfg: &InstallConfig,
+    paths: &InstallPaths,
+    new: &NewFiles,
+    size: u64,
+    computer: &dyn Computer,
+) -> Result<()> {
     mend_interrupted_setup(&paths.install_dir)?;
     let mut old = own_files(&paths.install_dir);
     for name in new.names() {
@@ -120,16 +135,18 @@ fn replace_files(
         }
     }
     let mut aside = SetAside::new(&paths.install_dir, &old)?;
-    aside.bring_in(&new)?;
+    aside.bring_in(new)?;
     // Part of this step: without the entry in Settings > Apps nobody could remove LumaClip.
     if !cfg.portable_test {
         computer.register(&build_uninstall_entry(paths, size))?;
     }
+    // Only now, with every new file on the drive and in its place, are the old ones deleted.
     aside.finish();
     Ok(())
 }
 
-/// Unpacks everything that goes in the install folder and returns its size.
+/// Unpacks everything that goes in the install folder, all the way onto the drive, and returns
+/// its size.
 fn unpack(
     setup_exe: &Path,
     bundle: &AppendedBundle,
@@ -158,7 +175,11 @@ fn unpack(
     let mut names = new.names();
     names.push(INSTALLED_LIST.into());
     names.sort_by_key(|name| name.to_ascii_lowercase());
-    fs::write(new.dir().join(INSTALLED_LIST), installed_list_text(&names))
+    fs::File::create(new.dir().join(INSTALLED_LIST))
+        .and_then(|mut list| {
+            list.write_all(installed_list_text(&names).as_bytes())?;
+            list.sync_all()
+        })
         .context("The list of installed files could not be written")?;
     Ok(size)
 }

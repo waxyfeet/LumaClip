@@ -43,7 +43,8 @@ pub(crate) fn find_running(names: &[&str]) -> Result<Vec<Running>> {
                 let pid = entry.th32ProcessID;
                 if pid != self_pid && names.iter().any(|target| exe.eq_ignore_ascii_case(target)) {
                     let (path, age) = path_and_age(pid);
-                    found.push(Running { pid, name: exe, path, age });
+                    let parent = entry.th32ParentProcessID;
+                    found.push(Running { pid, name: exe, path, parent, age });
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
@@ -91,6 +92,21 @@ fn age(process: HANDLE) -> Duration {
         .unwrap_or_default()
 }
 
+/// The windows of a class in this session, each with the process it belongs to.
+fn windows_of_class(class: PCWSTR) -> Vec<(HWND, u32)> {
+    let mut found = Vec::new();
+    let mut hwnd = HWND::default();
+    unsafe {
+        while let Ok(next) = FindWindowExW(None, hwnd, class, PCWSTR::null()) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(next, Some(&mut pid));
+            found.push((next, pid));
+            hwnd = next;
+        }
+    }
+    found
+}
+
 /// Asks the LumaClip whose tray window has class `tray_class` to quit, as "Quit" in its
 /// tray menu does. Returns the id of the process that was asked, if one that understands
 /// the request was found and `may_ask` allows it; an older LumaClip has the window but not
@@ -99,23 +115,28 @@ pub(crate) fn request_graceful_quit(
     tray_class: PCWSTR,
     may_ask: &dyn Fn(u32) -> bool,
 ) -> Option<u32> {
+    let understands = |hwnd| unsafe { !GetPropW(hwnd, ACCEPTS_QUIT_PROP).0.is_null() };
+    let (hwnd, pid) = windows_of_class(tray_class)
+        .into_iter()
+        .find(|&(hwnd, pid)| pid != 0 && may_ask(pid) && understands(hwnd))?;
     unsafe {
-        let mut hwnd = HWND::default();
-        loop {
-            hwnd = FindWindowExW(None, hwnd, tray_class, PCWSTR::null()).ok()?;
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || !may_ask(pid) || GetPropW(hwnd, ACCEPTS_QUIT_PROP).0.is_null() {
-                continue;
-            }
-            let quit = RegisterWindowMessageW(QUIT_MSG_NAME);
-            if quit == 0 {
-                return None;
-            }
-            PostMessageW(hwnd, quit, WPARAM(0), LPARAM(0)).ok()?;
-            return Some(pid);
+        let quit = RegisterWindowMessageW(QUIT_MSG_NAME);
+        if quit == 0 {
+            return None;
         }
+        PostMessageW(hwnd, quit, WPARAM(0), LPARAM(0)).ok()?;
     }
+    Some(pid)
+}
+
+/// The number that LumaClip keeps on its tray window: how many exports and posts are waiting
+/// or running. It is not there when there are none, nor in a LumaClip up to 1.2.1.
+pub(crate) fn unfinished_jobs(tray_class: PCWSTR, may_ask: &dyn Fn(u32) -> bool) -> usize {
+    windows_of_class(tray_class)
+        .into_iter()
+        .filter(|&(_, pid)| may_ask(pid))
+        .map(|(hwnd, _)| unsafe { GetPropW(hwnd, UNFINISHED_JOBS_PROP) }.0 as usize)
+        .sum()
 }
 
 unsafe extern "system" fn enum_close_matching_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -138,6 +159,11 @@ pub(crate) fn close_windows(programs: &[Running]) {
     }
 }
 
+/// How a program that setup ends has ended, for the one that started it. Never 0: every
+/// LumaClip since 1.0 takes an FFmpeg that ended with 0 for a finished export, whatever is in
+/// the file, and then puts that file in the place of the clip or deletes the original.
+const ENDED_BY_SETUP: u32 = 1;
+
 /// Ends a program. Its number may have gone to another one since it was found, so the file it
 /// runs from is compared first.
 pub(crate) fn end(program: &Running) {
@@ -149,7 +175,7 @@ pub(crate) fn end(program: &Running) {
             _ => false,
         };
         if still_it {
-            let _ = TerminateProcess(process, 0);
+            let _ = TerminateProcess(process, ENDED_BY_SETUP);
             let _ = WaitForSingleObject(process, 2000);
         }
         let _ = CloseHandle(process);
