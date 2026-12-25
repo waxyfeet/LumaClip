@@ -1,19 +1,21 @@
 // What can be done with clips, wherever it is asked for: card, menu, selection, key.
 import { copyClipFiles, showInFolder } from "../api";
+import { jobStage } from "../kit/controls";
 import { forgetOffline, library, removeClips, star } from "../state/library";
 import { ask, type Question } from "../state/question";
-import { begin } from "../state/jobs";
+import { begin, copyUnderWay, jobs } from "../state/jobs";
 import { toast, toastError } from "../state/toasts";
 import { openClip } from "../state/view";
 import type { ClipRecord, JobRequest, ShrinkStrength } from "../types";
 import { count } from "../utils/format";
 import { summarizeOfflineClips, takeOutQuestion } from "../utils/offline";
-import { giveKeyboard, move, nothingHasKeyboard, place } from "./place";
+import { pilesOf } from "../utils/piles";
+import { giveKeyboard, move, nothingHasKeyboard, place, type Place } from "./place";
 
 /** Discord takes this many files in one message. */
 export const AT_ONCE = 10;
 
-const idsOf = (clips: readonly ClipRecord[]) => clips.map((c) => c.id);
+export const idsOf = (clips: readonly ClipRecord[]) => clips.map((c) => c.id);
 
 export function open(clip: ClipRecord) {
   move({ current: clip.id, menu: null, naming: null });
@@ -94,6 +96,19 @@ export const copyRequest = (clips: readonly ClipRecord[], lastSecs: number | nul
   clip_ids: idsOf(clips),
   last_secs: lastSecs,
 });
+
+/** Of several saves of one moment only the best is sent: the first of its pile. */
+export const toSend = (clips: readonly ClipRecord[]): ClipRecord[] => pilesOf(clips).map((pile) => pile[0]);
+
+/**
+ * Opens the menu that asks how much of these clips to copy: that of a card, or of the
+ * selection. While their copy is being made it says how far that is.
+ */
+export function askWhatToCopy(clips: readonly ClipRecord[], menu: Omit<NonNullable<Place["menu"]>, "what">) {
+  const job = copyUnderWay(jobs.get(), idsOf(clips));
+  if (job) toast(job.state === "waiting" ? "This copy is waiting for its turn." : `${jobStage(job)}.`, { key: "copying" });
+  move({ menu: job ? null : { ...menu, what: "copy" } });
+}
 
 /** In the order they stand in the Library. */
 export const clipsById = (ids: ReadonlySet<string>): ClipRecord[] =>

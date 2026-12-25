@@ -4,7 +4,7 @@ import { refreshByHand } from "../state/library";
 import type { ClipRecord, UnreachablePlace } from "../types";
 import { formatBytes } from "../utils/format";
 import { pictureSize } from "../utils/jobs";
-import { copyRecordings, open, pickedClips, remove, showFile, shrink, takeOut, toggleStar } from "./actions";
+import { askWhatToCopy, copyRecordings, open, pickedClips, remove, showFile, shrink, takeOut, toggleStar } from "./actions";
 import { move, openPile } from "./place";
 import { clipsOf, type ClipCell } from "./shelf";
 import { sizeText } from "./words";
@@ -50,7 +50,7 @@ export function MoreMenu({ cell, card, away, anchor, at, onClose }: MoreProps) {
         below.length > 0
           ? { label: `Open the ${all.length} saves`, icon: "film", keys: "Enter", run: () => openPile(cell) }
           : { label: "Open", icon: "film", keys: "Enter", run: () => open(clip) },
-        { label: "Copy for Discord", icon: "copy", keys: "Ctrl C", run: () => move({ menu: { key: card, what: "copy", at } }) },
+        { label: "Copy for Discord", icon: "copy", keys: "Ctrl C", run: () => askWhatToCopy([clip], { key: card, at }) },
         null,
         rename,
         starItem([clip]),

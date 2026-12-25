@@ -22,8 +22,17 @@ export function watchJob(id: string): () => void {
   };
 }
 
+/** The program hears of one press after the other: of several copies the last one counts. */
+let before: Promise<unknown> = Promise.resolve();
+
 /** Starts a job. Null when it was refused, which has been said then. */
-export async function begin(request: JobRequest): Promise<JobInfo | null> {
+export function begin(request: JobRequest): Promise<JobInfo | null> {
+  const started = before.then(() => start(request));
+  before = started;
+  return started;
+}
+
+async function start(request: JobRequest): Promise<JobInfo | null> {
   try {
     const job = await startJob(request);
     jobs.set((now) => withUnknownJob(now, job));
@@ -100,6 +109,18 @@ export function jobChanged(job: JobInfo) {
 /** Waiting and running jobs, and failed ones that can still be tried again. */
 export const openJobs = (all: readonly JobInfo[]): JobInfo[] =>
   all.filter((j) => j.state === "waiting" || j.state === "running" || j.state === "failed");
+
+/** The newest copy of just these clips that is waiting or being made. */
+export const copyUnderWay = (all: readonly JobInfo[], clipIds: readonly string[]): JobInfo | undefined =>
+  all
+    .filter(
+      (j) =>
+        j.kind === "copy_for_discord" &&
+        (j.state === "waiting" || j.state === "running") &&
+        j.clip_ids.length === clipIds.length &&
+        j.clip_ids.every((id) => clipIds.includes(id))
+    )
+    .at(-1);
 
 export const useJob = (id: string | null): JobInfo | null =>
   useStore(jobs, (all) => all.find((j) => j.id === id) ?? null);

@@ -574,7 +574,7 @@ fn a_post_that_may_have_arrived_is_only_sent_again_when_somebody_posts_it_again(
 }
 
 #[test]
-fn a_double_click_is_one_job_and_a_change_in_between_is_another() {
+fn a_double_click_is_one_copy_and_after_a_change_the_new_one_takes_its_place() {
     let bench = Bench::new();
     let mut clip = bench.clip("escape");
     bench.world.is_slow.store(true, Ordering::Relaxed);
@@ -584,11 +584,27 @@ fn a_double_click_is_one_job_and_a_change_in_between_is_another() {
     bench.catalogue().insert_clip(&clip).unwrap();
     let second = bench.ask(copy(&["escape"])).unwrap();
     assert_ne!(second, first);
+    assert_eq!(bench.end(&first).state, JobState::Cancelled);
     bench.world.is_slow.store(false, Ordering::Relaxed);
-    bench.end(&second);
+    let done = bench.end(&second).result.unwrap();
     let made: Vec<(u64, u64)> =
         bench.world.copies_made.lock().unwrap().iter().map(|r| (r.start_ms, r.end_ms)).collect();
-    assert_eq!(made, [(0, 10_000), (2_000, 9_000)]);
+    assert_eq!(made, [(2_000, 9_000)]);
+    assert_eq!(bench.world.clipboard.lock().unwrap()[0].to_string_lossy(), done.paths[0]);
+    assert_eq!(names(&bench.exports_dir().join("For Discord")), [".copies.json", "The escape.mp4"]);
+}
+
+#[test]
+fn the_copy_that_was_asked_for_last_lies_on_the_clipboard_in_the_end() {
+    let bench = Bench::new();
+    bench.clip("a");
+    bench.clip("b");
+    bench.world.is_slow.store(true, Ordering::Relaxed);
+    let [_, _, last] = ["a", "b", "a"].map(|id| bench.ask(copy(&[id])).unwrap());
+    bench.world.is_slow.store(false, Ordering::Relaxed);
+    bench.end(&last);
+    assert!(bench.world.clipboard.lock().unwrap()[0].ends_with("The a.mp4"));
+    assert_eq!(bench.world.copies_made.lock().unwrap().len(), 2, "the finished one is taken");
 }
 
 #[test]

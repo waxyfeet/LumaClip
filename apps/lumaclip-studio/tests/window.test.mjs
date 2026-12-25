@@ -9,11 +9,12 @@ const m = await loadWindow(`
   export { startKeys } from "./kit/keys";
   export { JobsButton } from "./kit/TopBar";
   export { copyRecordings } from "./library/actions";
+  export { Bar } from "./library/Bar";
   export { Evening } from "./library/Evening";
   export { blocks, goTo, memory, move, openPile, pick, place, settle } from "./library/place";
   export { rowsOf, shelvesOf } from "./library/shelf";
   export { useLibraryKeys } from "./library/useLibraryKeys";
-  export { jobChanged, jobs } from "./state/jobs";
+  export { begin, jobChanged, jobs } from "./state/jobs";
   export { library, removeClips } from "./state/library";
   export { dismissToast, toasts } from "./state/toasts";
 `);
@@ -285,6 +286,121 @@ test("\"Try again\" does the failed job once more and leaves no failed one behin
   button.again();
   eq(button.find("button", "Copied").length, 1);
   button.leave();
+});
+
+test("the last press on a copy counts while one is being made, and the same one goes on", async () => {
+  openLibrary();
+  m.jobs.set([]);
+  let nr = 0;
+  /** What the queue does: the same once more is the same job, something else takes its place. */
+  let last = null;
+  page.answers.start_job = ({ request }) => {
+    const text = JSON.stringify(request);
+    if (last?.text !== text) last = { text, job: job(`${++nr}`, "waiting") };
+    return last.job;
+  };
+  const wanted = { kind: "copy_for_discord", clip_ids: ["a"], edit: { end_ms: 9000 } };
+  let refuse = false;
+  const button = m.draw(m.JobButton, {
+    request: () => (refuse ? null : { ...wanted }),
+    icon: "copy", done: "Copied", children: "Copy",
+  });
+  const press = async () => {
+    click(button.find("button")[0]);
+    await settled();
+    button.again();
+    button.again();
+  };
+  const says = () => button.find("button")[0].props.children[1];
+  await press();
+  m.jobChanged(job("1", "running", { stage: "Making the copy", progress: 0.4 }));
+  button.again();
+  await press();
+  eq(says(), "Making the copy, 40 %", "the same: nothing is begun anew");
+  wanted.edit = { end_ms: 7000 };
+  await press();
+  same(told("start_job").at(-1).request.edit, { end_ms: 7000 });
+  m.jobChanged(job("1", "cancelled"));
+  m.jobChanged(job("2", "running", { stage: "Making the copy", progress: 0.1 }));
+  button.again();
+  eq(says(), "Making the copy, 10 %", "the button is about the new one");
+
+  // What was refused leaves the one that is under way alone.
+  page.answers.start_job = () => Promise.reject("This clip is no longer in the Library.");
+  wanted.edit = { end_ms: 5000 };
+  await press();
+  eq(says(), "Making the copy, 10 %");
+  refuse = true;
+  await press();
+  eq(says(), "Making the copy, 10 %");
+  m.jobChanged(job("2", "done"));
+  button.again();
+  eq(says(), "Copied");
+  button.leave();
+
+  // A second click does not post once more.
+  page.answers.start_job = () => job("9", "waiting", { kind: "post_to_channel" });
+  page.asked.length = 0;
+  const post = m.draw(m.JobButton, { request: () => ({ kind: "post_to_channel", caption: "gg" }), icon: "send", done: "Posted", children: "Post" });
+  for (let i = 0; i < 2; i++) {
+    click(post.find("button")[0]);
+    await settled();
+    post.again();
+  }
+  eq(told("start_job").length, 1);
+  post.leave();
+});
+
+test("a press that comes later is heard later, however long the one before it takes", async () => {
+  openLibrary();
+  m.jobs.set([]);
+  let answer;
+  page.answers.start_job = () => new Promise((go) => (answer = go));
+  const [first, second] = ["a", "b"].map((id) => m.begin({ kind: "copy_for_discord", clip_ids: [id] }));
+  await settled();
+  same(told("start_job").map(({ request }) => request.clip_ids[0]), ["a"]);
+  answer(job("1", "waiting"));
+  await first;
+  await settled();
+  same(told("start_job").map(({ request }) => request.clip_ids[0]), ["a", "b"]);
+  answer(job("2", "waiting"));
+  await second;
+});
+
+test("no menu asks what to copy of clips whose copy is under way", async () => {
+  openLibrary(clip("a", 50), clip("b", 40), clip("c", 30));
+  const copying = (ids, more) => job("1", "running", { clip_ids: ids, stage: "Making the copy", progress: 0.42, ...more });
+  const copy = () => {
+    m.move({ menu: null });
+    page.press("c", { ctrlKey: true });
+    return [m.place.get().menu, said().at(-1)];
+  };
+  m.jobs.set([copying(["a"])]);
+  m.goTo("a");
+  same(copy(), [null, "Making the copy, 42 %."]);
+  m.jobs.set([copying(["a"], { state: "waiting", progress: null })]);
+  same(copy(), [null, "This copy is waiting for its turn."]);
+  m.goTo("b");
+  same(copy()[0], { key: "b", what: "copy" }, "another clip");
+  m.goTo("a");
+  m.jobs.set([copying(["a"], { kind: "post_to_channel" })]);
+  same(copy()[0], { key: "a", what: "copy" }, "a post is no copy");
+
+  // What is selected, in whatever order it was.
+  m.jobs.set([copying(["b", "a"])]);
+  m.pick(["a", "b"]);
+  same(copy(), [null, "Making the copy, 42 %."]);
+  const bar = m.draw(m.Bar);
+  const button = () => bar.find("button").find((b) => b.props.className.includes("job")).props;
+  eq(button().children[1], "Making the copy, 42 %", "the bar goes on with it");
+  m.pick(["a", "c"]);
+  bar.again();
+  eq(button().children[1], "Copy for Discord", "these two are not being copied");
+  button().onClick();
+  same(m.place.get().menu, { key: "bar", what: "copy" });
+  m.move({ menu: null, picked: new Set() });
+  bar.leave();
+  m.jobs.set([]);
 });
 
 test("a post that may have arrived is only sent again by a click on Post", async () => {

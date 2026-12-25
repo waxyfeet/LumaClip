@@ -47,7 +47,7 @@ export const Card = memo(function Card({ clip, below, part, onKeep }: CardProps)
   const [mouse, setMouse] = useState(false);
   const [keyboard, setKeyboard] = useState(false);
   const film = useRef<HTMLSpanElement>(null);
-  const copy = useCopy();
+  const copy = useCopy([clip]);
 
   const name = ownName(clip);
   const at = playedAt(clip);

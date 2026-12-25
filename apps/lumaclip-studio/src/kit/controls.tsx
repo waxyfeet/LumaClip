@@ -66,7 +66,8 @@ const DONE_MS = 4500;
 /**
  * Starts a job and follows it: `phase` for how a button looks, `job` for what it says.
  * The end is only told here while the component is on screen; after that it is a notice.
- * `known`: a job from before that it goes on with.
+ * `known`: a job from before that it goes on with. It was started elsewhere, so its end is a
+ * notice as well.
  */
 export function useJobButton(request: () => JobRequest | null, known: string | null = null) {
   const [id, setId] = useState(known);
@@ -76,7 +77,7 @@ export function useJobButton(request: () => JobRequest | null, known: string | n
   const job = useJob(id);
   const working = starting || job?.state === "waiting" || job?.state === "running";
 
-  useEffect(() => (id ? watchJob(id) : undefined), [id]);
+  useEffect(() => (id && id !== known ? watchJob(id) : undefined), [id]);
   useEffect(() => {
     if (job?.state === "cancelled") return setId(null);
     if (job?.state !== "done") return;
@@ -90,18 +91,22 @@ export function useJobButton(request: () => JobRequest | null, known: string | n
       void dismiss(job.id);
       return setId(null);
     }
-    const wanted = working ? null : request();
-    if (!wanted) return;
+    const wanted = request();
+    // While a copy is being made the program is asked all the same: it goes on with it when
+    // this is the same once more, and makes the new one instead when something else is wanted.
+    if (!wanted || (working && wanted.kind !== "copy_for_discord")) return;
+    const text = JSON.stringify(wanted);
     const failed = job?.state === "failed" ? job : null;
-    const before = asked.current;
-    asked.current = JSON.stringify(wanted);
     setStarting(true);
     // The same once more is that job again. When something else is wanted by now, or it
     // cannot be done again, a new one takes its place.
-    const isAgain = failed?.can_retry && before === asked.current;
+    const isAgain = failed?.can_retry && text === asked.current;
     const started = await (isAgain ? tryAgain(failed.id) : begin(wanted));
     if (failed && started && started.id !== failed.id) void dismiss(failed.id);
     setStarting(false);
+    // It was refused, and what is under way goes on.
+    if (!started && working) return;
+    asked.current = text;
     setId(started?.id ?? null);
   };
   const phase: "idle" | "working" | "done" | "failed" | "unsure" = working

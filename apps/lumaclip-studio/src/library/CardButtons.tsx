@@ -2,7 +2,7 @@ import { useRef } from "react";
 import { jobStage } from "../kit/controls";
 import { Icon } from "../kit/icons";
 import type { ClipRecord, UnreachablePlace } from "../types";
-import { toggleStar } from "./actions";
+import { askWhatToCopy, toggleStar } from "./actions";
 import { CopyMenu } from "./CopyMenu";
 import { MoreMenu, PickedMenu } from "./MoreMenu";
 import { move, place, togglePicked, type Place } from "./place";
@@ -28,8 +28,12 @@ export function CardButtons({ clip, below, card, copy, away, menu, picked, shown
   const { phase, job } = copy;
   const busy = phase !== "idle";
   const close = () => move({ menu: null });
-  const toggle = (what: "copy" | "more") =>
-    move({ current: card, menu: menu?.what === what ? null : { key: card, what } });
+  const toggleMore = () => move({ current: card, menu: menu?.what === "more" ? null : { key: card, what: "more" } });
+  const toggleCopy = () => {
+    move({ current: card });
+    if (menu?.what === "copy") close();
+    else askWhatToCopy([clip], { key: card });
+  };
 
   return (
     <>
@@ -71,7 +75,7 @@ export function CardButtons({ clip, below, card, copy, away, menu, picked, shown
               aria-busy={phase === "working"}
               title={phase === "failed" ? (job?.error ?? undefined) : undefined}
               tabIndex={tab}
-              onClick={() => (phase === "failed" ? copy.again() : phase === "working" ? undefined : toggle("copy"))}
+              onClick={() => (phase === "failed" ? copy.again() : phase === "working" ? undefined : toggleCopy())}
             >
               <Icon name={phase === "done" ? "ok" : phase === "failed" ? "warning" : "copy"} size={16} />
               <span>
@@ -95,7 +99,7 @@ export function CardButtons({ clip, below, card, copy, away, menu, picked, shown
               aria-label="More"
               title="More"
               tabIndex={tab}
-              onClick={() => toggle("more")}
+              onClick={toggleMore}
             >
               <Icon name="dots" size={16} />
             </button>

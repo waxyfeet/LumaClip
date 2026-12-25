@@ -205,6 +205,11 @@ impl Work for CopyForDiscord {
     fn throw_away(&mut self) {
         self.0.throw_away();
     }
+
+    /// There is only one clipboard.
+    fn last_one_counts(&self) -> bool {
+        true
+    }
 }
 
 pub(crate) struct Channel {

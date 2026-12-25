@@ -3,7 +3,7 @@ import { library, refreshByHand } from "../state/library";
 import { toast } from "../state/toasts";
 import type { ClipRecord } from "../types";
 import { awaySentence, unreachablePlaceOf } from "../utils/offline";
-import { clipsById, open, pickedClips, remove, toggleStar } from "./actions";
+import { askWhatToCopy, clipsById, open, pickedClips, remove, toggleStar, toSend } from "./actions";
 import { BAR } from "./Bar";
 import { goToSearch } from "./Find";
 import {
@@ -89,7 +89,8 @@ export function useLibraryKeys(showKeys: () => void) {
       const away = picked.size > 0 ? null : unreachablePlaceOf(library.get().offline.clips, clips[0].id);
       // Its card has no button to copy, so the menu would have no place.
       if (away) toast(awaySentence(away), { bad: true, key: "away" });
-      else move({ menu: { key: picked.size > 0 ? BAR : card!.key, what: "copy" } });
+      else if (picked.size > 0) askWhatToCopy(toSend(clips), { key: BAR });
+      else askWhatToCopy(clips.slice(0, 1), { key: card!.key });
       return true;
     }
     if (key === "Delete" && clips.length > 0) return void remove(clips), true;
