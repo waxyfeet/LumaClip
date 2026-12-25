@@ -619,10 +619,22 @@ where
     }
 
     let wanted = Wanted::from_recording(req, source.as_ref(), &segments, speed, &written_by);
-    let written = Mp4Index::read(tmp_output).map_err(|err| {
-        tracing::warn!("The new file cannot be read back: {err:#}");
-        anyhow!("The new file could not be read back, so it was not kept. The clip is as it was.")
-    })?;
+    let read_back = || {
+        Mp4Index::read(tmp_output).map_err(|err| {
+            tracing::warn!("The new file cannot be read back: {err:#}");
+            anyhow!("The new file could not be read back, so it was not kept. The clip is as it was.")
+        })
+    };
+    let mut written = read_back()?;
+    // An encoder can store a picture before others that are shown earlier but built on it.
+    // FFmpeg copies what is needed for the last one, and then a few from after the end play.
+    if video_stream_copied && wanted.pictures.is_some_and(|wanted| written.video.shown().len() > wanted) {
+        let (start, end) = segments[0];
+        if let Err(err) = mp4_index::end_picture_at(tmp_output, end - start) {
+            tracing::warn!("The new file ends a little late: {err:#}");
+        }
+        written = read_back()?;
+    }
     let file_size_bytes = file_len(tmp_output)?;
     wanted.check(&written, file_size_bytes, &segments, speed)?;
     if let Some(missing) = wanted.missing_pictures(&written, evened) {

@@ -72,17 +72,16 @@ impl Bench {
         for input in 0..=lanes {
             args.extend(["-map".into(), input.to_string()]);
         }
-        args.push("-c:v".into());
-        args.extend(self.encoder.iter().map(|arg| arg.to_string()));
         let keys = KEY_FRAMES.to_string();
         args.extend(
             [
                 "-g", &keys, "-bf", "0", "-fps_mode", "passthrough", "-video_track_timescale", "90000",
-                "-c:a", "aac", "-aac_pns", "0", "-b:a", "192k", "-movflags", "+faststart",
-                &path.to_string_lossy(),
+                "-c:a", "aac", "-aac_pns", "0", "-b:a", "192k", "-movflags", "+faststart", "-c:v",
             ]
             .map(String::from),
         );
+        args.extend(self.encoder.iter().map(|arg| arg.to_string()));
+        args.push(path.to_string_lossy().into_owned());
         self.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
         path
     }
@@ -163,6 +162,58 @@ fn picture_at(ms: u64) -> u32 {
 fn a_copied_trim_shows_exactly_the_chosen_pictures_and_plays_exactly_their_sound() {
     let Some(bench) = Bench::new("exact") else { return };
     copied_trims_are_exact(&bench);
+}
+
+/// The recorder stores the pictures as they come. An edited clip can have some of them before
+/// others that are shown earlier but built on them.
+#[test]
+fn a_trim_is_exact_also_when_the_pictures_are_stored_in_another_order() {
+    let Some(mut bench) = Bench::new("order") else { return };
+    bench.encoder = &[
+        "mpeg4", "-q:v", "2", "-sc_threshold", "1000000000", "-enc_time_base", "1:60000", "-bf", "2",
+        "-flags", "+cgop",
+    ];
+    copied_trims_are_exact(&bench);
+
+    // What such a trim hides after its end stays hidden in whatever is made of it.
+    let trim = |from: &str, to: &str, range| {
+        let result = run_export(&bench.request(&bench.path(from), to, range, 2), |_| {}).unwrap();
+        bench.pictures(&result.output_path)
+    };
+    assert_eq!(trim("clip.mp4", "one.mp4", (4_000, 7_100)), (240..426).collect::<Vec<_>>());
+    assert_eq!(trim("one.mp4", "two.mp4", (500, 9_000)), (270..426).collect::<Vec<_>>());
+    assert_eq!(trim("two.mp4", "three.mp4", (0, 1_020)), (270..332).collect::<Vec<_>>());
+    let mut req = bench.request(&bench.path("one.mp4"), "edit.mp4", (0, 9_000), 2);
+    req.edits.cut_ranges = vec![CutRangeMs { start_ms: 1_000, end_ms: 2_000 }];
+    let file = req.output_path.to_string_lossy();
+    let (args, _) = without_card(&req, &["mjpeg", "-q:v", "3", "-strict", "unofficial"], &[&file]);
+    ffmpeg::run_ffmpeg(&bench.ffmpeg, &args, 2.1, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!(bench.pictures(&req.output_path), (240..300).chain(360..426).collect::<Vec<_>>());
+}
+
+/// The same with what the program itself makes of a clip that is cut in the middle.
+#[test]
+#[ignore = "uses the graphics card's encoder"]
+fn a_trim_of_an_edited_clip_is_exact() {
+    let Some(bench) = Bench::new("edited") else { return };
+    let clip = bench.clip("clip.mp4", 10, 1, "");
+    let sdr = ExportMode::GpuToneMapSdr { tonemap: ToneMapParams::default(), use_av1: false };
+    for (mode, supports_av1_hw) in [(ExportMode::LosslessHdr, false), (ExportMode::LosslessHdr, true), (sdr, false)] {
+        let mut req = bench.request(&clip, "edit.mp4", (0, 10_000), 1);
+        req.edits.cut_ranges = vec![CutRangeMs { start_ms: 2_000, end_ms: 3_000 }];
+        (req.mode, req.supports_av1_hw) = (mode, supports_av1_hw);
+        let encoder = run_export(&req, |_| {}).unwrap().video_encoder;
+        let all = bench.pictures(&req.output_path);
+        assert_eq!(all, (0..120).chain(180..600).collect::<Vec<_>>(), "{encoder:?}");
+        for (start, end) in [(0, 2_000), (3_017, 5_000), (3_034, 5_000), (4_500, 4_600), (5_990, 7_123), (7_000, 20_000)] {
+            let trim = run_export(&bench.request(&req.output_path, "trim.mp4", (start, end), 1), |_| {}).unwrap();
+            let last = (picture_at(end - 1) as usize).min(all.len() - 1);
+            let wanted = &all[picture_at(start) as usize..=last];
+            assert_eq!(bench.pictures(&trim.output_path), wanted, "{encoder:?}, {start} to {end}");
+            let secs = wanted.len() as f64 / FPS as f64;
+            assert!((trim.duration_ms as f64 / 1000.0 - secs).abs() < 0.002, "{encoder:?}, {start} to {end}");
+        }
+    }
 }
 
 /// The same with the formats of a real recording.

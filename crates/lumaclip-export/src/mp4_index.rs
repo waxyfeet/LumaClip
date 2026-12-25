@@ -5,11 +5,12 @@
 //! whatever the length of the recording, and works without ffprobe. ffprobe reads the whole
 //! recording for the same answers: gigabytes, for a long clip.
 
+use crate::drive;
 use crate::frame_rate::Beginning;
 use anyhow::{bail, Context, Result};
 use lumaclip_core::ClipCodec;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// More than any recording has. A damaged index must not make LumaClip ask for all memory.
@@ -161,7 +162,8 @@ impl Track {
 
 impl Mp4Index {
     pub fn read(path: &Path) -> Result<Self> {
-        let moov = read_moov(path)?;
+        let mut file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+        let (_, moov) = read_moov(&mut file, path)?;
         Self::parse(&moov).with_context(|| format!("Damaged index in {}", path.display()))
     }
 
@@ -204,9 +206,53 @@ impl Mp4Index {
     }
 }
 
-/// The contents of the file's `moov` box.
-fn read_moov(path: &Path) -> Result<Vec<u8>> {
-    let mut file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+/// Makes the picture of a file that FFmpeg has just written end at `secs`. What is shown after
+/// that stays in the file, hidden like what lies before the start: others are built on it.
+pub(crate) fn end_picture_at(path: &Path, secs: f64) -> Result<()> {
+    let mut file = drive::patiently(|| File::options().read(true).write(true).open(path))?;
+    let (start, moov) = read_moov(&mut file, path)?;
+    for (at, ticks) in picture_ends_at(&moov, secs)? {
+        file.seek(SeekFrom::Start(start + at as u64))?;
+        file.write_all(&ticks.to_be_bytes())?;
+    }
+    Ok(())
+}
+
+/// The numbers in a `moov` box that have to change for the picture to end at `secs`: where
+/// each is, and what it becomes.
+fn picture_ends_at(moov: &[u8], secs: f64) -> Result<Vec<(usize, u32)>> {
+    // Each of these boxes has a second version, for what lasts for weeks.
+    fn short<'a>(data: &'a [u8], name: &[u8; 4]) -> Result<&'a [u8]> {
+        child(data, name).and_then(|part| match part.first() {
+            Some(0) => Ok(part),
+            _ => bail!("long numbers"),
+        })
+    }
+    let place = |part: &[u8], at: usize| part.as_ptr() as usize - moov.as_ptr() as usize + at;
+    let mvhd = short(moov, b"mvhd")?;
+    // Rounded down, or the next picture would be there for a moment.
+    let ends = (secs * u32_at(mvhd, 12)? as f64) as u32;
+    let mut longest = ends;
+    let mut changes = Vec::new();
+    for (_, trak) in boxes(moov).filter(|(name, _)| *name == b"trak") {
+        let tkhd = short(trak, b"tkhd")?;
+        if child(child(trak, b"mdia")?, b"hdlr")?.get(8..12) != Some(b"vide") {
+            longest = longest.max(u32_at(tkhd, 20)?);
+            continue;
+        }
+        // The last entry is what plays. Those before it only wait.
+        let elst = short(child(trak, b"edts")?, b"elst")?;
+        let last = (u32_at(elst, 4)? as usize).checked_sub(1).context("an empty edit list")?;
+        let waits: u32 = (0..last).map(|n| u32_at(elst, 8 + n * 12)).sum::<Result<_>>()?;
+        changes.push((place(elst, 8 + last * 12), ends.saturating_sub(waits)));
+        changes.push((place(tkhd, 20), ends));
+    }
+    changes.push((place(mvhd, 16), longest));
+    Ok(changes)
+}
+
+/// The contents of the file's `moov` box and where they start.
+fn read_moov(file: &mut File, path: &Path) -> Result<(u64, Vec<u8>)> {
     let file_len = file.metadata()?.len();
     let mut at = 0u64;
     while at + 8 <= file_len {
@@ -229,7 +275,7 @@ fn read_moov(path: &Path) -> Result<Vec<u8>> {
             }
             let mut moov = vec![0u8; (size - header) as usize];
             file.read_exact(&mut moov)?;
-            return Ok(moov);
+            return Ok((at + header, moov));
         }
         at = at.saturating_add(size);
     }
