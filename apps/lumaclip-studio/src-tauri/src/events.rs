@@ -18,6 +18,8 @@ pub enum RecorderEventPayload {
         game_name: String,
         duration_ms: u64,
         notes: Vec<String>,
+        /// It is of the test at the first start, and only shows the desktop.
+        trial: bool,
     },
     /// A save was asked for and there was nothing to save.
     NothingToSave {
@@ -130,8 +132,8 @@ fn tell_window(app: &AppHandle, event: DaemonUiEvent) {
             let _ = app.emit("library-reconciled", removed);
             return;
         }
-        DaemonUiEvent::ReplaySaved { clip_id, file_path, game_name, duration_ms, notes } => {
-            Out::ReplaySaved { clip_id, file_path, game_name, duration_ms, notes }
+        DaemonUiEvent::ReplaySaved { clip_id, file_path, game_name, duration_ms, notes, trial } => {
+            Out::ReplaySaved { clip_id, file_path, game_name, duration_ms, notes, trial }
         }
         DaemonUiEvent::NothingToSave { message } => Out::NothingToSave { message },
         DaemonUiEvent::SaveStarted { save_id, kind, game_name } => {
@@ -198,6 +200,7 @@ mod tests {
             game_name: "Hades II".into(),
             duration_ms: 119_700,
             notes: notes.iter().map(|n| n.to_string()).collect(),
+            trial: false,
         }
     }
 

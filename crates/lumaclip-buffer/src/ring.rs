@@ -1033,7 +1033,7 @@ impl Iterator for ReplayPieces<'_> {
             return None;
         }
         let error = self.first_error.take()?;
-        Some(Err(error.context("the replay buffer could not be read")))
+        Some(Err(error.context("the replay could not be read")))
     }
 }
 
@@ -1058,7 +1058,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 }
 
 /// "Drive D:", or the name of the share for a folder on another computer.
-pub(crate) fn drive_name(path: &Path) -> String {
+pub fn drive_name(path: &Path) -> String {
     use std::path::{Component, Prefix};
     match path.components().next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -1072,7 +1072,7 @@ pub(crate) fn drive_name(path: &Path) -> String {
 }
 
 /// Why the file at `path` could not be written, in words for the user.
-pub(crate) fn why_not_written(error: &anyhow::Error, path: &Path) -> String {
+pub fn why_not_written(error: &anyhow::Error, path: &Path) -> String {
     let folder = path.parent().unwrap_or(path);
     let drive = drive_name(path);
     if ClipCatalog::offline_drive(folder).is_some() {

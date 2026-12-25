@@ -1,6 +1,28 @@
 use super::*;
 use crate::commands::{clips::*, exports::*, settings::*};
 
+/// One with settings and folders of its own, what it reports, and the folder to remove when
+/// it is no longer needed. Nothing is recorded by it.
+pub(crate) fn recorder_that_is_off() -> (Arc<RecorderHandle>, std::sync::mpsc::Receiver<DaemonUiEvent>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("lumaclip_off_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = LumaClipPaths {
+        config_dir: dir.clone(),
+        data_dir: dir.clone(),
+        cache_dir: dir.join("cache"),
+        default_clips_dir: dir.join("Clips"),
+        config_file: dir.join("config.toml"),
+        db_file: dir.join("clips.db"),
+        ring_file: dir.join("ring.luma"),
+        thumbnails_dir: dir.join("thumbnails"),
+        previews_dir: dir.join("previews"),
+    };
+    let mut settings = AppConfig::default_with_clips_dir(paths.default_clips_dir.clone());
+    settings.replay_enabled = false;
+    let (reports, events) = std::sync::mpsc::channel();
+    (Arc::new(RecorderHandle::start(paths, settings, Some(reports)).unwrap()), events, dir)
+}
+
 /// The installer is a separate program and repeats these names.
 #[test]
 fn the_installer_asks_the_tray_window_to_quit_by_the_names_the_app_uses() {

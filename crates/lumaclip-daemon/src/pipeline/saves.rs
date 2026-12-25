@@ -89,13 +89,15 @@ impl SavedClip {
         self.gaps.iter().rev().map(of).collect()
     }
 
-    pub(super) fn announcement(&self, game_name: &str, notes: Vec<String>) -> DaemonUiEvent {
+    /// `trial`: see [`Footage::trial`].
+    pub(super) fn announcement(&self, game_name: &str, notes: Vec<String>, trial: bool) -> DaemonUiEvent {
         DaemonUiEvent::ReplaySaved {
             clip_id: self.id.clone(),
             file_path: self.path.to_string_lossy().into_owned(),
             game_name: game_name.into(),
             duration_ms: self.duration_ms,
             notes,
+            trial,
         }
     }
 }
@@ -175,7 +177,7 @@ pub(super) fn spawn_replay_save_job(
             // The answer to a button says only that it has worked, not what there is to know
             // about the clip.
             if notify_event || !notes.is_empty() {
-                ui_notifier.notify(clip.announcement(&footage.game_name, notes));
+                ui_notifier.notify(clip.announcement(&footage.game_name, notes, footage.trial));
             }
             if let Some(tx) = reply {
                 let _ = tx.send(Ok((clip.id.clone(), clip.path.clone())));
@@ -343,7 +345,7 @@ fn save_ended_recording(
             tracing::info!("Saved manual recording {} -> {}", first.id, first.path.display());
             ticket.saved(&first.id);
             let notes = notes::on_a_recording(&clips, footage, failure.as_deref());
-            ui.notify(first.announcement(&footage.game_name, notes));
+            ui.notify(first.announcement(&footage.game_name, notes, footage.trial));
         }
         None => drop(ticket),
     }
@@ -606,7 +608,6 @@ pub(super) fn save_replay(
 
 /// Writes the footage of `order` as a short film for the window to play ([`proof`]). It does
 /// not go in the Library, and nobody is told.
-#[expect(dead_code, reason = "the recorder's loop is going to call it")]
 pub(super) fn write_proof(order: ReplayOrder, paths: &LumaClipPaths, cfg: &AppConfig) -> Result<PathBuf> {
     proof::make_proof(&order.wait(WAIT_FOR_NEWEST), paths, cfg)
 }

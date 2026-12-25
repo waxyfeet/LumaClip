@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use lumaclip_core::ColorSpaceEpoch;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, HRESULT};
-use windows::Win32::Foundation::E_ACCESSDENIED;
+use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
@@ -262,6 +262,11 @@ impl DxgiOutputCapturer {
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The part of the desktop that this monitor shows.
+    pub fn area(&self) -> Option<RECT> {
+        unsafe { self.output6.GetDesc1() }.ok().map(|desc| desc.DesktopCoordinates)
     }
 
     /// A number that changes whenever [`Self::acquire_latest_texture`] hands out another

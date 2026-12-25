@@ -296,6 +296,7 @@ mod tests {
             game_name: String::new(),
             duration_ms: 1,
             notes: Vec::new(),
+            trial: false,
         }
     }
 

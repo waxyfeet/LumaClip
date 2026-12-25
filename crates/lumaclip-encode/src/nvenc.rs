@@ -14,6 +14,10 @@ use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleO
 
 pub const DEFAULT_GOP_SECS: u32 = 3;
 
+/// The error when the driver allows no further session: other programs have them all.
+pub const EVERY_ENCODER_IS_TAKEN: &str =
+    "too many programs are using the graphics card's video encoder at the same time";
+
 /// Computes the NVENC IDR/GOP interval in frames for the configured FPS (3-second GOPs).
 pub fn gop_length_frames(fps: u32) -> u32 {
     fps.max(1).saturating_mul(DEFAULT_GOP_SECS)
@@ -694,9 +698,7 @@ fn open_dx11_session(api: &NvencApi, device: &ID3D11Device) -> Result<*mut c_voi
         }
         if status == _NVENCSTATUS::NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY {
             // The answer when every session the driver allows is taken.
-            return Err(anyhow!(
-                "too many programs are using the graphics card's video encoder at the same time"
-            ));
+            return Err(anyhow!(EVERY_ENCODER_IS_TAKEN));
         }
         check_nv(status, "nvEncOpenEncodeSessionEx")?;
         Ok(encoder)

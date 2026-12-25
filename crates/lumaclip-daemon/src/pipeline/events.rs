@@ -27,6 +27,8 @@ pub enum DaemonUiEvent {
         /// voice", "0:20 of 2:00: the recording had only just started". Empty: it is what
         /// was asked for.
         notes: Vec<String>,
+        /// It is of the test at the first start, and only shows the desktop.
+        trial: bool,
     },
     /// A save was asked for and there was nothing to save (nothing buffered, Instant
     /// Replay off). Not an error: `message` says why, and the "no" sound is played.

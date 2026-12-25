@@ -280,6 +280,7 @@ fn main() {
             commands::recorder::daemon_save_replay,
             commands::recorder::daemon_set_paused,
             commands::recorder::take_picture,
+            commands::recorder::trial_recording,
             commands::recorder::daemon_drop_marker,
             commands::recorder::daemon_toggle_manual_record,
             commands::recorder::daemon_set_replay_enabled,

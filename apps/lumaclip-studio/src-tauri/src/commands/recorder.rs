@@ -41,6 +41,13 @@ pub(crate) fn take_picture(state: State<'_, StudioState>) {
     state.recorder.send_take_screenshot();
 }
 
+/// Records the screen as if it were a game while the page of the first start is open. It
+/// ends by itself 90 seconds after the last call.
+#[tauri::command]
+pub(crate) fn trial_recording(state: State<'_, StudioState>, on: bool) -> Result<(), String> {
+    state.recorder.trial_recording(on).map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
 pub(crate) async fn daemon_drop_marker(state: State<'_, StudioState>, label: Option<String>) -> Result<(), String> {
     let rec = Arc::clone(&state.recorder);

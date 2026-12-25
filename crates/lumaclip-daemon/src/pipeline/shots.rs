@@ -2,8 +2,6 @@
 
 use super::*;
 
-/// Said when a screenshot is asked for while no game (or desktop) is being captured.
-pub(super) const SCREENSHOT_NOT_CAPTURING: &str = "nothing is being recorded right now";
 /// How long a screenshot waits for a frame, and then for the graphics card to copy it out.
 pub(super) const SCREENSHOT_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Each screenshot being saved holds a full frame in memory (66 MB for 4K HDR).
@@ -28,7 +26,8 @@ pub(super) struct ScreenshotInFlight {
 /// Reports a screenshot that was not taken: to whoever waits for it, or, for a hotkey, as
 /// a UI event, so the key never does nothing without saying why.
 pub(super) fn fail_screenshot(reply: ScreenshotReply, ui_notifier: &UiNotifier, why: &str) {
-    tracing::info!("No screenshot taken: {why}");
+    // In quotes, because it can hold the name of a program: see the report about a problem.
+    tracing::info!("No screenshot taken: \"{why}\"");
     match reply {
         Some(tx) => {
             let _ = tx.send(Err(anyhow!("{why}")));

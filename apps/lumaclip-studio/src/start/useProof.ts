@@ -1,7 +1,7 @@
 // The proof on the page of the first start: LumaClip records the screen, and the player's
 // own key press saves a clip.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { deleteClips, getTelemetry, onRecorderEvent, trialRecording } from "../api";
+import { deleteClips, onRecorderEvent, trialRecording } from "../api";
 import { refreshLibrary } from "../state/library";
 import { dismissKey, sentence } from "../state/toasts";
 
@@ -52,19 +52,15 @@ export function useProof(isActive: boolean) {
   useEffect(() => {
     let isGone = false;
     let stop: (() => void) | undefined;
-    void onRecorderEvent(async (event) => {
+    void onRecorderEvent((event) => {
       if (event.kind !== "nothing_to_save" && event.kind !== "replay_saved") return;
       // What the usual notice says stands on this page itself, and larger.
       dismissKey("save");
       if (event.kind === "nothing_to_save") return setNothing(event.message);
-      const isTest = await getTelemetry().then(
-        (now) => now.health.game === null,
-        () => false
-      );
-      if (isTest) made.current.push(event.clip_id);
+      if (event.trial) made.current.push(event.clip_id);
       setNothing(null);
       setKept(false);
-      setClip({ id: event.clip_id, ms: event.duration_ms, notes: event.notes, isTest });
+      setClip({ id: event.clip_id, ms: event.duration_ms, notes: event.notes, isTest: event.trial });
     }).then((unlisten) => (isGone ? unlisten() : (stop = unlisten)));
     return () => {
       isGone = true;

@@ -4,44 +4,53 @@
 //!
 //! Every module here starts with `use super::*`, so the imports below are shared by all.
 
+mod camera;
 mod events;
+mod footage;
 mod handle;
+mod lookout;
 mod notes;
 mod proof;
 mod recorder_loop;
 mod recovery;
 mod saves;
+mod session;
 mod shots;
+mod sound;
 mod spill;
+mod trouble;
 
 pub use events::{DaemonUiEvent, SavedReplayInfo};
 pub use handle::{PipelineCommand, RecorderDetails, RecorderHandle};
-pub use recorder_loop::select_effective_codec;
+pub use camera::select_effective_codec;
 pub use recovery::{list_unsaved_recordings, UnsavedRecordings, UnsavedRetryOutcome};
 pub(crate) use saves::{ensure_output_folder, sanitize_clip_stem, NotListed};
 
+use camera::*;
 use events::*;
-#[cfg(test)]
-use handle::*;
+use footage::*;
+use lookout::*;
 use recorder_loop::*;
 use recovery::*;
 use saves::*;
+use session::*;
 use shots::*;
+use sound::*;
 use spill::*;
+use trouble::*;
 
 use crate::game_detect::{
-    current_process_ram_mb, find_active_game_window, is_privacy_blocked_window,
-    add_to_ignore_list, is_user_forced_exe, is_user_ignored_exe, is_window_still_alive,
-    resolve_game_name, GameLists, UNKNOWN_EXE_NAME,
+    current_process_ram_mb, find_active_game_window, add_to_ignore_list, is_user_forced_exe,
+    is_user_ignored_exe, resolve_game_name, GameLists, UNKNOWN_EXE_NAME,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket, LaneStatus};
 use lumaclip_buffer::{
-    free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split, FinishedSpill,
-    GopChunk, GopSpillIter, ReplayOrder, ReplaySnapshot, RingWriter, SpillReadFailure,
-    SpillWriter, StoredAudioPacket, StoredVideoPacket,
+    drive_name, free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split,
+    why_not_written, FinishedSpill, GopChunk, GopSpillIter, ReplayOrder, ReplaySnapshot,
+    RingSnapshotter, SpillReadFailure, SpillWriter, StoredAudioPacket, StoredVideoPacket,
 };
 use crate::game_detect::{still_looks_like_a_game, GameQualifier};
 use lumaclip_capture::{
@@ -50,8 +59,7 @@ use lumaclip_capture::{
 };
 use lumaclip_core::{
     AppConfig, CaptureMode, ClipCatalog, ClipRecord, ColorSpaceEpoch, DaemonTelemetry,
-    HdrLightStats, HighlightMarker, LumaClipPaths, MarkerKind, RecorderHealth, RecorderState,
-    ResolutionPreset,
+    HdrLightStats, HighlightMarker, LumaClipPaths, MarkerKind, RecorderState, ResolutionPreset,
     RingStorageMode, SaveInProgress, SaveKind, SessionGap, TidyReceipt,
 };
 use crate::health::{judge, Vitals};

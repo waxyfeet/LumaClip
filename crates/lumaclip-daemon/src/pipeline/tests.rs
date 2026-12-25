@@ -1,4 +1,6 @@
+use super::handle::*;
 use super::*;
+use crate::health::problem;
 use lumaclip_core::LumaClipPaths;
 
 #[test]
@@ -132,7 +134,11 @@ fn recorder_handle_respects_replay_enabled_false_with_zero_threads() {
     let mut cfg = AppConfig::default_with_clips_dir(clips);
     cfg.replay_enabled = false;
 
-    let (tx, _rx) = std::sync::mpsc::channel();
+    // Left behind when the power failed.
+    std::fs::write(&paths.ring_file, b"an old replay").unwrap();
+    let old_replay = paths.ring_file.clone();
+
+    let (tx, rx) = std::sync::mpsc::channel();
     let rec = RecorderHandle::start(paths, cfg, Some(tx)).expect("start with replay_enabled=false");
     let tel = rec.telemetry_snapshot();
     assert_eq!(tel.state, RecorderState::Off);
@@ -141,11 +147,33 @@ fn recorder_handle_respects_replay_enabled_false_with_zero_threads() {
     assert_eq!(tel.height, 0);
     assert_eq!(tel.buffered_secs, 0);
 
-    let err = rec.save_replay_blocking(Some(5)).unwrap_err();
-    assert!(err.to_string().contains("OFF"));
-    assert!(rec.drop_marker(None).is_err());
-    assert!(rec.toggle_manual_record().is_err());
-    assert!(rec.set_paused(true).is_err());
+    let says_it_is_off = |answer: Result<()>| {
+        assert_eq!(answer.unwrap_err().to_string(), "Instant Replay is off.");
+    };
+    says_it_is_off(rec.save_replay_blocking(Some(5)).map(drop));
+    says_it_is_off(rec.take_screenshot_blocking().map(drop));
+    says_it_is_off(rec.proof_clip_blocking(10).map(drop));
+    says_it_is_off(rec.drop_marker(None));
+    says_it_is_off(rec.toggle_manual_record());
+    says_it_is_off(rec.set_paused(true));
+    says_it_is_off(rec.pause_until_next_game());
+    says_it_is_off(rec.restart());
+    says_it_is_off(rec.trial_recording(true));
+    // The page closes: there is nothing to end, and nothing to complain about.
+    rec.trial_recording(false).unwrap();
+    // A key has no other place for the answer than a balloon.
+    rec.send_save_replay(None);
+    let told: Vec<_> = rx.try_iter().collect();
+    assert!(
+        matches!(&told[..], [DaemonUiEvent::NothingToSave { message }] if message == "Instant Replay is off."),
+        "{told:?}"
+    );
+    // Nobody needs the old replay any more, and it is large.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while old_replay.exists() {
+        assert!(Instant::now() < deadline, "the old replay is still there");
+        thread::sleep(Duration::from_millis(5));
+    }
 
     rec.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -193,8 +221,7 @@ fn game_only_standby_default_and_capture_test_clip_roundtrip() {
         PipelineCommand::CaptureTestClip { secs: 3, .. }
     ));
 
-    // Without an NVIDIA GPU the pipeline thread cannot start; it now reports that honestly
-    // (recorder OFF) instead of pretending to be armed, so the live part is skipped there.
+    // Without an NVIDIA GPU the pipeline thread cannot start, so the live part is skipped.
     if GpuDeviceContext::create_nvidia().is_err() {
         eprintln!("skipping live standby roundtrip: no NVIDIA GPU in this session");
         let _ = std::fs::remove_dir_all(&root);
@@ -219,7 +246,7 @@ fn game_only_standby_default_and_capture_test_clip_roundtrip() {
     let can_capture_desktop = GpuDeviceContext::create_nvidia()
         .and_then(|g| DxgiOutputCapturer::new(g, cfg.video.monitor_index, cfg.video.capture_cursor))
         .is_ok();
-    if can_capture_desktop {
+    if can_capture_desktop && !a_private_window_can_be_seen(&cfg) {
         let (clip_id, path_str) = rec
             .capture_test_clip_blocking(1)
             .expect("capture_test_clip_blocking(1)");
@@ -244,96 +271,34 @@ fn game_only_standby_default_and_capture_test_clip_roundtrip() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Live GPU test (skipped without an NVIDIA one): without a game and without the desktop
+/// there is nothing to record, and the key says so.
 #[test]
-fn manual_record_blocked_in_game_only_standby_and_finalize_cleans_up() {
-    assert!(!can_start_manual_recording(false, false));
-    assert!(can_start_manual_recording(true, false));
-    assert!(can_start_manual_recording(false, true));
-    assert!(can_start_manual_recording(true, true));
-
-    let root = std::env::temp_dir().join(format!("lumaclip_w5_manual_{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&root).unwrap();
-    let clips = root.join("Clips");
-    std::fs::create_dir_all(&clips).unwrap();
-    let paths = LumaClipPaths {
-        config_dir: root.clone(),
-        data_dir: root.clone(),
-        cache_dir: root.clone(),
-        default_clips_dir: clips.clone(),
-        config_file: root.join("config.toml"),
-        db_file: root.join("clips.db"),
-        ring_file: root.join("ring.luma"),
-        thumbnails_dir: root.join("thumbs"),
-        previews_dir: root.join("previews"),
-    };
-
-    let mut cfg = AppConfig::default_with_clips_dir(clips);
-    cfg.buffer.storage_mode = RingStorageMode::RamOnly;
-
-    // Verify finalize_manual_recording resets flag, emits ManualRecordToggled(false),
-    // and removes an empty spill file cleanly.
-    let spill_path = root.join("manual_test.luma");
-    let spill = SpillWriter::create(&spill_path).unwrap();
-    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
-    let ui_notifier = UiNotifier::new(Some(ui_tx));
-    let mut gop_counter = 0u64;
-    let (gop_tx, _gop_rx) = bounded::<Arc<GopChunk>>(8);
-    let dropped_gops = Arc::new(AtomicU64::new(0));
-    let mut manual_recording = true;
-    let mut manual_spill = Some(spill);
-    let mut save_workers = Vec::new();
-    finalize_manual_recording(
-        None,
-        &mut gop_counter,
-        &gop_tx,
-        &dropped_gops,
-        &cfg,
-        &paths,
-        &mut manual_recording,
-        &mut manual_spill,
-        "Elden Ring".into(),
-        "eldenring.exe".into(),
-        &ui_notifier,
-        &mut save_workers,
-        true,
-    );
-    assert!(!manual_recording);
-    assert!(manual_spill.is_none());
-    for worker in save_workers {
-        worker.join().unwrap();
-    }
-    assert!(!spill_path.exists());
-    assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        DaemonUiEvent::ManualRecordToggled { recording: false }
-    ));
-
-    // Verify ToggleManualRecord while in Game-Only Standby emits PipelineError and stays Idle
-    // (needs a running pipeline thread, i.e. an NVIDIA GPU).
+fn a_recording_that_cannot_start_says_why_and_leaves_no_file() {
     if GpuDeviceContext::create_nvidia().is_err() {
-        eprintln!("skipping live standby check: no NVIDIA GPU in this session");
-        let _ = std::fs::remove_dir_all(&root);
+        eprintln!("skipping: no NVIDIA GPU in this session");
         return;
     }
+    let (root, paths, mut cfg) = temp_paths("no_recording");
+    cfg.buffer.storage_mode = RingStorageMode::RamOnly;
     let (tx, rx) = std::sync::mpsc::channel();
     let rec = RecorderHandle::start(paths, cfg, Some(tx)).expect("start in standby");
     std::thread::sleep(Duration::from_millis(350));
     if rec.telemetry_snapshot().active_game.is_none() {
         rec.toggle_manual_record().unwrap();
-        let ev = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("expected PipelineError when toggling manual record in standby");
-        match ev {
-            DaemonUiEvent::PipelineError { message } => {
-                assert!(message.contains("No active game detected"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let message = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left).expect("the key was not answered") {
+                DaemonUiEvent::PipelineError { message } => break message,
+                DaemonUiEvent::StatusChanged => {}
+                other => panic!("unexpected event: {other:?}"),
             }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        std::thread::sleep(Duration::from_millis(200));
+        };
+        assert!(message.starts_with("The recording did not start: no game is being recorded."), "{message}");
+        assert!(message.contains("\"Record the desktop too\""), "{message}");
         let tel = rec.telemetry_snapshot();
-        assert_eq!(tel.state, RecorderState::Idle);
-        assert_eq!(tel.width, 0);
-        assert_eq!(tel.height, 0);
+        assert_eq!((tel.state, tel.width, tel.height), (RecorderState::Idle, 0, 0));
         let has_manual_spill = std::fs::read_dir(&root)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -352,6 +317,14 @@ pub(super) fn elden_ring() -> Footage {
         game_exe: "eldenring.exe".into(),
         ..Default::default()
     }
+}
+
+/// Whether the recorder would refuse to record this PC's screen now. The tests that record
+/// it for a moment are skipped then: nobody can say when it is over.
+fn a_private_window_can_be_seen(cfg: &AppConfig) -> bool {
+    use windows::Win32::Foundation::RECT;
+    let everywhere = RECT { left: -32_000, top: -32_000, right: 32_000, bottom: 32_000 };
+    crate::game_detect::private_window_in(everywhere, &cfg.privacy).is_some()
 }
 
 pub(super) fn temp_paths(tag: &str) -> (PathBuf, LumaClipPaths, AppConfig) {
@@ -387,7 +360,7 @@ fn save_replay_includes_the_in_progress_gop() {
     let can_capture_desktop = GpuDeviceContext::create_nvidia()
         .and_then(|g| DxgiOutputCapturer::new(g, cfg.video.monitor_index, cfg.video.capture_cursor))
         .is_ok();
-    if !can_capture_desktop {
+    if !can_capture_desktop || a_private_window_can_be_seen(&cfg) {
         eprintln!("skipping: NVIDIA desktop capture is not available in this session");
         let _ = std::fs::remove_dir_all(&root);
         return;
@@ -437,7 +410,7 @@ fn a_screenshot_is_taken_from_the_live_capture() {
     let can_capture_desktop = GpuDeviceContext::create_nvidia()
         .and_then(|g| DxgiOutputCapturer::new(g, cfg.video.monitor_index, cfg.video.capture_cursor))
         .is_ok();
-    if !can_capture_desktop {
+    if !can_capture_desktop || a_private_window_can_be_seen(&cfg) {
         eprintln!("skipping: NVIDIA desktop capture is not available in this session");
         let _ = std::fs::remove_dir_all(&root);
         return;
@@ -561,22 +534,39 @@ fn dead_pipeline_thread_is_reaped_and_live_one_is_left_alone() {
 }
 
 #[test]
-fn mark_pipeline_dead_reports_an_unarmed_recorder() {
-    let tel = RwLock::new(DaemonTelemetry {
+fn a_recorder_that_died_has_stopped_and_is_not_switched_off() {
+    let (root, paths, mut cfg) = temp_paths("died");
+    cfg.replay_enabled = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rec = RecorderHandle::start(paths, cfg, Some(tx)).unwrap();
+    *rec.telemetry.write() = DaemonTelemetry {
         state: RecorderState::Buffering,
         replay_enabled: true,
         active_game: Some("Elden Ring".into()),
         width: 3840,
         height: 2160,
         buffered_secs: 42,
+        hotkey_warnings: vec!["Alt+F10 is taken".into()],
         ..Default::default()
-    });
-    mark_pipeline_dead(&tel);
-    let t = tel.read();
-    assert_eq!(t.state, RecorderState::Off);
-    assert!(!t.replay_enabled);
+    };
+    let why = || problem("no_card", "", "There is no graphics card.", None);
+
+    // Whoever stops it has the last word.
+    mark_pipeline_dead(&rec.shared, &AtomicBool::new(true), why());
+    assert_eq!(rec.telemetry_snapshot().buffered_secs, 42);
+
+    mark_pipeline_dead(&rec.shared, &AtomicBool::new(false), why());
+    let t = rec.telemetry_snapshot();
+    assert_eq!((t.state, t.replay_enabled), (RecorderState::Idle, true));
     assert_eq!(t.active_game, None);
     assert_eq!((t.width, t.height, t.buffered_secs), (0, 0, 0));
+    assert_eq!(t.hotkey_warnings.len(), 1);
+    assert_eq!((t.health.lamp, t.health.title.as_str()), (lumaclip_core::Lamp::Stopped, "Not recording"));
+    assert_eq!(t.health.problems[0].code, "no_card");
+    assert!(matches!(rx.try_recv(), Ok(DaemonUiEvent::StatusChanged)));
+
+    rec.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Regression: the spill file is the only copy of a manual recording and used to be deleted
@@ -914,69 +904,6 @@ fn a_manual_recording_that_saves_names_its_clip_and_lets_the_spill_go() {
     assert!(!spill_path.exists(), "the footage is in the clip now");
     let catalog = ClipCatalog::open(&paths.db_file).unwrap();
     assert!(catalog.get_clip(&clip).unwrap().expect("clip in the library").file_path.is_file());
-}
-
-#[test]
-fn stale_ring_removal_never_deletes_the_active_ring_under_another_spelling() {
-    let dir = std::env::temp_dir().join(format!("lumaclip_ringrm_{}", Uuid::new_v4()));
-    let other = dir.join("Other");
-    std::fs::create_dir_all(&other).unwrap();
-    let ring = dir.join("ring.luma");
-    std::fs::write(&ring, b"live").unwrap();
-
-    // Same file, different spelling: must survive.
-    let respelled = dir.join("Other").join("..").join("RING.LUMA");
-    assert!(remove_stale_ring_file(&respelled, Some(&ring)));
-    assert!(ring.exists(), "the active ring was deleted");
-
-    // A genuinely different file is removed; a missing one is a no-op.
-    let old = other.join("ring.luma");
-    std::fs::write(&old, b"old").unwrap();
-    assert!(remove_stale_ring_file(&old, Some(&ring)));
-    assert!(!old.exists() && ring.exists());
-    assert!(remove_stale_ring_file(&old, Some(&ring)));
-    // RAM mode (no active disk ring): the old file goes.
-    assert!(remove_stale_ring_file(&ring, None));
-    assert!(!ring.exists());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn encoder_retries_back_off_after_repeated_failures() {
-    let ms = |n| encoder_retry_delay(n).as_millis();
-    assert_eq!((ms(1), ms(2)), (0, 0), "the first failures retry immediately");
-    assert_eq!((ms(3), ms(4), ms(5), ms(8), ms(500)), (250, 500, 1000, 5000, 5000));
-
-    // The user is told exactly once, not on every failed frame.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let ui = UiNotifier::new(Some(tx));
-    let mut failures = 0u32;
-    let mut retry_at = Instant::now();
-    for _ in 0..20 {
-        note_encoder_failure(&mut failures, &mut retry_at, &ui, "boom");
-    }
-    let notices = rx
-        .try_iter()
-        .filter(|e| matches!(e, DaemonUiEvent::PipelineError { .. }))
-        .count();
-    assert_eq!(notices, 1);
-    assert!(retry_at > Instant::now());
-}
-
-#[test]
-fn manual_spill_goes_to_the_temporary_buffer_folder_when_one_is_set() {
-    let (root, paths, mut cfg) = temp_paths("spill_dir");
-    assert_eq!(manual_spill_dir(&cfg, &paths), paths.cache_dir);
-
-    let buffer_dir = root.join("buffer-drive");
-    std::fs::create_dir_all(&buffer_dir).unwrap();
-    cfg.buffer.ring_dir = Some(buffer_dir.clone());
-    assert_eq!(manual_spill_dir(&cfg, &paths), buffer_dir);
-
-    // A configured folder that does not exist (drive unplugged) falls back to the cache.
-    cfg.buffer.ring_dir = Some(root.join("missing-drive"));
-    assert_eq!(manual_spill_dir(&cfg, &paths), paths.cache_dir);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

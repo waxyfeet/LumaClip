@@ -562,7 +562,7 @@ fn ex_style(hwnd: HWND) -> u32 {
 
 /// Windows answers this from its own memory for windows of other programs, so a program
 /// that hangs does not hold anything up.
-fn window_title(hwnd: HWND) -> String {
+pub(crate) fn window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 512];
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..len.min(buf.len())])
@@ -1294,8 +1294,10 @@ impl NotAGame {
     /// For the user, about a program that fills the screen.
     fn sentence(self, name: &str) -> String {
         match self {
-            NotAGame::Private => format!("Privacy Guard hides {name}."),
-            NotAGame::Ignored => format!("{name} is on your list of apps that are not games."),
+            NotAGame::Private => {
+                format!("{name} is on your list \"Leave the picture out while these are in front\".")
+            }
+            NotAGame::Ignored => format!("{name} is on your list \"Never record these games\"."),
             NotAGame::PartOfWindows => format!("{name} is a part of Windows."),
             NotAGame::Nameless => "Windows does not say which program this is.".into(),
             NotAGame::Launcher => format!("{name} starts a game. The game itself is not open yet."),
@@ -1426,6 +1428,19 @@ fn expand_short_path(path: String) -> String {
         return path; // gone, or no access: keep what Windows reported
     }
     String::from_utf16_lossy(&buf[..len])
+}
+
+/// Whether nothing beside this window can be seen on its monitor.
+pub(crate) fn fills_its_screen(hwnd: HWND) -> bool {
+    size_and_placement(hwnd).2 == Placement::FullScreen
+}
+
+/// Whether the window in front is one that Privacy Guard hides.
+pub(crate) fn a_private_window_is_in_front(privacy: &PrivacyGuardConfig) -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    program_of(hwnd).is_some_and(|program| {
+        private_name(privacy, &program.exe_name, &window_title(hwnd)).is_some()
+    })
 }
 
 fn size_and_placement(hwnd: HWND) -> (i32, i32, Placement) {

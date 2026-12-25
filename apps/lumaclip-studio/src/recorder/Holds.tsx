@@ -39,7 +39,7 @@ export function Holds({ health, report, paused }: HoldsProps) {
         <div>
           {closed ? (
             <>
-              <p className="soft">It stays until the next game starts.</p>
+              <p className="soft">It stays for half an hour, or until the next game starts.</p>
               <button type="button" className="btn main" onClick={() => void saveNow()}>
                 Save last {ready}
                 {key && <kbd>{keyCap(key)}</kbd>}

@@ -111,6 +111,10 @@ fn take_back_what_the_page_said(recorder: &RecorderHandle, open_clip: &Mutex<Opt
     // The clip in the editor may be deleted and tidied away again.
     *open_clip.lock().unwrap_or_else(PoisonError::into_inner) = None;
     recorder.thumbnails.set_library_visible(false);
+    // The test of the first start records the desktop only for whoever looks at it.
+    if let Err(e) = recorder.trial_recording(false) {
+        tracing::warn!("The test recording ends later: {e:#}");
+    }
     // Settings was listening for a new key.
     if keys::are_let_go() {
         recorder.set_hotkeys_suspended(false);
@@ -392,28 +396,11 @@ fn covered(ours: Area, front: Area, edge: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumaclip_core::{AppConfig, LumaClipPaths};
     use lumaclip_daemon::DaemonUiEvent;
 
     #[test]
     fn a_window_that_is_gone_holds_neither_a_clip_nor_the_keys() {
-        let dir = std::env::temp_dir().join(format!("lumaclip_page_{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let paths = LumaClipPaths {
-            config_dir: dir.clone(),
-            data_dir: dir.clone(),
-            cache_dir: dir.join("cache"),
-            default_clips_dir: dir.join("Clips"),
-            config_file: dir.join("config.toml"),
-            db_file: dir.join("clips.db"),
-            ring_file: dir.join("ring.luma"),
-            thumbnails_dir: dir.join("thumbnails"),
-            previews_dir: dir.join("previews"),
-        };
-        let mut settings = AppConfig::default_with_clips_dir(paths.default_clips_dir.clone());
-        settings.replay_enabled = false;
-        let (events, heard) = std::sync::mpsc::channel();
-        let recorder = RecorderHandle::start(paths, settings, Some(events)).unwrap();
+        let (recorder, heard, dir) = crate::tests::recorder_that_is_off();
         let keys_came_back = || {
             heard.try_iter().any(|event| matches!(event, DaemonUiEvent::HotkeysSuspended { suspended: false }))
         };

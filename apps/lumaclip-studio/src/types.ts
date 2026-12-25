@@ -333,6 +333,8 @@ export type RecorderUiEvent =
       duration_ms: number;
       /** What the user should know about this clip ("without your voice"). */
       notes: string[];
+      /** It is of the test at the first start, and only shows the desktop. */
+      trial: boolean;
     }
   /** A save was asked for and there was nothing to save; `message` says why. */
   | { kind: "nothing_to_save"; message: string }

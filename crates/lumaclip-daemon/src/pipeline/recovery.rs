@@ -286,7 +286,8 @@ pub(super) fn recover_contents(
 
 fn announce(ui: &UiNotifier, clips: &[SavedClip], game_name: &str, lost_ms: u64, kept_in: Option<&Path>) {
     if let Some(first) = clips.first() {
-        ui.notify(first.announcement(game_name, notes::on_a_found_recording(clips, lost_ms, kept_in)));
+        let notes = notes::on_a_found_recording(clips, lost_ms, kept_in);
+        ui.notify(first.announcement(game_name, notes, false));
     }
 }
 

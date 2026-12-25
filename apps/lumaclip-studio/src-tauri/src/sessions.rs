@@ -101,6 +101,14 @@ fn look(status: &DaemonTelemetry, still_runs: impl FnOnce() -> Option<Game>) -> 
 
 /// "Hidden while 1Password is on screen", told afterwards.
 fn why_hidden(title: &str) -> String {
+    let others = [
+        ("Windows is locked", "Windows was locked"),
+        (" is in the background", "The game was in the background"),
+        (" does not fill the screen", "The game did not fill the screen"),
+    ];
+    if let Some((_, why)) = others.iter().find(|(ending, _)| title.ends_with(ending)) {
+        return (*why).into();
+    }
     match title.strip_prefix("Hidden while ").and_then(|rest| rest.strip_suffix(" is on screen")) {
         Some(app) => match app.strip_prefix("a ") {
             Some(unnamed) => format!("A {unnamed} was on screen"),
@@ -620,6 +628,13 @@ mod tests {
             seen(Facts { private_window: Some("a private window".into()), ..capturing() }),
             but("A private window was on screen")
         );
+        for (hidden, why) in [
+            (Facts { locked: true, ..capturing() }, "Windows was locked"),
+            (Facts { in_background: true, ..capturing() }, "The game was in the background"),
+            (Facts { in_a_window: true, ..capturing() }, "The game did not fill the screen"),
+        ] {
+            assert_eq!(seen(hidden), but(why));
+        }
         for broken in [
             Facts { since_frame: Some(Duration::from_secs(4)), ..capturing() },
             Facts { since_piece: Some(Duration::from_secs(20)), ..capturing() },

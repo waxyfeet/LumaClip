@@ -180,17 +180,15 @@ pub(crate) fn act(action: i32, recorder: &Arc<RecorderHandle>, notices: &Sender<
         HK_SAVE_REPLAY => recorder.send_save_replay(None),
         HK_SAVE_LAST_30 => recorder.send_save_replay(Some(crate::tray_menu::SHORT_SECS)),
         HK_TAKE_SCREENSHOT => recorder.send_take_screenshot(),
-        HK_DROP_MARKER | HK_MANUAL_REC => {
-            let status = recorder.telemetry_snapshot();
-            if let Some(message) = refusal(action, status.state, recording(&status)) {
-                return refuse(message);
+        // A recorder that runs says itself why it cannot.
+        HK_DROP_MARKER => {
+            if let Err(e) = recorder.drop_marker(None) {
+                refuse(format!("No moment was marked: {e:#}"));
             }
-            let sent = match action {
-                HK_DROP_MARKER => recorder.drop_marker(None),
-                _ => recorder.toggle_manual_record(),
-            };
-            if sent.is_err() {
-                refuse(refusal(action, RecorderState::Off, false).unwrap_or_default());
+        }
+        HK_MANUAL_REC => {
+            if let Err(e) = recorder.toggle_manual_record() {
+                refuse(format!("The recording did not start: {e:#}"));
             }
         }
         HK_TOGGLE_REPLAY => {
@@ -218,28 +216,6 @@ pub(crate) fn in_background(
         });
 }
 
-/// Why this key would do nothing now, in the words of the balloon. `None`: hand it to the
-/// recorder, which answers the rest itself.
-fn refusal(action: i32, state: RecorderState, recording: bool) -> Option<String> {
-    let why = match state {
-        RecorderState::Off => "Instant Replay is off. Turn it on first.",
-        RecorderState::Paused => {
-            "LumaClip is off until the next game. Choose \"Record again\" in its menu next to the clock first."
-        }
-        RecorderState::PrivacyBlanked => "a private window is on screen, so nothing is recorded.",
-        RecorderState::Idle => "no game is being recorded.",
-        RecorderState::Buffering | RecorderState::ManualRecording => return None,
-    };
-    match action {
-        HK_DROP_MARKER => Some(format!("Nothing to mark: {why}")),
-        // One that is running can always be stopped.
-        HK_MANUAL_REC if !recording && state != RecorderState::Idle => {
-            Some(format!("The recording did not start: {why}"))
-        }
-        _ => None,
-    }
-}
-
 /// What the balloon says when there is no key to save with: the same as Settings. The
 /// warnings name the action first.
 fn save_key_notice(warnings: &[String]) -> Option<String> {
@@ -257,21 +233,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_key_that_would_do_nothing_says_why() {
-        let mark = |state| refusal(HK_DROP_MARKER, state, false);
-        let record = |state| refusal(HK_MANUAL_REC, state, false);
-        assert_eq!(mark(RecorderState::Buffering), None);
-        assert_eq!(record(RecorderState::Buffering), None);
-        assert_eq!(
-            record(RecorderState::Off).as_deref(),
-            Some("The recording did not start: Instant Replay is off. Turn it on first.")
-        );
-        assert!(record(RecorderState::Paused).unwrap().contains("Record again"));
-        assert!(record(RecorderState::PrivacyBlanked).is_some());
-        for state in [RecorderState::Off, RecorderState::Idle, RecorderState::Paused] {
-            assert!(mark(state).unwrap().starts_with("Nothing to mark: "));
+    fn a_key_that_can_do_nothing_says_why() {
+        let (recorder, _events, dir) = crate::tests::recorder_that_is_off();
+        let (notices, said) = std::sync::mpsc::channel();
+        for (key, answer) in [
+            (HK_DROP_MARKER, "No moment was marked: Instant Replay is off."),
+            (HK_MANUAL_REC, "The recording did not start: Instant Replay is off."),
+        ] {
+            act(key, &recorder, &notices);
+            let said: Vec<_> = said.try_iter().collect();
+            assert!(
+                matches!(&said[..], [DaemonUiEvent::PipelineError { message }] if message == answer),
+                "{said:?}"
+            );
         }
-        assert_eq!(record(RecorderState::Idle), None, "the recorder says itself that no game runs");
+        drop(recorder);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -292,13 +269,6 @@ mod tests {
         for state in [Paused, PrivacyBlanked] {
             assert!(sign(state, None, true), "{state:?}: it goes on afterwards");
             assert!(!sign(state, None, false));
-        }
-    }
-
-    #[test]
-    fn a_recording_can_be_stopped_whatever_the_recorder_is_doing() {
-        for state in [RecorderState::Paused, RecorderState::PrivacyBlanked, RecorderState::Off] {
-            assert_eq!(refusal(HK_MANUAL_REC, state, true), None, "{state:?}");
         }
     }
 
