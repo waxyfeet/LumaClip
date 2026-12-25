@@ -155,7 +155,11 @@ mod tests {
     #[test]
     fn other_programs_get_the_files_themselves() {
         let _ole = Ole::start().unwrap();
-        let dir = std::env::temp_dir().join(format!("lumaclip_drag_{}", Uuid::new_v4()));
+        // The shell tells the long name of a folder. The one for temporary files is often
+        // known by its short one.
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let temp = PathBuf::from(temp.to_string_lossy().trim_start_matches(r"\\?\"));
+        let dir = temp.join(format!("lumaclip_drag_{}", Uuid::new_v4()));
         let files: Vec<PathBuf> = ["Clips/Größe & 100%.mp4", "Clips/ドラゴン.mp4", "Older clips/one.mp4"]
             .iter()
             .map(|name| dir.join(name.replace('/', "\\")))

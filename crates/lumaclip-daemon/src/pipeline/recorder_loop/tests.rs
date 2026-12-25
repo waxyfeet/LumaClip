@@ -35,11 +35,12 @@ impl Stage {
     }
 
     /// The windows as they are now, and what the recorder makes of them. It does not get as
-    /// far as a camera.
+    /// far as a graphics card, which not every PC has: none is asked for so soon after a
+    /// private window.
     fn see(&mut self, look: Look) {
         let now = Instant::now();
         self.recorder.saw(look);
-        self.recorder.retry.not_yet(Duration::from_secs(3600), now);
+        self.recorder.private_seen_at = Some(now);
         self.recorder.settle(now);
     }
 

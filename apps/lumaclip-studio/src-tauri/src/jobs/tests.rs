@@ -333,6 +333,20 @@ impl Bench {
         Some(self.enter(id, 10))
     }
 
+    /// The same for a job that encodes. `None` as well where no NVIDIA card can do that.
+    fn film_to_encode(&self, id: &str) -> Option<ClipRecord> {
+        let clip = self.film(id)?;
+        let made = Command::new(resolve_ffmpeg_binary(None).ok()?)
+            .args(["-loglevel", "quiet", "-f", "lavfi", "-i", "testsrc2=size=320x180:duration=0.1"])
+            .args(["-c:v", "h264_nvenc", "-f", "null", "-"])
+            .status();
+        if !made.is_ok_and(|status| status.success()) {
+            eprintln!("skipping: no NVIDIA encoder");
+            return None;
+        }
+        Some(clip)
+    }
+
     fn ask(&self, request: JobRequest) -> Result<String, String> {
         Ok(self.queue.add(new_job(&self.desk, request)?)?.id)
     }
@@ -739,7 +753,7 @@ fn what_cannot_work_is_refused_at_once() {
 #[test]
 fn a_file_for_elsewhere_has_the_part_and_the_name_of_the_clip() {
     let bench = Bench::new();
-    let Some(clip) = bench.film("escape") else { return };
+    let Some(clip) = bench.film_to_encode("escape") else { return };
     let before = std::fs::read(&clip.file_path).unwrap();
     let edit = Some(an_edit(&clip));
     let save = |keep_hdr| JobRequest::SaveFile {
@@ -765,7 +779,7 @@ fn a_file_for_elsewhere_has_the_part_and_the_name_of_the_clip() {
 #[test]
 fn a_new_clip_knows_where_it_came_from_and_has_its_tracks_apart() {
     let bench = Bench::new();
-    let Some(mut clip) = bench.film("escape") else { return };
+    let Some(mut clip) = bench.film_to_encode("escape") else { return };
     // Kept with the clip, and not sent along.
     let mut edit = an_edit(&clip);
     edit.tracks[1].muted = false;
@@ -792,7 +806,7 @@ fn a_new_clip_knows_where_it_came_from_and_has_its_tracks_apart() {
 #[test]
 fn the_edit_becomes_the_recording() {
     let bench = Bench::new();
-    let Some(mut clip) = bench.film("escape") else { return };
+    let Some(mut clip) = bench.film_to_encode("escape") else { return };
     let edit = an_edit(&clip);
     clip.edit = Some(json!(edit));
     bench.catalogue().insert_clip(&clip).unwrap();
@@ -904,7 +918,7 @@ fn the_editor_lets_go_of_a_recording_that_is_replaced_and_goes_on_with_the_new_o
 #[test]
 fn a_job_that_waits_does_not_cut_a_recording_that_was_replaced() {
     let bench = Bench::new();
-    let Some(clip) = bench.film("escape") else { return };
+    let Some(clip) = bench.film_to_encode("escape") else { return };
     let edit = an_edit(&clip);
     let request = JobRequest::ReplaceOriginal { clip_id: "escape".into(), edit, keep_hdr: true };
     let replacing = bench.ask(request).unwrap();

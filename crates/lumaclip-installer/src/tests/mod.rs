@@ -26,7 +26,11 @@ struct TestDir(PathBuf);
 
 impl TestDir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("lumaclip_setup_{name}_{}", std::process::id()));
+        // Windows' shortcuts tell the long name of a folder. The one for temporary files is
+        // often known by its short one.
+        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let temp = PathBuf::from(temp.to_string_lossy().trim_start_matches(r"\\?\"));
+        let dir = temp.join(format!("lumaclip_setup_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
