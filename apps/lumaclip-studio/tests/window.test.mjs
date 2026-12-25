@@ -8,7 +8,6 @@ const m = await loadWindow(`
   export { JobButton } from "./kit/controls";
   export { startKeys } from "./kit/keys";
   export { JobsButton } from "./kit/TopBar";
-  export { Menu } from "./kit/Popover";
   export { copyRecordings } from "./library/actions";
   export { Evening } from "./library/Evening";
   export { blocks, goTo, memory, move, openPile, pick, place, settle } from "./library/place";
@@ -200,6 +199,32 @@ test("a clip that cannot be reached is not copied, and that is said", async () =
   eq(await copyFiles(3, there, away, moved), "3 recordings on the clipboard, as files.");
   eq(await copyFiles(2, there, away, moved), "2 recordings on the clipboard, as files. 1 could not be reached.");
   eq(await copyFiles(1, there, away, moved), "1 recording on the clipboard, as a file. 2 could not be reached.");
+});
+
+test("a name that is being typed is still there when a new clip moves its card on", async () => {
+  // As many as are put on the page together: with one more the last card moves to the next block.
+  const all = Array.from({ length: COLUMNS * 4 }, (_, i) => clip(`c${i}`, 50 - i));
+  const { id } = all.at(-1);
+  openLibrary(...all);
+  const field = () => {
+    m.move({ naming: id });
+    cards.again();
+    return cards.find("input")[0].props;
+  };
+  const press = async (key) => {
+    page.press(key, { target: new HTMLInputElement() });
+    await settled();
+  };
+  eq(field().defaultValue, "");
+  field().onChange({ target: { value: "Boss fi" } });
+  m.library.set((l) => ({ ...l, clips: [clip("new", 55), ...l.clips] }));
+  eq(field().defaultValue, "Boss fi");
+  await press("Enter");
+  same(told("rename_clip"), [{ clipId: id, title: "Boss fi" }]);
+  field().onChange({ target: { value: "Something else" } });
+  await press("Escape");
+  eq(field().defaultValue, "Boss fi", "what was given up does not come back");
+  eq(told("rename_clip").length, 1);
 });
 
 const job = (id, state, more = {}) => ({
