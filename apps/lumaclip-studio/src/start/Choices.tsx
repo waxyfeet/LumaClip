@@ -5,9 +5,9 @@ import { Switch } from "../kit/controls";
 import { Icon } from "../kit/icons";
 import { toastError } from "../state/toasts";
 import { useForm } from "../settings/form";
-import { useOutlook } from "../settings/StoragePart";
 import { namesOf } from "../settings/RecordingPart";
-import type { AppConfig, AudioDeviceInfo } from "../types";
+import { limitText } from "../settings/words";
+import type { AppConfig, AudioDeviceInfo, StorageOutlook } from "../types";
 import {
   FRAME_RATES,
   LENGTHS_SECS,
@@ -80,9 +80,11 @@ interface ChoicesProps {
   /** Lines of the screen that is recorded; null while it is not known. */
   screenHeight: number | null;
   microphones: readonly AudioDeviceInfo[];
+  /** What the limit means for the clips there are; null while it is being worked out. */
+  outlook: StorageOutlook | null;
 }
 
-export function Choices({ part, screenHeight, microphones }: ChoicesProps) {
+export function Choices({ part, screenHeight, microphones, outlook }: ChoicesProps) {
   const { draft, change, autostart } = useForm();
   const { video, audio, buffer, privacy } = draft;
   const secs = buffer.replay_duration_secs;
@@ -176,7 +178,7 @@ export function Choices({ part, screenHeight, microphones }: ChoicesProps) {
         />
       );
     case "folder":
-      return <Folder />;
+      return <Folder freeBytes={outlook?.drive_free_bytes ?? null} />;
     case "limit":
       return (
         <Lines
@@ -190,7 +192,11 @@ export function Choices({ part, screenHeight, microphones }: ChoicesProps) {
               worth: `${Math.floor((gb * 1024 ** 3) / bytes(secs)).toLocaleString("en")} clips or more`,
             }))
             .concat({ value: 0, name: "No limit", worth: "until the drive is full" })}
-          note={`Counted with clips of ${lengthName(secs)}. A clip with a star is never touched and does not count.`}
+          note={
+            outlook && outlook.over_count > 0
+              ? `${limitText(outlook)}.`
+              : `Counted with clips of ${lengthName(secs)}. A clip with a star is never touched and does not count.`
+          }
         />
       );
     case "desktop":
@@ -257,9 +263,8 @@ export function Choices({ part, screenHeight, microphones }: ChoicesProps) {
 }
 
 /** Chosen in Windows' own dialog and not typed: it counts at once, and half a path would be made. */
-function Folder() {
-  const { draft, saved, change } = useForm();
-  const outlook = useOutlook(draft.buffer.max_unstarred_storage_gb, saved.buffer.clips_dir);
+function Folder({ freeBytes }: { freeBytes: number | null }) {
+  const { change } = useForm();
   const choose = async () => {
     try {
       const path = await pickClipsFolder();
@@ -274,7 +279,7 @@ function Folder() {
         <Icon name="folder" size={16} />
         Choose another folder
       </button>
-      {outlook?.drive_free_bytes != null && <span className="small soft">{roughSize(outlook.drive_free_bytes)} free there</span>}
+      {freeBytes !== null && <span className="small soft">{roughSize(freeBytes)} free there</span>}
     </div>
   );
 }

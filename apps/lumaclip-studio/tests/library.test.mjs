@@ -220,18 +220,23 @@ test("the sentence about the night is true for a short gap, many gaps and mostly
   eq(say(60 * min, [{ ms: 48 * min, reason: "Paused" }]), "Only 12 minutes of 1 hour were recorded: Paused.");
 });
 
+const GB = 1024 ** 3;
+const outlook = (over) => ({
+  used_bytes: 38 * GB, starred_bytes: 0, cap_bytes: 50 * GB, room_for: 41, next_ids: [], next_bytes: 0,
+  over_count: 0, over_bytes: 0, over_for_good: 0, for_good: null, elsewhere: 0, drive: "D:\\", drive_free_bytes: null,
+  ...over,
+});
+
 test("the storage rule is told in one sentence, from what is known", () => {
-  const GB = 1024 ** 3;
-  const outlook = (over) => ({ used_bytes: 38 * GB, starred_bytes: 0, cap_bytes: 50 * GB, room_for: 41, next_ids: [], next_bytes: 0, over_count: 0, over_bytes: 0, drive: "D:\\", drive_free_bytes: null, ...over });
   eq(words.usedText(outlook()), "38 of 50 GB");
   eq(words.usedText(outlook({ used_bytes: 0.42 * GB })), "0.4 of 50 GB");
   eq(words.usedText(outlook({ cap_bytes: 0 })), "38 GB");
   eq(words.ruleText(outlook()), "Room for about 40 more. Then the oldest clip without a star goes to the Recycle Bin.");
   eq(words.ruleText(outlook({ room_for: 7 })), "Room for about 7 more. Then the oldest clip without a star goes to the Recycle Bin.");
-  eq(words.ruleText(outlook({ room_for: 0 })), "It is full: at the next save the oldest clip without a star goes to the Recycle Bin.");
+  eq(words.ruleText(outlook({ room_for: 0 })), "It is full. At the next save the oldest clip without a star goes to the Recycle Bin.");
   eq(words.ruleText(outlook({ room_for: null })), "When it is full, the oldest clip without a star goes to the Recycle Bin.");
-  eq(words.ruleText(outlook({ over_count: 3, room_for: 0 })), "3 clips go at the next save.");
-  eq(words.ruleText(outlook({ over_count: 1, room_for: 0 })), "1 clip goes at the next save.");
+  eq(words.ruleText(outlook({ over_count: 3, room_for: 0 })), "At the next save 3 clips go to the Recycle Bin.");
+  eq(words.ruleText(outlook({ over_count: 1, room_for: 0 })), "At the next save 1 clip goes to the Recycle Bin.");
   eq(words.ruleText(outlook({ cap_bytes: 0, room_for: null })), "No limit is set.");
   eq(words.nextIsNear(outlook()), false);
   eq(words.nextIsNear(outlook({ used_bytes: 40 * GB })), true);
@@ -239,6 +244,31 @@ test("the storage rule is told in one sentence, from what is known", () => {
   eq(words.usedText(outlook({ used_bytes: 30 * GB, starred_bytes: 8 * GB, cap_bytes: 0 })), "38 GB", "without a limit all clips count");
   const tooNew = outlook({ used_bytes: 51 * GB, room_for: 0, next_ids: [] });
   eq(words.ruleText(tooNew), "It is full, but these clips are too new to go.");
+});
+
+test("it is said beforehand that clips are deleted for good, and why", () => {
+  const rule = (over) => words.ruleText(outlook(over));
+  const next = (over) => words.nextText(outlook(over));
+  eq(rule({ for_good: "no_bin" }), "Room for about 40 more. Then the oldest clip without a star is deleted for good: that drive has no Recycle Bin.");
+  eq(rule({ for_good: "nearly_full", room_for: 0 }), "It is full. At the next save the oldest clip without a star is deleted for good: the drive will be nearly full by then.");
+  const now = { for_good: "nearly_full", over_count: 3, over_for_good: 3 };
+  eq(rule(now), "At the next save 3 clips are deleted for good: the drive is nearly full.");
+  eq(rule({ ...now, over_for_good: 2 }), "At the next save 3 clips go, 2 of them for good: the drive is nearly full.");
+  eq(rule({ ...now, over_count: 1, over_for_good: 1 }), "At the next save 1 clip is deleted for good: the drive is nearly full.");
+
+  eq(next(), "When the limit is reached, the first of these goes to the Recycle Bin. Clips with a star stay.");
+  eq(next({ over_count: 1 }), "At the next save the first of these goes to the Recycle Bin. Clips with a star stay.");
+  eq(next(now), "At the next save the first 3 are deleted for good: the drive is nearly full. Clips with a star stay.");
+});
+
+test("the figures are about the drive that new clips go to, and say so when there are others", () => {
+  const other = outlook({ elsewhere: 2, starred_bytes: 2 * GB, for_good: "no_bin" });
+  eq(words.usedText(other), "38 of 50 GB on D:");
+  eq(words.usedText(outlook({ elsewhere: 2, cap_bytes: 0, drive: "\\\\nas\\clips\\" })), "38 GB on \\\\nas\\clips");
+  eq(
+    words.nextText(other),
+    "When the limit is reached, the first of these is deleted for good: that drive has no Recycle Bin. Clips with a star stay, and their 2.0 GB do not count. Clips on other drives stay as they are."
+  );
 });
 
 const tidied = (id, game, when, title = `${game} — made up`) => ({ id, title, game_name: game, recorded_at: at(when).toISOString(), file_size_bytes: 1000 });

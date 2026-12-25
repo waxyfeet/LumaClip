@@ -5,7 +5,9 @@ import { markOnboardingCompleted } from "../api";
 import { Lamp } from "../kit/Lamp";
 import { useKeys } from "../kit/keys";
 import { nameBefore, useMicrophones, useScreens } from "../settings/devices";
+import { whyForGood } from "../library/words";
 import { FormProvider, useSettingsForm, type Form } from "../settings/form";
+import { useOutlook } from "../settings/StoragePart";
 import { readConfig, useHardware } from "../state/config";
 import { startRecorderAgain, useHealth } from "../state/recorder";
 import { sentence, toastError } from "../state/toasts";
@@ -64,6 +66,8 @@ export function FirstStart() {
   });
   const { refused, running } = useSavedAtOnce(form, save, anew.current);
   const ffmpeg = useFfmpeg(form?.saved.ffmpeg_path ?? null);
+  const room = form?.saved.buffer;
+  const outlook = useOutlook(room?.max_unstarred_storage_gb ?? 0, room?.clips_dir ?? "");
 
   // Said and counted is the format that this card really records. What somebody has set
   // before stays: they have opened this page again.
@@ -118,6 +122,7 @@ export function FirstStart() {
   const said = sentences(draft, {
     microphone,
     startsWithWindows: draft.start_with_windows && !autostart?.blocked_by_windows,
+    forGood: outlook && whyForGood(outlook),
   });
   return (
     <FormProvider value={form}>
@@ -151,7 +156,12 @@ export function FirstStart() {
                   </p>
                   {mine && open && (
                     <div className="fs-choices">
-                      <Choices part={open} screenHeight={screen?.height ?? null} microphones={microphones ?? []} />
+                      <Choices
+                        part={open}
+                        screenHeight={screen?.height ?? null}
+                        microphones={microphones ?? []}
+                        outlook={outlook}
+                      />
                     </div>
                   )}
                 </section>

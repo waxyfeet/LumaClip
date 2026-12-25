@@ -100,9 +100,9 @@ export const markClipsReviewed = (clipIds: string[]) =>
 export const deleteClips = (clipIds: string[]) => invoke<DeleteBatch>("delete_clips", { clipIds });
 /** Says how many clips came back. */
 export const undoDelete = (token: string) => invoke<number>("undo_delete", { token });
-/** `capGb`: a limit that is only being tried; null: the one in the settings. */
-export const getStorageOutlook = (capGb: number | null = null) =>
-  invoke<StorageOutlook>("get_storage_outlook", { capGb });
+/** A limit and a clips folder that are only being tried; null: the ones in the settings. */
+export const getStorageOutlook = (capGb: number | null = null, clipsDir: string | null = null) =>
+  invoke<StorageOutlook>("get_storage_outlook", { capGb, clipsDir });
 export const listPlaySessions = (days: number) =>
   invoke<PlaySession[]>("list_play_sessions", { days });
 /** Call while the mouse button is down; answers when the files were dropped or not. */

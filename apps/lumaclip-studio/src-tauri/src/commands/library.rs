@@ -5,8 +5,11 @@ use crate::events::RecorderEventPayload;
 use crate::*;
 use anyhow::Context;
 use chrono::Utc;
-use lumaclip_core::{storage_outlook, ClipsInUse, DeletesFinished, KeptClip, CLIP_IS_IN_USE, UNDO_SECS};
-use lumaclip_daemon::recycle;
+use lumaclip_core::{
+    on_same_drive, storage_outlook, ClipsInUse, DeletesFinished, KeptClip, StoredClip, CLIP_IS_IN_USE,
+    UNDO_SECS,
+};
+use lumaclip_daemon::recycle::{self, ForGood};
 use std::collections::HashSet;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -44,7 +47,8 @@ pub(crate) struct DeleteBatch {
     pub(crate) kept: Vec<NotDeleted>,
 }
 
-/// The storage rule in figures. The window makes the sentence.
+/// The storage rule in figures. The window makes the sentence. The rule is about the drive
+/// that new clips go to, and so is all of this.
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct StorageOutlook {
     pub(crate) used_bytes: u64,
@@ -61,6 +65,13 @@ pub(crate) struct StorageOutlook {
     /// is only being tried in Settings: what it would cost).
     pub(crate) over_count: u32,
     pub(crate) over_bytes: u64,
+    /// So many of those are deleted for good.
+    pub(crate) over_for_good: u32,
+    /// Why what goes next is deleted for good: "no_bin", "nearly_full" (by the time it goes).
+    /// `None`: it goes to the Recycle Bin, as far as Windows says.
+    pub(crate) for_good: Option<&'static str>,
+    /// Clips on other drives: they stay, and do not count.
+    pub(crate) elsewhere: u32,
     /// The drive, and what is free on it.
     pub(crate) drive: String,
     pub(crate) drive_free_bytes: Option<u64>,
@@ -286,24 +297,29 @@ pub(crate) async fn undo_delete(state: State<'_, StudioState>, token: String) ->
     with_catalogue(&state, move |db| Ok(db.undo_delete(&token, Utc::now())?.len() as u32)).await
 }
 
-/// `cap_gb`: a limit that is being tried in Settings; `None`: the one that is saved.
+/// `cap_gb`, `clips_dir`: a limit and a clips folder that are being tried in Settings;
+/// `None`: the ones that are saved.
 #[tauri::command]
 pub(crate) async fn get_storage_outlook(
     state: State<'_, StudioState>,
     cap_gb: Option<u32>,
+    clips_dir: Option<PathBuf>,
 ) -> Result<StorageOutlook, String> {
     let db_file = state.paths.db_file.clone();
     let buffer = state.recorder.config.read().buffer.clone();
     in_background(move || {
-        let clips_dir = resolve_storage_layout(&buffer.clips_dir).clips_dir;
+        let clips_dir = resolve_storage_layout(&clips_dir.unwrap_or(buffer.clips_dir)).clips_dir;
         let clips = ClipCatalog::open(&db_file)?.stored_clips()?;
         Ok(outlook(clips, &clips_dir, cap_gb.unwrap_or(buffer.max_unstarred_storage_gb)))
     })
     .await
 }
 
-fn outlook(mut clips: Vec<lumaclip_core::StoredClip>, clips_dir: &Path, cap_gb: u32) -> StorageOutlook {
+fn outlook(mut clips: Vec<StoredClip>, clips_dir: &Path, cap_gb: u32) -> StorageOutlook {
     let drive = ClipCatalog::drive_name(clips_dir);
+    let all = clips.len();
+    clips.retain(|c| on_same_drive(&c.file_path, clips_dir));
+    let elsewhere = (all - clips.len()) as u32;
     let files: Vec<_> = clips.iter().map(|c| (c.id.clone(), c.file_path.clone())).collect();
     let (dir, root) = (clips_dir.to_path_buf(), PathBuf::from(&drive));
     let answer = ask_windows(DRIVES_ANSWER_WITHIN, move || {
@@ -315,7 +331,21 @@ fn outlook(mut clips: Vec<lumaclip_core::StoredClip>, clips_dir: &Path, cap_gb: 
     let (drive_free_bytes, away) = answer.unwrap_or_default();
     clips.retain(|c| !away.contains_key(&c.id));
 
-    let figures = storage_outlook(&clips, cap_gb, Utc::now());
+    let mut figures = storage_outlook(&clips, cap_gb, Utc::now());
+    let a_clip = clips_dir.join("clip.mp4");
+    let mut going = std::mem::take(&mut figures.going);
+    if going.is_empty() {
+        going.push((a_clip.clone(), 0));
+    }
+    // Until the limit is reached the clips take some more of what is free now.
+    let until_then = figures.cap_bytes.saturating_sub(figures.used_bytes);
+    let free_then = drive_free_bytes.map(|free| free.saturating_sub(until_then));
+    let (gone, why) = ask_windows(DRIVES_ANSWER_WITHIN, move || {
+        // Of a drive without a bin only once: each answer about a network drive takes long.
+        let there_is_one = recycle::has_recycle_bin(&a_clip);
+        deleted_for_good(&going, free_then, &|file| there_is_one && recycle::has_recycle_bin(file))
+    })
+    .unwrap_or_default();
     StorageOutlook {
         used_bytes: figures.used_bytes,
         starred_bytes: figures.starred_bytes,
@@ -325,9 +355,34 @@ fn outlook(mut clips: Vec<lumaclip_core::StoredClip>, clips_dir: &Path, cap_gb: 
         next_bytes: figures.next_bytes,
         over_count: figures.over_count,
         over_bytes: figures.over_bytes,
+        over_for_good: gone.min(figures.over_count),
+        for_good: why.filter(|_| cap_gb > 0).map(|why| match why {
+            ForGood::NoBin => "no_bin",
+            ForGood::NearlyFull => "nearly_full",
+        }),
+        elsewhere,
         drive,
         drive_free_bytes,
     }
+}
+
+/// How many of these clips the storage rule deletes for good, in this order, and why the
+/// first of them. `free`: what is free when it begins.
+fn deleted_for_good(
+    going: &[(PathBuf, u64)],
+    mut free: Option<u64>,
+    has_recycle_bin: &dyn Fn(&Path) -> bool,
+) -> (u32, Option<ForGood>) {
+    let (mut gone, mut why) = (0, None);
+    for (file, bytes) in going {
+        if let Some(reason) = recycle::rule_deletes_for_good(free, has_recycle_bin(file)) {
+            gone += 1;
+            why = why.or(Some(reason));
+            // In the Recycle Bin it would take as much room as before.
+            free = free.map(|free| free.saturating_add(*bytes));
+        }
+    }
+    (gone, why)
 }
 
 const DRIVES_ANSWER_WITHIN: Duration = Duration::from_secs(2);
@@ -544,6 +599,39 @@ mod tests {
         assert!(just_now.exists());
         assert_eq!(home.catalog().undo_delete("b", Utc::now()).unwrap(), ids(&["just-now"]));
         assert_eq!(home.library(), ids(&["just-now"]));
+    }
+
+    #[test]
+    fn the_outlook_says_how_many_clips_are_deleted_for_good_and_why() {
+        const GB: u64 = 1 << 30;
+        let going = ["a.mp4", "b.mp4", "c.mp4"].map(|file| (PathBuf::from(file), 3 * GB));
+        let has_bin = |_: &Path| true;
+        assert_eq!(deleted_for_good(&going, Some(50 * GB), &has_bin), (0, None));
+        // Two of them make enough room for the third to go to the bin.
+        assert_eq!(deleted_for_good(&going, Some(5 * GB), &has_bin), (2, Some(ForGood::NearlyFull)));
+        assert_eq!(deleted_for_good(&going, Some(50 * GB), &|_| false), (3, Some(ForGood::NoBin)));
+        let only_b_is_too_large = |file: &Path| !file.ends_with("b.mp4");
+        assert_eq!(deleted_for_good(&going, Some(50 * GB), &only_b_is_too_large), (1, Some(ForGood::NoBin)));
+        // Windows does not say what is free.
+        assert_eq!(deleted_for_good(&going, None, &has_bin), (0, None));
+    }
+
+    #[test]
+    fn the_storage_figures_are_about_the_drive_that_new_clips_go_to() {
+        let home = Home::new();
+        home.clip("here", "clips");
+        let elsewhere = ClipRecord {
+            id: "elsewhere".into(),
+            file_path: r"\\no-such-server-lumaclip\share\clip.mp4".into(),
+            file_size_bytes: 5000,
+            created_at: Utc::now(),
+            ..Default::default()
+        };
+        home.catalog().insert_clip(&elsewhere).unwrap();
+        let begun = Instant::now();
+        let figures = outlook(home.catalog().stored_clips().unwrap(), &home.0.data_dir.join("clips"), 1);
+        assert_eq!((figures.used_bytes, figures.elsewhere), (1000, 1));
+        assert!(begun.elapsed() < DRIVES_ANSWER_WITHIN, "and nobody asks for the others");
     }
 
     #[test]

@@ -336,9 +336,30 @@ pub struct TidyRules<'a> {
     /// Clips that stay whatever happens: the one just saved (every part of it, when a
     /// recording was saved in parts), and those in use ([`ClipsInUse`]).
     pub keep: &'a dyn Fn(&str) -> bool,
-    /// Where clips are saved: a clip that was moved there by hand is found again.
+    /// Where clips are saved. The rule is about the drive that this folder is on. A clip
+    /// that was moved into it by hand is found again.
     pub clips_dir: &'a Path,
     pub now: DateTime<Utc>,
+}
+
+/// Whether two files or folders are on the same drive or network share, by the way they are
+/// written: `D:\`, `d:/` and `\\?\D:\` are the same one. Nothing is asked of Windows, so
+/// this also works for a drive that is away.
+pub fn on_same_drive(a: &Path, b: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let drive = |path: &Path| {
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return None;
+        };
+        Some(match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter).to_lowercase().to_string(),
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                format!("{}\\{}", server.to_string_lossy(), share.to_string_lossy()).to_lowercase()
+            }
+            _ => prefix.as_os_str().to_string_lossy().to_lowercase(),
+        })
+    };
+    drive(a).is_some_and(|a| drive(b) == Some(a))
 }
 
 /// What the storage rule goes by, of one clip in the library
@@ -373,6 +394,9 @@ pub struct StorageFigures {
     /// The clips that go at the next save because the limit is passed already.
     pub over_count: u32,
     pub over_bytes: u64,
+    /// The files of those clips and their sizes, in the order in which they go. When the
+    /// limit is not passed: the one that goes first when it is.
+    pub going: Vec<(PathBuf, u64)>,
 }
 
 /// The storage rule leaves a clip alone for this long after it was made, and after it came
@@ -403,8 +427,9 @@ fn may_go(clips: &[StoredClip], now: DateTime<Utc>) -> Vec<&StoredClip> {
     old
 }
 
-/// What the storage rule would do with a limit of `max_gb`. `clips`: the ones whose place
-/// can be reached, because the rule neither counts nor takes any other.
+/// What the storage rule would do with a limit of `max_gb`. `clips`: the ones on the drive
+/// that new clips go to ([`on_same_drive`]) whose place can be reached, because the rule
+/// neither counts nor takes any other.
 pub fn storage_outlook(clips: &[StoredClip], max_gb: u32, now: DateTime<Utc>) -> StorageFigures {
     let taken_by = |starred: bool| -> u64 {
         clips.iter().filter(|c| c.starred == starred).map(|c| c.file_size_bytes).sum()
@@ -436,10 +461,14 @@ pub fn storage_outlook(clips: &[StoredClip], max_gb: u32, now: DateTime<Utc>) ->
             figures.next_ids.push(clip.id.clone());
             figures.next_bytes += clip.file_size_bytes;
         }
-        if left > figures.cap_bytes {
+        let goes_at_once = left > figures.cap_bytes;
+        if goes_at_once {
             left = left.saturating_sub(clip.file_size_bytes);
             figures.over_count += 1;
             figures.over_bytes += clip.file_size_bytes;
+        }
+        if goes_at_once || figures.going.is_empty() {
+            figures.going.push((clip.file_path.clone(), clip.file_size_bytes));
         }
     }
     figures
@@ -2157,11 +2186,13 @@ impl ClipCatalog {
     /// `remove` takes a video file away and says where it went (`true`: the Recycle Bin,
     /// `false`: deleted for good). The library is compared with the files first.
     ///
+    /// The rule is about the drive that new clips go to. Clips on other drives, and in a
+    /// folder that cannot be reached, are neither counted nor taken: nothing is freed there
+    /// for the next clip, and a drive that is plugged in again must not lose its clips.
+    ///
     /// Left alone, even when the limit is not met that way: what [`TidyRules::keep`] names,
-    /// everything from the last days (so also the other parts of a recording that was
-    /// saved in parts), and clips in a place that cannot be reached. Those are not
-    /// counted either: nothing can be freed there, and clips that are here must not go to
-    /// make room for ones that are not. A clip whose file cannot be removed stays.
+    /// and everything from the last days (so also the other parts of a recording that was
+    /// saved in parts). A clip whose file cannot be removed stays.
     pub fn tidy(
         &self,
         rules: &TidyRules<'_>,
@@ -2177,7 +2208,9 @@ impl ClipCatalog {
 
         let mut places = UnreachableFolders::default();
         let mut clips = self.stored_clips()?;
-        clips.retain(|c| !c.starred && places.is_reachable(&c.file_path));
+        clips.retain(|c| {
+            !c.starred && on_same_drive(&c.file_path, rules.clips_dir) && places.is_reachable(&c.file_path)
+        });
 
         let cap_bytes = gigabytes(rules.max_gb);
         let mut used: u64 = clips.iter().map(|c| c.file_size_bytes).sum();
@@ -4207,6 +4240,42 @@ mod tests {
         let went: Vec<_> = receipt.removed.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(went, ["c"], "not the one the user has just put back");
         assert!(receipt.to_recycle_bin);
+    }
+
+    #[test]
+    fn a_drive_that_is_written_in_different_ways_is_the_same_one() {
+        for (a, b, same) in [
+            (r"D:\Clips\a.mp4", "d:/LumaClip", true),
+            (r"\\?\D:\a.mp4", r"D:\", true),
+            (r"\\nas\clips\a.mp4", r"\\NAS\Clips\2026", true),
+            (r"\\?\UNC\nas\clips\a.mp4", r"\\nas\clips", true),
+            (r"D:\a.mp4", r"E:\", false),
+            (r"\\nas\clips\a.mp4", r"\\nas\films", false),
+            (r"\\nas\clips\a.mp4", r"N:\", false),
+            // Nobody knows which drive this is.
+            ("Clips/a.mp4", "Clips", false),
+        ] {
+            assert_eq!(on_same_drive(Path::new(a), Path::new(b)), same, "{a}, {b}");
+        }
+    }
+
+    #[test]
+    fn the_storage_rule_is_about_the_drive_that_new_clips_go_to() {
+        let Some(letter) = unused_drive_letter() else { return };
+        let dir = TestDir::new("rule_drive");
+        let db = dir.catalog();
+        dir.add_clip(&db, "old", 50, GB);
+        dir.add_clip(&db, "older", 60, GB);
+
+        // Another folder was chosen: what is on this drive neither counts nor goes.
+        let other = PathBuf::from(format!("{letter}:\\LumaClip\\Clips"));
+        let receipt = db
+            .tidy(&rules(&other, 1, &|_| false), &mut |file| panic!("{}", file.display()))
+            .unwrap();
+        assert_eq!(receipt, TidyReceipt::default());
+        // Back again, and so is the rule.
+        let receipt = db.tidy(&rules(&dir.clips(), 1, &|_| false), &mut |file| dir.recycle(file)).unwrap();
+        assert_eq!(receipt.removed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["older"]);
     }
 
     #[test]

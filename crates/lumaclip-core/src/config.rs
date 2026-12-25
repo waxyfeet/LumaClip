@@ -473,7 +473,8 @@ pub struct BufferConfig {
     pub ring_dir: Option<PathBuf>,
     /// Output folder where saved `.mp4` clips are written.
     pub clips_dir: PathBuf,
-    /// Optional storage cap in GB for unstarred raw replays (`0` = unlimited).
+    /// The most that clips without a star may take on the drive of `clips_dir`, in GB
+    /// (`0` = no limit).
     pub max_unstarred_storage_gb: u32,
 }
 

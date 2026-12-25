@@ -51,9 +51,11 @@ export interface Around {
   microphone: string | null;
   /** It really starts with Windows. */
   startsWithWindows: boolean;
+  /** Why old clips are deleted for good; null: they go to the Recycle Bin. */
+  forGood: string | null;
 }
 
-export function sentences(config: AppConfig, { microphone, startsWithWindows }: Around): Piece[][] {
+export function sentences(config: AppConfig, { microphone, startsWithWindows, forGood }: Around): Piece[][] {
   const { video, audio, buffer } = config;
   const part = (id: PartId, text: string): Piece => ({ id, text });
   const hasSound =
@@ -85,10 +87,12 @@ export function sentences(config: AppConfig, { microphone, startsWithWindows }: 
       part(
         "limit",
         limit > 0
-          ? `Above ${limit.toLocaleString("en")} GB, move the oldest ones without a star to the Recycle Bin`
+          ? `Above ${limit.toLocaleString("en")} GB, ${
+              forGood ? "delete the oldest ones without a star for good" : "move the oldest ones without a star to the Recycle Bin"
+            }`
           : "Let them take as much room as they need"
       ),
-      ".",
+      limit > 0 && forGood ? `, because ${forGood}.` : ".",
     ],
     [
       "Record ",

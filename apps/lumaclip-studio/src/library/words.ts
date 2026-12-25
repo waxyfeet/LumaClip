@@ -11,6 +11,7 @@ import type {
 import { ownName, playedAt } from "../utils/clips";
 import { dateOf, eveningOf } from "../utils/evenings";
 import { about, count, formatBytes } from "../utils/format";
+import { placeName } from "../utils/offline";
 
 const GB = 1024 ** 3;
 
@@ -20,26 +21,63 @@ function gigabytes(bytes: number): string {
   return gb < 9.95 ? String(Math.round(gb * 10) / 10) : String(Math.round(gb));
 }
 
+/** " on D:", when there are clips on other drives too: the figures are not about those. */
+export const onDrive = ({ elsewhere, drive }: StorageOutlook): string =>
+  elsewhere > 0 && drive ? ` on ${placeName(drive.replace(/\\+$/, ""))}` : "";
+
 /** "38 of 50 GB": what counts toward the limit; without a limit all clips, "38 GB". */
-export const usedText = ({ used_bytes, starred_bytes, cap_bytes }: StorageOutlook): string =>
-  cap_bytes > 0
-    ? `${gigabytes(used_bytes)} of ${gigabytes(cap_bytes)} GB`
-    : `${gigabytes(used_bytes + starred_bytes)} GB`;
+export function usedText(outlook: StorageOutlook): string {
+  const { used_bytes, starred_bytes, cap_bytes } = outlook;
+  const used =
+    cap_bytes > 0 ? `${gigabytes(used_bytes)} of ${gigabytes(cap_bytes)}` : gigabytes(used_bytes + starred_bytes);
+  return `${used} GB${onDrive(outlook)}`;
+}
 
 /** "2.1 GB", "340 MB" */
 export const sizeText = (bytes: number): string =>
   bytes >= GB ? `${(bytes / GB).toFixed(1)} GB` : formatBytes(bytes).replace(/\.\d+ MB/, " MB");
 
-const RULE = "the oldest clip without a star goes to the Recycle Bin";
+/** Why the storage rule deletes for good what goes next. Null: the Recycle Bin takes it. */
+export function whyForGood({ for_good, over_count }: StorageOutlook): string | null {
+  if (for_good === "no_bin") return "that drive has no Recycle Bin";
+  if (for_good === null) return null;
+  return over_count > 0 ? "the drive is nearly full" : "the drive will be nearly full by then";
+}
+
+const BE = { goes: "is", go: "are", "would go": "would be" } as const;
+
+/**
+ * What becomes of the clips that the storage rule takes next, from the verb on: "go to the
+ * Recycle Bin", "are deleted for good: the drive is nearly full", "go, 2 of them for good: ...".
+ */
+export function howTheyGo(outlook: StorageOutlook, go: keyof typeof BE): string {
+  const why = whyForGood(outlook);
+  if (why === null) return `${go} to the Recycle Bin`;
+  return outlook.over_for_good < outlook.over_count
+    ? `${go}, ${outlook.over_for_good} of them for good: ${why}`
+    : `${BE[go]} deleted for good: ${why}`;
+}
 
 /** What the storage rule does next, in one or two sentences. */
-export function ruleText({ cap_bytes, used_bytes, room_for, over_count, next_ids }: StorageOutlook): string {
+export function ruleText(outlook: StorageOutlook): string {
+  const { cap_bytes, used_bytes, room_for, over_count: n, next_ids } = outlook;
   if (cap_bytes === 0) return "No limit is set.";
   if (used_bytes >= cap_bytes && next_ids.length === 0) return "It is full, but these clips are too new to go.";
-  if (over_count > 0) return `${count(over_count, "clip")} ${over_count === 1 ? "goes" : "go"} at the next save.`;
-  if (room_for === null) return `When it is full, ${RULE}.`;
-  if (room_for === 0) return `It is full: at the next save ${RULE}.`;
-  return `Room for about ${about(room_for).toLocaleString("en")} more. Then ${RULE}.`;
+  if (n > 0) return `At the next save ${count(n, "clip")} ${howTheyGo(outlook, n === 1 ? "goes" : "go")}.`;
+  const rule = `the oldest clip without a star ${howTheyGo(outlook, "goes")}.`;
+  if (room_for === null) return `When it is full, ${rule}`;
+  if (room_for === 0) return `It is full. At the next save ${rule}`;
+  return `Room for about ${about(room_for).toLocaleString("en")} more. Then ${rule}`;
+}
+
+/** Said above the list of the clips that go next. */
+export function nextText(outlook: StorageOutlook): string {
+  const { over_count: n, starred_bytes, elsewhere } = outlook;
+  const when = n > 0 ? "At the next save" : "When the limit is reached,";
+  const [which, go] = n > 1 ? ([`first ${n}`, "go"] as const) : (["first of these", "goes"] as const);
+  const doNotCount = starred_bytes > 0 ? `, and their ${sizeText(starred_bytes)} do not count` : "";
+  const others = elsewhere > 0 ? " Clips on other drives stay as they are." : "";
+  return `${when} the ${which} ${howTheyGo(outlook, go)}. Clips with a star stay${doNotCount}.${others}`;
 }
 
 /** From this share of the limit on the clip that goes next is named. */

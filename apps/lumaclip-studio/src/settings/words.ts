@@ -1,8 +1,9 @@
 // Sentences made from the settings: what they add up to, and what happens after Save.
 // They have to be true for every combination, so they are kept apart from the screen and tested.
-import type { AppConfig, RecorderHealth } from "../types";
-import { clock, count } from "../utils/format";
-import { lengthName } from "../utils/recording";
+import { howTheyGo, onDrive } from "../library/words";
+import type { AppConfig, RecorderHealth, StorageOutlook } from "../types";
+import { about, clock, count } from "../utils/format";
+import { lengthName, roughSize } from "../utils/recording";
 import { waitsForNextGame } from "../utils/settings";
 import { isSame } from "./normal";
 import type { RowId } from "./rows";
@@ -122,8 +123,44 @@ export function changesText(names: readonly string[]): string {
   return names.length === 0 ? "" : `${count(names.length, "change")}: ${listed(shown)}`;
 }
 
-/** Whether less room is allowed for clips than before; 0 is no limit. */
-export const isLowerLimit = (before: AppConfig, after: AppConfig): boolean => {
-  const [was, now] = [before, after].map((c) => c.buffer.max_unstarred_storage_gb);
-  return now > 0 && (was === 0 || now < was);
-};
+/** "38 GB used, room for about 40 more", or what a lower limit costs. */
+export function limitText(outlook: StorageOutlook): string {
+  const { cap_bytes, starred_bytes, room_for, over_count: n, over_bytes } = outlook;
+  const used = `${roughSize(outlook.used_bytes)} used${onDrive(outlook)}`;
+  const withStars =
+    starred_bytes > 0 ? `${used}, and ${roughSize(starred_bytes)} by starred clips, which never go and do not count` : used;
+  if (cap_bytes === 0) return `${withStars}. Nothing is deleted by itself`;
+  if (n > 0) {
+    return `With the next clip you save, ${count(n, "clip")} (${roughSize(over_bytes)}) ${howTheyGo(outlook, "would go")}. ${used} now`;
+  }
+  if (room_for === null) return withStars;
+  const then = `the oldest without a star ${howTheyGo(outlook, "goes")}`;
+  return room_for > 0
+    ? `${used}, room for about ${about(room_for).toLocaleString("en")} more. Then ${then}`
+    : `${withStars}. With the next clip ${then}`;
+}
+
+/** Asked before the settings are saved when clips go because of them. */
+export function limitQuestion(outlook: StorageOutlook, gb: number) {
+  const n = outlook.over_count;
+  const limit = `Use at most ${gb.toLocaleString("en")} GB${onDrive(outlook)}`;
+  const which = n === 1 ? "oldest clip" : `oldest ${n.toLocaleString("en")} clips`;
+  return {
+    title: `${limit}?`,
+    text: `With the next clip you save, the ${which} without a star (${roughSize(outlook.over_bytes)}) ${howTheyGo(outlook, n === 1 ? "goes" : "go")}. A star keeps a clip.`,
+    yes: limit,
+    danger: true,
+  };
+}
+
+/** "d:", "\\\\nas\\clips": the drive or share that clips are on with this folder. */
+const driveOf = (folder: string) => /^([a-z]:|\\\\[^\\]+\\[^\\]+)/.exec(clipsRoot(folder).toLowerCase())?.[0];
+
+/**
+ * Whether the storage rule may take clips that it left alone until now: there is less room
+ * for them (0 is no limit), or it is about another drive.
+ */
+export function mayTakeMore({ buffer: before }: AppConfig, { buffer: after }: AppConfig): boolean {
+  const [was, now] = [before, after].map((b) => b.max_unstarred_storage_gb);
+  return now > 0 && (was === 0 || now < was || driveOf(before.clips_dir) !== driveOf(after.clips_dir));
+}
