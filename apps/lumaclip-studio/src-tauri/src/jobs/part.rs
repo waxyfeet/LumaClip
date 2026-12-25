@@ -165,9 +165,7 @@ pub(crate) fn name_of(clip: &ClipRecord) -> String {
 pub(crate) fn title_of(request: &JobRequest, clips: &[ClipRecord], channel: Option<&str>) -> String {
     let what = match request {
         JobRequest::CopyForDiscord { .. } => "Copy for Discord".into(),
-        JobRequest::PostToChannel { .. } => {
-            format!("Post in #{}", channel.unwrap_or("a channel").trim_start_matches('#'))
-        }
+        JobRequest::PostToChannel { .. } => format!("Post in {}", channel.unwrap_or("a channel")),
         JobRequest::SaveFile { .. } => "File".into(),
         JobRequest::SaveAsClip { .. } => "New clip".into(),
         JobRequest::ReplaceOriginal { .. } => "Replace the original".into(),

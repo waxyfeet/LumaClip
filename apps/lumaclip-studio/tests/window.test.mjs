@@ -237,8 +237,10 @@ test("a name that is being typed is still there when a new clip moves its card o
 
 const job = (id, state, more = {}) => ({
   id, kind: "copy_for_discord", clip_ids: ["a"], title: "A copy", state, stage: "Waiting", progress: null, result: null,
-  error: null, can_retry: false, created_ms: Number(id), ...more,
+  error: null, can_retry: false, unsure: false, created_ms: Number(id), ...more,
 });
+/** One click with the mouse, the `nr`th in quick succession. */
+const click = (button, nr = 1) => button.props.onClick({ detail: nr });
 
 test("\"Try again\" does the failed job once more and leaves no failed one behind", async () => {
   openLibrary();
@@ -255,7 +257,7 @@ test("\"Try again\" does the failed job once more and leaves no failed one behin
   });
   const press = async (words) => {
     button.again();
-    button.find("button", words)[0].props.onClick();
+    click(button.find("button", words)[0]);
     await settled();
     button.again();
   };
@@ -264,6 +266,8 @@ test("\"Try again\" does the failed job once more and leaves no failed one behin
 
   await press("Copy");
   fail("1", true);
+  button.again();
+  eq(button.find("p", "The drive is full.").length, 1, "without having to point at the button");
   await press("Did not work. Try again");
   same(told("retry_job"), [{ jobId: "1" }]);
   same(list(), ["1 waiting"], "no second one beside it");
@@ -280,6 +284,61 @@ test("\"Try again\" does the failed job once more and leaves no failed one behin
   m.jobChanged(job("3", "done"));
   button.again();
   eq(button.find("button", "Copied").length, 1);
+  button.leave();
+});
+
+test("a post that may have arrived is only sent again by a click on Post", async () => {
+  openLibrary();
+  m.jobs.set([]);
+  let nr = 0;
+  page.answers.start_job = () => job(`${++nr}`, "waiting", { kind: "post_to_channel" });
+  const why = "Discord did not confirm the post. Look in #clips before you post it again.";
+  const arrived = (id) => job(id, "failed", { kind: "post_to_channel", title: "Post in #clips: A", unsure: true, error: why });
+  const post = {
+    request: () => ({ kind: "post_to_channel", clip_ids: ["a"], webhook_id: "c", caption: "gg" }),
+    icon: "send", done: "Posted", children: "Post",
+  };
+  let button = m.draw(m.JobButton, post);
+  const press = async (words, nr) => {
+    click(button.find("button", words)[0], nr);
+    await settled();
+    button.again();
+  };
+  await press("Post");
+  button.again();
+  m.jobChanged(arrived("1"));
+  button.again();
+  eq(button.find("button")[0].props.children[1], "Not sure that it arrived");
+  eq(button.find("p", why).length, 1, "to be read without pointing at anything");
+  same(said(), [], "said once is enough");
+
+  // A double click there does not post.
+  await press("Not sure that it arrived");
+  await press("Post", 2);
+  eq(told("start_job").length, 1);
+  eq(button.find("p").length, 0);
+  await press("Post");
+  eq(told("start_job").length, 2);
+  eq(told("retry_job").length, 0);
+  button.leave();
+
+  // Nobody is looking at the button: the notice says it, and offers nothing.
+  m.jobChanged(arrived("2"));
+  same(m.toasts.get().map((t) => [t.text, t.action]), [[`Not sure that it arrived: ${why}`, null]]);
+  const bar = m.draw(m.JobsButton);
+  eq(bar.find("button", "1 may not have arrived").length, 1);
+  bar.find("button", "1 may not have arrived")[0].props.onClick();
+  bar.again();
+  eq(bar.find("small", why).length, 1);
+  same(bar.find("button").map((b) => b.props.children).filter((c) => typeof c === "string"), ["Remove"]);
+  bar.leave();
+
+  // The button goes on with it when it is there again.
+  button = m.draw(m.JobButton, { ...post, known: "2" });
+  eq(button.find("p", why).length, 1);
+  await press("Not sure that it arrived");
+  eq(button.find("button", "Post").length, 1);
+  same(m.jobs.get(), []);
   button.leave();
 });
 

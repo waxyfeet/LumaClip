@@ -157,6 +157,8 @@ pub(crate) struct JobInfo {
     pub(crate) result: Option<JobResult>,
     pub(crate) error: Option<String>,
     pub(crate) can_retry: bool,
+    /// With `Failed`: it may have arrived all the same, and `error` says where to look.
+    pub(crate) unsure: bool,
     pub(crate) created_ms: u64,
 }
 
@@ -332,7 +334,8 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
                 return Err(format!("The text is too long. Discord takes {LONGEST_CAPTION} characters."));
             }
             let channel = upload.discord_webhooks.iter().find(|channel| channel.id == *webhook_id);
-            Some(channel.ok_or("This channel is no longer in Settings.")?.name.clone())
+            let channel = channel.ok_or("This channel is no longer in Settings.")?;
+            Some(format!("#{}", channel.name.trim_start_matches('#')))
         }
         _ => None,
     };
@@ -349,7 +352,8 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
     let work: Box<dyn Work> = match request {
         CopyForDiscord { limit_mb, .. } => Box::new(sending::CopyForDiscord::new(desk, asked, limit(limit_mb))),
         PostToChannel { limit_mb, webhook_id, caption, .. } => {
-            Box::new(sending::PostToChannel::new(desk, asked, limit(limit_mb), webhook_id, caption))
+            let channel = sending::Channel { id: webhook_id, name: channel.unwrap_or_default() };
+            Box::new(sending::PostToChannel::new(desk, asked, limit(limit_mb), channel, caption))
         }
         SaveFile { output, keep_hdr, .. } => Box::new(saving::SaveFile { desk, clip: first, output, keep_hdr }),
         SaveAsClip { keep_hdr, .. } => Box::new(saving::SaveAsClip { desk, clip: first, keep_hdr }),
@@ -366,6 +370,7 @@ fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
     let result = job.result.as_ref();
     let title = match (job.state, job.kind.as_str()) {
         (JobState::Failed, "copy_for_discord") => "The copy was not made",
+        (JobState::Failed, "post_to_channel") if job.unsure => "Not sure that it arrived",
         (JobState::Failed, "post_to_channel") => "It was not posted",
         (JobState::Failed, "save_file") => "The file was not made",
         (JobState::Failed, "save_as_clip") => "The clip was not made",

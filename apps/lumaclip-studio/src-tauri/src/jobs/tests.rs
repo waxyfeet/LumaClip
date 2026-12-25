@@ -512,6 +512,25 @@ fn a_post_that_failed_is_sent_again_without_making_the_copy_again() {
 }
 
 #[test]
+fn a_post_that_may_have_arrived_is_only_sent_again_when_somebody_posts_it_again() {
+    let bench = Bench::new();
+    bench.clip("escape");
+    bench.world.answers.lock().unwrap().push_back(DiscordError::MaybePosted("no answer".into()));
+    let job = bench.failed(post(&["escape"], "gg"));
+    let why = "Discord did not confirm the post. Look in #clips before you post it again.";
+    assert_eq!((job.unsure, job.can_retry, job.error.as_deref()), (true, false, Some(why)));
+    assert!(bench.queue.retry(&job.id).is_err());
+    let (title, body) = told_by_balloon(&job, false).unwrap();
+    assert_eq!((title.as_str(), body), ("Not sure that it arrived", format!("{why}\nPost in #clips: The escape")));
+
+    // It is a new post, and takes the copy that is there.
+    bench.done(post(&["escape"], "gg"));
+    bench.queue.dismiss(&job.id).unwrap();
+    assert_eq!(bench.world.posts.lock().unwrap().len(), 1);
+    assert_eq!(bench.world.copies_made.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn a_double_click_is_one_job_and_a_change_in_between_is_another() {
     let bench = Bench::new();
     let mut clip = bench.clip("escape");
@@ -815,6 +834,7 @@ fn a_balloon_says_how_a_job_ended() {
         result,
         error: error.map(str::to_string),
         can_retry: false,
+        unsure: false,
         created_ms: 0,
     };
     let says = |job: &JobInfo, good_news| told_by_balloon(job, good_news).map(|(title, body)| format!("{title} | {body}"));

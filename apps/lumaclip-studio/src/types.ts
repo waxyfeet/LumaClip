@@ -502,6 +502,8 @@ export interface JobInfo {
   result: JobResult | null;
   error: string | null;
   can_retry: boolean;
+  /** With "failed": it may have arrived all the same, and `error` says where to look. */
+  unsure: boolean;
   created_ms: number;
 }
 

@@ -72,5 +72,5 @@ export function failedMessage(job: JobInfo): string {
     replace_original: "The recording is unchanged",
     shrink: "The clip is unchanged",
   };
-  return `${what[job.kind]}: ${job.error ?? "unknown reason"}`;
+  return `${job.unsure ? "Not sure that it arrived" : what[job.kind]}: ${job.error ?? "unknown reason"}`;
 }

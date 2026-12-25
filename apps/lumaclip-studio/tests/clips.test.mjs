@@ -135,6 +135,9 @@ test("what a finished or failed job says", () => {
   assert.match(m.doneMessage({ ...job, result: { ...result, paths: ["a", "b", "c"] } }), /^3 clips copied\. One Ctrl\+V/);
   assert.match(m.doneMessage({ ...job, result: { ...result, notes: ["Without sound."] } }), / Without sound\.$/);
   eq(m.failedMessage({ ...job, error: "the disk is full" }), "No copy was made: the disk is full");
+  const post = { kind: "post_to_channel", result: null, error: "Look in #clips." };
+  eq(m.failedMessage(post), "It was not posted: Look in #clips.");
+  eq(m.failedMessage({ ...post, unsure: true }), "Not sure that it arrived: Look in #clips.");
 });
 
 test("evenings last until six in the morning and are called what people call them", () => {

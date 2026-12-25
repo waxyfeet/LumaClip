@@ -412,6 +412,7 @@ mod tests {
             result: None,
             error: None,
             can_retry: false,
+            unsure: false,
             created_ms: 0,
         }
     }

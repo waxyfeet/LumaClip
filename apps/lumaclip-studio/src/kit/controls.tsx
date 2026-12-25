@@ -66,9 +66,10 @@ const DONE_MS = 4500;
 /**
  * Starts a job and follows it: `phase` for how a button looks, `job` for what it says.
  * The end is only told here while the component is on screen; after that it is a notice.
+ * `known`: a job from before that it goes on with.
  */
-export function useJobButton(request: () => JobRequest | null) {
-  const [id, setId] = useState<string | null>(null);
+export function useJobButton(request: () => JobRequest | null, known: string | null = null) {
+  const [id, setId] = useState(known);
   const [starting, setStarting] = useState(false);
   /** What that job was asked to do. */
   const asked = useRef("");
@@ -84,6 +85,11 @@ export function useJobButton(request: () => JobRequest | null) {
   }, [job?.state]);
 
   const run = async () => {
+    if (job?.unsure) {
+      // Doing it once more takes a click on what the button says then.
+      void dismiss(job.id);
+      return setId(null);
+    }
     const wanted = working ? null : request();
     if (!wanted) return;
     const failed = job?.state === "failed" ? job : null;
@@ -98,12 +104,14 @@ export function useJobButton(request: () => JobRequest | null) {
     setStarting(false);
     setId(started?.id ?? null);
   };
-  const phase: "idle" | "working" | "done" | "failed" = working
+  const phase: "idle" | "working" | "done" | "failed" | "unsure" = working
     ? "working"
     : job?.state === "done"
       ? "done"
       : job?.state === "failed"
-        ? "failed"
+        ? job.unsure
+          ? "unsure"
+          : "failed"
         : "idle";
   return { phase, job, run };
 }
@@ -116,6 +124,8 @@ export function jobStage(job: JobInfo | null): string {
 
 interface JobButtonProps {
   request: () => JobRequest | null;
+  /** See `useJobButton`. */
+  known?: string | null;
   icon: IconName;
   children: ReactNode;
   /** "Copied. Press Ctrl+V in Discord" */
@@ -124,29 +134,42 @@ interface JobButtonProps {
   disabled?: boolean;
 }
 
-/** A button for a job: it fills while the job runs, then says what to do next. */
-export function JobButton({ request, icon, children, done, className = "btn", disabled }: JobButtonProps) {
-  const { phase, job, run } = useJobButton(request);
+/**
+ * A button for a job: it fills while the job runs, then says what to do next. Why something
+ * did not work stands below it.
+ */
+export function JobButton({ request, known, icon, children, done, className = "btn", disabled }: JobButtonProps) {
+  const { phase, job, run } = useJobButton(request, known);
   const fill = useRef(0);
   fill.current = phase === "working" ? (job?.progress ?? 0) : 0;
+  const wrong = phase === "failed" || phase === "unsure";
   return (
-    <button
-      type="button"
-      className={`${className} job ${phase}`}
-      disabled={disabled}
-      aria-busy={phase === "working"}
-      title={phase === "failed" ? (job?.error ?? undefined) : undefined}
-      style={{ "--fill": `${fill.current * 100}%` } as React.CSSProperties}
-      onClick={() => void run()}
-    >
-      <Icon name={phase === "done" ? "ok" : phase === "failed" ? "warning" : icon} />
-      {phase === "working"
-        ? jobStage(job)
-        : phase === "done"
-          ? done
-          : phase === "failed"
-            ? "Did not work. Try again"
-            : children}
-    </button>
+    <>
+      <button
+        type="button"
+        className={`${className} job ${phase}`}
+        disabled={disabled}
+        aria-busy={phase === "working"}
+        style={{ "--fill": `${fill.current * 100}%` } as React.CSSProperties}
+        // The second half of a double click was not meant for what the button says by then.
+        onClick={(e) => e.detail < 2 && void run()}
+      >
+        <Icon name={phase === "done" ? "ok" : wrong ? "warning" : icon} />
+        {phase === "working"
+          ? jobStage(job)
+          : phase === "done"
+            ? done
+            : phase === "failed"
+              ? "Did not work. Try again"
+              : phase === "unsure"
+                ? "Not sure that it arrived"
+                : children}
+      </button>
+      {wrong && (
+        <p className="bad small selectable" role="alert">
+          {job?.error}
+        </p>
+      )}
+    </>
   );
 }

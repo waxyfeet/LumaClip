@@ -27,6 +27,9 @@ pub(crate) enum Failure {
     Cancelled,
     /// `why` is for the user. `can_retry`: a second try could end differently.
     Failed { why: String, can_retry: bool },
+    /// It may have worked all the same, and that cannot be found out from here. It is not done
+    /// a second time: `why` tells the user where to look.
+    Unsure { why: String },
 }
 
 impl Failure {
@@ -137,6 +140,7 @@ impl Queue {
             result: None,
             error: None,
             can_retry: false,
+            unsure: false,
             created_ms: list.last_created_ms,
         };
         let id = info.id.clone();
@@ -235,6 +239,11 @@ impl Queue {
                 job.info.state = JobState::Failed;
                 (job.info.error, job.info.can_retry) = (Some(why), can_retry);
                 job.work = Some(work);
+            }
+            // What was made for it stays, as after a job that is done.
+            Err(Failure::Unsure { why }) => {
+                job.info.state = JobState::Failed;
+                (job.info.error, job.info.unsure) = (Some(why), true);
             }
         }
         (self.tell)(&job.info);
@@ -547,6 +556,17 @@ mod tests {
         let (id, _) = bench.add("too long", |_, _| Err(Failure::for_good("Too long.")));
         bench.until(&id, JobState::Failed);
         assert!(bench.queue.retry(&id).is_err());
+    }
+
+    #[test]
+    fn what_may_have_worked_is_not_done_again_and_what_it_made_stays() {
+        let bench = Bench::new();
+        let (id, thrown_away) = bench.add("post", |_, _| Err(Failure::Unsure { why: "Look there.".into() }));
+        let ended = bench.until(&id, JobState::Failed).pop().unwrap();
+        assert_eq!((ended.error.as_deref(), ended.unsure, ended.can_retry), (Some("Look there."), true, false));
+        assert!(bench.queue.retry(&id).is_err());
+        bench.queue.dismiss(&id).unwrap();
+        assert!(!thrown_away.load(Ordering::Relaxed));
     }
 
     #[test]

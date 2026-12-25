@@ -124,8 +124,10 @@ function jobsText(open: readonly JobInfo[]): string {
     const more = open.filter((j) => j.state !== "failed").length - 1;
     return jobStage(running).replace(/ (\d) %$/, " \u2007$1 %") + (more > 0 ? `, ${more} more` : "");
   }
-  const failed = open.filter((j) => j.state === "failed").length;
-  return failed > 0 ? `${failed} did not work` : `${open.length} waiting`;
+  const unsure = open.filter((j) => j.unsure).length;
+  const failed = open.filter((j) => j.state === "failed").length - unsure;
+  if (failed > 0) return `${failed} did not work`;
+  return unsure > 0 ? `${unsure} may not have arrived` : `${open.length} waiting`;
 }
 
 /** Copies, posts and files that are being made, wherever they were started. */

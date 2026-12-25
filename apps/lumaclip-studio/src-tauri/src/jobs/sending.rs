@@ -136,7 +136,9 @@ pub(crate) fn none_worked(failures: Vec<Failure>, clips: usize) -> Failure {
 /// "1 of 3 could not be made: ...", with the reason of the first.
 pub(crate) fn some_failed(failures: &[Failure], clips: usize, what: &str) -> Option<String> {
     match failures.first()? {
-        Failure::Failed { why, .. } => Some(format!("{} of {clips} {what}: {why}", failures.len())),
+        Failure::Failed { why, .. } | Failure::Unsure { why } => {
+            Some(format!("{} of {clips} {what}: {why}", failures.len()))
+        }
         Failure::Cancelled => None,
     }
 }
@@ -192,9 +194,15 @@ impl Work for CopyForDiscord {
     }
 }
 
+pub(crate) struct Channel {
+    pub(crate) id: String,
+    /// "#clips"
+    pub(crate) name: String,
+}
+
 pub(crate) struct PostToChannel {
     made: Made,
-    channel_id: String,
+    channel: Channel,
     /// Posted as it is, above the first clip.
     caption: String,
     /// The server that the channel is on, as soon as Discord has told.
@@ -205,13 +213,13 @@ pub(crate) struct PostToChannel {
 }
 
 impl PostToChannel {
-    pub(crate) fn new(desk: Arc<Desk>, clips: Vec<Asked>, limit_mb: u32, channel_id: String, caption: String) -> Self {
-        Self { made: Made::new(desk, clips, limit_mb), channel_id, caption, server: None, posted: 0, link: None }
+    pub(crate) fn new(desk: Arc<Desk>, clips: Vec<Asked>, limit_mb: u32, channel: Channel, caption: String) -> Self {
+        Self { made: Made::new(desk, clips, limit_mb), channel, caption, server: None, posted: 0, link: None }
     }
 
     /// The channel's address. It is a secret: it goes from here to Discord and nowhere else.
     fn address(&self) -> Result<String, Failure> {
-        match self.made.desk.outside.address_of(&self.channel_id) {
+        match self.made.desk.outside.address_of(&self.channel.id) {
             Ok(Some(address)) => Ok(address),
             Ok(None) => Err(Failure::for_good(DiscordError::AddressGone.to_string())),
             Err(e) => {
@@ -230,10 +238,22 @@ impl PostToChannel {
         }
         match self.made.desk.outside.server_of(address, on.cancel()) {
             Ok(server) => self.server = server,
-            Err(e @ (DiscordError::AddressGone | DiscordError::Cancelled)) => return Err(refused(&e)),
+            Err(e @ (DiscordError::AddressGone | DiscordError::Cancelled)) => return Err(self.refused(&e)),
             Err(e) => tracing::warn!("Discord did not say where a channel is: {e:?}"),
         }
         Ok(())
+    }
+
+    fn refused(&self, e: &DiscordError) -> Failure {
+        use DiscordError::*;
+        match e {
+            Cancelled => Failure::Cancelled,
+            MaybePosted(_) => {
+                Failure::Unsure { why: format!("{e} Look in {} before you post it again.", self.channel.name) }
+            }
+            NoConnection(_) | BrokenOff(_) | TooMany { .. } | FileUnreadable(_) => Failure::try_again(e.to_string()),
+            AddressGone | TooLarge { .. } | ForumChannel | Refused { .. } => Failure::for_good(e.to_string()),
+        }
     }
 
     fn send(&mut self, n: usize, address: &str, on: &Running) -> Result<(), Failure> {
@@ -251,7 +271,7 @@ impl PostToChannel {
         });
         let posted = posted.map_err(|e| {
             tracing::warn!("A post did not work: {e:?}");
-            refused(&e)
+            self.refused(&e)
         })?;
         // From here on it is in the channel, whatever else goes wrong.
         self.posted = n + 1;
@@ -264,17 +284,6 @@ impl PostToChannel {
             let _ = desk.catalogue(|db| db.add_upload_record(&self.made.clips[n].id, "discord", link));
         }
         Ok(())
-    }
-}
-
-fn refused(e: &DiscordError) -> Failure {
-    use DiscordError::*;
-    match e {
-        Cancelled => Failure::Cancelled,
-        NoConnection(_) | BrokenOff(_) | MaybePosted(_) | TooMany { .. } | FileUnreadable(_) => {
-            Failure::try_again(e.to_string())
-        }
-        AddressGone | TooLarge { .. } | ForumChannel | Refused { .. } => Failure::for_good(e.to_string()),
     }
 }
 
