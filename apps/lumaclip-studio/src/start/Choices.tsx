@@ -222,7 +222,7 @@ export function Choices({ part, screenHeight, microphones, outlook }: ChoicesPro
           value={privacy.enabled}
           onChange={(on) => change((d) => (d.privacy.enabled = on))}
           lines={[
-            { value: true, name: "Leave the picture out while one is in front" },
+            { value: true, name: "Keep them out of my clips" },
             { value: false, name: "Treat them like all others" },
           ]}
           note={`On the list: ${namesOf(privacy.blocked_executables, 6)}, and private browser windows. In Settings you can add any program.`}

@@ -291,7 +291,7 @@ export const ROWS = [
   {
     id: "private",
     part: "privacy",
-    name: "Leave the picture out while these are in front",
+    name: "Keep private windows out of clips",
     words: "hide password incognito private bank window title black guard block program",
     fields: ["privacy.enabled", "privacy.blocked_executables", "privacy.blocked_title_substrings"],
     normal: "on, with the usual list",

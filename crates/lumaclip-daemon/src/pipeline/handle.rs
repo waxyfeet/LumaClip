@@ -399,7 +399,7 @@ impl RecorderHandle {
             // Every protected or elevated program shows up under this name, games with
             // anti-cheat included: ignoring it would switch detection off for all of them.
             return Err(anyhow!(
-                "Windows does not say which program this is, so it cannot be put on the list \"Never record these games\". Add a part of its window title to \"Leave the picture out while these are in front\" in Settings instead."
+                "Windows does not say which program this is, so it cannot be put on the list \"Never record these games\". Add a part of its window title to \"Keep private windows out of clips\" in Settings instead."
             ));
         }
         let mut cfg = self.config.read().clone();

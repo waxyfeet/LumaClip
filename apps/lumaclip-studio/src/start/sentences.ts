@@ -101,7 +101,7 @@ export function sentences(config: AppConfig, { microphone, startsWithWindows, fo
       part(
         "private",
         config.privacy.enabled
-          ? "leave the picture out while a private window is in front"
+          ? "keep private windows out of my clips"
           : "treat private windows like all others"
       ),
       ".",

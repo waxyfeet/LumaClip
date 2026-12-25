@@ -25,7 +25,7 @@ export function PrivacyPart() {
         id="private"
         note={
           privacy.enabled
-            ? `Nothing is recorded meanwhile, no picture and no sound.${open === "private" || entries === 0 ? "" : ` On the list: ${listedNow.join("; ")}`}`
+            ? `While one is in front, only the game's own picture and sound are recorded. Where the whole screen is recorded, nothing is as long as it can be seen.${open === "private" || entries === 0 ? "" : ` On the list: ${listedNow.join("; ")}`}`
             : "Off: password managers and private browser windows are recorded like everything else"
         }
         warning={privacy.enabled && entries === 0 ? "The list is empty, so nothing is left out" : undefined}
@@ -62,7 +62,7 @@ export function PrivacyPart() {
           />
         )}
         <Switch
-          label="Leave the picture out while private programs are in front"
+          label="Keep private windows out of clips"
           on={privacy.enabled}
           onChange={(on) => change((d) => (d.privacy.enabled = on))}
         />

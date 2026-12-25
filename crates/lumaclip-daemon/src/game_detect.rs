@@ -1295,7 +1295,7 @@ impl NotAGame {
     fn sentence(self, name: &str) -> String {
         match self {
             NotAGame::Private => {
-                format!("{name} is on your list \"Leave the picture out while these are in front\".")
+                format!("{name} is on your list \"Keep private windows out of clips\".")
             }
             NotAGame::Ignored => format!("{name} is on your list \"Never record these games\"."),
             NotAGame::PartOfWindows => format!("{name} is a part of Windows."),

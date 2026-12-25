@@ -359,7 +359,7 @@ test("the first start says what is set, and nothing else", () => {
     "While I play, always keep the last 2 minutes, at the game's own size, 60 fps and balanced quality.",
     "Record the sound of the game, voice chat and my microphone, each on its own track. My microphone is the one Windows uses.",
     "Put clips in D:\\Videos\\LumaClip. Above 50 GB, move the oldest ones without a star to the Recycle Bin.",
-    "Record games only, and leave the picture out while a private window is in front.",
+    "Record games only, and keep private windows out of my clips.",
     "Start with Windows, and play a sound and show a notice when a clip is safe.",
   ]);
   const off = said(
