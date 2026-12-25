@@ -343,8 +343,9 @@ fn save_ended_recording(
 
     let about = AboutFootage::now(&footage.game_name, &footage.game_exe);
     about.write_beside(&spill_path);
+    let is_over = || ui.closing.has_lasted(CLOSING_WAITS);
     let RecordingSave { clips, error } =
-        save_recording(&spill_path, &parts, &about, about.wall, cfg, paths, ui);
+        save_recording(&spill_path, &parts, &about, about.wall, cfg, paths, ui, &is_over);
     if error.is_none() {
         // Only now is all of the footage in clips: the file it was in can go.
         remove_spill_and_notes(&spill_path);
@@ -359,6 +360,9 @@ fn save_ended_recording(
         None => drop(ticket),
     }
     if let Some(e) = error {
+        if e.is::<LumaClipCloses>() {
+            return tracing::info!("The recording {} is saved at the next start", spill_path.display());
+        }
         // The file is the only copy of the footage. It stays until a later try has saved it.
         tracing::error!(
             "Failed to save manual recording: {e:#} (footage kept at {})",
@@ -375,6 +379,10 @@ fn save_ended_recording(
         make_room_after_save(cfg, paths, &clips, ui, &mut remove_by_the_rule);
     }
 }
+
+/// So long after LumaClip was told to close, a recording that has just ended may still become
+/// a clip. A longer one stays in its file, and the next start saves it.
+pub(super) const CLOSING_WAITS: Duration = Duration::from_secs(10);
 
 const KEPT: &str = "The footage was kept, and LumaClip tries again by itself.";
 
@@ -661,6 +669,17 @@ impl std::fmt::Display for SpillSaveStage {
     }
 }
 
+/// Marks the error that stands for a save which was given up because LumaClip closes. What it
+/// was about is still in the file of its recording, and the next start goes on with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LumaClipCloses;
+
+impl std::fmt::Display for LumaClipCloses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LumaClip is closing")
+    }
+}
+
 /// What became of a recording: the clips it made, and what stopped that before its end.
 #[derive(Default)]
 pub(super) struct RecordingSave {
@@ -673,6 +692,8 @@ pub(super) struct RecordingSave {
 /// skipped, and after an error the next one goes on after the clips that were made here.
 ///
 /// `parts`: where its footage is in the file. `named_after`: the time in the names of the clips.
+/// `is_over`: asked before every piece, and when it says so the save ends ([`LumaClipCloses`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn save_recording(
     spill_path: &Path,
     parts: &[SpillPart],
@@ -681,6 +702,7 @@ pub(super) fn save_recording(
     cfg: &AppConfig,
     paths: &LumaClipPaths,
     ui: &UiNotifier,
+    is_over: &dyn Fn() -> bool,
 ) -> RecordingSave {
     let all = pieces_in(parts);
     let mut saved = SpillProgress::read_beside(spill_path).among(parts);
@@ -694,6 +716,8 @@ pub(super) fn save_recording(
             let path = new.path.clone();
             let mux = pieces_from(spill_path, parts, saved)
                 .and_then(|pieces| {
+                    let closes = || Err(anyhow::Error::msg(LumaClipCloses));
+                    let pieces = pieces.map(|piece| if is_over() { closes() } else { piece });
                     mux_gop_reader_to_mp4(all - saved, pieces, cfg.audio.track_kbps(), &path)
                 })
                 .context(SpillSaveStage::Mux)?;

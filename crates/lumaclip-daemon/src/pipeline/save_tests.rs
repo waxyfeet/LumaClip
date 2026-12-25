@@ -1,6 +1,6 @@
 //! From recorded footage to clips in the Library.
 
-use super::recovery_tests::{all_clips, listener, record};
+use super::recovery_tests::{all_clips, listener, look, record};
 use super::tests::{elden_ring, save_events, temp_paths, tiny_gop, RemoveFolder};
 use super::*;
 use lumaclip_buffer::{ClipGap, LeftOut, LeftOutWhy, ReplayNotes};
@@ -112,7 +112,7 @@ fn when_a_later_part_fails_the_clips_before_it_stay_and_are_named() {
         other => panic!("unexpected events: {other:?}"),
     }
     // The next try goes on after the first part, and needs no room for it.
-    let rest = look_into_spill(&spill).unwrap().pieces[2].offset;
+    let rest = look(&spill).pieces[2].offset;
     assert_eq!(SpillProgress::read_beside(&spill), SpillProgress { pieces: 2, bytes: rest });
     assert_eq!(bytes_to_save(&spill), spill_size(&spill) - rest);
     assert_eq!(AboutFootage::read_beside(&spill).unwrap().game_name, "Elden Ring");
@@ -437,13 +437,60 @@ fn a_clip_knows_when_it_was_recorded_where_it_comes_from_and_its_moment() {
         wall: "2026-12-24T20:15:00Z".parse().unwrap(),
         clock_us: 0,
     };
-    let save = save_recording(&spill, &parts, &about, about.wall, &cfg, &paths, &ui);
+    let save = save_recording(&spill, &parts, &about, about.wall, &cfg, &paths, &ui, &|| false);
     assert!(save.error.is_none());
     let clip = row(&save.clips[0].id);
     assert_eq!(clip.origin, ClipOrigin::Recording);
     assert_eq!(clip.moment_ms, Some(2_400));
     let last = tiny_gop(3).video_packets.pop().unwrap();
     assert_eq!(clip.recorded_at, Some(about.time_of(last.pts_us + last.duration_us)));
+}
+
+/// Quitting took as long as it takes to write the whole film, minutes on a slow drive.
+#[test]
+fn a_long_recording_is_left_for_the_next_start_when_lumaclip_closes() {
+    let (root, paths, cfg) = temp_paths("closing");
+    let _cleanup = RemoveFolder(root.clone());
+    let spill = root.join("manual_long.luma");
+    let pieces = || (0..4).map(tiny_gop);
+    let parts = record(&spill, pieces());
+    let about = AboutFootage::now("Elden Ring", "eldenring.exe");
+    let (ui, _heard) = listener();
+    // Told to close when two pieces are in the film already.
+    let asked = std::cell::Cell::new(0);
+    let is_over = || asked.replace(asked.get() + 1) >= 2;
+    let save = save_recording(&spill, &parts, &about, about.wall, &cfg, &paths, &ui, &is_over);
+    assert!(save.error.is_some_and(|e| e.is::<LumaClipCloses>()));
+    assert_eq!(asked.get(), 3, "it does not go on to the end");
+    assert!(save.clips.is_empty() && all_clips(&paths).is_empty());
+    assert!(files_in(&clips_folder(&cfg)).is_empty(), "no half of a film");
+    std::fs::remove_file(&spill).unwrap();
+
+    let stop_while = |closing: Closing| {
+        let recording = SpillWriter::create(&spill).unwrap();
+        pieces().for_each(|piece| assert!(recording.push(Arc::new(piece))));
+        let (mut ui, heard) = listener();
+        ui.closing = closing;
+        let save = spawn_manual_save_job(recording, elden_ring(), cfg.clone(), paths.clone(), ui);
+        save.expect("spawn save job").join().unwrap();
+        save_events(&heard)
+    };
+    // It has some time. When that is over nobody is told of a failure: there is none.
+    let events = stop_while(Closing::since(Instant::now() - CLOSING_WAITS));
+    assert!(
+        matches!(events[..], [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: None, .. }]),
+        "{events:?}"
+    );
+    assert!(spill.exists() && !spill_failures_path(&spill).exists());
+    let (ui, _heard) = listener();
+    save_waiting(&cfg, &paths, &ui);
+    assert!(!spill.exists());
+    let clips = all_clips(&paths);
+    assert_eq!((clips.len(), clips[0].duration_ms, clips[0].game_name.as_str()), (1, 4_000, "Elden Ring"));
+
+    stop_while(Closing::since(Instant::now()));
+    assert!(!spill.exists());
+    assert_eq!(all_clips(&paths).len(), 2, "a short one is finished before LumaClip goes");
 }
 
 /// Its clip lies in the clips folder and is so many GB by the catalogue.

@@ -162,6 +162,8 @@ pub(super) enum SpillRecovery {
     Saved,
     /// Nothing in it was left to save.
     Discarded,
+    /// LumaClip closes. The next start goes on with it.
+    Stopped,
     /// Saving it failed. `crashed`: the code saving it panicked, rather than returning an
     /// error.
     Failed { error: anyhow::Error, crashed: bool },
@@ -169,6 +171,9 @@ pub(super) enum SpillRecovery {
 
 impl SpillRecovery {
     fn failed(error: anyhow::Error) -> Self {
+        if error.is::<LumaClipCloses>() {
+            return Self::Stopped;
+        }
         Self::Failed { crashed: error.is::<ClipSaveCrashed>(), error }
     }
 }
@@ -188,10 +193,13 @@ pub(super) fn recover_one_spill(
     if let Err(e) = clips_can_take(spill_path, cfg) {
         return SpillRecovery::failed(e);
     }
-    match look_into_spill(spill_path) {
+    let is_over = || ui.closing.has_begun();
+    match look_into_spill(spill_path, &is_over) {
+        // Not all of it was looked at.
+        Ok(_) if is_over() => SpillRecovery::Stopped,
         Ok(found) => recover_contents(spill_path, found, ui, was_set_aside, |pieces, about| {
             let ended_at = about.time_of(pieces.end_us);
-            save_recording(spill_path, &pieces.pieces, about, ended_at, cfg, paths, ui)
+            save_recording(spill_path, &pieces.pieces, about, ended_at, cfg, paths, ui, &is_over)
         }),
         // Locked, or trouble with the drive. That says nothing about what is in it.
         Err(e) => SpillRecovery::failed(e.context(SpillReadFailure).context(SpillSaveStage::Read)),
@@ -365,14 +373,16 @@ pub(super) fn recover_spills(
         let Some(_claim) = SpillSaveClaim::try_claim(spill_path) else {
             continue; // somebody is at it
         };
-        let SpillRecovery::Failed { error: e, crashed } =
-            contain_recovery_panic(|| recover(spill_path))
-        else {
-            if spill_path.exists() {
-                // Another program holds it. It goes at a later look, and not every minute.
-                note_failed_try(spill_path, &anyhow!("still open somewhere else"), cfg);
+        let (e, crashed) = match contain_recovery_panic(|| recover(spill_path)) {
+            SpillRecovery::Failed { error, crashed } => (error, crashed),
+            SpillRecovery::Stopped => return,
+            SpillRecovery::Saved | SpillRecovery::Discarded => {
+                if spill_path.exists() {
+                    // Another program holds it. It goes at a later look, and not every minute.
+                    note_failed_try(spill_path, &anyhow!("still open somewhere else"), cfg);
+                }
+                continue;
             }
-            continue;
         };
         // Said once for as long as LumaClip runs, however often it tries.
         let is_news = !LAST_TRIES.lock().iter().any(|t| &t.spill == spill_path);
@@ -487,6 +497,7 @@ pub(super) fn retry_each(
         match contain_recovery_panic(|| recover(spill_path)) {
             SpillRecovery::Saved => outcome.saved += 1,
             SpillRecovery::Discarded => outcome.discarded += 1,
+            SpillRecovery::Stopped => return,
             SpillRecovery::Failed { error, crashed } => {
                 tracing::warn!(
                     "The recording {} still cannot be saved: {error:#}",
@@ -614,6 +625,10 @@ pub(super) fn retry_unsaved_after_update(
     }
     let mut outcome = UnsavedRetryOutcome::default();
     retry_each(&set_aside, cfg, &mut outcome, |spill| recover_one_spill(spill, cfg, paths, ui, true));
+    if ui.closing.has_begun() {
+        // Not all of them had their turn.
+        return true;
+    }
     tracing::info!(
         "LumaClip {version} tried the set-aside recordings: {} saved, {} still cannot be saved, {} of those for a reason outside the recording{}",
         outcome.saved,
@@ -642,7 +657,7 @@ pub(super) struct WaitingRecordings(Option<Arc<Lookout>>);
 struct Lookout {
     /// Every message means "look again".
     orders: Sender<()>,
-    closing: Arc<AtomicBool>,
+    closing: Closing,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -659,11 +674,10 @@ impl WaitingRecordings {
         playing: impl Fn() -> bool + Send + 'static,
     ) -> Self {
         let (orders, heard) = crossbeam_channel::unbounded();
-        let closing = Arc::new(AtomicBool::new(false));
-        let is_closing = Arc::clone(&closing);
+        let closing = ui.closing.clone();
         let thread = thread::Builder::new()
             .name("lumaclip-recovery".into())
-            .spawn(move || look_after_waiting(&cfg, &paths, &ui, playing, &heard, &is_closing));
+            .spawn(move || look_after_waiting(&cfg, &paths, &ui, playing, &heard));
         match thread {
             Ok(thread) => Self(Some(Arc::new(Lookout {
                 orders,
@@ -684,10 +698,10 @@ impl WaitingRecordings {
         }
     }
 
-    /// Ends the thread. The recording that is being saved is finished first.
+    /// Ends the thread, between two pieces of the recording that is being saved.
     pub(super) fn finish(&self) {
         let Some(lookout) = &self.0 else { return };
-        lookout.closing.store(true, Ordering::Relaxed);
+        lookout.closing.begin();
         self.look();
         let thread = lookout.thread.lock().take();
         if let Some(thread) = thread {
@@ -702,16 +716,15 @@ fn look_after_waiting(
     ui: &UiNotifier,
     playing: impl Fn() -> bool,
     heard: &Receiver<()>,
-    closing: &AtomicBool,
 ) {
     behind_everything_else(true);
     let first = cfg.read().clone();
     remove_unfinished_clips(&first);
-    save_waiting(&first, paths, ui, closing);
-    if !closing.load(Ordering::Relaxed) {
+    save_waiting(&first, paths, ui);
+    if !ui.closing.has_begun() {
         retry_unsaved_after_update(&first, paths, ui, APP_VERSION);
     }
-    while !closing.load(Ordering::Relaxed) {
+    while !ui.closing.has_begun() {
         let now = cfg.read().clone();
         let next = if something_waits(&now, paths) {
             heard.recv_timeout(LOOK_AGAIN_AFTER)
@@ -724,7 +737,7 @@ fn look_after_waiting(
         // Several saves may have ended at once.
         heard.try_iter().for_each(drop);
         if !playing() {
-            save_waiting(&cfg.read().clone(), paths, ui, closing);
+            save_waiting(&cfg.read().clone(), paths, ui);
         }
     }
 }
@@ -740,16 +753,11 @@ fn something_waits(cfg: &AppConfig, paths: &LumaClipPaths) -> bool {
 }
 
 /// Saves the recordings that wait and that are worth a try now, one after the other.
-pub(super) fn save_waiting(
-    cfg: &AppConfig,
-    paths: &LumaClipPaths,
-    ui: &UiNotifier,
-    closing: &AtomicBool,
-) {
+pub(super) fn save_waiting(cfg: &AppConfig, paths: &LumaClipPaths, ui: &UiNotifier) {
     // One that was away with its drive gets a new try.
     LAST_TRIES.lock().retain(|t| t.spill.exists());
     for spill in waiting_recordings(cfg, paths) {
-        if closing.load(Ordering::Relaxed) {
+        if ui.closing.has_begun() {
             return;
         }
         if is_worth_a_try(&spill, cfg) {
