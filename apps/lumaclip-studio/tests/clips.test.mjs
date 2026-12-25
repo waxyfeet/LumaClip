@@ -31,6 +31,9 @@ test("names the user gave, and the ones LumaClip makes up", () => {
   const own = (title) => m.ownName({ title, game_name });
   eq(own("Hades II — Dec 25 21:04"), null, "made by the recorder");
   eq(own("Hades II — Dec 25 21:04 (Trim)"), null, "made by a trim of the old version");
+  eq(own("Hades II — Dec 25 21:04 (Trim) (Trim)"), null, "a trim of a trim");
+  eq(own("Hades II (Trim)"), null);
+  eq(own("Triple kill (Trim)"), "Triple kill (Trim)", "a trim of a clip with a name");
   eq(own("Hades II"), null, "only the game");
   eq(own("  "), null, "nothing");
   eq(own("Phase two, no hits"), "Phase two, no hits", "a name");

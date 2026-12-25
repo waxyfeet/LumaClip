@@ -28,14 +28,19 @@ export function momentOf(clip: MomentFacts): number {
 }
 
 const MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec";
-const AUTOMATIC_ENDING = new RegExp(`^ — (?:${MONTHS}) \\d{2} \\d{2}:\\d{2}(?: \\(Trim\\))?$`);
+const AUTOMATIC_ENDING = new RegExp(`^(?: — (?:${MONTHS}) \\d{2} \\d{2}:\\d{2})?$`);
 
-/** The name the user gave it; null while it has only the one LumaClip made up. */
+/**
+ * The name the user gave it; null while it has only the one LumaClip made up. The catalogue
+ * tells it the same way (`is_automatic_title` in db.rs).
+ */
 export function ownName(clip: Pick<ClipRecord, "title" | "game_name">): string | null {
   const title = clip.title.trim();
-  if (title === "" || title === clip.game_name) return null;
+  // An edit of an edit was called "... (Trim) (Trim)".
+  const whole = title.replace(/(?:\s*\(Trim\))+$/, "");
   const automatic =
-    title.startsWith(clip.game_name) && AUTOMATIC_ENDING.test(title.slice(clip.game_name.length));
+    whole === "" ||
+    (whole.startsWith(clip.game_name) && AUTOMATIC_ENDING.test(whole.slice(clip.game_name.length)));
   return automatic ? null : title;
 }
 
