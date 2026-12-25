@@ -160,7 +160,11 @@ export interface DeleteBatch {
   token: string;
   clip_ids: string[];
   undo_secs: number;
-  /** False: at least one is on a drive without a Recycle Bin and will be deleted for good. */
+  /** What Undo brings back: these, and the ones deleted just before. */
+  undo_count: number;
+  /** So many of those will be deleted for good: there is no Recycle Bin for them. */
+  for_good_count: number;
+  /** False: at least one will be deleted for good. */
   to_recycle_bin: boolean;
   kept: NotDeleted[];
 }
@@ -338,6 +342,8 @@ export type RecorderUiEvent =
   | { kind: "nothing_to_save"; message: string }
   /** The storage rule removed clips after a save. */
   | { kind: "library_tidied"; receipt: TidyReceipt }
+  /** Clips that could not be deleted when the time for Undo was over: they are back. */
+  | { kind: "clips_kept"; kept: NotDeleted[] }
   | { kind: "thumbnail_ready"; clip_id: string; thumbnail_path: string }
   | {
       kind: "screenshot_saved";

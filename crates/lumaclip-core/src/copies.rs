@@ -658,7 +658,7 @@ mod tests {
         add_clips(&cat, 0..5);
         let now = Local::now().to_utc();
         let taken_out = [("clip-1".to_string(), false), ("clip-2".to_string(), true)];
-        assert_eq!(cat.begin_delete("evening", &taken_out, now).unwrap().len(), 2);
+        assert_eq!(cat.begin_delete("evening", &taken_out, now).unwrap().taken_out.len(), 2);
         let copy = cat.copy_to(&place.copies(), at("2026-03-13 20:11")).unwrap();
         let waiting = |cat: &ClipCatalog| -> i64 {
             let sql = "SELECT COUNT(*) FROM clips WHERE trash_batch IS NOT NULL";

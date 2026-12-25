@@ -26,6 +26,7 @@ import {
   readMediaBase,
   refreshLibrary,
   refreshOnReturn,
+  sayKept,
   seen,
   showReceipt,
 } from "./library";
@@ -77,6 +78,9 @@ function hear(event: RecorderUiEvent) {
     case "library_tidied":
       showReceipt(event.receipt);
       void refreshLibrary();
+      break;
+    case "clips_kept":
+      sayKept(event.kept);
       break;
     case "thumbnail_ready":
       pictureReady(event.clip_id, event.thumbnail_path);

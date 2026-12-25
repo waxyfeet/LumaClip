@@ -8,7 +8,8 @@ import {
   setClipsStarred,
   undoDelete,
 } from "../api";
-import type { ClipRecord, DeleteBatch } from "../types";
+import { goingText, keptText } from "../library/words";
+import type { ClipRecord, DeleteBatch, NotDeleted } from "../types";
 import { automaticName } from "../utils/clips";
 import { count } from "../utils/format";
 import { takenOutMessage } from "../utils/offline";
@@ -54,32 +55,18 @@ export async function setMoment(clip: ClipRecord, ms: number | null) {
   }
 }
 
-/** Deletes that can still be taken back. Several in a row are taken back together. */
-let undoable: { token: string; clips: number; until: number; forGood: boolean }[] = [];
+let before: Promise<unknown> = Promise.resolve();
 
-function offerUndo({ token, clip_ids, undo_secs, to_recycle_bin }: DeleteBatch) {
-  const now = Date.now();
-  undoable = [
-    ...undoable.filter((b) => b.until > now),
-    { token, clips: clip_ids.length, until: now + undo_secs * 1000, forGood: !to_recycle_bin },
-  ];
-  const n = undoable.reduce((sum, b) => sum + b.clips, 0);
-  const what = count(n, "clip");
-  toast(
-    undoable.some((b) => b.forGood)
-      ? `${what} will be deleted for good: that drive has no Recycle Bin.`
-      : `${what} ${n === 1 ? "goes" : "go"} to the Recycle Bin.`,
-    { key: "delete", ms: undo_secs * 1000, action: { label: "Undo", run: () => void bringBack() } }
-  );
+/** One after the other: the answer to a delete is also about the ones before it. */
+function inTurn<T>(ask: () => Promise<T>): Promise<T> {
+  const answer = before.then(ask, ask);
+  before = answer;
+  return telling(answer);
 }
 
-async function bringBack() {
-  const batches = undoable;
-  undoable = [];
-  const wanted = batches.reduce((sum, b) => sum + b.clips, 0);
-  let back = 0;
+async function bringBack({ token, undo_count: wanted }: DeleteBatch) {
   try {
-    for (const { token } of batches) back += await telling(undoDelete(token));
+    const back = await inTurn(() => undoDelete(token));
     toast(
       back === 0
         ? "Nothing to bring back."
@@ -92,20 +79,30 @@ async function bringBack() {
   await refreshLibrary();
 }
 
+/** These clips were to be deleted and are still there. */
+export const sayKept = (kept: readonly NotDeleted[]) => toast(keptText(kept), { bad: true });
+
 /**
  * Takes clips out of the Library, with Undo for a few seconds; their files go to the
- * Recycle Bin after that.
+ * Recycle Bin after that. What was deleted just before waits with them, and one Undo
+ * brings all of it back.
  */
 export async function removeClips(ids: string[]) {
   if (ids.length === 0) return;
   try {
-    const batch = await telling(deleteClips(ids));
+    const batch = await inTurn(() => deleteClips(ids));
     const gone = new Set(batch.clip_ids);
     library.set((state) => ({ ...state, clips: state.clips.filter((c) => !gone.has(c.id)) }));
-    if (gone.size > 0) offerUndo(batch);
-    for (const kept of batch.kept) toast(`"${kept.title}" was not deleted: ${kept.reason}.`, { bad: true });
-    if (batch.kept.length > 0) await refreshLibrary();
-    else void readOutlook();
+    if (gone.size > 0) {
+      const undo = { label: "Undo", run: () => void bringBack(batch) };
+      toast(goingText(batch), { key: "delete", ms: batch.undo_secs * 1000, action: undo });
+    }
+    if (batch.kept.length > 0) {
+      sayKept(batch.kept);
+      await refreshLibrary();
+    } else {
+      void readOutlook();
+    }
   } catch (e) {
     toastError("Nothing was deleted", e);
     await refreshLibrary();

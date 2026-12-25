@@ -22,6 +22,7 @@ interface ToastOptions {
 
 export const toasts = createStore<Toast[]>([]);
 
+/** So many at once, unless more of them have a button: that one is gone with its notice. */
 const AT_MOST = 3;
 let nextId = 1;
 const keys = new Map<string, number>();
@@ -34,7 +35,10 @@ export function toast(text: string, options: ToastOptions = {}): number {
   if (replaced !== undefined) dismissToast(replaced);
   if (options.key !== undefined) keys.set(options.key, id);
   const next: Toast = { id, text, bad: options.bad ?? false, action: options.action ?? null };
-  toasts.set((now) => [...now, next].slice(-AT_MOST));
+  toasts.set((now) => {
+    const gone = now.filter((t) => t.action === null).slice(0, Math.max(0, now.length + 1 - AT_MOST));
+    return [...now.filter((t) => !gone.includes(t)), next];
+  });
   const reading = 2200 + text.length * 45;
   const ms = options.ms ?? Math.max(next.bad ? 8000 : 3600, Math.min(reading, 12000));
   timers.set(id, window.setTimeout(() => dismissToast(id), ms));

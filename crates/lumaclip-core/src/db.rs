@@ -599,6 +599,17 @@ pub struct KeptClip {
     pub reason: String,
 }
 
+/// What [`ClipCatalog::begin_delete`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteBegun {
+    /// The clips that are out of the library now.
+    pub taken_out: Vec<String>,
+    /// What Undo brings back: these, and the ones of the deletes just before.
+    pub undo_count: u32,
+    /// So many of those are to be deleted for good.
+    pub for_good_count: u32,
+}
+
 /// What [`ClipCatalog::finish_deletes`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeletesFinished {
@@ -1673,14 +1684,17 @@ impl ClipCatalog {
     /// delete. [`Self::undo_delete`] takes it back, [`Self::finish_deletes`] completes it.
     ///
     /// `clips`: ids, each with whether the user is told that the file will be deleted for
-    /// good because its drive has no Recycle Bin. `batch` names them all together. Returns
-    /// the clips that were taken out; one that is not in the library any more is not.
+    /// good because its drive has no Recycle Bin. `batch` names them all together. A clip
+    /// that is not in the library any more is not taken out.
+    ///
+    /// The user has one Undo for everything he has deleted in the last seconds. So earlier
+    /// deletes whose time is not over become a part of this one and wait as long as it does.
     pub fn begin_delete(
         &self,
         batch: &str,
         clips: &[(String, bool)],
         now: DateTime<Utc>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<DeleteBegun> {
         let tx = ImmediateTxGuard::begin(&self.conn)?;
         let mut taken_out = Vec::with_capacity(clips.len());
         for (id, for_good) in clips {
@@ -1696,8 +1710,29 @@ impl ClipCatalog {
                 taken_out.push(id.clone());
             }
         }
+        if !taken_out.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT trash_batch, trashed_at FROM clips WHERE trash_batch <> ?1")?;
+            let earlier: Vec<(String, Option<String>)> = stmt
+                .query_map(params![batch], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            for (other, trashed_at) in earlier {
+                if !undo_is_over(Self::optional_time(trashed_at), now) {
+                    self.conn.execute(
+                        "UPDATE clips SET trash_batch = ?2, trashed_at = ?3 WHERE trash_batch = ?1",
+                        params![other, batch, now.to_rfc3339()],
+                    )?;
+                }
+            }
+        }
+        let (undo_count, for_good_count) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(trash_for_good), 0) FROM clips WHERE trash_batch = ?1",
+            params![batch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         tx.commit()?;
-        Ok(taken_out)
+        Ok(DeleteBegun { taken_out, undo_count, for_good_count })
     }
 
     /// Takes a delete back and returns the clips that are in the library again: the ones
@@ -3684,10 +3719,10 @@ mod tests {
         let batch: Vec<(String, bool)> =
             listed(&db).into_iter().map(|id| (id.clone(), id == "no-bin")).collect();
         let asked_for = db.begin_delete("batch", &batch, Utc::now()).unwrap();
-        assert_eq!(asked_for.len(), 6);
+        assert_eq!((asked_for.taken_out.len(), asked_for.undo_count, asked_for.for_good_count), (6, 6, 1));
         assert!(listed(&db).is_empty(), "out of the Library at once");
         assert!(dir.file("ordinary").exists() && dir.picture("ordinary").exists(), "the files stay for now");
-        assert!(db.begin_delete("again", &batch, Utc::now()).unwrap().is_empty());
+        assert_eq!(db.begin_delete("again", &batch, Utc::now()).unwrap(), DeleteBegun::default());
         std::fs::remove_file(dir.file("deleted-by-hand")).unwrap();
 
         let mut told_for_good = Vec::new();
@@ -3790,6 +3825,47 @@ mod tests {
         undone.sort();
         assert_eq!(listed(&db), undone);
         assert!(undone.iter().all(|id| dir.file(id).exists()));
+    }
+
+    #[test]
+    fn a_delete_waits_as_long_as_the_one_that_came_after_it() {
+        let dir = TestDir::new("together");
+        let db = dir.catalog();
+        let begun = Utc::now();
+        let at = |secs: i64| begun + ChronoDuration::seconds(secs);
+        let delete = |id: &str, for_good: bool, secs: i64| {
+            dir.add_clip(&db, id, 1, GB);
+            db.begin_delete(id, &[(id.into(), for_good)], at(secs)).unwrap()
+        };
+        delete("yesterday", false, -86_400);
+        delete("first", true, 0);
+        let second = delete("second", false, 8);
+        assert_eq!((second.taken_out.len(), second.undo_count, second.for_good_count), (1, 2, 1));
+
+        // Twelve seconds after the first: whoever was to finish it has nothing to do, and a
+        // new start of LumaClip finishes only what was over before.
+        let mut nothing = |file: &Path, _: bool| -> Result<bool> { panic!("{}", file.display()) };
+        let done = db.finish_deletes(Some("first"), at(12), &|_| false, &mut nothing).unwrap();
+        assert_eq!(done, DeletesFinished::default());
+        let done = db.finish_deletes(None, at(12), &|_| false, &mut |file, _| dir.recycle(file)).unwrap();
+        assert_eq!(done.gone, ["yesterday"]);
+        let mut back = db.undo_delete("second", at(17)).unwrap();
+        back.sort();
+        assert_eq!(back, ["first", "second"], "all that the notice named");
+
+        // Without Undo each goes the way the user was told.
+        delete("third", true, 20);
+        delete("fourth", false, 28);
+        // One that takes nothing out has no Undo of its own and changes nothing.
+        assert_eq!(db.begin_delete("none", &[("unknown".into(), false)], at(29)).unwrap(), DeleteBegun::default());
+        let mut told = Vec::new();
+        db.finish_deletes(Some("fourth"), at(40), &|_| false, &mut |file, for_good| {
+            told.push((file.to_path_buf(), for_good));
+            dir.recycle(file)
+        })
+        .unwrap();
+        told.sort();
+        assert_eq!(told, [(dir.file("fourth"), false), (dir.file("third"), true)]);
     }
 
     /// Undo and the end of the ten seconds at the same moment, many times: every clip goes

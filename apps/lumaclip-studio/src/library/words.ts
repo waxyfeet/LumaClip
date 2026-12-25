@@ -1,5 +1,13 @@
 // The sentences of the Library that are put together from figures.
-import type { ClipRecord, StorageOutlook, TidiedClip, TidyReceipt, UnsavedRecordingsInfo } from "../types";
+import type {
+  ClipRecord,
+  DeleteBatch,
+  NotDeleted,
+  StorageOutlook,
+  TidiedClip,
+  TidyReceipt,
+  UnsavedRecordingsInfo,
+} from "../types";
 import { ownName, playedAt } from "../utils/clips";
 import { dateOf, eveningOf } from "../utils/evenings";
 import { about, count, formatBytes } from "../utils/format";
@@ -62,6 +70,31 @@ export function receiptText({ removed }: TidyReceipt, now: Date): string {
         ? `${deleted} for good to make room`
         : `${deleted} to make room, ${forGood} of them for good`;
   return `${how}: ${shortName(tidied(first), now)}${rest.length > 0 ? `, and ${rest.length} more` : ""}`;
+}
+
+/** What becomes of the clips that Undo can still bring back. */
+export function goingText({ undo_count: n, for_good_count: forGood }: DeleteBatch): string {
+  const clips = count(n, "clip");
+  if (forGood === 0) return `${clips} ${n === 1 ? "goes" : "go"} to the Recycle Bin.`;
+  if (forGood === n) return `${clips} will be deleted for good: that drive has no Recycle Bin.`;
+  return `${clips} will be deleted, ${forGood} of them for good: that drive has no Recycle Bin.`;
+}
+
+/** So many clips are named for each reason. */
+const NAMED = 2;
+
+/** Clips that were to be deleted and are still there, all in one notice. */
+export function keptText(kept: readonly NotDeleted[]): string {
+  if (kept.length === 1) return `"${kept[0].title}" was not deleted: ${kept[0].reason}.`;
+  const named = (titles: string[]) => {
+    const more = titles.length - NAMED;
+    const names = titles.slice(0, NAMED).map((title) => `"${title}"`);
+    return more > 0 ? `${names.join(", ")} and ${more} more` : names.join(" and ");
+  };
+  const reasons = [...new Set(kept.map((k) => k.reason))].map(
+    (reason) => `${named(kept.filter((k) => k.reason === reason).map((k) => k.title))}: ${reason}.`
+  );
+  return `${count(kept.length, "clip")} were not deleted. ${reasons.join(" ")}`;
 }
 
 /** "1 recording is waiting to be saved (2.1 GB)" */

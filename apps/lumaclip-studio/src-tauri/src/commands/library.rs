@@ -5,7 +5,7 @@ use crate::events::RecorderEventPayload;
 use crate::*;
 use anyhow::Context;
 use chrono::Utc;
-use lumaclip_core::{storage_outlook, ClipsInUse, DeletesFinished, CLIP_IS_IN_USE, UNDO_SECS};
+use lumaclip_core::{storage_outlook, ClipsInUse, DeletesFinished, KeptClip, CLIP_IS_IN_USE, UNDO_SECS};
 use lumaclip_daemon::recycle;
 use std::collections::HashSet;
 use std::thread::JoinHandle;
@@ -20,6 +20,12 @@ pub(crate) struct NotDeleted {
     pub(crate) reason: String,
 }
 
+impl From<KeptClip> for NotDeleted {
+    fn from(KeptClip { id, title, reason }: KeptClip) -> Self {
+        Self { clip_id: id, title, reason }
+    }
+}
+
 /// Clips that are gone from the Library and not yet from the disk.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DeleteBatch {
@@ -28,7 +34,12 @@ pub(crate) struct DeleteBatch {
     pub(crate) clip_ids: Vec<String>,
     /// How long Undo is offered; after that the files go.
     pub(crate) undo_secs: u32,
-    /// `false`: at least one is on a drive without a Recycle Bin and will be deleted for good.
+    /// How many clips Undo brings back: these, and the ones deleted just before, which wait
+    /// as long as these do.
+    pub(crate) undo_count: u32,
+    /// So many of those will be deleted for good: there is no Recycle Bin for them.
+    pub(crate) for_good_count: u32,
+    /// `false`: at least one will be deleted for good.
     pub(crate) to_recycle_bin: bool,
     pub(crate) kept: Vec<NotDeleted>,
 }
@@ -210,17 +221,21 @@ fn begin_delete(
         }
     }
     let token = Uuid::new_v4().to_string();
+    let begun = catalog.begin_delete(&token, &going, Utc::now())?;
     Ok(DeleteBatch {
-        clip_ids: catalog.begin_delete(&token, &going, Utc::now())?,
         token,
+        clip_ids: begun.taken_out,
         undo_secs: UNDO_SECS,
-        to_recycle_bin: going.iter().all(|(_, for_good)| !for_good),
+        undo_count: begun.undo_count,
+        for_good_count: begun.for_good_count,
+        to_recycle_bin: begun.for_good_count == 0,
         kept,
     })
 }
 
-/// Sees to it that the files of a batch go. When LumaClip is quit before that, or the
-/// catalogue cannot be written, the next start does it ([`spawn_housekeeping`]).
+/// Sees to it that the files of a batch go, unless they have become a part of a later one.
+/// When LumaClip is quit before that, or the catalogue cannot be written, the next start
+/// does it ([`spawn_housekeeping`]).
 fn finish_when_undo_is_over(app: AppHandle, paths: LumaClipPaths, in_use: ClipsInUse, token: String) {
     // The window counts from when it has the answer, and its Undo takes a moment to arrive.
     const FIRST_TRY: u32 = UNDO_SECS + 2;
@@ -231,11 +246,9 @@ fn finish_when_undo_is_over(app: AppHandle, paths: LumaClipPaths, in_use: ClipsI
             let in_use = |id: &str| in_use.contains(id);
             match finish_deletes(&paths, Some(&token), &in_use, &mut recycle::remove_as_told) {
                 Ok(done) => {
-                    for clip in &done.kept {
-                        let message = format!("\"{}\" was not deleted: {}.", clip.title, clip.reason);
-                        let _ = app.emit("recorder-event", RecorderEventPayload::PipelineError { message });
-                    }
                     if !done.kept.is_empty() {
+                        let kept = done.kept.into_iter().map(NotDeleted::from).collect();
+                        let _ = app.emit("recorder-event", RecorderEventPayload::ClipsKept { kept });
                         // They are in the Library again.
                         let _ = app.emit("library-reconciled", 0);
                     }
@@ -455,7 +468,7 @@ mod tests {
         let delete = |wanted: &[&str]| begin_delete(&home.catalog(), &ids(wanted), &in_use, &has_bin).unwrap();
 
         let first = delete(&["plain", "open", "away", "unknown"]);
-        assert_eq!(first.clip_ids, ids(&["plain"]));
+        assert_eq!((&first.clip_ids, first.undo_count), (&ids(&["plain"]), 1));
         assert!(first.to_recycle_bin);
         assert_eq!(first.undo_secs, 10);
         let away = home.0.data_dir.join("folder that is away");
@@ -471,14 +484,14 @@ mod tests {
         assert_eq!(home.library(), ids(&["away", "card", "open"]));
         assert!(plain.exists(), "nothing happens to a file before the time for Undo is over");
 
-        // One without a Recycle Bin is enough for the warning.
+        // One without a Recycle Bin is enough for the warning. Undo is for both deletes.
         home.clip("other", "clips");
         let second = delete(&["other", "card"]);
         assert_eq!(sorted(second.clip_ids), ids(&["card", "other"]));
-        assert!(!second.to_recycle_bin);
+        assert_eq!((second.undo_count, second.for_good_count, second.to_recycle_bin), (3, 1, false));
         assert_ne!(first.token, second.token);
-        assert_eq!(home.catalog().undo_delete(&second.token, Utc::now()).unwrap().len(), 2);
-        assert_eq!(home.library(), ids(&["away", "card", "open", "other"]));
+        assert_eq!(home.catalog().undo_delete(&second.token, Utc::now()).unwrap().len(), 3);
+        assert_eq!(home.library(), ids(&["away", "card", "open", "other", "plain"]));
     }
 
     #[test]

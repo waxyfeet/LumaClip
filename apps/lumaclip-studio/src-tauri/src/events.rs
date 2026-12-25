@@ -1,5 +1,6 @@
 //! What the recorder reports, passed on: to the window, to the ear, as a balloon.
 
+use crate::commands::library::NotDeleted;
 use crate::{keys, sounds, tray, tray_menu};
 use anyhow::{Context, Result};
 use lumaclip_core::{DaemonTelemetry, RecorderState, SaveInProgress, TidyReceipt};
@@ -26,6 +27,10 @@ pub enum RecorderEventPayload {
     /// The storage rule removed clips; the receipt lists them.
     LibraryTidied {
         receipt: TidyReceipt,
+    },
+    /// Clips that could not be deleted when the time for Undo was over: they are back.
+    ClipsKept {
+        kept: Vec<NotDeleted>,
     },
     ThumbnailReady {
         clip_id: String,
