@@ -24,7 +24,7 @@ mod requests;
 mod tests;
 
 use report::Counted;
-use requests::{Shots, TestClip, Waiting};
+use requests::{Shots, Waiting};
 
 const SECOND: Duration = Duration::from_secs(1);
 /// How often the recorder looks whether something has changed that nobody tells it about.
@@ -217,7 +217,6 @@ struct Recorder {
     /// When the key was pressed last, for how much, and which save that became.
     last_save: Option<(Instant, u32, String)>,
     shots: Shots,
-    test: Option<TestClip>,
 
     counted: Counted,
     /// Of the pictures this camera has missed, those that are counted already.
@@ -278,7 +277,6 @@ impl Recorder {
             waiting: VecDeque::new(),
             last_save: None,
             shots: Shots::default(),
-            test: None,
             counted: Counted::default(),
             missed_before: 0,
             lateness: Lateness::default(),
@@ -431,8 +429,7 @@ impl Recorder {
             return Some(Subject::Trial);
         }
         let is_due = self.desktop_from.map_or(true, |from| now >= from);
-        let is_wanted = self.cfg.video.allow_desktop_recording && is_due;
-        (is_wanted || self.test.is_some()).then_some(Subject::Desktop)
+        (self.cfg.video.allow_desktop_recording && is_due).then_some(Subject::Desktop)
     }
 
     fn source_of(&self, subject: &Subject) -> Source {
@@ -842,9 +839,6 @@ impl Recorder {
         self.reel.add(encoded, || camera.new_piece(at_us));
         self.shared.vitals.frame_encoded();
         self.counted.pictures += 1;
-        if let Some(test) = &mut self.test {
-            test.pictures += 1;
-        }
         if is_first {
             self.retry.goes_well();
             if let Some(session) = &mut self.session {

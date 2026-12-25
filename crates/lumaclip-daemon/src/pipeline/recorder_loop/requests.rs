@@ -19,7 +19,6 @@ pub(super) const MARKS_APART_US: i64 = 10_000_000;
 const LOOK_ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 /// One that has gone to sleep needs up to ten seconds.
 const DRIVE_ANSWERS_WITHIN: Duration = Duration::from_secs(20);
-const TEST_CLIP_WITHIN: Duration = Duration::from_secs(15);
 
 type SaveReply = Option<Sender<Result<(String, PathBuf)>>>;
 
@@ -27,14 +26,6 @@ type SaveReply = Option<Sender<Result<(String, PathBuf)>>>;
 pub(super) enum Waiting {
     Save { secs: u32, footage: Footage, reply: SaveReply, ticket: SaveTicket },
     Proof { secs: u32, reply: Sender<Result<ReplayOrder>> },
-}
-
-/// See [`RecorderHandle::capture_test_clip_blocking`].
-pub(super) struct TestClip {
-    secs: u32,
-    pub(super) pictures: u32,
-    until: Instant,
-    reply: Sender<Result<(String, PathBuf)>>,
 }
 
 #[derive(Default)]
@@ -60,14 +51,6 @@ impl Recorder {
                 self.save_replay(duration_secs, reply);
             }
             PipelineCommand::Proof { secs, reply } => self.prove(secs, reply),
-            PipelineCommand::CaptureTestClip { secs, reply } => {
-                if self.test.is_some() {
-                    let _ = reply.send(Err(anyhow!("A test clip is being recorded already.")));
-                } else {
-                    let until = Instant::now() + TEST_CLIP_WITHIN;
-                    self.test = Some(TestClip { secs: secs.clamp(1, 10), pictures: 0, until, reply });
-                }
-            }
             PipelineCommand::DropMarker { label } => self.mark(label),
             PipelineCommand::TakeScreenshot { reply } => self.ask_for_a_picture(reply),
             PipelineCommand::SetPaused(is_paused) => self.pause = is_paused.then_some(Pause::ByHand),
@@ -92,9 +75,6 @@ impl Recorder {
         }
         if self.shots.is_busy() {
             self.look_after_picture();
-        }
-        if self.test.is_some() {
-            self.look_after_test(now);
         }
     }
 
@@ -239,9 +219,6 @@ impl Recorder {
                     let _ = reply.send(Err(anyhow!(WHY)));
                 }
             }
-        }
-        if let Some(test) = self.test.take() {
-            let _ = test.reply.send(Err(anyhow!(WHY)));
         }
         self.refuse_picture(WHY);
     }
@@ -533,19 +510,6 @@ impl Recorder {
         }
         if let Some((_, shot)) = self.shots.in_flight.take() {
             fail_screenshot(shot.reply, &self.shared.ui, why);
-        }
-    }
-
-    fn look_after_test(&mut self, now: Instant) {
-        let pictures = |test: &TestClip| test.secs * self.cfg.video.fps.max(1);
-        // What there is of a closed game proves as much, and is not given up for a test.
-        let is_there = self.session.is_none() && self.has_footage();
-        if let Some(test) = self.test.take_if(|test| is_there || test.pictures >= pictures(test)) {
-            self.has_news = true;
-            self.save_replay(Some(test.secs), Some(test.reply));
-        } else if let Some(test) = self.test.take_if(|test| now >= test.until) {
-            self.has_news = true;
-            let _ = test.reply.send(Err(anyhow!("No test clip was recorded: {}", why_not_now(&self.facts()))));
         }
     }
 }

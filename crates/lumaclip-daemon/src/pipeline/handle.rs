@@ -26,10 +26,6 @@ pub enum PipelineCommand {
         secs: u32,
         reply: Sender<Result<ReplayOrder>>,
     },
-    CaptureTestClip {
-        secs: u32,
-        reply: Sender<Result<(String, PathBuf)>>,
-    },
     DropMarker {
         label: Option<String>,
     },
@@ -237,20 +233,12 @@ impl RecorderHandle {
     /// When `false`, stops & joins capture, NVENC, WASAPI, and ring-I/O threads (0% GPU/CPU/disk).
     /// When `true`, starts the pipeline immediately (even mid-game).
     pub fn set_replay_enabled(&self, enabled: bool) -> Result<()> {
-        self.set_replay_enabled_inner(enabled, true)
-    }
-
-    /// `persist = false` switches the recorder for this run only (the test clip), leaving
-    /// the user's saved choice untouched on disk.
-    pub(super) fn set_replay_enabled_inner(&self, enabled: bool, persist: bool) -> Result<()> {
         let _guard = self.lifecycle_lock.lock();
         {
             let mut cfg = self.config.write();
             cfg.replay_enabled = enabled;
-            if persist {
-                if let Err(e) = cfg.save(&self.paths.config_file) {
-                    tracing::warn!("Failed to persist replay_enabled={enabled}: {e:#}");
-                }
+            if let Err(e) = cfg.save(&self.paths.config_file) {
+                tracing::warn!("Failed to persist replay_enabled={enabled}: {e:#}");
             }
         }
 
@@ -270,26 +258,6 @@ impl RecorderHandle {
         let (tx, rx) = bounded(1);
         self.tell(PipelineCommand::SaveReplay { duration_secs, reply: Some(tx) })?;
         answer(&rx, SAVE_REPLY_TIMEOUT)
-    }
-
-    pub fn capture_test_clip_blocking(&self, secs: u32) -> Result<(String, String)> {
-        // A test clip needs the pipeline running, but it must not permanently turn Instant
-        // Replay on for a user who left it off: switch it on for this run only (nothing is
-        // written to the config file) and switch it back afterwards.
-        let was_enabled = self.config.read().replay_enabled;
-        if !self.telemetry_snapshot().replay_enabled || self.live_cmd_tx().is_none() {
-            self.set_replay_enabled_inner(true, was_enabled)?;
-        }
-        let (tx, rx) = bounded(1);
-        let result = self
-            .tell(PipelineCommand::CaptureTestClip { secs, reply: tx })
-            .and_then(|()| answer(&rx, FOOTAGE_REPLY_TIMEOUT * 2));
-        if !was_enabled {
-            if let Err(e) = self.set_replay_enabled_inner(false, false) {
-                tracing::warn!("Could not restore Instant Replay OFF after test clip: {e:#}");
-            }
-        }
-        result
     }
 
     pub fn send_save_replay(&self, duration_secs: Option<u32>) {

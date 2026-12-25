@@ -438,7 +438,7 @@ fn a_change_that_would_empty_the_replay_waits_for_the_next_game() {
 }
 
 #[test]
-fn neither_a_trial_nor_a_test_takes_the_place_of_a_closed_game() {
+fn a_trial_does_not_take_the_place_of_a_closed_game() {
     let mut stage = Stage::new(|_| {});
     let nightline = game(1, "Nightline GT");
     stage.see(playing(&nightline));
@@ -449,12 +449,7 @@ fn neither_a_trial_nor_a_test_takes_the_place_of_a_closed_game() {
     assert_eq!(stage.light().lamp, Lamp::Closed);
     assert!(stage.recorder.subject(Instant::now()).is_none());
 
-    let (reply, answer) = bounded(1);
-    stage.recorder.obey(PipelineCommand::CaptureTestClip { secs: 1, reply });
-    stage.recorder.look_after_requests(Instant::now());
-    stage.wait_for_saves();
-    answer.try_recv().expect("an answer").expect("a clip");
-    assert!(stage.recorder.test.is_none() && stage.recorder.has_footage());
+    assert!(stage.recorder.has_footage());
 
     // Half an hour later there is nothing left that could be lost.
     let later = Instant::now() + Duration::from_secs(31 * 60);

@@ -180,7 +180,7 @@ fn recorder_handle_respects_replay_enabled_false_with_zero_threads() {
 }
 
 #[test]
-fn game_only_standby_default_and_capture_test_clip_roundtrip() {
+fn without_a_game_nothing_is_recorded_but_a_trial() {
     let root = std::env::temp_dir().join(format!("lumaclip_w5_3_test_{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let clips = root.join("Clips");
@@ -204,23 +204,6 @@ fn game_only_standby_default_and_capture_test_clip_roundtrip() {
     cfg.buffer.storage_mode = RingStorageMode::RamOnly;
     cfg.buffer.replay_duration_secs = 5;
 
-    // Verify PipelineCommand::CaptureTestClip & RecorderHandle::capture_test_clip_blocking
-    // compile cleanly and behave as expected.
-    let _capture_fn: fn(&RecorderHandle, u32) -> Result<(String, String)> =
-        RecorderHandle::capture_test_clip_blocking;
-    let (cmd_tx, cmd_rx) = bounded::<PipelineCommand>(2);
-    let (reply_tx, _reply_rx) = bounded::<Result<(String, PathBuf)>>(1);
-    cmd_tx
-        .send(PipelineCommand::CaptureTestClip {
-            secs: 3,
-            reply: reply_tx,
-        })
-        .unwrap();
-    assert!(matches!(
-        cmd_rx.try_recv().unwrap(),
-        PipelineCommand::CaptureTestClip { secs: 3, .. }
-    ));
-
     // Without an NVIDIA GPU the pipeline thread cannot start, so the live part is skipped.
     if GpuDeviceContext::create_nvidia().is_err() {
         eprintln!("skipping live standby roundtrip: no NVIDIA GPU in this session");
@@ -241,25 +224,36 @@ fn game_only_standby_default_and_capture_test_clip_roundtrip() {
     }
 
     // Probe whether DXGI desktop duplication is accessible in this session (sandboxed or
-    // locked sessions return E_ACCESSDENIED 0x80070005). When accessible, run the full
-    // live CaptureTestClip -> Standby roundtrip.
+    // locked sessions return E_ACCESSDENIED 0x80070005). When accessible, run what the first
+    // start does: a trial, a clip of it, and back to standby.
     let can_capture_desktop = GpuDeviceContext::create_nvidia()
         .and_then(|g| DxgiOutputCapturer::new(g, cfg.video.monitor_index, cfg.video.capture_cursor))
         .is_ok();
-    if can_capture_desktop && !a_private_window_can_be_seen(&cfg) {
-        let (clip_id, path_str) = rec
-            .capture_test_clip_blocking(1)
-            .expect("capture_test_clip_blocking(1)");
+    if can_capture_desktop && tel.active_game.is_none() && !a_private_window_can_be_seen(&cfg) {
+        let wait_for = |what: &str, is_so: &dyn Fn(&DaemonTelemetry) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let now = rec.telemetry_snapshot();
+                // A game that was started meanwhile takes the place of the trial.
+                if is_so(&now) || now.active_game.is_some() {
+                    return now;
+                }
+                assert!(Instant::now() < deadline, "{what}: {now:?}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        rec.trial_recording(true).expect("a trial");
+        wait_for("no footage of the trial", &|now| now.health.ready_secs >= 1);
+        let (clip_id, path_str) = rec.save_replay_blocking(Some(1)).expect("a clip of the trial");
         assert!(!clip_id.is_empty());
         assert!(
             Path::new(&path_str).is_file(),
             "expected test clip at {path_str}"
         );
 
-        std::thread::sleep(Duration::from_millis(350));
-        let after_tel = rec.telemetry_snapshot();
+        rec.trial_recording(false).expect("the end of the trial");
+        let after_tel = wait_for("the trial goes on", &|now| now.state == RecorderState::Idle);
         if after_tel.active_game.is_none() {
-            assert_eq!(after_tel.state, RecorderState::Idle);
             assert_eq!(after_tel.width, 0);
             assert_eq!(after_tel.height, 0);
             assert!(after_tel.active_audio_tracks.is_empty());
