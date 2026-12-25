@@ -259,6 +259,36 @@ pub fn run_ffmpeg_with_progress_cancellable<F>(
 where
     F: FnMut(f32),
 {
+    run_ffmpeg(ffmpeg_bin, args, total_duration_secs, cancel, on_progress).map(|_| ())
+}
+
+/// What FFmpeg did to keep to a frame rate that was stated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Evened {
+    /// So many times a picture was shown once more, because the next one was not there yet.
+    pub repeated: usize,
+    /// So many were left out, because the next one was there already.
+    pub left_out: usize,
+}
+
+impl Evened {
+    /// How many pictures were decoded, if `written` of them are in the new file.
+    pub(crate) fn decoded(self, written: usize) -> usize {
+        (written + self.left_out).saturating_sub(self.repeated)
+    }
+}
+
+pub(crate) fn run_ffmpeg<F>(
+    ffmpeg_bin: &Path,
+    args: &[String],
+    total_duration_secs: f64,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<Evened>
+where
+    F: FnMut(f32),
+{
+    let mut evened = Evened::default();
     if cancel.load(Ordering::Relaxed) {
         return Err(anyhow!("Export cancelled"));
     }
@@ -310,11 +340,17 @@ where
                     }
                     break;
                 }
-                if let Some(us_str) = line.strip_prefix("out_time_us=") {
-                    if let Ok(us) = us_str.trim().parse::<f64>() {
-                        let frac = (us / 1_000_000.0 / total_duration_secs.max(0.1)).clamp(0.0, 0.99);
-                        on_progress(frac as f32);
+                let Some((name, value)) = line.split_once('=') else { continue };
+                match name {
+                    "out_time_us" => {
+                        if let Ok(us) = value.trim().parse::<f64>() {
+                            let frac = (us / 1_000_000.0 / total_duration_secs.max(0.1)).clamp(0.0, 0.99);
+                            on_progress(frac as f32);
+                        }
                     }
+                    "dup_frames" => evened.repeated = value.trim().parse().unwrap_or(evened.repeated),
+                    "drop_frames" => evened.left_out = value.trim().parse().unwrap_or(evened.left_out),
+                    _ => {}
                 }
             }
         }
@@ -352,7 +388,7 @@ where
         // It passes over damage in the input and still reports success.
         tracing::warn!("FFmpeg had complaints but went on: {}", stderr_text.trim());
     }
-    Ok(())
+    Ok(evened)
 }
 
 /// Runs FFmpeg with what `args` gives for a route, and by the next one if that fails for a

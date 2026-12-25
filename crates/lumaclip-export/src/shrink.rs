@@ -17,7 +17,7 @@
 
 use crate::ffmpeg;
 use crate::mp4_index::{Frame, Mp4Index};
-use crate::{drive, Route, GOP_SECS, PART_UNREADABLE};
+use crate::{drive, frame_rate, Route, GOP_SECS, PART_UNREADABLE};
 use anyhow::{anyhow, Context, Result};
 use lumaclip_core::ClipCodec;
 use serde::{Deserialize, Serialize};
@@ -269,7 +269,8 @@ fn build_shrink_args(
     // Frames keep the times they were captured at: nothing is dropped or repeated to fit a
     // constant rate, and the times are not rounded to the frame rate's grid (a recording at
     // 165 fps, or one with a late frame, is not on it; measured, the default moved frames by
-    // up to 2 ms).
+    // up to 2 ms). So the encoder cannot be told another frame rate than FFmpeg's guess, and
+    // the ceiling has to make up for that, see `frame_rate::ceiling_factor`.
     for arg in ["-fps_mode", "passthrough", "-enc_time_base", "demux"] {
         args.push(arg.into());
     }
@@ -437,6 +438,8 @@ where
         .round()
         .max(300.0) as u32;
 
+    let ceiling_factor = frame_rate::ceiling_factor(&source.video, req.src_fps);
+
     let unreadable_copy =
         || anyhow!("Could not read the shrunk copy back; the recording was not changed");
     let mut route = Route { card_decodes: true, card_tonemaps: false };
@@ -455,7 +458,7 @@ where
             req.src_is_hdr,
             req.src_fps,
             cq,
-            maxrate_kbps,
+            (maxrate_kbps as f64 * ceiling_factor).round() as u32,
         );
         // One bar for up to four encodes: each takes a smaller part of what is left, so it
         // never runs backwards and does not sit at the end when one encode was enough.

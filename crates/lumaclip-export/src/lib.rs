@@ -6,6 +6,7 @@ mod cut_tests;
 #[cfg(test)]
 mod picture_tests;
 mod drive;
+mod frame_rate;
 mod mp4_index;
 mod pictures;
 mod process;
@@ -32,6 +33,7 @@ pub use tonemap::{
 };
 
 use anyhow::{anyhow, Context, Result};
+use ffmpeg::Evened;
 use lumaclip_core::ClipCodec;
 use mp4_index::{Mp4Index, Track};
 pub use lumaclip_core::{ExportCodec, ExportQuality, OutputOptions};
@@ -540,8 +542,9 @@ where
         _ => (false, None, None),
     };
 
-    // Runs FFmpeg once and returns the command line that wrote the file.
-    let mut encode = |route: Route, discord_kbps: Option<u32>| -> Result<Vec<String>> {
+    // Runs FFmpeg once. Returns the command line that wrote the file, and what was done to
+    // keep to a frame rate.
+    let mut encode = |route: Route, discord_kbps: Option<u32>| -> Result<(Vec<String>, Evened)> {
         // From the try before this one, which another program may be looking at by now.
         drive::remove(tmp_output);
         let mut args = route.options();
@@ -554,14 +557,9 @@ where
             route.card_tonemaps,
             discord_kbps,
         ));
-        ffmpeg::run_ffmpeg_with_progress_cancellable(
-            &ffmpeg_bin,
-            &args,
-            effective_dur_secs,
-            cancel,
-            on_progress,
-        )?;
-        Ok(args)
+        let evened =
+            ffmpeg::run_ffmpeg(&ffmpeg_bin, &args, effective_dur_secs, cancel, on_progress)?;
+        Ok((args, evened))
     };
 
     let mut route = Route {
@@ -569,9 +567,9 @@ where
         card_tonemaps: req.src_is_hdr && !matches!(req.mode, ExportMode::LosslessHdr),
     };
     let mut fallback_cause = None;
-    let mut written_by = loop {
+    let (mut written_by, mut evened) = loop {
         let err = match encode(route, discord_plan.map(|p| p.video_bitrate_kbps)) {
-            Ok(args) => break args,
+            Ok(done) => break done,
             Err(err) if cancel.load(Ordering::Relaxed) => return Err(err),
             Err(err) => err,
         };
@@ -615,7 +613,7 @@ where
             tracing::warn!(
                 "DiscordAutoFit output ({file_size_bytes} bytes) exceeded {limit_mb} MB ({max_bytes} bytes); retry {retries} at {retry_kbps} kbps"
             );
-            written_by = encode(route, Some(retry_kbps))?;
+            (written_by, evened) = encode(route, Some(retry_kbps))?;
             current_kbps = retry_kbps;
         }
     }
@@ -627,7 +625,7 @@ where
     })?;
     let file_size_bytes = file_len(tmp_output)?;
     wanted.check(&written, file_size_bytes, &segments, speed)?;
-    if let Some(missing) = wanted.missing_pictures(&written) {
+    if let Some(missing) = wanted.missing_pictures(&written, evened) {
         tracing::warn!("{missing} pictures did not make it into {}", req.output_path.display());
         if req.replaces_original {
             return Err(anyhow!(PART_UNREADABLE));
@@ -873,8 +871,8 @@ impl Wanted {
 
     /// How many pictures of the recording are not in `written`. A decoder leaves out what it
     /// cannot make sense of, and the file is as long as it should be nevertheless.
-    fn missing_pictures(&self, written: &Mp4Index) -> Option<usize> {
-        let missing = self.pictures?.saturating_sub(written.video.shown().len());
+    fn missing_pictures(&self, written: &Mp4Index, evened: Evened) -> Option<usize> {
+        let missing = self.pictures?.saturating_sub(evened.decoded(written.video.shown().len()));
         // One may fall to rounding at the end.
         (missing > 1).then_some(missing)
     }
@@ -1722,15 +1720,28 @@ pub(crate) fn build_export_args_for_segments(
     }
 
     let evened_out = filter_parts.last().is_some_and(|picture| picture.contains("fps="));
-    if !stream_copy_hdr && speed <= 1.01 && !evened_out {
-        // Every picture keeps the time it has in the recording. Left to itself, FFmpeg puts
-        // them on an even grid, and a picture that does not fit there is lost.
-        args.extend([
-            "-fps_mode".into(),
-            "passthrough".into(),
-            "-enc_time_base".into(),
-            "1:90000".into(),
-        ]);
+    if !stream_copy_hdr && !evened_out {
+        // In slow motion fewer pictures a second come than FFmpeg says. That would leave a
+        // copy for Discord half as large as it may be; the ceilings of the other copies are
+        // meant for the recording's own rate.
+        let slowed = (speed as f64).min(1.0);
+        let expected = if matches!(req.mode, ExportMode::DiscordAutoFit { .. }) { slowed } else { 1.0 };
+        let told_wrong = source.map(|source| &source.video).filter(|video| {
+            !frame_rate::is_right(video, segments_secs, req.src_fps, expected)
+        });
+        if let Some(video) = told_wrong {
+            let fps = frame_rate::to_state(video, segments_secs, req.src_fps) * slowed;
+            args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), format!("{fps:.3}")]);
+        } else if speed <= 1.01 {
+            // Every picture keeps the time it has in the recording. Left to itself, FFmpeg
+            // puts them on an even grid, and a picture that does not fit there is lost.
+            args.extend([
+                "-fps_mode".into(),
+                "passthrough".into(),
+                "-enc_time_base".into(),
+                "1:90000".into(),
+            ]);
+        }
     }
 
     if sound.iter().any(|track| !track.copied) {
@@ -2344,10 +2355,11 @@ mod tests {
             .map(|track_index| TrackMixSetting { track_index, muted: false, gain: 1.0, noise_reduction: false })
             .collect();
         let wanted = Wanted::from_recording(&req, Some(&source), &segments, 1.0, &[]);
+        let as_they_came = Evened::default();
         let check = |fps, secs, lanes: &[(u32, u32)]| {
             let written = recording(fps, secs, lanes);
             let result = wanted.check(&written, 1 << 30, &segments, 1.0);
-            (result.map_err(|err| err.to_string()), wanted.missing_pictures(&written))
+            (result.map_err(|err| err.to_string()), wanted.missing_pictures(&written, as_they_came))
         };
         // The second lane has nothing in the second piece, so it may end with the first.
         assert_eq!(check(60, 6, &[(0, 6_000), (0, 6_000)]), (Ok(()), None));
@@ -2361,8 +2373,11 @@ mod tests {
         assert!(check(60, 7, &[(0, 6_000), (0, 6_000)]).0.unwrap_err().contains("longer than"));
         // Every second picture is gone, though the length is right.
         assert_eq!(check(30, 6, &[(0, 6_000), (0, 6_000)]), (Ok(()), Some(180)));
-        // The index promises more than there is in the file.
+        // As many as there should be, but only because the one before the gap was repeated.
         let whole = recording(60, 6, &[(0, 6_000), (0, 6_000)]);
+        assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 30, left_out: 0 }), Some(30));
+        assert_eq!(wanted.missing_pictures(&whole, Evened { repeated: 30, left_out: 30 }), None);
+        // The index promises more than there is in the file.
         assert!(wanted.check(&whole, whole.bytes_needed, &segments, 1.0).is_ok());
         assert!(wanted.check(&whole, whole.bytes_needed - 1, &segments, 1.0).is_err());
 

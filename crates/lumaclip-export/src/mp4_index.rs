@@ -5,6 +5,7 @@
 //! whatever the length of the recording, and works without ffprobe. ffprobe reads the whole
 //! recording for the same answers: gigabytes, for a long clip.
 
+use crate::frame_rate::Beginning;
 use anyhow::{bail, Context, Result};
 use lumaclip_core::ClipCodec;
 use std::fs::File;
@@ -37,6 +38,8 @@ pub(crate) struct Frame {
 pub(crate) struct Track {
     /// The four letters the index has for its format: `hvc1`, `av01`, `avc1`, `mp4a`, ...
     pub format: [u8; 4],
+    /// Its first pictures, by which FFmpeg guesses how many a second there are.
+    pub beginning: Beginning,
     /// In the order they are shown.
     frames: Vec<Frame>,
     /// The part of the clip in which this track plays.
@@ -112,6 +115,18 @@ impl Track {
         let first = shown.partition_point(|f| f.at < from - SAME_SECS);
         let last = shown.partition_point(|f| f.at < to - SAME_SECS);
         &shown[first..last.max(first)]
+    }
+
+    /// How many frames a second come in the `kept` ranges. One that stays for much longer than
+    /// the others does not count: nothing was recorded for a while then.
+    pub fn usual_fps(&self, kept: &[(f64, f64)]) -> Option<f64> {
+        let mut secs: Vec<f64> =
+            kept.iter().flat_map(|&(start, end)| self.between(start, end)).map(|f| f.secs).collect();
+        secs.sort_by(f64::total_cmp);
+        let in_the_middle = *secs.get(secs.len() / 2)?;
+        secs.retain(|&secs| secs < 2.0 * in_the_middle);
+        let all: f64 = secs.iter().sum();
+        (all > 0.0).then(|| secs.len() as f64 / all)
     }
 
     /// The bitrate (kbit/s) of the busiest window of about one second inside the `kept`
@@ -243,7 +258,9 @@ fn parse_track(trak: &[u8], movie_timescale: u32) -> Result<(Track, u64)> {
 
     let mut frames: Vec<Frame> = Vec::with_capacity(count);
     let mut time = 0u64;
-    'times: for [run, step] in table::<2>(child(stbl, b"stts")?)? {
+    let times: Vec<[u32; 2]> = table(child(stbl, b"stts")?)?.collect();
+    let beginning = Beginning::of(&times, timescale);
+    'times: for [run, step] in times {
         for _ in 0..run {
             let Some(&bytes) = sizes.get(frames.len()) else { break 'times };
             frames.push(Frame { at: time as f64, secs: step as f64 / timescale, bytes, key: false });
@@ -278,7 +295,7 @@ fn parse_track(trak: &[u8], movie_timescale: u32) -> Result<(Track, u64)> {
         frame.at = (frame.at - hidden) / timescale + from;
     }
     frames.sort_by(|a, b| a.at.total_cmp(&b.at));
-    Ok((Track { format, frames, from, to: from + plays }, data_end(stbl, &sizes)?))
+    Ok((Track { format, beginning, frames, from, to: from + plays }, data_end(stbl, &sizes)?))
 }
 
 /// The edit list of a track: the silence before it (seconds), the place in the track where
