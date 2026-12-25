@@ -1,11 +1,30 @@
 //! The recorder as the rest of the program sees it: start, stop, commands, status.
+//!
+//! Nothing here may wait without end for the recorder's thread: a driver can hold that one
+//! for minutes, and the window, the keys and the end of LumaClip must go on without it.
 
 use super::*;
+use crate::health::{nothing_to_save, problem, why_not_now, Facts, Known};
+use lumaclip_core::{HealthFix, HealthProblem};
+
+/// So long the recorder's thread gets to hand over what is there, and to end.
+const RECORDER_ENDS_WITHIN: Duration = Duration::from_secs(10);
+/// A long replay on a slow drive takes minutes.
+const SAVE_REPLY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Longer than the recorder itself waits for a drive that was asleep.
+const FOOTAGE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The page of the first start asks for it again while it is open.
+const TRIAL_LASTS: Duration = Duration::from_secs(90);
 
 pub enum PipelineCommand {
     SaveReplay {
         duration_secs: Option<u32>,
         reply: Option<Sender<Result<(String, PathBuf)>>>,
+    },
+    /// The footage of the last `secs`, for [`RecorderHandle::proof_clip_blocking`].
+    Proof {
+        secs: u32,
+        reply: Sender<Result<ReplayOrder>>,
     },
     CaptureTestClip {
         secs: u32,
@@ -20,8 +39,11 @@ pub enum PipelineCommand {
         reply: Option<Sender<Result<(String, PathBuf)>>>,
     },
     SetPaused(bool),
+    PauseUntilNextGame,
     ToggleManualRecord,
     UpdateConfig(Box<AppConfig>),
+    /// A trial has begun or ended.
+    Trial,
     Shutdown,
 }
 
@@ -35,12 +57,13 @@ pub struct RecorderHandle {
     pub(super) paths: LumaClipPaths,
     pub telemetry: Arc<RwLock<DaemonTelemetry>>,
     pub config: Arc<RwLock<AppConfig>>,
-    pub(super) ui_notifier: UiNotifier,
+    /// Everything that the recorder's thread gets. It outlives that thread.
+    pub(super) shared: Shared,
     pub(super) runtime: Mutex<Option<PipelineRuntime>>,
     pub(super) lifecycle_lock: Mutex<()>,
     pub(super) hotkey_suspend_gen: Arc<AtomicU64>,
-    /// Written by the recorder's threads, read by [`Self::telemetry_snapshot`].
-    pub(super) vitals: Arc<Vitals>,
+    /// This PC cannot record: other settings would not change that.
+    pub(super) has_given_up: Arc<AtomicBool>,
     /// Clips that must not be removed now: see [`ClipsInUse`].
     pub clips_in_use: ClipsInUse,
     pub thumbnails: ThumbnailQueue,
@@ -64,52 +87,61 @@ impl RecorderHandle {
         config: AppConfig,
         ui_tx: Option<UiSender<DaemonUiEvent>>,
     ) -> Result<Self> {
-        let initial_enabled = config.replay_enabled;
-        let mut initial_tel = DaemonTelemetry {
-            state: if initial_enabled {
-                RecorderState::Idle
-            } else {
-                RecorderState::Off
-            },
-            fps: config.video.fps,
-            codec: config.video.codec,
-            capture_mode: config.video.capture_mode,
-            replay_enabled: initial_enabled,
-            daemon_ram_mb: current_process_ram_mb(),
-            audio_peak_db: -96.0,
-            ..Default::default()
-        };
-        if !initial_enabled {
-            initial_tel.width = 0;
-            initial_tel.height = 0;
-            initial_tel.buffered_secs = 0;
-        }
-
-        let telemetry = Arc::new(RwLock::new(initial_tel));
+        let is_on = config.replay_enabled;
+        let telemetry = Arc::new(RwLock::new(at_rest(&config, is_on, Vec::new())));
         let config = Arc::new(RwLock::new(config));
-        let ui_notifier = start_save_services(ui_tx, &paths, &config, &telemetry);
+        let ui = start_save_services(ui_tx, &paths, &config, &telemetry);
+        let shared = Shared {
+            paths: paths.clone(),
+            config: Arc::clone(&config),
+            telemetry: Arc::clone(&telemetry),
+            vitals: Arc::default(),
+            details: Arc::default(),
+            save_workers: Arc::default(),
+            trial_until: Arc::default(),
+            ui,
+        };
         let handle = Self {
             paths,
             telemetry,
             config,
-            clips_in_use: ui_notifier.clips_in_use.clone(),
-            thumbnails: ui_notifier.thumbnails.clone(),
-            ui_notifier,
+            clips_in_use: shared.ui.clips_in_use.clone(),
+            thumbnails: shared.ui.thumbnails.clone(),
+            shared,
             runtime: Mutex::new(None),
             lifecycle_lock: Mutex::new(()),
             hotkey_suspend_gen: Arc::new(AtomicU64::new(0)),
-            vitals: Arc::default(),
+            has_given_up: Arc::default(),
         };
 
-        if initial_enabled {
+        // Only now, with nothing being recorded, is a replay from before a power cut not
+        // needed by anybody.
+        let clearing = handle.clear_old_replays();
+        if is_on {
             let _guard = handle.lifecycle_lock.lock();
-            handle.spawn_pipeline_locked()?;
+            handle.spawn_pipeline_locked(clearing)?;
         }
 
         Ok(handle)
     }
 
-    pub(super) fn spawn_pipeline_locked(&self) -> Result<()> {
+    /// The file of the replay goes when LumaClip ends, and when it crashes. Only when the
+    /// whole PC goes down is it left behind, and it is large.
+    fn clear_old_replays(&self) -> Option<JoinHandle<()>> {
+        let used = resolve_ring_path(&self.config.read(), &self.paths);
+        let usual = self.paths.ring_file.clone();
+        let clear = move || {
+            for file in [used, usual] {
+                if std::fs::remove_file(&file).is_ok() {
+                    tracing::info!("An old replay was deleted: {}", file.display());
+                }
+            }
+        };
+        thread::Builder::new().name("lumaclip-old-replay".into()).spawn(clear).ok()
+    }
+
+    /// `before`: what has to be done before the replay gets its file.
+    pub(super) fn spawn_pipeline_locked(&self, before: Option<JoinHandle<()>>) -> Result<()> {
         {
             let mut rt = self.runtime.lock();
             if !reap_dead_pipeline(&mut rt) && rt.is_some() {
@@ -119,48 +151,30 @@ impl RecorderHandle {
 
         let (cmd_tx, cmd_rx) = bounded(64);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        self.has_given_up.store(false, Ordering::Relaxed);
+        self.show_at_rest(true);
 
-        let paths_c = self.paths.clone();
-        let tel_c = Arc::clone(&self.telemetry);
-        let cfg_c = Arc::clone(&self.config);
-        let stop_c = Arc::clone(&stop_flag);
-        let ui_c = self.ui_notifier.clone();
-
-        {
-            let cfg = cfg_c.read();
-            let mut tel = tel_c.write();
-            tel.state = RecorderState::Idle;
-            tel.replay_enabled = true;
-            tel.fps = cfg.video.fps;
-            tel.codec = cfg.video.codec;
-            tel.capture_mode = cfg.video.capture_mode;
-        }
-
+        let (shared, stop) = (self.shared.clone(), Arc::clone(&stop_flag));
+        let has_given_up = Arc::clone(&self.has_given_up);
         let worker = thread::Builder::new()
             .name("lumaclip-capture-pipeline".into())
             .spawn(move || {
-                let tel_run = tel_c.clone();
-                let ui_run = ui_c.clone();
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    run_pipeline_thread(paths_c, cfg_c, tel_run, cmd_rx, stop_c, ui_run)
-                }));
-                let failure = match outcome {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(format!("{e:#}")),
-                    Err(_) => Some("the capture pipeline crashed unexpectedly".to_string()),
+                let run = std::panic::AssertUnwindSafe(|| {
+                    run_pipeline_thread(shared.clone(), cmd_rx, Arc::clone(&stop), before)
+                });
+                let why = match std::panic::catch_unwind(run) {
+                    Ok(Ok(())) => return,
+                    Ok(Err(why)) => {
+                        has_given_up.store(true, Ordering::Relaxed);
+                        why
+                    }
+                    Err(payload) => {
+                        tracing::error!("The recorder crashed: {}", panic_text(payload.as_ref()));
+                        let text = "The recorder stopped because of an error in LumaClip.";
+                        problem("recorder_crashed", "", text, Some(HealthFix::RestartRecorder))
+                    }
                 };
-                if let Some(msg) = failure {
-                    // Without this the status bar kept showing a healthy, armed recorder while
-                    // nothing was being captured and every hotkey was silently dropped.
-                    tracing::error!("Capture pipeline terminated with error: {msg}");
-                    mark_pipeline_dead(&tel_c);
-                    ui_c.notify(DaemonUiEvent::PipelineError {
-                        message: format!(
-                            "Recording stopped: {msg}. Turn Instant Replay off and on again to restart it."
-                        ),
-                    });
-                    ui_c.notify(DaemonUiEvent::StatusChanged);
-                }
+                mark_pipeline_dead(&shared, &stop, why);
             })
             .context("Failed to spawn capture pipeline thread")?;
 
@@ -181,13 +195,42 @@ impl RecorderHandle {
         rt.as_ref().map(|r| r.cmd_tx.clone())
     }
 
-    pub(super) fn stop_pipeline_locked(&self) {
-        let rt = self.runtime.lock().take();
-        if let Some(rt) = rt {
-            rt.stop_flag.store(true, Ordering::Relaxed);
-            let _ = rt.cmd_tx.send(PipelineCommand::Shutdown);
-            let _ = rt.worker.join();
+    /// Hands a command to the recorder. An error says why it could not, in the user's words.
+    fn tell(&self, command: PipelineCommand) -> Result<()> {
+        let commands = self.live_cmd_tx().ok_or_else(|| anyhow!(why_not_now(&self.facts())))?;
+        // Its queue is only full when it hangs.
+        commands.try_send(command).map_err(|_| no_answer())
+    }
+
+    /// Ends the recorder's thread. `is_on`: Instant Replay is not switched off by this.
+    pub(super) fn stop_pipeline_locked(&self, is_on: bool) {
+        let Some(rt) = self.runtime.lock().take() else { return };
+        // From here on the thread says nothing about itself any more, so that the light is
+        // right at once, however long the end takes.
+        rt.stop_flag.store(true, Ordering::Relaxed);
+        self.show_at_rest(is_on);
+        let _ = rt.cmd_tx.try_send(PipelineCommand::Shutdown);
+        let deadline = Instant::now() + RECORDER_ENDS_WITHIN;
+        while !rt.worker.is_finished() {
+            if Instant::now() >= deadline {
+                tracing::error!("The recorder's thread does not end; LumaClip goes on without it");
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
         }
+        let _ = rt.worker.join();
+    }
+
+    /// Nothing is recorded, for no reason that is worth a word.
+    fn show_at_rest(&self, is_on: bool) {
+        {
+            let mut tel = self.telemetry.write();
+            let warnings = std::mem::take(&mut tel.hotkey_warnings);
+            *tel = at_rest(&self.config.read(), is_on, warnings);
+        }
+        *self.shared.vitals.known.lock() = Known::default();
+        self.shared.vitals.set_capturing(false);
+        *self.shared.details.lock() = RecorderDetails::default();
     }
 
     /// Toggles Instant Replay ON / OFF cleanly.
@@ -212,44 +255,21 @@ impl RecorderHandle {
         }
 
         if enabled {
-            self.spawn_pipeline_locked()?;
+            self.spawn_pipeline_locked(None)?;
         } else {
-            self.stop_pipeline_locked();
-            let cfg = self.config.read();
-            let warnings = self.telemetry.read().hotkey_warnings.clone();
-            let mut tel = self.telemetry.write();
-            *tel = DaemonTelemetry {
-                state: RecorderState::Off,
-                capture_mode: cfg.video.capture_mode,
-                fps: cfg.video.fps,
-                codec: cfg.video.codec,
-                replay_enabled: false,
-                hotkey_warnings: warnings,
-                daemon_ram_mb: current_process_ram_mb(),
-                audio_peak_db: -96.0,
-                ..Default::default()
-            };
+            self.stop_pipeline_locked(false);
+            // Also when its thread had ended by itself.
+            self.show_at_rest(false);
         }
 
-        self.ui_notifier
-            .notify(DaemonUiEvent::ReplayToggled { enabled });
+        self.shared.ui.notify(DaemonUiEvent::ReplayToggled { enabled });
         Ok(())
     }
 
     pub fn save_replay_blocking(&self, duration_secs: Option<u32>) -> Result<(String, String)> {
-        let cmd_tx = self
-            .live_cmd_tx()
-            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
-
         let (tx, rx) = bounded(1);
-        cmd_tx
-            .send(PipelineCommand::SaveReplay {
-                duration_secs,
-                reply: Some(tx),
-            })
-            .context("Pipeline thread is not running")?;
-        let (clip_id, path) = rx.recv().context("Pipeline dropped save reply")??;
-        Ok((clip_id, path.to_string_lossy().into_owned()))
+        self.tell(PipelineCommand::SaveReplay { duration_secs, reply: Some(tx) })?;
+        answer(&rx, SAVE_REPLY_TIMEOUT)
     }
 
     pub fn capture_test_clip_blocking(&self, secs: u32) -> Result<(String, String)> {
@@ -260,21 +280,10 @@ impl RecorderHandle {
         if !self.telemetry_snapshot().replay_enabled || self.live_cmd_tx().is_none() {
             self.set_replay_enabled_inner(true, was_enabled)?;
         }
-        let result = (|| {
-            let cmd_tx = self
-                .live_cmd_tx()
-                .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
-
-            let (tx, rx) = bounded(1);
-            cmd_tx
-                .send(PipelineCommand::CaptureTestClip {
-                    secs: secs.clamp(1, 10),
-                    reply: tx,
-                })
-                .context("Pipeline thread is not running")?;
-            let (clip_id, path) = rx.recv().context("Pipeline dropped test clip reply")??;
-            Ok((clip_id, path.to_string_lossy().into_owned()))
-        })();
+        let (tx, rx) = bounded(1);
+        let result = self
+            .tell(PipelineCommand::CaptureTestClip { secs, reply: tx })
+            .and_then(|()| answer(&rx, FOOTAGE_REPLY_TIMEOUT * 2));
         if !was_enabled {
             if let Err(e) = self.set_replay_enabled_inner(false, false) {
                 tracing::warn!("Could not restore Instant Replay OFF after test clip: {e:#}");
@@ -284,108 +293,92 @@ impl RecorderHandle {
     }
 
     pub fn send_save_replay(&self, duration_secs: Option<u32>) {
-        let delivered = self.live_cmd_tx().is_some_and(|tx| {
-            tx.send(PipelineCommand::SaveReplay {
-                duration_secs,
-                reply: None,
-            })
-            .is_ok()
-        });
-        if !delivered {
+        let save = PipelineCommand::SaveReplay { duration_secs, reply: None };
+        if self.tell(save).is_err() {
             // A save hotkey that does nothing must say so instead of failing silently.
-            self.ui_notifier.notify(DaemonUiEvent::PipelineError {
-                message: "Nothing was saved: Instant Replay is not running. Turn it on to start buffering.".into(),
-            });
+            let message = nothing_to_save(&self.facts());
+            self.shared.ui.notify(DaemonUiEvent::NothingToSave { message });
         }
     }
 
     /// Takes a screenshot and waits until it is saved: its id and the PNG's path.
     pub fn take_screenshot_blocking(&self) -> Result<(String, String)> {
-        let cmd_tx = self
-            .live_cmd_tx()
-            .ok_or_else(|| anyhow!("{SCREENSHOT_NOT_CAPTURING}"))?;
         let (tx, rx) = bounded(1);
-        cmd_tx
-            .send(PipelineCommand::TakeScreenshot { reply: Some(tx) })
-            .context("Pipeline thread is not running")?;
-        drop(cmd_tx);
-        // Never wait without end: a request that is still in the queue when the recorder
-        // stops (Instant Replay switched off, quitting) is not answered and, because the
-        // queue outlives the thread, its reply channel does not close either.
-        let (id, path) = match rx.recv_timeout(SCREENSHOT_REPLY_TIMEOUT) {
-            Ok(answer) => answer?,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                return Err(anyhow!("the recorder did not answer in time"));
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                return Err(anyhow!("the recorder stopped"));
-            }
-        };
-        Ok((id, path.to_string_lossy().into_owned()))
+        self.tell(PipelineCommand::TakeScreenshot { reply: Some(tx) })?;
+        answer(&rx, SCREENSHOT_REPLY_TIMEOUT)
     }
 
     /// Takes a screenshot without waiting (hotkey, tray menu). Success and failure both
     /// come back as UI events.
     pub fn send_take_screenshot(&self) {
-        let delivered = self
-            .live_cmd_tx()
-            .is_some_and(|tx| tx.send(PipelineCommand::TakeScreenshot { reply: None }).is_ok());
-        if !delivered {
+        if let Err(why) = self.tell(PipelineCommand::TakeScreenshot { reply: None }) {
             // A hotkey that does nothing must say so instead of failing silently.
-            self.ui_notifier.notify(DaemonUiEvent::PipelineError {
-                message: format!("No picture was taken: {SCREENSHOT_NOT_CAPTURING}."),
-            });
+            let message = format!("No picture was taken: {why}");
+            self.shared.ui.notify(DaemonUiEvent::PipelineError { message });
         }
     }
 
     pub fn drop_marker(&self, label: Option<String>) -> Result<()> {
-        let cmd_tx = self
-            .live_cmd_tx()
-            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
-        cmd_tx
-            .send(PipelineCommand::DropMarker { label })
-            .context("Pipeline thread is not running")
+        self.tell(PipelineCommand::DropMarker { label })
     }
 
     pub fn toggle_manual_record(&self) -> Result<()> {
-        let cmd_tx = self
-            .live_cmd_tx()
-            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
-        cmd_tx
-            .send(PipelineCommand::ToggleManualRecord)
-            .context("Pipeline thread is not running")
+        self.tell(PipelineCommand::ToggleManualRecord)
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
-        let cmd_tx = self
-            .live_cmd_tx()
-            .ok_or_else(|| anyhow!("Instant Replay is currently OFF"))?;
-        cmd_tx
-            .send(PipelineCommand::SetPaused(paused))
-            .context("Pipeline thread is not running")
+        self.tell(PipelineCommand::SetPaused(paused))
     }
 
-    /// "Off until the next game": nothing is recorded until another game starts.
+    /// "Off until the next game": nothing is recorded until another game starts, or this one
+    /// is started again.
     pub fn pause_until_next_game(&self) -> Result<()> {
-        self.set_paused(true)
+        self.tell(PipelineCommand::PauseUntilNextGame)
     }
 
-    /// Stops the recorder and starts it again ([`lumaclip_core::HealthFix::RestartRecorder`]).
+    /// Stops the recorder and starts it again with the settings as they are saved
+    /// ([`lumaclip_core::HealthFix::RestartRecorder`]). A recording under way ends and is
+    /// saved; what was in the replay is gone.
     pub fn restart(&self) -> Result<()> {
         let _guard = self.lifecycle_lock.lock();
-        self.stop_pipeline_locked();
-        self.spawn_pipeline_locked()
+        if !self.config.read().replay_enabled {
+            return Err(anyhow!("Instant Replay is off."));
+        }
+        self.stop_pipeline_locked(true);
+        self.spawn_pipeline_locked(None)?;
+        self.shared.ui.notify(DaemonUiEvent::StatusChanged);
+        Ok(())
+    }
+
+    /// Records the main screen as if it were a game, for the page of the first start: there
+    /// the user can see that it works. It ends when a game is found, with `false`, and 90
+    /// seconds after the last `true`. No setting is changed by it.
+    pub fn trial_recording(&self, on: bool) -> Result<()> {
+        if on && !self.config.read().replay_enabled {
+            return Err(anyhow!("Instant Replay is off."));
+        }
+        *self.shared.trial_until.lock() = on.then(|| Instant::now() + TRIAL_LASTS);
+        match self.live_cmd_tx() {
+            Some(_) => self.tell(PipelineCommand::Trial),
+            // It has nothing to end.
+            None if !on => Ok(()),
+            None => Err(anyhow!(why_not_now(&self.facts()))),
+        }
     }
 
     /// Writes the last `secs` seconds of the buffer to a temporary file, for "Play the last
     /// 10 seconds": the proof that it is recording. It does not go in the Library, and
     /// nothing is tidied or announced.
-    pub fn proof_clip_blocking(&self, _secs: u32) -> Result<PathBuf> {
-        Err(anyhow!("not available yet"))
+    pub fn proof_clip_blocking(&self, secs: u32) -> Result<PathBuf> {
+        let (tx, rx) = bounded(1);
+        self.tell(PipelineCommand::Proof { secs, reply: tx })?;
+        let footage = rx.recv_timeout(FOOTAGE_REPLY_TIMEOUT).map_err(|_| no_answer())??;
+        let cfg = self.config.read().clone();
+        write_proof(footage, &self.paths, &cfg)
     }
 
     pub fn details(&self) -> RecorderDetails {
-        RecorderDetails::default()
+        self.shared.details.lock().clone()
     }
 
     pub fn update_config(&self, new_cfg: AppConfig) -> Result<()> {
@@ -393,48 +386,28 @@ impl RecorderHandle {
         new_cfg.save(&self.paths.config_file)?;
         let prev_enabled = self.config.read().replay_enabled;
         let next_enabled = new_cfg.replay_enabled;
-        let old_disk_ring = {
-            let old = self.config.read();
-            (old.buffer.storage_mode == RingStorageMode::DiskCircular)
-                .then(|| resolve_ring_path(&old, &self.paths))
-        };
-        let new_disk_ring = (new_cfg.buffer.storage_mode == RingStorageMode::DiskCircular)
-            .then(|| resolve_ring_path(&new_cfg, &self.paths));
-
         *self.config.write() = new_cfg.clone();
-
-        // With no pipeline running nobody else will clean up a ring file that the new
-        // settings no longer use (a live pipeline does it itself on UpdateConfig).
-        if self.live_cmd_tx().is_none() {
-            if let Some(old_ring) = old_disk_ring.as_deref() {
-                if new_disk_ring.as_deref() != Some(old_ring) {
-                    remove_stale_ring_file(old_ring, new_disk_ring.as_deref());
-                }
-            }
-        }
 
         if prev_enabled != next_enabled {
             self.set_replay_enabled(next_enabled)?;
-        } else {
-            if let Some(tx) = self.live_cmd_tx() {
-                let _ = tx.send(PipelineCommand::UpdateConfig(Box::new(new_cfg)));
-            } else if next_enabled {
-                // Config says ON but the pipeline thread died earlier: bring it back.
-                let _guard = self.lifecycle_lock.lock();
-                self.spawn_pipeline_locked()?;
-            }
+        } else if self.live_cmd_tx().is_some() {
+            self.tell(PipelineCommand::UpdateConfig(Box::new(new_cfg)))?;
+        } else if next_enabled && !self.has_given_up.load(Ordering::Relaxed) {
+            // Config says ON but the pipeline thread died earlier: bring it back.
+            let _guard = self.lifecycle_lock.lock();
+            self.spawn_pipeline_locked(None)?;
         }
 
-        self.ui_notifier.notify(DaemonUiEvent::ReloadHotkeys);
+        self.shared.ui.notify(DaemonUiEvent::ReloadHotkeys);
         Ok(())
     }
 
     /// Adds a non-game executable to `video.ignored_game_executables` and persists/applies immediately
-    /// so LumaClip drops back to 0% GPU Standby if it was latching onto that app.
+    /// so LumaClip stops recording it at once.
     pub fn ignore_game_exe(&self, exe_name: String) -> Result<()> {
         let requested = exe_name.trim().trim_matches('"').trim().to_string();
         if requested.is_empty() {
-            return Err(anyhow!("Executable name cannot be empty"));
+            return Err(anyhow!("There is no name of a program."));
         }
         // A full path may be passed directly; otherwise it is the app being recorded and the
         // recorder knows where that program lives.
@@ -458,7 +431,7 @@ impl RecorderHandle {
             // Every protected or elevated program shows up under this name, games with
             // anti-cheat included: ignoring it would switch detection off for all of them.
             return Err(anyhow!(
-                "Windows does not let LumaClip see which program this window belongs to, so it cannot be put on the ignore list. To keep it from being recorded, add part of its window title under Privacy Guard in Settings."
+                "Windows does not say which program this is, so it cannot be put on the list \"Never record these games\". Add a part of its window title to \"Leave the picture out while these are in front\" in Settings instead."
             ));
         }
         let mut cfg = self.config.read().clone();
@@ -480,11 +453,10 @@ impl RecorderHandle {
     /// leave the hotkeys dead.
     pub fn set_hotkeys_suspended(&self, suspended: bool) {
         let gen = self.hotkey_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.ui_notifier
-            .notify(DaemonUiEvent::HotkeysSuspended { suspended });
+        self.shared.ui.notify(DaemonUiEvent::HotkeysSuspended { suspended });
         if suspended {
             let latest = Arc::clone(&self.hotkey_suspend_gen);
-            let notifier = self.ui_notifier.clone();
+            let notifier = self.shared.ui.clone();
             let _ = std::thread::Builder::new()
                 .name("lumaclip-hotkey-resume".into())
                 .spawn(move || {
@@ -526,7 +498,7 @@ impl RecorderHandle {
     /// One more attempt at saving the recordings that were set aside. Blocks until done.
     pub fn retry_unsaved_recordings(&self) -> UnsavedRetryOutcome {
         let cfg = self.config.read().clone();
-        retry_unsaved_recordings(&cfg, &self.paths, &self.ui_notifier)
+        retry_unsaved_recordings(&cfg, &self.paths, &self.shared.ui)
     }
 
     pub fn set_hotkey_warnings(&self, warnings: Vec<String>) {
@@ -535,32 +507,31 @@ impl RecorderHandle {
 
     pub fn telemetry_snapshot(&self) -> DaemonTelemetry {
         let mut tel = self.telemetry.read().clone();
-        if tel.state == RecorderState::Off {
-            tel.daemon_ram_mb = current_process_ram_mb();
-        }
+        tel.daemon_ram_mb = current_process_ram_mb();
         // Kept apart from the rest: a save outlives the recorder thread that started it.
-        tel.saves_in_progress = self.ui_notifier.saves_in_progress();
-        tel.health = self.judge_health(&tel);
+        tel.saves_in_progress = self.shared.ui.saves_in_progress();
+        tel.health = judge(&self.facts_of(&tel));
         tel
     }
 
-    /// See [`crate::health`]. The capture thread does not feed the vitals everywhere yet,
-    /// so what it does not say is taken from the status it writes.
-    fn judge_health(&self, tel: &DaemonTelemetry) -> RecorderHealth {
-        let target = self.config.read().buffer.replay_duration_secs;
-        let mut facts = self.vitals.facts(tel.replay_enabled, target, tel.buffered_secs);
-        facts.game = facts.game.or_else(|| tel.active_game.clone());
-        facts.paused |= tel.state == RecorderState::Paused;
-        if tel.state == RecorderState::PrivacyBlanked && facts.private_window.is_none() {
-            facts.private_window = Some("a private window".into());
-        }
-        judge(&facts)
+    /// What the light is made of: see [`crate::health`].
+    fn facts(&self) -> Facts {
+        self.facts_of(&self.telemetry.read())
     }
 
+    fn facts_of(&self, tel: &DaemonTelemetry) -> Facts {
+        let target = self.config.read().buffer.replay_duration_secs;
+        self.shared.vitals.facts(tel.replay_enabled, target, tel.buffered_secs)
+    }
+
+    /// Ends the recorder, and waits for the saves that are under way.
     pub fn shutdown(&self) {
         let _guard = self.lifecycle_lock.lock();
-        self.stop_pipeline_locked();
-        self.ui_notifier.waiting.finish();
+        self.stop_pipeline_locked(self.config.read().replay_enabled);
+        for save in std::mem::take(&mut *self.shared.save_workers.lock()) {
+            let _ = save.join();
+        }
+        self.shared.ui.waiting.finish();
     }
 }
 
@@ -584,20 +555,45 @@ pub(super) fn reap_dead_pipeline(rt: &mut Option<PipelineRuntime>) -> bool {
     }
 }
 
-/// Telemetry shown once the pipeline thread is gone: not armed, nothing buffered.
-pub(super) fn mark_pipeline_dead(telemetry: &RwLock<DaemonTelemetry>) {
-    let mut tel = telemetry.write();
-    tel.state = RecorderState::Off;
-    tel.replay_enabled = false;
-    tel.active_game = None;
-    tel.active_game_exe = None;
-    tel.active_game_path = None;
-    tel.width = 0;
-    tel.height = 0;
-    tel.is_hdr = false;
-    tel.buffered_secs = 0;
-    tel.active_audio_tracks.clear();
-    tel.audio_peak_db = -96.0;
+/// The status while nothing is recorded.
+fn at_rest(cfg: &AppConfig, is_on: bool, hotkey_warnings: Vec<String>) -> DaemonTelemetry {
+    DaemonTelemetry {
+        state: if is_on { RecorderState::Idle } else { RecorderState::Off },
+        capture_mode: cfg.video.capture_mode,
+        fps: cfg.video.fps,
+        codec: cfg.video.codec,
+        replay_enabled: is_on,
+        audio_peak_db: -96.0,
+        hotkey_warnings,
+        ..Default::default()
+    }
+}
+
+/// The recorder's thread has ended although nobody stopped it. Instant Replay stays switched
+/// on: the light says that nothing is recorded, and why.
+pub(super) fn mark_pipeline_dead(shared: &Shared, stop: &AtomicBool, why: HealthProblem) {
+    tracing::error!("The recorder has stopped: {}", why.text);
+    {
+        let mut tel = shared.telemetry.write();
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let warnings = std::mem::take(&mut tel.hotkey_warnings);
+        *tel = at_rest(&shared.config.read(), true, warnings);
+    }
+    *shared.vitals.known.lock() = Known { failures: vec![why], ..Known::default() };
+    shared.vitals.set_capturing(false);
+    shared.ui.notify(DaemonUiEvent::StatusChanged);
+}
+
+fn no_answer() -> anyhow::Error {
+    anyhow!("The recorder does not answer.")
+}
+
+/// Waits for the clip or the picture that was asked for: its id and its file.
+fn answer(reply: &Receiver<Result<(String, PathBuf)>>, within: Duration) -> Result<(String, String)> {
+    let (id, path) = reply.recv_timeout(within).map_err(|_| no_answer())??;
+    Ok((id, path.to_string_lossy().into_owned()))
 }
 
 /// Longest time the global hotkeys stay released for a hotkey capture.

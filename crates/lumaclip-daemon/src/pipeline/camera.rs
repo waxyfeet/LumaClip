@@ -15,9 +15,6 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 
-/// One picture that cannot be converted is skipped. So many in a row are no accident.
-const SKIPPED_IN_A_ROW: u32 = 5;
-
 /// The graphics card, and what its encoder can do.
 pub(super) struct Card {
     pub(super) gpu: GpuDeviceContext,
@@ -33,13 +30,12 @@ pub(super) enum NoCard {
 
 impl Card {
     pub(super) fn open() -> Result<Self, NoCard> {
-        let none = || {
-            let text = "LumaClip needs an NVIDIA RTX graphics card, and found none in this PC.";
-            NoCard::ForGood(problem("no_card", "", text, None))
-        };
+        let useless = |text: &str| NoCard::ForGood(problem("no_card", "", text, None));
         let gpu = GpuDeviceContext::create_nvidia().map_err(|e| match find_nvidia_adapter() {
             Ok(_) => NoCard::Now(e),
-            Err(_) => none(),
+            Err(_) => {
+                useless("LumaClip needs an NVIDIA RTX graphics card, and found none in this PC.")
+            }
         })?;
         let caps = NvencEncoder::probe_capabilities(&gpu.device).map_err(|e| {
             match load_nvenc_api() {
@@ -59,12 +55,10 @@ impl Card {
             caps.supports_hevc_10bit,
             caps.supports_split_frame
         );
-        let card = Self { gpu, av1: caps.supports_av1_10bit, hevc: caps.supports_hevc_10bit };
-        if card.av1 || card.hevc {
-            Ok(card)
-        } else {
-            Err(none())
-        }
+        let (av1, hevc) = (caps.supports_av1_10bit, caps.supports_hevc_10bit);
+        select_effective_codec(VideoCodec::Av110Bit, av1, hevc)
+            .map_err(|e| useless(&e.to_string()))?;
+        Ok(Self { gpu, av1, hevc })
     }
 
     /// `asked`, or the other one when the card has no encoder for it.
@@ -86,7 +80,7 @@ pub fn select_effective_codec(
         (VideoCodec::Hevc10Bit, _, true) => Ok(VideoCodec::Hevc10Bit),
         (VideoCodec::Hevc10Bit, true, false) => Ok(VideoCodec::Av110Bit),
         (_, false, false) => Err(anyhow!(
-            "No hardware 10-bit AV1 or HEVC NVENC encoder detected on this GPU. LumaClip requires an NVIDIA RTX GPU (RTX 40+ for AV1 10-bit, or RTX 20/30 for HEVC 10-bit)."
+            "LumaClip needs an NVIDIA RTX graphics card. The one in this PC cannot record HDR video."
         )),
     }
 }
@@ -112,14 +106,7 @@ impl Source {
     /// The height of the monitor the pictures come from.
     pub(super) fn monitor_height(self, card: Option<&Card>, video: &VideoConfig) -> Option<u32> {
         let area = match (self, card) {
-            (Self::Window(hwnd) | Self::MonitorOf(hwnd), _) => unsafe {
-                let mut info = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let monitor = MonitorFromWindow(window(hwnd), MONITOR_DEFAULTTONEAREST);
-                GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)?
-            },
+            (Self::Window(hwnd) | Self::MonitorOf(hwnd), _) => monitor_of(hwnd)?,
             (_, Some(card)) => {
                 let output = get_output6_by_index(&card.gpu.adapter, self.monitor(card, video).ok()?);
                 unsafe { output.ok()?.GetDesc1() }.ok()?.DesktopCoordinates
@@ -156,6 +143,16 @@ impl Source {
     }
 }
 
+/// The monitor this window is on, as a part of the desktop.
+pub(super) fn monitor_of(hwnd_raw: isize) -> Option<RECT> {
+    let mut info =
+        MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let monitor = MonitorFromWindow(window(hwnd_raw), MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)
+    }
+}
+
 pub(super) enum Capture {
     Window(WgcWindowCapturer),
     Monitor(DxgiOutputCapturer),
@@ -182,11 +179,23 @@ impl Capture {
         }
     }
 
-    fn format(&self, video: &VideoConfig) -> Format {
-        let (width, height) = match self {
+    fn size(&self) -> (u32, u32) {
+        match self {
             Self::Window(capture) => capture.dimensions(),
             Self::Monitor(capture) => capture.dimensions(),
-        };
+        }
+    }
+
+    /// The part of the desktop that is recorded. `None` for a window.
+    pub(super) fn area(&self) -> Option<RECT> {
+        match self {
+            Self::Window(_) => None,
+            Self::Monitor(capture) => capture.area(),
+        }
+    }
+
+    fn format(&self, video: &VideoConfig) -> Format {
+        let (width, height) = self.size();
         let (width, height) = video.resolution.resolve_dimensions(width, height);
         let is_hdr = self.colours().is_hdr();
         Format { width, height, is_hdr, is_10_bit: is_hdr || video.ten_bit_sdr }
@@ -371,7 +380,9 @@ impl Camera {
                 Err(e) => {
                     self.skipped += 1;
                     self.skipped_in_a_row += 1;
-                    if self.skipped_in_a_row >= SKIPPED_IN_A_ROW || card.gpu.is_lost_by(&e) {
+                    // A monitor that switches out of HDR hands out a few pictures that are
+                    // still made for it. After a second it is something else.
+                    if self.skipped_in_a_row >= self.fps || card.gpu.is_lost_by(&e) {
                         return Err(e);
                     }
                     tracing::debug!("A picture could not be converted: {e:#}");
@@ -440,19 +451,14 @@ impl Camera {
         }
     }
 
-    /// The part of the desktop that is recorded. `None` for a window.
+    /// See [`Capture::area`].
     pub(super) fn area(&self) -> Option<RECT> {
-        match &self.capture {
-            Capture::Window(_) => None,
-            Capture::Monitor(capture) => capture.area(),
-        }
+        self.capture.area()
     }
 
-    pub(super) fn window(&self) -> Option<isize> {
-        match self.source {
-            Source::Window(hwnd) => Some(hwnd),
-            _ => None,
-        }
+    /// Of the picture that [`Self::look`] hands out, before it is scaled for the recording.
+    pub(super) fn captured_size(&self) -> (u32, u32) {
+        self.capture.size()
     }
 
     pub(super) fn colours(&self) -> ColorSpaceEpoch {

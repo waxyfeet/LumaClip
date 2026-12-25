@@ -33,6 +33,11 @@ impl Retry {
         self.why = Some(why);
     }
 
+    /// It is not a failure, but it cannot be done yet.
+    pub(super) fn not_yet(&mut self, wait: Duration, now: Instant) {
+        self.next = Some(now + wait);
+    }
+
     /// A picture was recorded.
     pub(super) fn goes_well(&mut self) {
         if self.good_since.is_none() {

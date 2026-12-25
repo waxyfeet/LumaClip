@@ -115,6 +115,8 @@ pub(super) struct Wishes {
     /// The part of the desktop that is recorded, while a whole monitor is. The picture of a
     /// game's own window never shows another one.
     pub(super) area: Option<RECT>,
+    /// The monitor stands in for the game's window: nothing else may be kept of it.
+    pub(super) only_the_game: bool,
     /// A recording is under way: no other game takes the place of this one while it runs.
     pub(super) keep_game: bool,
 }
@@ -126,12 +128,14 @@ impl Wishes {
             ignored: cfg.video.ignored_game_executables.clone(),
             forced: cfg.video.forced_game_executables.clone(),
             area: None,
+            only_the_game: false,
             keep_game: false,
         }
     }
 
     pub(super) fn follow(&mut self, cfg: &AppConfig) {
-        *self = Self { area: self.area, keep_game: self.keep_game, ..Self::of(cfg) };
+        let Self { area, only_the_game, keep_game, .. } = *self;
+        *self = Self { area, only_the_game, keep_game, ..Self::of(cfg) };
     }
 }
 
@@ -159,8 +163,8 @@ pub(super) struct Look {
     pub(super) private_window_is_in_front: bool,
     /// The part of the desktop this is about: see [`Wishes::area`].
     pub(super) area: Option<RECT>,
-    /// When the last look without a private window began, on the clock of the pictures. What
-    /// was recorded up to then may be kept.
+    /// When the last look that found nothing in the way began, on the clock of the pictures.
+    /// What was recorded up to then may be kept.
     pub(super) clean_at_us: i64,
 }
 
@@ -210,13 +214,16 @@ impl Finder {
             .zip(shows)
             .and_then(|(game, hwnd)| private_name(&wishes.privacy, &game.exe, &window_title(hwnd)))
             .or_else(|| private_window_in(wishes.area?, &wishes.privacy));
-        if private_window.is_none() {
+        let in_front = process_of(unsafe { GetForegroundWindow() });
+        let game_is_in_front = game.as_ref().is_some_and(|game| game.pid == in_front);
+        let game_fills_its_screen = shows.is_some_and(fills_its_screen);
+        let only_the_game = game_is_in_front && game_fills_its_screen;
+        if private_window.is_none() && (only_the_game || !wishes.only_the_game) {
             self.clean_at_us = began_us;
         }
-        let in_front = process_of(unsafe { GetForegroundWindow() });
         let seen = Look {
-            game_is_in_front: game.as_ref().is_some_and(|game| game.pid == in_front),
-            game_fills_its_screen: shows.is_some_and(fills_its_screen),
+            game_is_in_front,
+            game_fills_its_screen,
             game_is_minimised: shows.is_some_and(|hwnd| unsafe { IsIconic(hwnd) }.as_bool()),
             game,
             private_window,
@@ -339,6 +346,11 @@ pub(super) struct Folders {
 }
 
 impl Folders {
+    /// Before the first look.
+    pub(super) fn unknown(paths: &LumaClipPaths) -> Self {
+        Self { recordings: paths.cache_dir.clone(), ..Self::default() }
+    }
+
     fn look(wishes: &FolderWishes) -> Self {
         let FolderWishes { clips, chosen, cache } = wishes;
         // The user's folder for temporary files keeps large ones off a small system drive.

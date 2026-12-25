@@ -606,7 +606,6 @@ pub(super) fn save_replay(
 
 /// Writes the footage of `order` as a short film for the window to play ([`proof`]). It does
 /// not go in the Library, and nobody is told.
-#[expect(dead_code, reason = "the recorder's loop is going to call it")]
 pub(super) fn write_proof(order: ReplayOrder, paths: &LumaClipPaths, cfg: &AppConfig) -> Result<PathBuf> {
     proof::make_proof(&order.wait(WAIT_FOR_NEWEST), paths, cfg)
 }

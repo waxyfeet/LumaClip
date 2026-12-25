@@ -49,6 +49,9 @@ pub struct Facts {
     /// The game is minimised, or it is behind other windows and only the whole screen can be
     /// recorded for it.
     pub in_background: bool,
+    /// Only the whole screen can be recorded for the game, and other windows can be seen
+    /// beside it.
+    pub in_a_window: bool,
     pub recording_secs: Option<u32>,
     /// For how long pictures should have been arriving; `None` while nothing is to be
     /// recorded.
@@ -224,6 +227,10 @@ fn stands_still(f: &Facts) -> Option<(String, &'static str)> {
         return Some((format!("Hidden while {app} is on screen"), BY_ITSELF));
     }
     let game = f.game.as_deref().unwrap_or("The game");
+    if f.in_a_window {
+        let title = format!("{game} does not fill the screen");
+        return Some((title, "its window cannot be recorded by itself"));
+    }
     f.in_background.then(|| (format!("{game} is in the background"), BY_ITSELF))
 }
 
@@ -256,6 +263,8 @@ pub fn why_not_now(f: &Facts) -> String {
         "Windows is locked.".into()
     } else if let Some(app) = &f.private_window {
         format!("{app} is on screen, so nothing is recorded.")
+    } else if f.in_a_window {
+        format!("{game} does not fill the screen, and its window cannot be recorded by itself.")
     } else if f.in_background {
         format!("{game} is in the background.")
     } else if let Some(failure) = f.failures.iter().find(|p| p.code != CLIPS_FOLDER_AWAY) {
@@ -338,6 +347,7 @@ pub struct Known {
     pub private_window: Option<String>,
     pub locked: bool,
     pub in_background: bool,
+    pub in_a_window: bool,
     pub recording_since: Option<Instant>,
     pub failures: Vec<HealthProblem>,
     pub missing: Vec<HealthProblem>,
@@ -409,6 +419,7 @@ impl Vitals {
             private_window: known.private_window,
             locked: known.locked,
             in_background: known.in_background,
+            in_a_window: known.in_a_window,
             recording_secs: known.recording_since.map(|t| t.elapsed().as_secs() as u32),
             capturing_for: self.since(&self.capturing_since),
             since_frame: self.since(&self.last_frame),
@@ -628,8 +639,17 @@ mod tests {
             is(Lamp::Hidden, "Windows is locked", "starts again by itself")
         );
         assert_eq!(
-            says(&Facts { in_background: true, ..quiet }),
+            says(&Facts { in_background: true, ..quiet.clone() }),
             is(Lamp::Hidden, "Hades II is in the background", "the last 1:12 can still be saved")
+        );
+        let windowed = Facts { in_a_window: true, ready_secs: 0, ..quiet };
+        assert_eq!(
+            says(&windowed),
+            is(
+                Lamp::Hidden,
+                "Hades II does not fill the screen",
+                "its window cannot be recorded by itself"
+            )
         );
     }
 

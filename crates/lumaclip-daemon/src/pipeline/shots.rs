@@ -2,8 +2,6 @@
 
 use super::*;
 
-/// Said when a screenshot is asked for while no game (or desktop) is being captured.
-pub(super) const SCREENSHOT_NOT_CAPTURING: &str = "nothing is being recorded right now";
 /// How long a screenshot waits for a frame, and then for the graphics card to copy it out.
 pub(super) const SCREENSHOT_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Each screenshot being saved holds a full frame in memory (66 MB for 4K HDR).

@@ -81,8 +81,11 @@ impl Sound {
         close(old);
     }
 
-    pub(super) fn packets(&self) -> impl Iterator<Item = EncodedAudioPacket> + '_ {
-        self.tracks.iter().flat_map(|track| track.packets.try_iter())
+    /// What was heard since the last time. `only_the_game`: without the track that hears
+    /// every other program.
+    pub(super) fn packets(&self, only_the_game: bool) -> impl Iterator<Item = EncodedAudioPacket> + '_ {
+        let packets = self.tracks.iter().flat_map(|track| track.packets.try_iter());
+        packets.filter(move |packet| !only_the_game || &*packet.track_name != "Other")
     }
 
     pub(super) fn peak_db(&self) -> f32 {

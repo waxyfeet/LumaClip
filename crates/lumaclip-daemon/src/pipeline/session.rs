@@ -99,6 +99,10 @@ impl Session {
         }
     }
 
+    pub(super) fn is_trial(&self) -> bool {
+        matches!(self.subject, Subject::Trial)
+    }
+
     /// What is told about its footage when it is saved. `silent`: see [`Footage::silent`].
     pub(super) fn footage(&self, silent: Vec<String>) -> Footage {
         Footage {
@@ -107,7 +111,7 @@ impl Session {
             gaps: self.gaps.clone(),
             silent,
             began: self.began,
-            trial: matches!(self.subject, Subject::Trial),
+            trial: self.is_trial(),
         }
     }
 }

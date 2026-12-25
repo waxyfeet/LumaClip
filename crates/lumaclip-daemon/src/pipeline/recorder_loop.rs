@@ -1,2458 +1,961 @@
-//! The capture thread: finds the game, takes its picture, encodes it and hands it to the replay ring.
+//! The recorder's own thread: it finds out what there is to record, takes the pictures and
+//! the sound, cuts them into pieces and sends those off.
+//!
+//! While it records, every turn takes one picture, so nothing in it may wait. The windows
+//! and the drives are looked at by threads of their own ([`lookout`](super::lookout)), so
+//! are the pieces written ([`footage`](super::footage)) and the sound tracks opened and
+//! closed ([`sound`](super::sound)). What is only needed now and then is done once a
+//! second.
 
 use super::*;
+use crate::game_detect::is_user_ignored_exe;
+use crate::health::{clock, problem, why_not_recording};
+use lumaclip_capture::{slept_us, NoPicture};
+use lumaclip_core::{HealthFix, HealthProblem};
+use std::collections::VecDeque;
+use std::ops::Add;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CapturePixelFormat {
-    Dxgi(i32),
-    Wgc(i32),
-}
+mod report;
+mod requests;
 
-pub(super) enum ActiveCapturer {
-    Wgc {
-        cap: WgcWindowCapturer,
-        hwnd_raw: isize,
-    },
-    Dxgi(DxgiOutputCapturer),
-}
+use report::Counted;
+use requests::{Shots, TestClip, Waiting};
 
-impl ActiveCapturer {
-    pub(super) fn color_epoch(&self) -> ColorSpaceEpoch {
-        match self {
-            Self::Wgc { cap, .. } => cap.color_epoch(),
-            Self::Dxgi(cap) => cap.color_epoch(),
-        }
-    }
+const SECOND: Duration = Duration::from_secs(1);
+/// How often the recorder looks whether something has changed that nobody tells it about.
+const LOOK_AGAIN_EVERY: Duration = Duration::from_millis(100);
+/// Without a picture for so long the piece ends where they stopped.
+const BLIND_AFTER: Duration = Duration::from_secs(1);
+/// Without pictures there is no use in listening either.
+const DEAF_AFTER: Duration = Duration::from_secs(2);
+/// A window that hands out nothing for so long will not do so later either.
+const WINDOW_ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+/// It is asked once more now and then: a window that was too small has grown by then.
+const TRY_THE_WINDOW_EVERY: Duration = Duration::from_secs(60);
+/// While nothing may be recorded for a moment, the camera is kept: going on is quick then.
+const CAMERA_WAITS: Duration = Duration::from_secs(10);
+/// A window that closes can still be seen after Windows has said that it is gone.
+const AFTER_A_PRIVATE_WINDOW: Duration = Duration::from_millis(500);
+/// The first pictures after a break can still show what was there before it.
+const FIRST_PICTURES_US: i64 = 100_000;
+/// Games start themselves again, or make a new window, when their settings are changed.
+const SAME_GAME_WITHIN: Duration = Duration::from_secs(300);
+const RECORDING_WAITS_FOR_THE_GAME: Duration = Duration::from_secs(3);
+/// How long the footage of a closed game can still be saved.
+const CLOSED_GAME_IS_KEPT: Duration = Duration::from_secs(30 * 60);
+/// And before the desktop takes its place, for those who record that too.
+const DESKTOP_WAITS: Duration = Duration::from_secs(60);
+/// So many pieces wait only when the lookout hangs.
+const MOST_PIECES_WAITING: usize = 4;
 
-    pub(super) fn pixel_format(&self) -> CapturePixelFormat {
-        match self {
-            Self::Wgc { cap, .. } => CapturePixelFormat::Wgc(cap.pixel_format().0),
-            Self::Dxgi(cap) => CapturePixelFormat::Dxgi(cap.pixel_format().0),
-        }
-    }
-
-    pub(super) fn dimensions(&self) -> (u32, u32) {
-        match self {
-            Self::Wgc { cap, .. } => cap.dimensions(),
-            Self::Dxgi(cap) => cap.dimensions(),
-        }
-    }
-
-    pub(super) fn mode(&self) -> CaptureMode {
-        match self {
-            Self::Wgc { .. } => CaptureMode::WgcGameWindow,
-            Self::Dxgi(_) => CaptureMode::DxgiMonitor,
-        }
-    }
-
-    pub(super) fn acquire_latest_texture(
-        &mut self,
-    ) -> Result<Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>> {
-        match self {
-            Self::Wgc { cap, .. } => cap.acquire_latest_texture(),
-            Self::Dxgi(cap) => cap.acquire_latest_texture(),
-        }
-    }
-
-    /// A number for the picture the last `acquire_latest_texture` handed out: the same
-    /// while the game (or the desktop) has shown nothing new, another one as soon as it
-    /// has, and never one that another capturer has used.
-    pub(super) fn frame_serial(&self) -> u64 {
-        match self {
-            Self::Wgc { cap, .. } => cap.frame_serial(),
-            Self::Dxgi(cap) => cap.frame_serial(),
-        }
-    }
-
-    /// The recording's frame rate changed. Game-window capture asks Windows for frames at
-    /// about that rate; Full Monitor capture takes what is there on every tick.
-    pub(super) fn set_target_fps(&mut self, fps: u32) {
-        if let Self::Wgc { cap, .. } = self {
-            cap.set_target_fps(fps);
-        }
-    }
-}
-
+/// What the recorder's thread and its [`RecorderHandle`] share.
 #[derive(Clone)]
-pub(super) struct StickyGame {
-    pub(super) hwnd_raw: isize,
-    pub(super) name: String,
+pub(super) struct Shared {
+    pub(super) paths: LumaClipPaths,
+    pub(super) config: Arc<RwLock<AppConfig>>,
+    pub(super) telemetry: Arc<RwLock<DaemonTelemetry>>,
+    pub(super) vitals: Arc<Vitals>,
+    pub(super) details: Arc<Mutex<RecorderDetails>>,
+    pub(super) ui: UiNotifier,
+    /// A save goes on when the recorder stops: only the end of LumaClip waits for it.
+    pub(super) save_workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// See [`RecorderHandle::trial_recording`].
+    pub(super) trial_until: Arc<Mutex<Option<Instant>>>,
 }
 
-/// A manual recording is refused when its spill folder has less free space than this.
-pub(super) const MANUAL_RECORD_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
-/// Folder for manual-recording spill files: the user's Temporary Buffer Folder when one is
-/// set (the setting exists precisely to keep large temporary files off a small system
-/// drive), otherwise the app cache folder.
-pub(super) fn manual_spill_dir(cfg: &AppConfig, paths: &LumaClipPaths) -> PathBuf {
-    cfg.buffer
-        .ring_dir
-        .clone()
-        .filter(|d| d.is_dir())
-        .unwrap_or_else(|| paths.cache_dir.clone())
-}
-
-/// Removes a ring file that is no longer in use, unless it is the same file as the active
-/// ring under another spelling (`D:\\Buf` vs `d:\\buf\\`): comparing the typed paths alone
-/// would delete the live ring out from under the recorder. Returns true when nothing is left
-/// to clean up.
-pub(super) fn remove_stale_ring_file(stale: &Path, active: Option<&Path>) -> bool {
-    let Ok(stale_real) = std::fs::canonicalize(stale) else {
-        return true; // already gone
-    };
-    if let Some(active) = active {
-        match std::fs::canonicalize(active) {
-            Ok(active_real) if active_real == stale_real => return true,
-            Ok(_) => {}
-            // The active ring cannot be resolved right now: do not risk it.
-            Err(_) if active.exists() => return false,
-            Err(_) => {}
-        }
-    }
-    match std::fs::remove_file(&stale_real) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::debug!("Could not remove unused ring file {}: {e}", stale.display());
-            false
-        }
-    }
-}
-
-pub(super) fn spawn_ring_io_thread(
-    mut writer: RingWriter,
-    gop_rx: Receiver<Arc<GopChunk>>,
-    dropped_gops: Arc<AtomicU64>,
-) -> Result<JoinHandle<()>> {
-    thread::Builder::new()
-        .name("lumaclip-ring-io".into())
-        .spawn(move || {
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-            }
-            while let Ok(gop) = gop_rx.recv() {
-                if let Err(e) = writer.push_gop(gop) {
-                    dropped_gops.fetch_add(1, Ordering::Relaxed);
-                    tracing::error!("Failed to flush GOP to circular ring: {e:#}");
-                }
-            }
-        })
-        .context("Failed to spawn lumaclip-ring-io thread")
-}
-
-pub(super) fn sdr_white_for_epoch(epoch: ColorSpaceEpoch) -> f32 {
-    match epoch {
-        ColorSpaceEpoch::HdrRec2020Pq {
-            sdr_white_level_nits,
-            ..
-        } => sdr_white_level_nits,
-        ColorSpaceEpoch::SdrRec709 => 80.0,
-    }
-}
-
-pub(super) struct ActivePipeline {
-    pub(super) capturer: ActiveCapturer,
-    pub(super) shader_pipe: Option<ColorConvertPipeline>,
-    pub(super) encoder: Option<NvencEncoder>,
-    pub(super) seq_header: Vec<u8>,
-    pub(super) out_w: u32,
-    pub(super) out_h: u32,
-    pub(super) use_p010: bool,
-    pub(super) current_epoch: ColorSpaceEpoch,
-    pub(super) current_pixel_format: CapturePixelFormat,
-    pub(super) encode_params: lumaclip_core::ResolvedEncodeParams,
-    pub(super) pacer: CfrFramePacer,
-    pub(super) audio_mgr: AudioCaptureManager,
-    pub(super) audio_tx: Sender<EncodedAudioPacket>,
-    pub(super) audio_rx: Receiver<EncodedAudioPacket>,
-    pub(super) first_video_pts_us: Option<i64>,
-    pub(super) cur_video: Vec<StoredVideoPacket>,
-    pub(super) cur_audio: Vec<StoredAudioPacket>,
-    pub(super) cur_markers: Vec<HighlightMarker>,
-    pub(super) cur_gop_start_us: i64,
-    pub(super) needs_gpu_rebuild: bool,
-    /// `ActiveCapturer::frame_serial` of the picture that was converted last. While the
-    /// capturer still reports it, the converted frame is encoded again as it is.
-    pub(super) converted_serial: Option<u64>,
-    /// A sample for the HDR brightness histogram was due on a tick that converted
-    /// nothing; the next conversion takes it.
-    pub(super) hist_owed: bool,
-}
-
-impl ActivePipeline {
-    pub(super) fn start(
-        gpu: &GpuDeviceContext,
-        cfg: &AppConfig,
-        sticky_game: Option<&StickyGame>,
-        active_game_pid: u32,
-    ) -> Result<Self> {
-        let capturer = if let Some(sg) = sticky_game {
-            if cfg.video.capture_mode == CaptureMode::WgcGameWindow {
-                match WgcWindowCapturer::attach(
-                    gpu.clone(),
-                    HWND(sg.hwnd_raw as *mut _),
-                    cfg.video.capture_cursor,
-                    cfg.video.fps,
-                ) {
-                    Ok(wgc) => {
-                        tracing::info!(
-                            "Locked WGC Game-Window Capture onto '{}' (PID {}) — survives alt-tab!",
-                            sg.name,
-                            active_game_pid
-                        );
-                        ActiveCapturer::Wgc {
-                            cap: wgc,
-                            hwnd_raw: sg.hwnd_raw,
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "WGC attach failed ({e:#}), falling back to DXGI monitor capture for '{}'",
-                            sg.name
-                        );
-                        ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
-                            gpu.clone(),
-                            cfg.video.monitor_index,
-                            cfg.video.capture_cursor,
-                        )?)
-                    }
-                }
-            } else {
-                ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
-                    gpu.clone(),
-                    cfg.video.monitor_index,
-                    cfg.video.capture_cursor,
-                )?)
-            }
-        } else {
-            ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
-                gpu.clone(),
-                cfg.video.monitor_index,
-                cfg.video.capture_cursor,
-            )?)
-        };
-
-        let (src_w, src_h) = capturer.dimensions();
-        let (out_w, out_h) = cfg.video.resolution.resolve_dimensions(src_w, src_h);
-        let current_epoch = capturer.color_epoch();
-        let current_pixel_format = capturer.pixel_format();
-        let use_p010 = current_epoch.is_hdr() || cfg.video.ten_bit_sdr;
-
-        let shader_pipe = ColorConvertPipeline::new(gpu.clone(), out_w, out_h, use_p010)?;
-        let encode_params = cfg.video.resolve_encode_params(out_w, out_h);
-        let encoder = NvencEncoder::new(
-            &gpu.device,
-            &shader_pipe.pool_textures(),
-            NvencSessionConfig {
-                width: out_w,
-                height: out_h,
-                fps: cfg.video.fps,
-                codec: cfg.video.codec,
-                input_format: shader_pipe.output_format(),
-                color_epoch: current_epoch,
-                rate_control: encode_params,
-            },
-        )?;
-        let seq_header = encoder.sequence_params().unwrap_or_default();
-
-        let pacer = CfrFramePacer::new(cfg.video.fps)?;
-
-        // Start multi-track WASAPI audio capture AFTER GPU/NVENC init so audio doesn't race ahead.
-        let (audio_tx, audio_rx) = bounded::<EncodedAudioPacket>(2048);
-        let audio_mgr = AudioCaptureManager::start(&cfg.audio, audio_tx.clone())?;
-        audio_mgr.set_active_game_pid(active_game_pid);
-
-        Ok(Self {
-            capturer,
-            shader_pipe: Some(shader_pipe),
-            encoder: Some(encoder),
-            seq_header,
-            out_w,
-            out_h,
-            use_p010,
-            current_epoch,
-            current_pixel_format,
-            encode_params,
-            pacer,
-            audio_mgr,
-            audio_tx,
-            audio_rx,
-            first_video_pts_us: None,
-            cur_video: Vec::with_capacity(
-                (cfg.video.fps as usize) * (DEFAULT_GOP_SECS as usize) + 4,
-            ),
-            cur_audio: Vec::with_capacity(256),
-            cur_markers: Vec::new(),
-            cur_gop_start_us: qpc_now_us(),
-            needs_gpu_rebuild: false,
-            converted_serial: None,
-            hist_owed: false,
-        })
-    }
-}
-
-pub(super) struct TestCaptureState {
-    pub(super) target_secs: u32,
-    pub(super) target_frames: u32,
-    pub(super) encoded_frames: u32,
-    pub(super) deadline: Instant,
-    pub(super) reply: Sender<Result<(String, PathBuf)>>,
-}
-
-pub(super) fn ring_bitrate_hint_kbps(cfg: &AppConfig) -> u32 {
-    let hint_h = match cfg.video.resolution {
-        ResolutionPreset::P1080 => 1080,
-        ResolutionPreset::P1440 => 1440,
-        ResolutionPreset::P2160 | ResolutionPreset::Native => 2160,
-    };
-    // Only the bitrate is read, and that follows the height.
-    cfg.video.resolve_encode_params(hint_h * 16 / 9, hint_h).max_bitrate_kbps
-}
-
+/// Records until `stop` is set. An error: this PC cannot record, and trying again would
+/// not change that. `before`: what has to be done before the first replay is kept.
 pub(super) fn run_pipeline_thread(
-    paths: LumaClipPaths,
-    config_arc: Arc<RwLock<AppConfig>>,
-    telemetry_arc: Arc<RwLock<DaemonTelemetry>>,
-    cmd_rx: Receiver<PipelineCommand>,
-    stop_flag: Arc<AtomicBool>,
-    ui_notifier: UiNotifier,
-) -> Result<()> {
-    let mut gpu = GpuDeviceContext::create_nvidia()?;
-    let caps = NvencEncoder::probe_capabilities(&gpu.device)?;
-    tracing::info!(
-        "RTX NVENC Capabilities: driver {}.{} | AV1-10bit={} | HEVC-10bit={} | SplitFrame={}",
-        caps.driver_nvenc_version.0,
-        caps.driver_nvenc_version.1,
-        caps.supports_av1_10bit,
-        caps.supports_hevc_10bit,
-        caps.supports_split_frame
-    );
-
-    let mut cfg = config_arc.read().clone();
-    let effective_codec = select_effective_codec(
-        cfg.video.codec,
-        caps.supports_av1_10bit,
-        caps.supports_hevc_10bit,
-    )?;
-    if effective_codec != cfg.video.codec {
-        tracing::warn!(
-            "GPU does not support {:?}; auto-falling back to {:?} (RTX 20/30 compatibility)",
-            cfg.video.codec,
-            effective_codec
-        );
-        cfg.video.codec = effective_codec;
-        *config_arc.write() = cfg.clone();
-        // Persist only the codec: `cfg` may carry in-memory overrides (the smoke test forces
-        // replay and desktop recording on) that must not leak into the user's config file.
-        let persisted = AppConfig::update_on_disk(
-            &paths.config_file,
-            cfg.buffer.clips_dir.clone(),
-            |on_disk| {
-                let changed = on_disk.video.codec != effective_codec;
-                on_disk.video.codec = effective_codec;
-                changed
-            },
-        );
-        if let Err(e) = persisted {
-            tracing::warn!("Could not persist codec fallback: {e:#}");
+    shared: Shared,
+    commands: Receiver<PipelineCommand>,
+    stop: Arc<AtomicBool>,
+    before: Option<JoinHandle<()>>,
+) -> Result<(), HealthProblem> {
+    let card = match Card::open() {
+        Ok(card) => Some(card),
+        Err(NoCard::ForGood(why)) => return Err(why),
+        Err(NoCard::Now(e)) => {
+            tracing::error!("The graphics card cannot be used yet: {e:#}");
+            None
         }
-        telemetry_arc.write().codec = effective_codec;
-        ui_notifier.notify(DaemonUiEvent::StatusChanged);
+    };
+    let mut recorder = Recorder::new(shared, commands, stop, card, before)
+        .map_err(|e| why_not_recording(&e))?;
+    while !recorder.is_over() {
+        let turn = std::panic::AssertUnwindSafe(|| recorder.turn());
+        if let Err(payload) = std::panic::catch_unwind(turn) {
+            recorder.has_crashed(&panic_text(payload.as_ref()));
+        }
+    }
+    recorder.finish()
+}
+
+/// Why nothing may be recorded now although there is something to record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Obstacle {
+    Paused,
+    /// This private window can be seen.
+    Private(String),
+    InBackground,
+    InAWindow,
+}
+
+impl Obstacle {
+    /// Told afterwards, for the break it leaves in a clip.
+    fn reason(&self) -> String {
+        match self {
+            Self::Paused => "Paused".into(),
+            Self::Private(app) => format!("{app} was on screen"),
+            Self::InBackground => "The game was in the background".into(),
+            Self::InAWindow => "The game did not fill the screen".into(),
+        }
+    }
+}
+
+fn obstacle(source: Source, look: &Look, is_paused: bool) -> Option<Obstacle> {
+    if is_paused {
+        return Some(Obstacle::Paused);
+    }
+    if let Some(app) = &look.private_window {
+        return Some(Obstacle::Private(app.clone()));
+    }
+    match source {
+        // Windows hands out no pictures of a minimised window.
+        Source::Window(_) => look.game_is_minimised.then_some(Obstacle::InBackground),
+        // The whole screen stands in for the game's window: only the game may be on it.
+        Source::MonitorOf(_) if !look.game_is_in_front => Some(Obstacle::InBackground),
+        Source::MonitorOf(_) => (!look.game_fills_its_screen).then_some(Obstacle::InAWindow),
+        // The user wants the screen, whatever is on it.
+        Source::ChosenMonitor | Source::MainMonitor => None,
+    }
+}
+
+/// A window whose picture Windows does not hand out.
+struct NoWindow {
+    hwnd_raw: isize,
+    since: Instant,
+    tried_at: Instant,
+    /// It could be asked for, but nothing ever came.
+    is_blank: bool,
+}
+
+impl NoWindow {
+    fn is_given_up(&self) -> bool {
+        self.is_blank || self.since.elapsed() >= WINDOW_ANSWERS_WITHIN
+    }
+}
+
+/// The last session whose footage is in the replay, after it is over.
+struct Kept {
+    session: Session,
+    closed_at: Instant,
+}
+
+struct Recorder {
+    shared: Shared,
+    commands: Receiver<PipelineCommand>,
+    stop: Arc<AtomicBool>,
+    /// This PC cannot record.
+    over: Option<HealthProblem>,
+
+    /// The settings in use, and those that were saved: some wait for the next game.
+    cfg: AppConfig,
+    wanted: AppConfig,
+
+    lookout: Lookout,
+    look: Look,
+    /// The part of the desktop that is recorded: private windows in it are looked for. And
+    /// whether only the game may be seen on it.
+    area: Option<RECT>,
+    only_the_game: bool,
+    private_seen_at: Option<Instant>,
+    front_window: isize,
+    folder_watch: FolderWatch,
+    folders: Folders,
+
+    session: Option<Session>,
+    kept: Option<Kept>,
+    /// Not before this the desktop is recorded.
+    desktop_from: Option<Instant>,
+    pause: Option<Pause>,
+    /// As of the last [`Self::settle`].
+    obstacle: Option<Obstacle>,
+
+    card: Option<Card>,
+    had_card: bool,
+    camera: Option<Camera>,
+    /// What the camera takes, or took last.
+    source: Option<Source>,
+    /// The camera is there, but nothing may be recorded.
+    hidden_since: Option<Instant>,
+    /// The camera is there, but has no pictures.
+    is_blind: bool,
+    is_locked: bool,
+    /// Pictures from before this are not used.
+    begin_at_us: i64,
+    slept_us: i64,
+    no_window: Option<NoWindow>,
+    retry: Retry,
+
+    sound: Sound,
+    reel: Reel,
+    last_mark_us: i64,
+
+    /// The recording is over, but its last piece still waits for a look at the windows.
+    is_ending: bool,
+    /// Its game has closed.
+    recording_ends_at: Option<Instant>,
+    /// Why it ended by itself.
+    recording_ended: Option<HealthProblem>,
+    /// With the time each was asked for, oldest first.
+    waiting: VecDeque<(Instant, Waiting)>,
+    /// When the key was pressed last, for how much, and which save that became.
+    last_save: Option<(Instant, u32, String)>,
+    shots: Shots,
+    test: Option<TestClip>,
+
+    counted: Counted,
+    /// Of the pictures this camera has missed, those that are counted already.
+    missed_before: u64,
+    lateness: Lateness,
+    is_late: bool,
+    lanes: Vec<LaneStatus>,
+    next_second: Instant,
+    /// Something has changed: what is done and what is told may have to change too.
+    has_news: bool,
+    /// How long nothing will change by itself.
+    patience: Duration,
+}
+
+impl Recorder {
+    fn new(
+        shared: Shared,
+        commands: Receiver<PipelineCommand>,
+        stop: Arc<AtomicBool>,
+        card: Option<Card>,
+        before: Option<JoinHandle<()>>,
+    ) -> Result<Self> {
+        let cfg = shared.config.read().clone();
+        let mut recorder = Self {
+            commands,
+            stop,
+            over: None,
+            lookout: look_for_games(&cfg)?,
+            look: Look::default(),
+            area: None,
+            only_the_game: false,
+            private_seen_at: None,
+            front_window: 0,
+            folder_watch: look_at_folders(&cfg, &shared.paths)?,
+            folders: Folders::unknown(&shared.paths),
+            session: None,
+            kept: None,
+            desktop_from: None,
+            pause: None,
+            obstacle: None,
+            had_card: card.is_some(),
+            card,
+            camera: None,
+            source: None,
+            hidden_since: None,
+            is_blind: false,
+            is_locked: false,
+            begin_at_us: 0,
+            slept_us: 0,
+            no_window: None,
+            retry: Retry::default(),
+            sound: Sound::new(&cfg.audio),
+            reel: Reel::new(Store::new(Arc::clone(&shared.vitals), before)),
+            last_mark_us: 0,
+            is_ending: false,
+            recording_ends_at: None,
+            recording_ended: None,
+            waiting: VecDeque::new(),
+            last_save: None,
+            shots: Shots::default(),
+            test: None,
+            counted: Counted::default(),
+            missed_before: 0,
+            lateness: Lateness::default(),
+            is_late: false,
+            lanes: Vec::new(),
+            next_second: Instant::now(),
+            has_news: true,
+            patience: SECOND,
+            wanted: cfg.clone(),
+            cfg,
+            shared,
+        };
+        recorder.use_a_codec_the_card_has();
+        recorder.cfg = recorder.wanted.clone();
+        Ok(recorder)
     }
 
-    // Open split circular disk ring: RingWriter belongs exclusively to `lumaclip-ring-io`,
-    // while `RingSnapshotter` stays non-blocking for telemetry and off-thread save muxers.
-    // Kept alive even in Game-Only Standby so post-game Alt+F10 saves remain instant.
-    let mut ring_max_bitrate_kbps = ring_bitrate_hint_kbps(&cfg);
-    let ring_path = resolve_ring_path(&cfg, &paths);
-    let (ring_writer, mut ring_snapshotter) = open_split(
-        cfg.buffer.storage_mode,
-        &ring_path,
-        cfg.buffer.replay_duration_secs,
-        ring_max_bitrate_kbps,
-    )?;
+    fn is_over(&self) -> bool {
+        self.over.is_some() || self.stop.load(Ordering::Relaxed)
+    }
 
-    let dropped_gops = Arc::new(AtomicU64::new(0));
-    let (mut gop_tx, gop_rx) = bounded::<Arc<GopChunk>>(8);
-    let mut io_thread = Some(spawn_ring_io_thread(
-        ring_writer,
-        gop_rx,
-        Arc::clone(&dropped_gops),
-    )?);
+    /// Pictures are being taken.
+    fn is_rolling(&self) -> bool {
+        self.camera.is_some() && self.hidden_since.is_none() && !self.is_blind
+    }
 
-    let mut active_pipe: Option<ActivePipeline> = None;
-    let mut pending_cmd: Option<PipelineCommand> = None;
-    let mut test_capture: Option<TestCaptureState> = None;
-
-    let mut paused = false;
-    let mut was_halted = false;
-    let mut manual_recording = false;
-    let mut manual_spill: Option<SpillWriter> = None;
-    let mut dropped_frames = 0u64;
-    // Recorded frames that were the frame before, encoded again (see step 9 of the loop).
-    let mut repeated_frames = 0u64;
-    let mut gop_counter = 0u64;
-
-    let mut sticky_game: Option<StickyGame> = None;
-    let mut game_qualifier = GameQualifier::default();
-    let mut active_game_name = String::from("Desktop");
-    let mut active_game_exe = String::from("explorer.exe");
-    let mut active_game_path: Option<String> = None;
-    let mut last_game_name = String::from("Desktop");
-    let mut last_game_exe = String::from("explorer.exe");
-    let mut active_game_pid: u32 = 0;
-    let mut privacy_blanked = false;
-    let mut last_game_poll = Instant::now() - Duration::from_secs(1);
-    let mut last_spike_us = 0i64;
-    let mut last_paused_tel_update = Instant::now();
-    let mut last_tel_update = Instant::now();
-
-    let mut save_workers: Vec<JoinHandle<()>> = Vec::new();
-    let mut pipeline_start_failures = 0u32;
-    let mut encoder_failures = 0u32;
-    let mut encoder_retry_at = Instant::now();
-    let mut last_hotkey_save_at: Option<Instant> = None;
-    // A screenshot waits here for the next captured frame, then for the graphics card to
-    // copy that frame out, and is then handed to a worker thread.
-    let mut shot_request: Option<ScreenshotRequest> = None;
-    let mut shot_in_flight: Option<ScreenshotInFlight> = None;
-    let mut last_hotkey_shot_at: Option<Instant> = None;
-    let shots_being_saved = Arc::new(AtomicUsize::new(0));
-
-    let mut active_disk_ring: Option<PathBuf> =
-        (cfg.buffer.storage_mode == RingStorageMode::DiskCircular).then(|| ring_path.clone());
-    let mut stale_ring_file: Option<PathBuf> = None;
-
-    while !stop_flag.load(Ordering::Relaxed) {
-        reap_finished_workers(&mut save_workers);
-        if save_workers.is_empty() {
-            if let Some(stale) = stale_ring_file.take() {
-                if !remove_stale_ring_file(&stale, active_disk_ring.as_deref()) {
-                    stale_ring_file = Some(stale);
-                }
-            }
+    fn turn(&mut self) {
+        while let Ok(command) = self.commands.try_recv() {
+            self.obey(command);
         }
-
-        // A screenshot that was asked for: give up if no frame came, hand over once the
-        // graphics card has copied the frame out. Checked here so it also happens when
-        // capture stops or pauses in between.
-        if shot_request
-            .as_ref()
-            .is_some_and(|r| r.asked_at.elapsed() > SCREENSHOT_STEP_TIMEOUT)
-        {
-            let req = shot_request.take().expect("checked above");
-            fail_screenshot(req.reply, &ui_notifier, "no frame arrived from the capture");
+        while let Ok(look) = self.lookout.looks.try_recv() {
+            self.saw(look);
         }
-        if let Some(in_flight) = shot_in_flight.take() {
-            match in_flight.grab.is_ready() {
-                Ok(true) => {
-                    if let Some(h) = spawn_screenshot_worker(
-                        in_flight,
-                        cfg.clone(),
-                        paths.clone(),
-                        ui_notifier.clone(),
-                        shots_being_saved.clone(),
-                    ) {
-                        save_workers.push(h);
-                    }
-                }
-                Ok(false) if in_flight.grab.age() <= SCREENSHOT_STEP_TIMEOUT => {
-                    shot_in_flight = Some(in_flight);
-                }
-                Ok(false) => fail_screenshot(
-                    in_flight.reply,
-                    &ui_notifier,
-                    "the graphics card did not hand over the frame",
-                ),
-                Err(e) => fail_screenshot(in_flight.reply, &ui_notifier, &format!("{e:#}")),
-            }
+        while let Ok(folders) = self.folder_watch.looks.try_recv() {
+            self.folders = folders;
         }
-
-        // 1. Drain control commands
-        while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
-            match cmd {
-                PipelineCommand::Shutdown => {
-                    stop_flag.store(true, Ordering::Relaxed);
-                    break;
-                }
-                PipelineCommand::SetPaused(p) => {
-                    paused = p;
-                    tracing::info!("Capture paused={paused}");
-                }
-                PipelineCommand::DropMarker { label } => {
-                    if let Some(ref mut ap) = active_pipe {
-                        let ts_ms = (qpc_now_us() / 1000).max(0) as u64;
-                        let is_hotkey = label.is_none();
-                        let label_text = label.clone().unwrap_or_else(|| "Highlight Pin".into());
-                        ap.cur_markers.push(HighlightMarker {
-                            id: Uuid::new_v4().to_string(),
-                            timestamp_ms: ts_ms,
-                            kind: MarkerKind::ManualPin,
-                            label,
-                        });
-                        tracing::info!("Dropped highlight marker at {ts_ms} ms");
-                        if is_hotkey {
-                            ui_notifier.notify(DaemonUiEvent::MarkerDropped {
-                                label: format!("{label_text} in {active_game_name}"),
-                            });
-                        }
-                    } else {
-                        tracing::debug!("Ignoring DropMarker while in Game-Only Standby");
-                    }
-                }
-                PipelineCommand::ToggleManualRecord => {
-                    if !manual_recording {
-                        if !can_start_manual_recording(
-                            sticky_game.is_some(),
-                            cfg.video.allow_desktop_recording,
-                        ) {
-                            tracing::info!(
-                                "Blocked manual recording start in Game-Only Standby (no active game detected)"
-                            );
-                            ui_notifier.notify(DaemonUiEvent::PipelineError {
-                                message: "No active game detected — launch a game or enable Allow Desktop Recording in Settings".into(),
-                            });
-                        } else {
-                            let spill_dir = manual_spill_dir(&cfg, &paths);
-                            let spill_path = spill_dir
-                                .join(format!("manual_{}.luma", Uuid::new_v4().simple()));
-                            let free = free_space_bytes(&spill_dir);
-                            if free.is_some_and(|b| b < MANUAL_RECORD_MIN_FREE_BYTES) {
-                                ui_notifier.notify(DaemonUiEvent::PipelineError {
-                                    message: format!(
-                                        "Not enough free space to start recording: {} has under {} GB free. Free up space or change the Temporary Buffer Folder in Settings.",
-                                        spill_dir.display(),
-                                        MANUAL_RECORD_MIN_FREE_BYTES / (1024 * 1024 * 1024)
-                                    ),
-                                });
-                                continue;
-                            }
-                            match SpillWriter::create(&spill_path) {
-                                Ok(spill) => {
-                                    let (game, exe) = if sticky_game.is_some() {
-                                        (active_game_name.as_str(), active_game_exe.as_str())
-                                    } else {
-                                        ("Desktop", "explorer.exe")
-                                    };
-                                    note_new_recording(&spill_path, game, exe, &paths);
-                                    manual_spill = Some(spill);
-                                    manual_recording = true;
-                                    tracing::info!(
-                                        "Started disk-spilled manual recording at {}",
-                                        spill_path.display()
-                                    );
-                                    ui_notifier.notify(DaemonUiEvent::ManualRecordToggled {
-                                        recording: true,
-                                    });
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        "Failed to create manual recording spill file: {e:#}"
-                                    );
-                                    ui_notifier.notify(DaemonUiEvent::PipelineError {
-                                        message: format!("Failed to start manual recording: {e:#}"),
-                                    });
-                                }
-                            }
-                        }
-                    } else {
-                        let (save_game, save_exe) = if sticky_game.is_some() {
-                            (active_game_name.clone(), active_game_exe.clone())
-                        } else {
-                            ("Desktop".to_string(), "explorer.exe".to_string())
-                        };
-                        finalize_manual_recording(
-                            active_pipe.as_mut(),
-                            &mut gop_counter,
-                            &gop_tx,
-                            &dropped_gops,
-                            &cfg,
-                            &paths,
-                            &mut manual_recording,
-                            &mut manual_spill,
-                            save_game,
-                            save_exe,
-                            &ui_notifier,
-                            &mut save_workers,
-                            true,
-                        );
-                    }
-                }
-                PipelineCommand::SaveReplay {
-                    duration_secs,
-                    reply,
-                } => {
-                    // Hotkey-origin saves (no reply channel): mashing the key must not write
-                    // several full copies of the same footage.
-                    if reply.is_none() {
-                        if last_hotkey_save_at
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
-                        {
-                            tracing::info!("Ignoring repeated Save Replay within 1.5 s");
-                            continue;
-                        }
-                        last_hotkey_save_at = Some(Instant::now());
-                    }
-                    let dur = duration_secs.unwrap_or(cfg.buffer.replay_duration_secs);
-                    let notify_event = reply.is_none();
-                    let desktop_active = sticky_game.is_none()
-                        && (cfg.video.allow_desktop_recording
-                            || manual_recording
-                            || test_capture.is_some());
-                    let (save_game, save_exe) = if sticky_game.is_some() || desktop_active {
-                        (active_game_name.clone(), active_game_exe.clone())
-                    } else {
-                        (last_game_name.clone(), last_game_exe.clone())
-                    };
-                    // Said now, before the newest footage is even flushed: until the clip
-                    // is in the library this is the only sign that the key did something.
-                    let ticket = ui_notifier.begin_save(SaveKind::Replay, &save_game);
-                    // Flush the in-progress GOP first: without this the clip would end at the
-                    // last 3-second GOP boundary and miss the 0-3 s right before the hotkey.
-                    // The next encoded frame is forced to IDR because `cur_video` is now empty.
-                    if let Some(ap) = active_pipe.as_mut() {
-                        if !ap.cur_video.is_empty() {
-                            let flush_end_us = qpc_now_us().max(ap.cur_gop_start_us + 1);
-                            flush_current_gop(
-                                &mut gop_counter,
-                                ap.cur_gop_start_us,
-                                flush_end_us,
-                                ap.out_w,
-                                ap.out_h,
-                                cfg.video.fps,
-                                cfg.video.codec,
-                                ap.current_epoch,
-                                &ap.seq_header,
-                                ap.shader_pipe.as_mut(),
-                                &mut ap.cur_video,
-                                &mut ap.cur_audio,
-                                &mut ap.cur_markers,
-                                manual_recording,
-                                &mut manual_spill,
-                                &gop_tx,
-                                &dropped_gops,
-                            );
-                            ap.cur_gop_start_us = flush_end_us;
-                        }
-                    }
-                    let footage = Footage {
-                        game_name: save_game,
-                        game_exe: save_exe,
-                        ..Default::default()
-                    };
-                    // Ordered here, on the thread that sends the footage off: from now on
-                    // neither another game nor the end of the recorder can take it away.
-                    let handle = spawn_replay_save_job(
-                        ring_snapshotter.order_replay(dur, gop_counter.checked_sub(1)),
-                        dur,
-                        footage,
-                        cfg.clone(),
-                        paths.clone(),
-                        notify_event,
-                        ui_notifier.clone(),
-                        reply,
-                        ticket,
-                    );
-                    if let Some(h) = handle {
-                        save_workers.push(h);
-                    }
-                }
-                PipelineCommand::TakeScreenshot { reply } => {
-                    // Hotkey-origin (no reply channel): a held or mashed key must not write
-                    // a row of identical pictures.
-                    if reply.is_none() {
-                        if last_hotkey_shot_at
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
-                        {
-                            continue;
-                        }
-                        last_hotkey_shot_at = Some(Instant::now());
-                    }
-                    let refusal = if paused {
-                        Some("capture is paused")
-                    } else if privacy_blanked {
-                        Some("Privacy Guard is hiding this window")
-                    } else if active_pipe.is_none() {
-                        Some(SCREENSHOT_NOT_CAPTURING)
-                    } else if shot_request.is_some() || shot_in_flight.is_some() {
-                        Some("a screenshot is already being taken")
-                    } else if shots_being_saved.load(Ordering::Relaxed) >= MAX_SCREENSHOTS_BEING_SAVED
-                    {
-                        Some("earlier screenshots are still being saved")
-                    } else {
-                        None
-                    };
-                    match refusal {
-                        Some(why) => fail_screenshot(reply, &ui_notifier, why),
-                        None => {
-                            shot_request = Some(ScreenshotRequest {
-                                asked_at: Instant::now(),
-                                reply,
-                            })
-                        }
-                    }
-                }
-                PipelineCommand::CaptureTestClip { secs, reply } => {
-                    if test_capture.is_some() {
-                        let _ = reply.send(Err(anyhow!(
-                            "A test clip capture is already in progress"
-                        )));
-                    } else {
-                        let target_secs = secs.clamp(1, 10);
-                        let target_frames = target_secs.saturating_mul(cfg.video.fps.max(1));
-                        tracing::info!("Starting {target_secs}s test clip capture ({target_frames} frames)");
-                        test_capture = Some(TestCaptureState {
-                            target_secs,
-                            target_frames,
-                            encoded_frames: 0,
-                            deadline: Instant::now() + Duration::from_secs(15),
-                            reply,
-                        });
-                    }
-                }
-                PipelineCommand::UpdateConfig(new_cfg) => {
-                    let mut new_cfg = *new_cfg;
-                    if let Ok(effective) = select_effective_codec(
-                        new_cfg.video.codec,
-                        caps.supports_av1_10bit,
-                        caps.supports_hevc_10bit,
-                    ) {
-                        if effective != new_cfg.video.codec {
-                            tracing::warn!(
-                                "GPU does not support {:?}; auto-falling back to {:?}",
-                                new_cfg.video.codec,
-                                effective
-                            );
-                            new_cfg.video.codec = effective;
-                            // Only the codec goes to the file: this copy of the settings
-                            // came through a queue and may be older than what is on disk.
-                            let _ = AppConfig::update_on_disk(
-                                &paths.config_file,
-                                new_cfg.buffer.clips_dir.clone(),
-                                |on_disk| {
-                                    let changed = on_disk.video.codec != effective;
-                                    on_disk.video.codec = effective;
-                                    changed
-                                },
-                            );
-                        }
-                    }
-                    let old_cfg = cfg.clone();
-
-                    let hotkeys_changed = new_cfg.hotkeys.save_replay
-                        != old_cfg.hotkeys.save_replay
-                        || new_cfg.hotkeys.drop_marker != old_cfg.hotkeys.drop_marker
-                        || new_cfg.hotkeys.toggle_manual_record
-                            != old_cfg.hotkeys.toggle_manual_record
-                        || new_cfg.hotkeys.toggle_replay != old_cfg.hotkeys.toggle_replay;
-                    if hotkeys_changed {
-                        *config_arc.write() = new_cfg.clone();
-                        ui_notifier.notify(DaemonUiEvent::ReloadHotkeys);
-                    }
-
-                    // The ring is always sized from the config-level hint. Comparing it against
-                    // the live encoder's bitrate made every settings save look like a ring
-                    // change on non-4K outputs and wiped the whole replay buffer.
-                    let target_ring_bitrate_kbps = ring_bitrate_hint_kbps(&new_cfg);
-
-                    if let Some(ref mut ap) = active_pipe {
-                        // 1. Capture source / cursor / monitor changes
-                        let cap_changed = new_cfg.video.capture_mode != old_cfg.video.capture_mode
-                            || new_cfg.video.monitor_index != old_cfg.video.monitor_index
-                            || new_cfg.video.capture_cursor != old_cfg.video.capture_cursor;
-                        if cap_changed {
-                            if new_cfg.video.capture_mode == CaptureMode::WgcGameWindow {
-                                if let Some(ref sg) = sticky_game {
-                                    match WgcWindowCapturer::attach(
-                                        gpu.clone(),
-                                        HWND(sg.hwnd_raw as *mut _),
-                                        new_cfg.video.capture_cursor,
-                                        new_cfg.video.fps,
-                                    ) {
-                                        Ok(wgc) => {
-                                            ap.capturer = ActiveCapturer::Wgc {
-                                                cap: wgc,
-                                                hwnd_raw: sg.hwnd_raw,
-                                            };
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                "WGC re-attach failed on UpdateConfig ({e:#}); falling back to DXGI"
-                                            );
-                                            if let Ok(dxgi) = DxgiOutputCapturer::new(
-                                                gpu.clone(),
-                                                new_cfg.video.monitor_index,
-                                                new_cfg.video.capture_cursor,
-                                            ) {
-                                                ap.capturer = ActiveCapturer::Dxgi(dxgi);
-                                            }
-                                        }
-                                    }
-                                } else if let Ok(dxgi) = DxgiOutputCapturer::new(
-                                    gpu.clone(),
-                                    new_cfg.video.monitor_index,
-                                    new_cfg.video.capture_cursor,
-                                ) {
-                                    ap.capturer = ActiveCapturer::Dxgi(dxgi);
-                                }
-                            } else if let Ok(dxgi) = DxgiOutputCapturer::new(
-                                gpu.clone(),
-                                new_cfg.video.monitor_index,
-                                new_cfg.video.capture_cursor,
-                            ) {
-                                ap.capturer = ActiveCapturer::Dxgi(dxgi);
-                            } else {
-                                tracing::warn!(
-                                    "Failed to switch capture monitor/mode on UpdateConfig"
-                                );
-                            }
-                        }
-
-                        // 2. FPS pacer change
-                        if new_cfg.video.fps != old_cfg.video.fps {
-                            match CfrFramePacer::new(new_cfg.video.fps) {
-                                Ok(new_pacer) => ap.pacer = new_pacer,
-                                Err(e) => tracing::warn!("Failed to rebuild CFR pacer: {e:#}"),
-                            }
-                            // A capturer attached just above already has the new rate.
-                            ap.capturer.set_target_fps(new_cfg.video.fps);
-                        }
-
-                        // 3. Audio config change
-                        let audio_changed = new_cfg.audio.capture_game_track
-                            != old_cfg.audio.capture_game_track
-                            || new_cfg.audio.capture_voice_track
-                                != old_cfg.audio.capture_voice_track
-                            || new_cfg.audio.capture_mic_track != old_cfg.audio.capture_mic_track
-                            || new_cfg.audio.capture_other_desktop_track
-                                != old_cfg.audio.capture_other_desktop_track
-                            || new_cfg.audio.voice_app_executables
-                                != old_cfg.audio.voice_app_executables
-                            || new_cfg.audio.mic_device_id != old_cfg.audio.mic_device_id
-                            || new_cfg.audio.aac_bitrate_kbps != old_cfg.audio.aac_bitrate_kbps;
-                        if audio_changed {
-                            // Drop old audio manager first by replacing with a dummy/restarting cleanly
-                            let new_mgr =
-                                match AudioCaptureManager::start(&new_cfg.audio, ap.audio_tx.clone())
-                                {
-                                    Ok(mgr) => Some(mgr),
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "Failed to start updated AudioCaptureManager: {e:#}"
-                                        );
-                                        None
-                                    }
-                                };
-                            if let Some(mgr) = new_mgr {
-                                ap.audio_mgr = mgr;
-                                while ap.audio_rx.try_recv().is_ok() {}
-                                ap.audio_mgr.set_active_game_pid(active_game_pid);
-                            }
-                        }
-
-                        // 4. Video shader + NVENC rebuild (drop encoder BEFORE shader_pipe.reconfigure!)
-                        let (sw, sh) = ap.capturer.dimensions();
-                        let (target_w, target_h) =
-                            new_cfg.video.resolution.resolve_dimensions(sw, sh);
-                        let new_epoch = ap.capturer.color_epoch();
-                        let new_px_fmt = ap.capturer.pixel_format();
-                        let target_p010 = new_epoch.is_hdr() || new_cfg.video.ten_bit_sdr;
-                        let new_encode_params =
-                            new_cfg.video.resolve_encode_params(target_w, target_h);
-
-                        let video_reconfig_needed = target_w != ap.out_w
-                            || target_h != ap.out_h
-                            || target_p010 != ap.use_p010
-                            || new_epoch != ap.current_epoch
-                            || new_px_fmt != ap.current_pixel_format
-                            || new_cfg.video.fps != old_cfg.video.fps
-                            || new_cfg.video.codec != old_cfg.video.codec
-                            || new_encode_params != ap.encode_params;
-
-                        if video_reconfig_needed {
-                            if !ap.cur_video.is_empty() {
-                                flush_current_gop(
-                                    &mut gop_counter,
-                                    ap.cur_gop_start_us,
-                                    qpc_now_us().max(ap.cur_gop_start_us + 1),
-                                    ap.out_w,
-                                    ap.out_h,
-                                    cfg.video.fps,
-                                    cfg.video.codec,
-                                    ap.current_epoch,
-                                    &ap.seq_header,
-                                    ap.shader_pipe.as_mut(),
-                                    &mut ap.cur_video,
-                                    &mut ap.cur_audio,
-                                    &mut ap.cur_markers,
-                                    manual_recording,
-                                    &mut manual_spill,
-                                    &gop_tx,
-                                    &dropped_gops,
-                                );
-                            }
-                            ap.cur_gop_start_us = qpc_now_us();
-                            // Whatever was converted was made for the old settings.
-                            ap.converted_serial = None;
-                            ap.hist_owed = false;
-
-                            // Critical: drop NVENC before shader_pipe reallocates registered pool textures!
-                            ap.encoder = None;
-                            if let Some(ref mut sp) = ap.shader_pipe {
-                                if let Err(e) = sp.reconfigure(target_w, target_h, target_p010) {
-                                    tracing::warn!(
-                                        "Shader reconfigure failed on UpdateConfig: {e:#}"
-                                    );
-                                } else {
-                                    match NvencEncoder::new(
-                                        &gpu.device,
-                                        &sp.pool_textures(),
-                                        NvencSessionConfig {
-                                            width: target_w,
-                                            height: target_h,
-                                            fps: new_cfg.video.fps,
-                                            codec: new_cfg.video.codec,
-                                            input_format: sp.output_format(),
-                                            color_epoch: new_epoch,
-                                            rate_control: new_encode_params,
-                                        },
-                                    ) {
-                                        Ok(enc) => {
-                                            ap.seq_header =
-                                                enc.sequence_params().unwrap_or_default();
-                                            ap.encoder = Some(enc);
-                                            ap.out_w = target_w;
-                                            ap.out_h = target_h;
-                                            ap.use_p010 = target_p010;
-                                            ap.current_epoch = new_epoch;
-                                            ap.current_pixel_format = new_px_fmt;
-                                            ap.encode_params = new_encode_params;
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                "NVENC rebuild failed on UpdateConfig: {e:#}"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 5. Circular ring reopen if mode / duration / dir / bitrate changed
-                    let old_ring_path = resolve_ring_path(&old_cfg, &paths);
-                    let new_ring_path = resolve_ring_path(&new_cfg, &paths);
-                    let ring_changed = new_cfg.buffer.storage_mode != old_cfg.buffer.storage_mode
-                        || new_cfg.buffer.replay_duration_secs
-                            != old_cfg.buffer.replay_duration_secs
-                        || new_ring_path != old_ring_path
-                        || target_ring_bitrate_kbps != ring_max_bitrate_kbps;
-                    if ring_changed {
-                        let (new_gop_tx, new_gop_rx) = bounded::<Arc<GopChunk>>(8);
-                        drop(std::mem::replace(&mut gop_tx, new_gop_tx));
-                        if let Some(h) = io_thread.take() {
-                            let _ = h.join();
-                        }
-                        match open_split(
-                            new_cfg.buffer.storage_mode,
-                            &new_ring_path,
-                            new_cfg.buffer.replay_duration_secs,
-                            target_ring_bitrate_kbps,
-                        ) {
-                            Ok((new_writer, new_snap)) => {
-                                ring_snapshotter = new_snap;
-                                ring_max_bitrate_kbps = target_ring_bitrate_kbps;
-                                io_thread = Some(spawn_ring_io_thread(
-                                    new_writer,
-                                    new_gop_rx,
-                                    Arc::clone(&dropped_gops),
-                                )?);
-                                // The previous pre-allocated ring file (up to several GB of
-                                // decodable footage) is no longer used: remove it.
-                                let old_ring_unused = old_cfg.buffer.storage_mode
-                                    == RingStorageMode::DiskCircular
-                                    && (new_ring_path != old_ring_path
-                                        || new_cfg.buffer.storage_mode
-                                            == RingStorageMode::RamOnly);
-                                active_disk_ring = (new_cfg.buffer.storage_mode
-                                    == RingStorageMode::DiskCircular)
-                                    .then(|| new_ring_path.clone());
-                                if old_ring_unused {
-                                    // A running save may still be reading the old file:
-                                    // the main loop removes it once the workers are done.
-                                    stale_ring_file = Some(old_ring_path.clone());
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!("Failed to reopen ring on UpdateConfig: {e:#}");
-                                ui_notifier.notify(DaemonUiEvent::PipelineError {
-                                    message: format!(
-                                        "Could not use the replay buffer file at {} ({e:#}). Buffering in memory for now - check the Temporary Buffer Folder in Settings.",
-                                        new_ring_path.display()
-                                    ),
-                                });
-                                let (fallback_tx, fallback_rx) = bounded::<Arc<GopChunk>>(8);
-                                gop_tx = fallback_tx;
-                                if let Ok((w, s)) = open_split(
-                                    RingStorageMode::RamOnly,
-                                    &new_ring_path,
-                                    new_cfg.buffer.replay_duration_secs,
-                                    target_ring_bitrate_kbps,
-                                ) {
-                                    ring_snapshotter = s;
-                                    ring_max_bitrate_kbps = target_ring_bitrate_kbps;
-                                    io_thread = Some(spawn_ring_io_thread(
-                                        w,
-                                        fallback_rx,
-                                        Arc::clone(&dropped_gops),
-                                    )?);
-                                }
-                            }
-                        }
-                    }
-
-                    if manual_recording
-                        && sticky_game.is_none()
-                        && !new_cfg.video.allow_desktop_recording
-                    {
-                        finalize_manual_recording(
-                            active_pipe.as_mut(),
-                            &mut gop_counter,
-                            &gop_tx,
-                            &dropped_gops,
-                            &cfg,
-                            &paths,
-                            &mut manual_recording,
-                            &mut manual_spill,
-                            "Desktop".to_string(),
-                            "explorer.exe".to_string(),
-                            &ui_notifier,
-                            &mut save_workers,
-                            true,
-                        );
-                    }
-
-                    // An app that was only being recorded because it was on the "always treat as
-                    // a game" list must stop being recorded when it is taken off that list.
-                    let no_longer_forced = is_user_forced_exe(
-                        &active_game_exe,
-                        active_game_path.as_deref(),
-                        &cfg.video.forced_game_executables,
-                    ) && !is_user_forced_exe(
-                        &active_game_exe,
-                        active_game_path.as_deref(),
-                        &new_cfg.video.forced_game_executables,
-                    );
-                    if sticky_game.as_ref().is_some_and(|sg| {
-                        no_longer_forced
-                            || is_user_ignored_exe(
-                                &active_game_exe,
-                                active_game_path.as_deref(),
-                                &new_cfg.video.ignored_game_executables,
-                            )
-                            || is_privacy_blocked_window(
-                                &new_cfg.privacy,
-                                &active_game_exe,
-                                &sg.name,
-                            )
-                    }) {
-                        tracing::info!(
-                            "Active app '{}' ({}) ignored or blocked — returning to standby",
-                            active_game_name,
-                            active_game_exe
-                        );
-                        sticky_game = None;
-                        active_game_name = "Desktop".into();
-                        active_game_exe = "explorer.exe".into();
-                        active_game_path = None;
-                        active_game_pid = 0;
-                        if let Some(ref ap) = active_pipe {
-                            ap.audio_mgr.set_active_game_pid(0);
-                        }
-                        last_game_poll = Instant::now() - Duration::from_secs(1);
-                    }
-
-                    cfg = new_cfg;
-                    *config_arc.write() = cfg.clone();
-                }
-            }
+        let now = Instant::now();
+        if now >= self.next_second {
+            self.next_second = now + SECOND;
+            self.every_second(now);
         }
-        if stop_flag.load(Ordering::Relaxed) {
-            break;
+        self.look_after_requests(now);
+        if self.has_news || !self.is_rolling() {
+            self.settle(now);
         }
-
-        // 2. Periodically detect active game (foreground + EnumWindows Z-order fallback) every 250 ms
-        //    Also runs immediately on iteration 0, so a game that is already running is
-        //    picked up as soon as it has qualified (see `GameQualifier`).
-        if last_game_poll.elapsed().as_millis() >= 250 {
-            last_game_poll = Instant::now();
-
-            let detected = find_active_game_window(
-                &cfg.privacy,
-                GameLists {
-                    ignored: &cfg.video.ignored_game_executables,
-                    forced: &cfg.video.forced_game_executables,
-                },
-            );
-            privacy_blanked = detected.as_ref().is_some_and(|f| f.is_privacy_blocked);
-
-            // A window new to us has to look like a game for a moment before it is treated
-            // as one. No waiting for the game we already have, nor for a program the user
-            // listed as a game. The qualifier itself lets a new window of the process that
-            // was the game a moment ago through (games recreate their window when the
-            // display mode changes): by then `sticky_game` and `active_game_pid` are
-            // already cleared, here or by the per-frame capture check, so it keeps its
-            // own note of that process.
-            let game_admitted = {
-                let poll_at = Instant::now();
-                if sticky_game.is_some() {
-                    game_qualifier.note_active_game(active_game_pid, poll_at);
-                }
-                let likely = detected.as_ref().filter(|f| f.is_likely_game);
-                let trusted = likely.is_some_and(|f| {
-                    sticky_game.as_ref().is_some_and(|sg| sg.hwnd_raw == f.hwnd_raw)
-                        || is_user_forced_exe(
-                            &f.exe_name,
-                            f.full_path.as_deref(),
-                            &cfg.video.forced_game_executables,
-                        )
-                });
-                game_qualifier.admit_confirmed(
-                    likely.map(|f| (f.hwnd_raw, f.pid)),
-                    trusted,
-                    poll_at,
-                    // The detector remembers for some seconds whether a program is a
-                    // desktop program built on a UI framework. Before a new window
-                    // becomes the game, that is asked afresh.
-                    || likely.is_some_and(still_looks_like_a_game),
-                )
-            };
-
-            if let Some(ref f) = detected {
-                if f.is_likely_game && game_admitted {
-                    let gname = resolve_game_name(
-                        f.pid,
-                        &f.exe_name,
-                        f.full_path.as_deref(),
-                        &f.window_title,
-                    );
-                    if active_game_pid != f.pid || active_game_name != gname {
-                        active_game_name = gname.clone();
-                        active_game_exe = f.exe_name.clone();
-                        active_game_path = f.full_path.clone();
-                        last_game_name = gname.clone();
-                        last_game_exe = f.exe_name.clone();
-                        active_game_pid = f.pid;
-                        if let Some(ref ap) = active_pipe {
-                            ap.audio_mgr.set_active_game_pid(f.pid);
-                            {
-                                let mut tel = telemetry_arc.write();
-                                tel.active_game = Some(active_game_name.clone());
-                                tel.active_game_exe = Some(active_game_exe.clone());
-                                tel.active_game_path = active_game_path.clone();
-                            }
-                            ui_notifier.notify(DaemonUiEvent::StatusChanged);
-                        }
-                        tracing::info!(
-                            "Active game detected: '{}' ({}, PID {})",
-                            active_game_name,
-                            active_game_exe,
-                            active_game_pid
-                        );
-                    }
-                    sticky_game = Some(StickyGame {
-                        hwnd_raw: f.hwnd_raw,
-                        name: gname,
-                    });
-
-                    if cfg.video.capture_mode == CaptureMode::WgcGameWindow {
-                        if let Some(ref mut ap) = active_pipe {
-                            let already_attached = matches!(
-                                &ap.capturer,
-                                ActiveCapturer::Wgc { hwnd_raw, .. } if *hwnd_raw == f.hwnd_raw
-                            );
-                            if !already_attached {
-                                match WgcWindowCapturer::attach(
-                                    gpu.clone(),
-                                    HWND(f.hwnd_raw as *mut _),
-                                    cfg.video.capture_cursor,
-                                    cfg.video.fps,
-                                ) {
-                                    Ok(wgc) => {
-                                        tracing::info!(
-                                            "Locked WGC Game-Window Capture onto '{}' ({}, PID {}) — survives alt-tab!",
-                                            active_game_name,
-                                            f.exe_name,
-                                            f.pid
-                                        );
-                                        ap.capturer = ActiveCapturer::Wgc {
-                                            cap: wgc,
-                                            hwnd_raw: f.hwnd_raw,
-                                        };
-                                    }
-                                    Err(e) => {
-                                        tracing::debug!(
-                                            "WGC attach skipped ({e:#}), keeping DXGI fallback for '{}'",
-                                            active_game_name
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Validate sticky game lifetime
-            if let Some(ref sg) = sticky_game {
-                if !is_window_still_alive(sg.hwnd_raw) {
-                    tracing::info!("Game window '{}' closed — returning to standby", sg.name);
-                    sticky_game = None;
-                    active_game_name = "Desktop".into();
-                    active_game_exe = "explorer.exe".into();
-                    active_game_path = None;
-                    active_game_pid = 0;
-                    if let Some(ref ap) = active_pipe {
-                        ap.audio_mgr.set_active_game_pid(0);
-                    }
-                    if manual_recording && !cfg.video.allow_desktop_recording {
-                        finalize_manual_recording(
-                            active_pipe.as_mut(),
-                            &mut gop_counter,
-                            &gop_tx,
-                            &dropped_gops,
-                            &cfg,
-                            &paths,
-                            &mut manual_recording,
-                            &mut manual_spill,
-                            last_game_name.clone(),
-                            last_game_exe.clone(),
-                            &ui_notifier,
-                            &mut save_workers,
-                            true,
-                        );
-                    }
-                }
-            }
+        if std::mem::take(&mut self.has_news) {
+            self.tell();
         }
-
-        // 3. Game-Only Standby check: when no game is running and desktop capture isn't allowed,
-        //    tear down any active capture/encode/audio pipeline and sleep at 0% GPU/NVENC/disk.
-        let desktop_allowed =
-            cfg.video.allow_desktop_recording || manual_recording || test_capture.is_some();
-
-        if sticky_game.is_none() && !desktop_allowed {
-            let entered_standby = active_pipe.is_some();
-            if let Some(mut ap) = active_pipe.take() {
-                let teardown_started = Instant::now();
-                ap.audio_mgr.set_active_game_pid(0);
-                if !ap.cur_video.is_empty() {
-                    flush_current_gop(
-                        &mut gop_counter,
-                        ap.cur_gop_start_us,
-                        qpc_now_us().max(ap.cur_gop_start_us + 1),
-                        ap.out_w,
-                        ap.out_h,
-                        cfg.video.fps,
-                        cfg.video.codec,
-                        ap.current_epoch,
-                        &ap.seq_header,
-                        ap.shader_pipe.as_mut(),
-                        &mut ap.cur_video,
-                        &mut ap.cur_audio,
-                        &mut ap.cur_markers,
-                        manual_recording,
-                        &mut manual_spill,
-                        &gop_tx,
-                        &dropped_gops,
-                    );
-                }
-                drop(ap);
-                was_halted = false;
-                tracing::info!(
-                    "Entered Game-Only Standby in {}ms (0% GPU capture, 0% NVENC, 0% WASAPI, 0% disk writes)",
-                    teardown_started.elapsed().as_millis()
-                );
+        if self.is_rolling() {
+            if let Err(e) = self.take_picture() {
+                self.failed(&e);
             }
+        } else if !self.is_over() {
+            self.wait_for_news();
+        }
+    }
 
-            {
-                let gpu_vram_mb = gpu.process_video_memory_mb().unwrap_or(0.0);
-                let mut tel = telemetry_arc.write();
-                tel.gpu_vram_mb = gpu_vram_mb;
-                tel.state = if paused {
-                    RecorderState::Paused
-                } else if privacy_blanked {
-                    RecorderState::PrivacyBlanked
+    /// There is no picture to take.
+    fn wait_for_news(&mut self) {
+        enum News {
+            Command(PipelineCommand),
+            Look(Look),
+            Folders(Folders),
+        }
+        let is_asked = !self.waiting.is_empty() || self.shots.is_busy();
+        let is_waited_for = self.is_blind || self.reel.waits() || is_asked;
+        let patience = if is_waited_for { LOOK_AGAIN_EVERY } else { self.patience };
+        let at_most = patience.min(self.next_second.saturating_duration_since(Instant::now()));
+        let news = crossbeam_channel::select! {
+            recv(self.commands) -> command => command.map(News::Command),
+            recv(self.lookout.looks) -> look => look.map(News::Look),
+            recv(self.folder_watch.looks) -> folders => folders.map(News::Folders),
+            default(at_most) => return,
+        };
+        match news {
+            Ok(News::Command(command)) => self.obey(command),
+            Ok(News::Look(look)) => self.saw(look),
+            Ok(News::Folders(folders)) => self.folders = folders,
+            // One of the threads is gone, which only happens when everything ends.
+            Err(_) => thread::sleep(at_most),
+        }
+    }
+
+    fn every_second(&mut self, now: Instant) {
+        reap_finished_workers(&mut self.shared.save_workers.lock());
+        self.reel.store.look_after();
+        if self.reel.waiting_pieces() > MOST_PIECES_WAITING {
+            self.replace_the_lookout();
+        }
+        self.count();
+        self.look_after_recording();
+        if self.session.is_some() && !self.reel.store.begins_anew() {
+            self.kept = None;
+        }
+        let is_kept_too_long = |kept: &Kept| now.duration_since(kept.closed_at) >= CLOSED_GAME_IS_KEPT;
+        if self.session.is_none() && self.kept.as_ref().is_some_and(is_kept_too_long) {
+            self.forget(now);
+        }
+        self.follow_the_monitor();
+        self.try_the_window_again(now);
+        // The light shows how much is ready, and how long a recording runs.
+        self.has_news = true;
+    }
+
+    /// It has not answered for so long that nobody can say what was on the screen.
+    fn replace_the_lookout(&mut self) {
+        tracing::error!("Windows does not tell which windows can be seen");
+        self.break_off("The recorder had stopped");
+        self.reel.drop_what_waits();
+        match look_for_games(&self.cfg) {
+            Ok(lookout) => self.lookout = lookout,
+            Err(e) => tracing::error!("{e:#}"),
+        }
+        let (area, only_the_game, keep_game) = (self.area, self.only_the_game, self.is_recording());
+        self.lookout.ask(|wishes| {
+            (wishes.area, wishes.only_the_game, wishes.keep_game) = (area, only_the_game, keep_game);
+        });
+    }
+
+    fn saw(&mut self, look: Look) {
+        // One that was on its way when something else began to be recorded.
+        if look.area != self.area {
+            return;
+        }
+        self.reel.found_clean(look.clean_at_us);
+        let in_the_way = self.source.and_then(|source| obstacle(source, &look, false));
+        if matches!(in_the_way, Some(Obstacle::Private(_))) {
+            self.private_seen_at = Some(Instant::now());
+        }
+        // Its own window shows a game as it was. Everything else that was recorded since the
+        // last good look can show what it must not.
+        let has_to_go = |why: &Obstacle| self.reel.is_watched || matches!(why, Obstacle::Private(_));
+        if let Some(why) = in_the_way.filter(has_to_go) {
+            self.note_break(&why.reason());
+            let light = self.light();
+            self.reel.keep_only_clean(light);
+        }
+        self.has_news |= Look { clean_at_us: look.clean_at_us, ..self.look.clone() } != look;
+        self.look = look;
+    }
+
+    /// What there is to record now.
+    fn subject(&self, now: Instant) -> Option<Subject> {
+        if let Some(game) = &self.look.game {
+            return Some(Subject::Game(Arc::clone(game)));
+        }
+        if self.shared.trial_until.lock().is_some_and(|until| now < until) {
+            return Some(Subject::Trial);
+        }
+        let is_due = self.desktop_from.map_or(true, |from| now >= from);
+        let is_wanted = self.cfg.video.allow_desktop_recording && is_due;
+        (is_wanted || self.test.is_some()).then_some(Subject::Desktop)
+    }
+
+    fn source_of(&self, subject: &Subject) -> Source {
+        match subject {
+            Subject::Trial => Source::MainMonitor,
+            Subject::Game(game) if self.cfg.video.capture_mode == CaptureMode::WgcGameWindow => {
+                let is_this = |no: &&NoWindow| no.hwnd_raw == game.hwnd_raw;
+                if self.no_window.as_ref().filter(is_this).is_some_and(NoWindow::is_given_up) {
+                    Source::MonitorOf(game.hwnd_raw)
                 } else {
-                    RecorderState::Idle
-                };
-                tel.replay_enabled = true;
-                tel.active_game = None;
-                tel.active_game_exe = None;
-                tel.active_game_path = None;
-                tel.capture_mode = cfg.video.capture_mode;
-                tel.width = 0;
-                tel.height = 0;
-                tel.fps = cfg.video.fps;
-                tel.codec = cfg.video.codec;
-                tel.is_hdr = false;
-                tel.current_peak_nits = 0;
-                tel.gpu_shader_ms = 0.0;
-                tel.nvenc_encode_ms = 0.0;
-                tel.active_audio_tracks = Vec::new();
-                tel.audio_peak_db = -96.0;
-                tel.buffered_secs = ring_snapshotter.saveable_secs();
-                tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
-                tel.daemon_ram_mb = current_process_ram_mb();
-                tel.dropped_frames = dropped_frames;
-                tel.dropped_gops = dropped_gops.load(Ordering::Relaxed);
-            }
-            if entered_standby {
-                ui_notifier.notify(DaemonUiEvent::StatusChanged);
-            }
-
-            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(cmd) => pending_cmd = Some(cmd),
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    stop_flag.store(true, Ordering::Relaxed);
+                    Source::Window(game.hwnd_raw)
                 }
             }
-            continue;
+            Subject::Game(_) | Subject::Desktop => Source::ChosenMonitor,
         }
+    }
 
-        // 4. Ensure ActivePipeline is spun up when a game is running or desktop capture is allowed
-        if active_pipe.is_none() {
-            match ActivePipeline::start(&gpu, &cfg, sticky_game.as_ref(), active_game_pid) {
-                Ok(ap) => {
-                    if sticky_game.is_none() && cfg.video.allow_desktop_recording {
-                        last_game_name = "Desktop".into();
-                        last_game_exe = "explorer.exe".into();
-                    }
-                    {
-                        let mut tel = telemetry_arc.write();
-                        tel.state = if manual_recording {
-                            RecorderState::ManualRecording
-                        } else {
-                            RecorderState::Buffering
-                        };
-                        tel.replay_enabled = true;
-                        tel.active_game = Some(active_game_name.clone());
-                        tel.active_game_exe = Some(active_game_exe.clone());
-                        tel.active_game_path = active_game_path.clone();
-                        tel.capture_mode = ap.capturer.mode();
-                        tel.width = ap.out_w;
-                        tel.height = ap.out_h;
-                        tel.fps = cfg.video.fps;
-                        tel.codec = cfg.video.codec;
-                        tel.is_hdr = ap.current_epoch.is_hdr();
-                        tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
-                        tel.active_audio_tracks = ap.audio_mgr.track_names().to_vec();
-                        tel.audio_peak_db = ap.audio_mgr.active_peak_db();
-                    }
-                    active_pipe = Some(ap);
-                    pipeline_start_failures = 0;
-                    ui_notifier.notify(DaemonUiEvent::StatusChanged);
-                }
-                Err(e) => {
-                    pipeline_start_failures += 1;
-                    tracing::warn!(
-                        "Failed to start active capture pipeline (attempt {pipeline_start_failures}): {e:#}"
-                    );
-                    // The D3D11 device can be removed while we idle in Game-Only Standby (driver
-                    // update, GPU reset, sleep/resume). Nothing touches the device in standby, so
-                    // the loss went unnoticed and every later start failed on the dead device
-                    // forever. Recreate it when it reports lost, and periodically as a fallback.
-                    if gpu.is_device_lost() || pipeline_start_failures % 20 == 0 {
-                        match GpuDeviceContext::create_nvidia() {
-                            Ok(new_gpu) => {
-                                tracing::info!("Recreated D3D11 device after capture start failure");
-                                gpu = new_gpu;
-                            }
-                            Err(ge) => tracing::warn!("Waiting for GPU recovery: {ge:#}"),
-                        }
-                    }
-                    // ~3 s of consecutive failures: tell the user instead of failing silently.
-                    if pipeline_start_failures == 12 {
-                        ui_notifier.notify(DaemonUiEvent::PipelineError {
-                            message: format!(
-                                "Recording can't start: {e:#}. LumaClip keeps retrying in the background."
-                            ),
-                        });
-                    }
-                    if let Some(ref tc) = test_capture {
-                        if Instant::now() >= tc.deadline {
-                            let tc = test_capture.take().unwrap();
-                            let _ = tc.reply.send(Err(anyhow!(
-                                "Test clip capture failed to start GPU pipeline: {e:#}"
-                            )));
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
+    /// Brings what is done in line with what there is to record.
+    fn settle(&mut self, now: Instant) {
+        self.patience = SECOND;
+        if self.is_blind {
+            self.look_again();
+        }
+        if self.pause.is_some_and(|pause| pause.is_over(self.look.game.as_deref())) {
+            self.pause = None;
+        }
+        if self.look.game.is_some() {
+            // A game is a better proof than the trial, and is recorded in its place.
+            *self.shared.trial_until.lock() = None;
+        }
+        let subject = self.subject(now);
+        let goes_on = |session: &Session| subject.as_ref().is_some_and(|now| now.is_still(&session.subject));
+        if self.session.as_ref().is_some_and(|session| !goes_on(session)) {
+            self.end_session(subject.as_ref(), now);
+        }
+        let Some(subject) = subject else {
+            self.obstacle = None;
+            if !self.reel.waits() {
+                self.watch(None);
+            }
+            return;
+        };
+        if let Some(session) = &mut self.session {
+            session.subject = subject.clone();
+        }
+        let source = self.source_of(&subject);
+        self.obstacle = obstacle(source, &self.look, self.pause.is_some());
+        match self.obstacle.clone() {
+            None => self.go_on(subject, source, now),
+            Some(Obstacle::Paused) => {
+                self.stop_camera("Paused");
+                if !self.reel.waits() {
+                    self.watch(None);
                 }
             }
+            Some(why) => self.hide(&why, now),
         }
+    }
 
-        let ap = active_pipe.as_mut().expect("active_pipe initialized above");
+    /// Nothing may be recorded for a while, maybe only for a moment.
+    fn hide(&mut self, why: &Obstacle, now: Instant) {
+        let Some(camera) = &self.camera else {
+            return self.be_quiet();
+        };
+        let shows_it_itself = matches!((why, camera.source), (Obstacle::Private(_), Source::Window(_)));
+        if self.hidden_since.is_none() {
+            self.break_off(&why.reason());
+            self.be_quiet();
+            (self.hidden_since, self.is_blind) = (Some(now), false);
+        }
+        let waited = self.hidden_since.map_or(Duration::ZERO, |since| now.duration_since(since));
+        if shows_it_itself || waited >= CAMERA_WAITS {
+            (self.camera, self.hidden_since) = (None, None);
+        }
+    }
 
-        // Handle deferred GPU rebuild after DEVICE_REMOVED / DEVICE_RESET
-        if ap.needs_gpu_rebuild {
-            ap.encoder = None;
-            ap.shader_pipe = None;
-            std::thread::sleep(Duration::from_millis(250));
-            match rebuild_gpu_stack(&cfg, sticky_game.as_ref(), ap.out_w, ap.out_h) {
-                Ok((
-                    new_gpu,
-                    new_cap,
-                    new_sp,
-                    new_enc,
-                    new_seq,
-                    new_w,
-                    new_h,
-                    new_p010,
-                    new_ep,
-                    new_px,
-                    new_params,
-                )) => {
-                    gpu = new_gpu;
-                    ap.capturer = new_cap;
-                    ap.shader_pipe = Some(new_sp);
-                    ap.encoder = Some(new_enc);
-                    ap.seq_header = new_seq;
-                    ap.out_w = new_w;
-                    ap.out_h = new_h;
-                    ap.use_p010 = new_p010;
-                    ap.current_epoch = new_ep;
-                    ap.current_pixel_format = new_px;
-                    ap.encode_params = new_params;
-                    ap.needs_gpu_rebuild = false;
-                    ap.converted_serial = None;
-                    ap.hist_owed = false;
-                    ap.cur_video.clear();
-                    ap.cur_audio.clear();
-                    ap.cur_markers.clear();
-                }
-                Err(e) => {
-                    tracing::warn!("Waiting for GPU recovery: {e:#}");
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
+    /// Nothing stands in the way of recording.
+    fn go_on(&mut self, subject: Subject, source: Source, now: Instant) {
+        if self.private_seen_at.is_some_and(|seen| now < seen.add(AFTER_A_PRIVATE_WINDOW)) {
+            self.patience = LOOK_AGAIN_EVERY;
+            return;
+        }
+        match &mut self.camera {
+            Some(camera) if camera.source == source => {
+                if self.hidden_since.take().is_some() {
+                    camera.rest();
+                    self.begin_at_us = qpc_now_us() + FIRST_PICTURES_US;
+                    self.listen();
+                    self.has_news = true;
                 }
             }
+            _ => self.start(subject, source, now),
         }
+    }
 
-        // Validate WGC window handle if still attached
-        if let ActiveCapturer::Wgc { hwnd_raw, .. } = ap.capturer {
-            if !is_window_still_alive(hwnd_raw) {
-                if !cfg.video.allow_desktop_recording && test_capture.is_none() {
-                    tracing::info!(
-                        "WGC game window closed — returning immediately to Game-Only Standby"
-                    );
-                    sticky_game = None;
-                    active_game_name = "Desktop".into();
-                    active_game_exe = "explorer.exe".into();
-                    active_game_path = None;
-                    active_game_pid = 0;
-                    ap.audio_mgr.set_active_game_pid(0);
-                    if manual_recording {
-                        finalize_manual_recording(
-                            active_pipe.as_mut(),
-                            &mut gop_counter,
-                            &gop_tx,
-                            &dropped_gops,
-                            &cfg,
-                            &paths,
-                            &mut manual_recording,
-                            &mut manual_spill,
-                            last_game_name.clone(),
-                            last_game_exe.clone(),
-                            &ui_notifier,
-                            &mut save_workers,
-                            true,
-                        );
-                    }
-                    if let Some(mut ap_owned) = active_pipe.take() {
-                        if !ap_owned.cur_video.is_empty() {
-                            flush_current_gop(
-                                &mut gop_counter,
-                                ap_owned.cur_gop_start_us,
-                                qpc_now_us().max(ap_owned.cur_gop_start_us + 1),
-                                ap_owned.out_w,
-                                ap_owned.out_h,
-                                cfg.video.fps,
-                                cfg.video.codec,
-                                ap_owned.current_epoch,
-                                &ap_owned.seq_header,
-                                ap_owned.shader_pipe.as_mut(),
-                                &mut ap_owned.cur_video,
-                                &mut ap_owned.cur_audio,
-                                &mut ap_owned.cur_markers,
-                                false,
-                                &mut manual_spill,
-                                &gop_tx,
-                                &dropped_gops,
-                            );
-                        }
-                        drop(ap_owned);
-                    }
-                    was_halted = false;
-                    last_game_poll = Instant::now() - Duration::from_secs(1);
-                    continue;
-                }
-
-                tracing::info!(
-                    "WGC game window closed — falling back to DXGI monitor capture"
-                );
-                if sticky_game
-                    .as_ref()
-                    .is_some_and(|sg| sg.hwnd_raw == hwnd_raw)
-                {
-                    sticky_game = None;
-                    active_game_name = "Desktop".into();
-                    active_game_exe = "explorer.exe".into();
-                    active_game_path = None;
-                    active_game_pid = 0;
-                    ap.audio_mgr.set_active_game_pid(0);
-                }
-                if let Ok(dxgi) = DxgiOutputCapturer::new(gpu.clone(), cfg.video.monitor_index, cfg.video.capture_cursor) {
-                    ap.capturer = ActiveCapturer::Dxgi(dxgi);
-                }
+    fn start(&mut self, subject: Subject, source: Source, now: Instant) {
+        self.stop_camera("The recorder had stopped");
+        // What was recorded until now has to be in its place before anything else comes.
+        let wait = self.retry.wait(now);
+        if self.reel.waits() || !wait.is_zero() {
+            self.patience = wait.clamp(LOOK_AGAIN_EVERY, SECOND);
+            return;
+        }
+        if self.session.is_none() {
+            self.begin_session(subject, source);
+        }
+        // Should one of the many steps to a picture hang, it shows.
+        self.shared.vitals.set_capturing(true);
+        match self.open_camera(source, now) {
+            Ok(Some(camera)) => {
+                tracing::info!("Recording: {}", camera.describe());
+                self.camera = Some(camera);
+                (self.is_blind, self.is_locked, self.begin_at_us) = (false, false, 0);
+                (self.missed_before, self.slept_us) = (0, slept_us());
+                self.listen();
             }
-        }
-
-        if privacy_blanked && !paused {
-            telemetry_arc.write().state = RecorderState::PrivacyBlanked;
-        }
-
-        // 5. Wait for exact CFR frame tick (eliminates VRR/G-Sync stutter)
-        let frame_pts_us = ap.pacer.wait_next_frame();
-
-        if paused || privacy_blanked {
-            // Drain & DISCARD all audio while paused or privacy-blanked!
-            while ap.audio_rx.try_recv().is_ok() {}
-            if !was_halted || !ap.cur_video.is_empty() || !ap.cur_audio.is_empty() {
-                ap.cur_video.clear();
-                ap.cur_audio.clear();
-                ap.cur_markers.clear();
-                if let Some(ref mut sp) = ap.shader_pipe {
-                    sp.clear_histogram();
-                }
-                ap.cur_gop_start_us = frame_pts_us;
-                was_halted = true;
-            }
-            if let Some(ref tc) = test_capture {
-                if Instant::now() >= tc.deadline {
-                    let tc = test_capture.take().unwrap();
-                    let _ = tc.reply.send(Err(anyhow!(
-                        "Test clip capture timed out while capture was paused or privacy-blanked"
-                    )));
-                }
-            }
-            if last_paused_tel_update.elapsed().as_millis() >= 200 {
-                last_paused_tel_update = Instant::now();
-                let gpu_vram_mb = gpu.process_video_memory_mb().unwrap_or(0.0);
-                let mut tel = telemetry_arc.write();
-                tel.gpu_vram_mb = gpu_vram_mb;
-                tel.state = if privacy_blanked {
-                    RecorderState::PrivacyBlanked
-                } else {
-                    RecorderState::Paused
-                };
-                tel.replay_enabled = true;
-                tel.active_game = Some(active_game_name.clone());
-                tel.active_game_exe = Some(active_game_exe.clone());
-                tel.active_game_path = active_game_path.clone();
-                tel.buffered_secs = ring_snapshotter.saveable_secs();
-                tel.daemon_ram_mb = current_process_ram_mb();
-                tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
-                tel.dropped_gops = dropped_gops.load(Ordering::Relaxed);
-                tel.audio_peak_db = -96.0;
-            }
-            continue;
-        }
-
-        if was_halted {
-            was_halted = false;
-            ap.cur_gop_start_us = frame_pts_us;
-        }
-
-        // 6. Acquire latest VRAM surface (zero CPU readback!)
-        let src_tex = match ap.capturer.acquire_latest_texture() {
-            Ok(Some(tex)) => tex,
             Ok(None) => {
-                if ap.first_video_pts_us.is_none() {
-                    while ap.audio_rx.try_recv().is_ok() {}
-                }
-                if let Some(ref tc) = test_capture {
-                    if Instant::now() >= tc.deadline {
-                        let tc = test_capture.take().unwrap();
-                        let _ = tc.reply.send(Err(anyhow!(
-                            "Test clip capture timed out waiting for capture frames"
-                        )));
-                    }
-                }
-                continue;
+                self.be_quiet();
+                self.patience = LOOK_AGAIN_EVERY;
             }
-            Err(e) => {
-                dropped_frames += 1;
-                let removed = unsafe { gpu.device.GetDeviceRemovedReason() };
-                if removed.is_err() {
-                    tracing::error!(
-                        "D3D11 device removed/reset ({removed:?}) during capture: {e:#}"
-                    );
-                    ap.needs_gpu_rebuild = true;
-                } else if matches!(
-                    ap.capturer,
-                    ActiveCapturer::Wgc { hwnd_raw, .. } if !is_window_still_alive(hwnd_raw)
-                ) && !cfg.video.allow_desktop_recording
-                    && test_capture.is_none()
-                {
-                    tracing::info!(
-                        "WGC acquire ended because game window closed — returning immediately to Game-Only Standby"
-                    );
-                    sticky_game = None;
-                    active_game_name = "Desktop".into();
-                    active_game_exe = "explorer.exe".into();
-                    active_game_path = None;
-                    active_game_pid = 0;
-                    ap.audio_mgr.set_active_game_pid(0);
-                    if manual_recording {
-                        finalize_manual_recording(
-                            active_pipe.as_mut(),
-                            &mut gop_counter,
-                            &gop_tx,
-                            &dropped_gops,
-                            &cfg,
-                            &paths,
-                            &mut manual_recording,
-                            &mut manual_spill,
-                            last_game_name.clone(),
-                            last_game_exe.clone(),
-                            &ui_notifier,
-                            &mut save_workers,
-                            true,
-                        );
-                    }
-                    if let Some(mut ap_owned) = active_pipe.take() {
-                        if !ap_owned.cur_video.is_empty() {
-                            flush_current_gop(
-                                &mut gop_counter,
-                                ap_owned.cur_gop_start_us,
-                                qpc_now_us().max(ap_owned.cur_gop_start_us + 1),
-                                ap_owned.out_w,
-                                ap_owned.out_h,
-                                cfg.video.fps,
-                                cfg.video.codec,
-                                ap_owned.current_epoch,
-                                &ap_owned.seq_header,
-                                ap_owned.shader_pipe.as_mut(),
-                                &mut ap_owned.cur_video,
-                                &mut ap_owned.cur_audio,
-                                &mut ap_owned.cur_markers,
-                                false,
-                                &mut manual_spill,
-                                &gop_tx,
-                                &dropped_gops,
-                            );
-                        }
-                        drop(ap_owned);
-                    }
-                    was_halted = false;
-                    last_game_poll = Instant::now() - Duration::from_secs(1);
-                    continue;
-                } else if matches!(ap.capturer, ActiveCapturer::Wgc { .. }) {
-                    tracing::warn!(
-                        "WGC acquire failed ({e:#}) — falling back to DXGI monitor capture"
-                    );
-                    if let Ok(dxgi) = DxgiOutputCapturer::new(gpu.clone(), cfg.video.monitor_index, cfg.video.capture_cursor)
-                    {
-                        ap.capturer = ActiveCapturer::Dxgi(dxgi);
-                    }
-                } else {
-                    tracing::debug!("DXGI acquire texture warning: {e:#}");
-                    if let ActiveCapturer::Dxgi(ref mut dxgi) = ap.capturer {
-                        let _ = dxgi.recreate_duplication();
-                    }
-                }
-                continue;
-            }
-        };
-
-        // 7. Check for SDR <-> HDR hot-switch (epoch or pixel format) or resolution change
-        let new_epoch = ap.capturer.color_epoch();
-        let new_px_fmt = ap.capturer.pixel_format();
-        let (sw, sh) = ap.capturer.dimensions();
-        let (target_w, target_h) = cfg.video.resolution.resolve_dimensions(sw, sh);
-        let target_p010 = new_epoch.is_hdr() || cfg.video.ten_bit_sdr;
-
-        // A screenshot takes this frame as it was captured: full size, before it is scaled
-        // and converted for the video. Only the copy is queued here; nothing waits.
-        if let Some(req) = shot_request.take() {
-            match PendingFrameGrab::begin(&gpu, &src_tex, sw, sh) {
-                // A display switching out of HDR delivers a few float frames that are still
-                // composed for HDR. The video skips them; so does the screenshot, which
-                // waits for the next frame (or gives up after the usual time).
-                Ok(grab)
-                    if grab.format() == lumaclip_core::RawPixelFormat::RgbaF16
-                        && !new_epoch.is_hdr() =>
-                {
-                    shot_request = Some(req);
-                }
-                Ok(grab) => {
-                    shot_in_flight = Some(ScreenshotInFlight {
-                        grab,
-                        meta: ScreenshotMeta {
-                            captured_in_hdr: new_epoch.is_hdr(),
-                            sdr_white_nits: match new_epoch {
-                                ColorSpaceEpoch::HdrRec2020Pq {
-                                    sdr_white_level_nits,
-                                    ..
-                                } => Some(sdr_white_level_nits),
-                                ColorSpaceEpoch::SdrRec709 => None,
-                            },
-                            game_name: active_game_name.clone(),
-                            game_exe: active_game_exe.clone(),
-                        },
-                        reply: req.reply,
-                    });
-                }
-                Err(e) => fail_screenshot(req.reply, &ui_notifier, &format!("{e:#}")),
-            }
+            Err(e) => self.failed(&e),
         }
+        self.has_news = true;
+    }
 
-        let need_reconfig = ap.encoder.is_none()
-            || new_epoch != ap.current_epoch
-            || new_px_fmt != ap.current_pixel_format
-            || target_w != ap.out_w
-            || target_h != ap.out_h
-            || target_p010 != ap.use_p010;
-
-        // After repeated encoder failures, wait before building yet another NVENC session
-        // instead of opening and destroying one on every frame tick.
-        if ap.encoder.is_none() && Instant::now() < encoder_retry_at {
-            dropped_frames += 1;
-            continue;
+    /// `None`: the window cannot be had yet, or this PC cannot record at all.
+    fn open_camera(&mut self, source: Source, now: Instant) -> Result<Option<Camera>> {
+        if self.card.is_none() {
+            match Card::open() {
+                Ok(card) => (self.card, self.had_card) = (Some(card), true),
+                Err(NoCard::ForGood(why)) if !self.had_card => {
+                    self.over = Some(why);
+                    return Ok(None);
+                }
+                // It was there before: it is only gone for a moment.
+                Err(NoCard::ForGood(why)) => return Err(anyhow!(why.text)),
+                Err(NoCard::Now(e)) => return Err(e),
+            }
+            self.use_a_codec_the_card_has();
         }
-
-        if need_reconfig {
-            tracing::info!(
-                "Hot-reconfiguring pipeline: {}x{} ({:?}, {}) -> {}x{} ({:?}, {})",
-                ap.out_w,
-                ap.out_h,
-                ap.current_pixel_format,
-                if ap.current_epoch.is_hdr() { "HDR" } else { "SDR" },
-                target_w,
-                target_h,
-                new_px_fmt,
-                if new_epoch.is_hdr() { "HDR" } else { "SDR" },
-            );
-
-            // Seal & flush any completed/partial GOP under the OLD epoch before tearing down NVENC!
-            if !ap.cur_video.is_empty() {
-                flush_current_gop(
-                    &mut gop_counter,
-                    ap.cur_gop_start_us,
-                    frame_pts_us,
-                    ap.out_w,
-                    ap.out_h,
-                    cfg.video.fps,
-                    cfg.video.codec,
-                    ap.current_epoch,
-                    &ap.seq_header,
-                    ap.shader_pipe.as_mut(),
-                    &mut ap.cur_video,
-                    &mut ap.cur_audio,
-                    &mut ap.cur_markers,
-                    manual_recording,
-                    &mut manual_spill,
-                    &gop_tx,
-                    &dropped_gops,
-                );
-            }
-            ap.cur_gop_start_us = frame_pts_us;
-            // Whatever was converted was made for the old size or colour space.
-            ap.converted_serial = None;
-            ap.hist_owed = false;
-
-            // Drop encoder BEFORE reallocating shader_pipe pool textures!
-            ap.encoder = None;
-            let sp = match ap.shader_pipe.as_mut() {
-                Some(sp) => sp,
-                None => {
-                    ap.needs_gpu_rebuild = true;
-                    continue;
+        let card = self.card.as_ref().context("there is no graphics card")?;
+        let capture = match Capture::start(card, source, &self.cfg.video) {
+            Ok(capture) => capture,
+            Err(e) => match source {
+                Source::Window(hwnd_raw) if !card.gpu.is_lost_by(&e) => {
+                    tracing::debug!("The game's window cannot be recorded: {e:#}");
+                    let new = NoWindow { hwnd_raw, since: now, tried_at: now, is_blank: false };
+                    let before = self.no_window.take().filter(|no| no.hwnd_raw == hwnd_raw);
+                    self.no_window = Some(NoWindow { tried_at: now, ..before.unwrap_or(new) });
+                    return Ok(None);
                 }
-            };
-            if let Err(e) = sp.reconfigure(target_w, target_h, target_p010) {
-                tracing::warn!("Shader reconfigure failed ({e:#}); retrying");
-                if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
-                    ap.needs_gpu_rebuild = true;
-                }
-                dropped_frames += 1;
-                continue;
-            }
-
-            let new_params = cfg.video.resolve_encode_params(target_w, target_h);
-            match NvencEncoder::new(
-                &gpu.device,
-                &sp.pool_textures(),
-                NvencSessionConfig {
-                    width: target_w,
-                    height: target_h,
-                    fps: cfg.video.fps,
-                    codec: cfg.video.codec,
-                    input_format: sp.output_format(),
-                    color_epoch: new_epoch,
-                    rate_control: new_params,
-                },
-            ) {
-                Ok(enc) => {
-                    ap.seq_header = enc.sequence_params().unwrap_or_default();
-                    ap.encoder = Some(enc);
-                    ap.out_w = target_w;
-                    ap.out_h = target_h;
-                    ap.use_p010 = target_p010;
-                    ap.current_epoch = new_epoch;
-                    ap.current_pixel_format = new_px_fmt;
-                    ap.encode_params = new_params;
-
-                    // Update telemetry HDR/SDR status immediately on transition
-                    let mut tel = telemetry_arc.write();
-                    tel.width = ap.out_w;
-                    tel.height = ap.out_h;
-                    tel.is_hdr = ap.current_epoch.is_hdr();
-                    tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
-                    if !ap.current_epoch.is_hdr() {
-                        tel.current_peak_nits = 0;
-                    }
-                    tel.replay_enabled = true;
-                }
-                Err(e) => {
-                    tracing::warn!("NVENC reconfigure failed ({e:#}); retrying");
-                    if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
-                        ap.needs_gpu_rebuild = true;
-                    }
-                    note_encoder_failure(
-                        &mut encoder_failures,
-                        &mut encoder_retry_at,
-                        &ui_notifier,
-                        &format!("{e:#}"),
-                    );
-                    dropped_frames += 1;
-                    continue;
-                }
-            }
-        }
-
-        // Drain audio packets arriving up to this frame (discarding pre-first-frame audio)
-        while let Ok(pkt_audio) = ap.audio_rx.try_recv() {
-            let Some(v0) = ap.first_video_pts_us else {
-                continue;
-            };
-            if pkt_audio.pts_us + pkt_audio.duration_us <= v0 - 42_667 {
-                continue;
-            }
-            if cfg.audio.auto_highlight_audio_spikes
-                && pkt_audio.rms_db >= cfg.audio.spike_threshold_db
-                && frame_pts_us - last_spike_us > 10_000_000
-            {
-                last_spike_us = frame_pts_us;
-                ap.cur_markers.push(HighlightMarker {
-                    id: Uuid::new_v4().to_string(),
-                    timestamp_ms: (pkt_audio.pts_us / 1000).max(0) as u64,
-                    kind: MarkerKind::AutoAudioSpike,
-                    label: Some(format!("{} Spike", pkt_audio.track_name)),
-                });
-            }
-            ap.cur_audio.push(StoredAudioPacket {
-                track_index: pkt_audio.track_index,
-                track_name: pkt_audio.track_name.as_ref().to_owned(),
-                data: pkt_audio.data,
-                pts_us: pkt_audio.pts_us,
-                duration_us: pkt_audio.duration_us,
-            });
-        }
-
-        // 8. Flush completed 3-second GOP k (and drain its HDR histogram) BEFORE converting GOP k+1's IDR!
-        let sp = match ap.shader_pipe.as_mut() {
-            Some(sp) => sp,
-            None => {
-                ap.needs_gpu_rebuild = true;
-                continue;
-            }
-        };
-
-        let target_gop_frames =
-            (cfg.video.fps.max(1) as usize).saturating_mul(DEFAULT_GOP_SECS as usize);
-        let mut flushed_gop_stats: Option<HdrLightStats> = None;
-        // Frames stopped arriving for a while (desktop duplication is unavailable on the
-        // lock screen and during UAC prompts) and are back. End the open GOP where the
-        // picture stopped, so the muxer cuts the outage out like any other pause instead of
-        // holding a frozen frame; what was heard meanwhile goes with it.
-        let gap_seal_end_us = ap
-            .cur_video
-            .last()
-            .and_then(|last| capture_gap_seal_end(last.pts_us, last.duration_us, frame_pts_us));
-        if let Some(end_us) = gap_seal_end_us {
-            ap.cur_audio.retain(|a| a.pts_us < end_us);
-            ap.cur_markers.retain(|m| (m.timestamp_ms as i64) * 1000 < end_us);
-        }
-        if ap.cur_video.len() >= target_gop_frames || gap_seal_end_us.is_some() {
-            let hdr_stats = flush_current_gop(
-                &mut gop_counter,
-                ap.cur_gop_start_us,
-                gap_seal_end_us.unwrap_or(frame_pts_us),
-                ap.out_w,
-                ap.out_h,
-                cfg.video.fps,
-                cfg.video.codec,
-                ap.current_epoch,
-                &ap.seq_header,
-                Some(sp),
-                &mut ap.cur_video,
-                &mut ap.cur_audio,
-                &mut ap.cur_markers,
-                manual_recording,
-                &mut manual_spill,
-                &gop_tx,
-                &dropped_gops,
-            );
-            ap.cur_gop_start_us = frame_pts_us;
-            flushed_gop_stats = Some(hdr_stats);
-        }
-
-        if flushed_gop_stats.is_some() || last_tel_update.elapsed() >= Duration::from_secs(1) {
-            last_tel_update = Instant::now();
-            // Update telemetry once per second (minimal lock contention)
-            let gpu_vram_mb = gpu.process_video_memory_mb().unwrap_or(0.0);
-            let mut tel = telemetry_arc.write();
-            tel.gpu_vram_mb = gpu_vram_mb;
-            tel.repeated_frames = repeated_frames;
-            tel.state = if manual_recording {
-                RecorderState::ManualRecording
-            } else {
-                RecorderState::Buffering
-            };
-            tel.replay_enabled = true;
-            tel.active_game = Some(active_game_name.clone());
-            tel.active_game_exe = Some(active_game_exe.clone());
-            tel.active_game_path = active_game_path.clone();
-            tel.capture_mode = ap.capturer.mode();
-            tel.width = ap.out_w;
-            tel.height = ap.out_h;
-            tel.fps = cfg.video.fps;
-            tel.codec = cfg.video.codec;
-            tel.is_hdr = ap.current_epoch.is_hdr();
-            if let Some(hdr_stats) = flushed_gop_stats {
-                tel.current_peak_nits = hdr_stats.max_cll;
-            }
-            tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
-            tel.dropped_frames = dropped_frames;
-            tel.dropped_gops = dropped_gops.load(Ordering::Relaxed);
-            tel.buffered_secs = ring_snapshotter.saveable_secs();
-            tel.daemon_ram_mb = current_process_ram_mb();
-            tel.ring_disk_mb = ring_snapshotter.disk_footprint_mb();
-            tel.active_audio_tracks = ap.audio_mgr.track_names().to_vec();
-            tel.audio_peak_db = ap.audio_mgr.active_peak_db();
-        }
-
-        // Check if an active CaptureTestClip request has accumulated its target frames (or hit deadline)
-        let test_done = test_capture.as_ref().is_some_and(|tc| {
-            tc.encoded_frames >= tc.target_frames || Instant::now() >= tc.deadline
-        });
-        if test_done {
-            if let Some(tc) = test_capture.take() {
-                if !ap.cur_video.is_empty() {
-                    flush_current_gop(
-                        &mut gop_counter,
-                        ap.cur_gop_start_us,
-                        frame_pts_us.max(ap.cur_gop_start_us + 1),
-                        ap.out_w,
-                        ap.out_h,
-                        cfg.video.fps,
-                        cfg.video.codec,
-                        ap.current_epoch,
-                        &ap.seq_header,
-                        ap.shader_pipe.as_mut(),
-                        &mut ap.cur_video,
-                        &mut ap.cur_audio,
-                        &mut ap.cur_markers,
-                        manual_recording,
-                        &mut manual_spill,
-                        &gop_tx,
-                        &dropped_gops,
-                    );
-                    ap.cur_gop_start_us = frame_pts_us;
-                }
-
-                if tc.encoded_frames == 0 {
-                    let _ = tc.reply.send(Err(anyhow!(
-                        "Test clip capture timed out after 15s waiting for frames"
-                    )));
-                } else {
-                    let wait_until = Instant::now() + Duration::from_millis(500);
-                    while (!gop_tx.is_empty() || ring_snapshotter.saveable_secs() == 0)
-                        && Instant::now() < wait_until
-                    {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    // Allow ring I/O thread a brief moment to complete the last in-flight write
-                    std::thread::sleep(Duration::from_millis(20));
-
-                    let (save_game, save_exe) = if sticky_game.is_some() {
-                        (active_game_name.clone(), active_game_exe.clone())
-                    } else {
-                        ("Desktop".to_string(), "explorer.exe".to_string())
-                    };
-                    let ticket = ui_notifier.begin_save(SaveKind::Replay, &save_game);
-                    let footage = Footage {
-                        game_name: save_game,
-                        game_exe: save_exe,
-                        ..Default::default()
-                    };
-                    let handle = spawn_replay_save_job(
-                        ring_snapshotter.order_replay(tc.target_secs, None),
-                        tc.target_secs,
-                        footage,
-                        cfg.clone(),
-                        paths.clone(),
-                        false,
-                        ui_notifier.clone(),
-                        Some(tc.reply),
-                        ticket,
-                    );
-                    if let Some(h) = handle {
-                        save_workers.push(h);
-                    }
-                }
-                continue;
-            }
-        }
-
-        // 9. Convert the captured picture for the encoder with the HLSL compute shader
-        //    (scRGB/PQ/SDR -> P010/NV12 + Lanczos-2 + Nit Histogram) -- unless it is the
-        //    picture that was converted last. A game running below the recording's frame
-        //    rate shows every picture for several ticks; converting it again would be a
-        //    full-screen pass on the part of the GPU the game renders with, for a frame
-        //    that is already in the pool. The encoder still gets a frame on every tick, so
-        //    the recording keeps its constant frame rate; a repeat costs it next to nothing.
-        //    The first frame of a GOP is always converted: every rebuild of the encoder or
-        //    the pool starts a new GOP, so nothing made for another size or colour space
-        //    is ever encoded again, and every GOP gets its brightness histogram.
-        let sp = match ap.shader_pipe.as_mut() {
-            Some(sp) => sp,
-            None => {
-                ap.needs_gpu_rebuild = true;
-                continue;
-            }
-        };
-        let frame_serial = ap.capturer.frame_serial();
-        let hist_due = (ap.cur_video.len() % 4) == 0 || ap.hist_owed;
-        let reuse_slot = slot_to_encode_again(
-            ap.cur_video.is_empty(),
-            ap.converted_serial,
-            frame_serial,
-            sp.last_converted_slot(),
-        );
-        let (slot_index, shader_time_ms) = match reuse_slot {
-            Some(slot) => {
-                // The histogram sample that was due waits for the next new picture.
-                ap.hist_owed = hist_due;
-                repeated_frames += 1;
-                (slot, None)
-            }
-            None => match sp.convert(&src_tex, ap.current_epoch, hist_due) {
-                Ok(c) => {
-                    ap.converted_serial = Some(frame_serial);
-                    ap.hist_owed = false;
-                    (c.slot_index, Some(c.shader_time_ms))
-                }
-                Err(e) => {
-                    tracing::debug!("Shader convert warning: {e:#}");
-                    if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
-                        ap.needs_gpu_rebuild = true;
-                    }
-                    dropped_frames += 1;
-                    continue;
-                }
+                _ => return Err(e),
             },
         };
-
-        // 10. Encode pre-registered VRAM texture directly on RTX NVENC silicon
-        let force_idr = ap.cur_video.is_empty();
-        let enc = ap.encoder.as_mut().expect("encoder checked above");
-        let pkt = match enc.encode_pool_slot(slot_index, frame_pts_us, force_idr) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("NVENC encode error: {e:#}");
-                if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
-                    ap.needs_gpu_rebuild = true;
-                } else {
-                    ap.encoder = None;
-                    note_encoder_failure(
-                        &mut encoder_failures,
-                        &mut encoder_retry_at,
-                        &ui_notifier,
-                        &format!("{e:#}"),
-                    );
-                }
-                dropped_frames += 1;
-                continue;
-            }
-        };
-        encoder_failures = 0;
-
-        if ap.first_video_pts_us.is_none() {
-            ap.first_video_pts_us = Some(frame_pts_us);
+        let area = capture.area();
+        if source.is_monitor() && area.is_none() {
+            return Err(anyhow!("Windows does not tell where the monitor is"));
         }
-
-        if ap.cur_video.is_empty() {
-            ap.cur_gop_start_us = frame_pts_us;
-        }
-        {
-            let mut tel = telemetry_arc.write();
-            // On a repeated frame nothing was converted: the last conversion's time stays.
-            if let Some(ms) = shader_time_ms {
-                tel.gpu_shader_ms = ms;
-            }
-            tel.nvenc_encode_ms = pkt.encode_time_ms;
-            tel.audio_peak_db = ap.audio_mgr.active_peak_db();
-            if tel.state == RecorderState::Idle {
-                tel.state = if manual_recording {
-                    RecorderState::ManualRecording
-                } else {
-                    RecorderState::Buffering
-                };
-                tel.replay_enabled = true;
-                tel.width = ap.out_w;
-                tel.height = ap.out_h;
-                tel.fps = cfg.video.fps;
-                tel.codec = cfg.video.codec;
-                tel.is_hdr = ap.current_epoch.is_hdr();
-                tel.sdr_white_level_nits = sdr_white_for_epoch(ap.current_epoch);
-                tel.capture_mode = ap.capturer.mode();
-                tel.active_game = Some(active_game_name.clone());
-                tel.active_game_exe = Some(active_game_exe.clone());
-                tel.active_game_path = active_game_path.clone();
-                tel.active_audio_tracks = ap.audio_mgr.track_names().to_vec();
-            }
-        }
-
-        ap.cur_video.push(StoredVideoPacket {
-            data: pkt.data,
-            pts_us: pkt.pts_us,
-            duration_us: pkt.duration_us,
-            is_keyframe: pkt.is_keyframe,
-        });
-        if let Some(ref mut tc) = test_capture {
-            tc.encoded_frames = tc.encoded_frames.saturating_add(1);
-        }
+        // From the first picture on it has to be known what else can be seen on it.
+        (self.source, self.reel.is_watched) = (Some(source), source.is_monitor());
+        self.watch(area);
+        let card = self.card.as_ref().context("there is no graphics card")?;
+        Camera::new(card, capture, source, &self.cfg.video).map(Some)
     }
 
-    if let Some(tc) = test_capture.take() {
-        let _ = tc.reply.send(Err(anyhow!(
-            "Capture pipeline shut down before test clip completed"
-        )));
-    }
-
-    // Flush active manual recording cleanly on shutdown so no footage is lost!
-    if manual_recording {
-        let (save_game, save_exe) = if sticky_game.is_some() {
-            (active_game_name.clone(), active_game_exe.clone())
-        } else if !cfg.video.allow_desktop_recording {
-            (last_game_name.clone(), last_game_exe.clone())
-        } else {
-            ("Desktop".to_string(), "explorer.exe".to_string())
-        };
-        finalize_manual_recording(
-            active_pipe.as_mut(),
-            &mut gop_counter,
-            &gop_tx,
-            &dropped_gops,
-            &cfg,
-            &paths,
-            &mut manual_recording,
-            &mut manual_spill,
-            save_game,
-            save_exe,
-            &ui_notifier,
-            &mut save_workers,
-            false,
-        );
-    }
-
-    drop(active_pipe);
-    drop(gop_tx);
-    if let Some(h) = io_thread.take() {
-        let _ = h.join();
-    }
-    for h in save_workers.drain(..) {
-        let _ = h.join();
-    }
-    Ok(())
-}
-
-pub(super) fn can_start_manual_recording(has_sticky_game: bool, allow_desktop_recording: bool) -> bool {
-    has_sticky_game || allow_desktop_recording
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn finalize_manual_recording(
-    active_pipe: Option<&mut ActivePipeline>,
-    gop_counter: &mut u64,
-    gop_tx: &Sender<Arc<GopChunk>>,
-    dropped_gops: &Arc<AtomicU64>,
-    cfg: &AppConfig,
-    paths: &LumaClipPaths,
-    manual_recording: &mut bool,
-    manual_spill: &mut Option<SpillWriter>,
-    save_game_name: String,
-    save_game_exe: String,
-    ui_notifier: &UiNotifier,
-    save_workers: &mut Vec<JoinHandle<()>>,
-    notify_toggle_off: bool,
-) {
-    *manual_recording = false;
-    if notify_toggle_off {
-        ui_notifier.notify(DaemonUiEvent::ManualRecordToggled { recording: false });
-    }
-    if let Some(ap) = active_pipe {
-        if !ap.cur_video.is_empty() {
-            let hdr_stats = if ap.current_epoch.is_hdr() {
-                ap.shader_pipe
-                    .as_mut()
-                    .and_then(|sp| sp.take_light_sample())
-                    .map(|sample| sample.stats)
-                    .unwrap_or_default()
-            } else {
-                HdrLightStats::default()
-            };
-            let partial_end_us = qpc_now_us().max(ap.cur_gop_start_us + 1);
-            let partial_gop = Arc::new(GopChunk {
-                gop_id: *gop_counter,
-                start_pts_us: ap.cur_gop_start_us,
-                end_pts_us: partial_end_us,
-                width: ap.out_w,
-                height: ap.out_h,
-                fps: cfg.video.fps,
-                codec: cfg.video.codec,
-                color_epoch: ap.current_epoch,
-                hdr_stats,
-                sequence_header: ap.seq_header.clone(),
-                video_packets: std::mem::take(&mut ap.cur_video),
-                audio_packets: std::mem::take(&mut ap.cur_audio),
-                markers: std::mem::take(&mut ap.cur_markers),
+    /// Has the lookout look for windows that must not be seen here.
+    fn watch(&mut self, area: Option<RECT>) {
+        let only_the_game = area.is_some() && matches!(self.source, Some(Source::MonitorOf(_)));
+        if (self.area, self.only_the_game) != (area, only_the_game) {
+            (self.area, self.only_the_game) = (area, only_the_game);
+            self.lookout.ask(|wishes| {
+                (wishes.area, wishes.only_the_game) = (area, only_the_game);
             });
-            *gop_counter += 1;
-            ap.cur_gop_start_us = partial_end_us;
-            if let Some(spill) = manual_spill {
-                spill.push(Arc::clone(&partial_gop));
-            }
-            // The replay ring needs this GOP too: without it the ring has a gap here and
-            // Save Replay can no longer reach anything buffered before the recording stopped.
-            if gop_tx.try_send(partial_gop).is_err() {
-                dropped_gops.fetch_add(1, Ordering::Relaxed);
-            }
         }
     }
 
-    if let Some(recording) = manual_spill.take() {
-        let footage = Footage {
-            game_name: save_game_name,
-            game_exe: save_game_exe,
-            ..Default::default()
-        };
-        save_workers.extend(spawn_manual_save_job(
-            recording,
-            footage,
-            cfg.clone(),
-            paths.clone(),
-            ui_notifier.clone(),
-        ));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn flush_current_gop(
-    gop_counter: &mut u64,
-    start_pts_us: i64,
-    end_pts_us: i64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    codec: lumaclip_core::VideoCodec,
-    color_epoch: ColorSpaceEpoch,
-    seq_header: &[u8],
-    shader_pipe: Option<&mut ColorConvertPipeline>,
-    cur_video: &mut Vec<StoredVideoPacket>,
-    cur_audio: &mut Vec<StoredAudioPacket>,
-    cur_markers: &mut Vec<HighlightMarker>,
-    manual_recording: bool,
-    manual_spill: &mut Option<SpillWriter>,
-    gop_tx: &Sender<Arc<GopChunk>>,
-    dropped_gops: &Arc<AtomicU64>,
-) -> HdrLightStats {
-    let hdr_stats = if color_epoch.is_hdr() {
-        shader_pipe
-            .and_then(|sp| sp.take_light_sample())
-            .map(|sample| sample.stats)
-            .unwrap_or_default()
-    } else {
-        HdrLightStats::default()
-    };
-
-    let gop = Arc::new(GopChunk {
-        gop_id: *gop_counter,
-        start_pts_us,
-        end_pts_us: end_pts_us.max(start_pts_us + 1),
-        width,
-        height,
-        fps,
-        codec,
-        color_epoch,
-        hdr_stats,
-        sequence_header: seq_header.to_vec(),
-        video_packets: std::mem::take(cur_video),
-        audio_packets: std::mem::take(cur_audio),
-        markers: std::mem::take(cur_markers),
-    });
-    *gop_counter += 1;
-
-    if manual_recording {
-        if let Some(spill) = manual_spill {
-            spill.push(Arc::clone(&gop));
+    /// Something that a new try can put right has gone wrong.
+    fn failed(&mut self, error: &anyhow::Error) {
+        tracing::error!("The recording broke off: {error:#}");
+        let is_lost = self.card.as_ref().is_some_and(|card| card.gpu.is_lost_by(error));
+        self.stop_camera("The recorder had stopped");
+        if is_lost {
+            self.card = None;
         }
-    }
-
-    if gop_tx.try_send(gop).is_err() {
-        let total_dropped = dropped_gops.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::warn!(
-            "Ring I/O channel full — dropped GOP (total dropped_gops={total_dropped})"
-        );
-    }
-
-    hdr_stats
-}
-
-#[allow(clippy::type_complexity)]
-pub(super) fn rebuild_gpu_stack(
-    cfg: &AppConfig,
-    sticky_game: Option<&StickyGame>,
-    prev_w: u32,
-    prev_h: u32,
-) -> Result<(
-    GpuDeviceContext,
-    ActiveCapturer,
-    ColorConvertPipeline,
-    NvencEncoder,
-    Vec<u8>,
-    u32,
-    u32,
-    bool,
-    ColorSpaceEpoch,
-    CapturePixelFormat,
-    lumaclip_core::ResolvedEncodeParams,
-)> {
-    let gpu = GpuDeviceContext::create_nvidia()?;
-    let capturer = if let Some(sg) = sticky_game {
-        if cfg.video.capture_mode == CaptureMode::WgcGameWindow {
-            match WgcWindowCapturer::attach(
-                gpu.clone(),
-                HWND(sg.hwnd_raw as *mut _),
-                cfg.video.capture_cursor,
-                cfg.video.fps,
-            ) {
-                Ok(wgc) => ActiveCapturer::Wgc {
-                    cap: wgc,
-                    hwnd_raw: sg.hwnd_raw,
-                },
-                Err(_) => ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
-                    gpu.clone(),
-                    cfg.video.monitor_index,
-                    cfg.video.capture_cursor,
-                )?),
-            }
+        let now = Instant::now();
+        if matches!(error.downcast_ref(), Some(NoPicture::LockScreen)) {
+            self.is_locked = true;
+            self.retry.not_yet(DEAF_AFTER, now);
+        } else if self.card.is_none() {
+            let text = "The graphics card does not answer. LumaClip tries again by itself.";
+            let restart = Some(HealthFix::RestartRecorder);
+            self.retry.failed(problem("card_lost", "", text, restart), now);
         } else {
-            ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
-                gpu.clone(),
-                cfg.video.monitor_index,
-                cfg.video.capture_cursor,
-            )?)
+            self.retry.failed(why_not_recording(error), now);
         }
-    } else {
-        ActiveCapturer::Dxgi(DxgiOutputCapturer::new(
-            gpu.clone(),
-            cfg.video.monitor_index,
-            cfg.video.capture_cursor,
-        )?)
-    };
-    let (sw, sh) = capturer.dimensions();
-    let (out_w, out_h) = if sw > 0 && sh > 0 {
-        cfg.video.resolution.resolve_dimensions(sw, sh)
-    } else {
-        (prev_w, prev_h)
-    };
-    let epoch = capturer.color_epoch();
-    let px_fmt = capturer.pixel_format();
-    let use_p010 = epoch.is_hdr() || cfg.video.ten_bit_sdr;
-    let sp = ColorConvertPipeline::new(gpu.clone(), out_w, out_h, use_p010)?;
-    let params = cfg.video.resolve_encode_params(out_w, out_h);
-    let enc = NvencEncoder::new(
-        &gpu.device,
-        &sp.pool_textures(),
-        NvencSessionConfig {
-            width: out_w,
-            height: out_h,
-            fps: cfg.video.fps,
-            codec: cfg.video.codec,
-            input_format: sp.output_format(),
-            color_epoch: epoch,
-            rate_control: params,
-        },
-    )?;
-    let seq = enc.sequence_params().unwrap_or_default();
-    Ok((
-        gpu,
-        capturer,
-        sp,
-        enc,
-        seq,
-        out_w,
-        out_h,
-        use_p010,
-        epoch,
-        px_fmt,
-        params,
-    ))
-}
-
-/// Consecutive encoder failures before retries are spaced out / the user is told.
-pub(super) const ENCODER_FAILURES_BEFORE_BACKOFF: u32 = 3;
-pub(super) const ENCODER_FAILURES_BEFORE_NOTICE: u32 = 6;
-
-/// Delay before the next NVENC rebuild after `failures` consecutive failures
-/// (none for the first few, then 250 ms doubling up to 5 s).
-pub(super) fn encoder_retry_delay(failures: u32) -> Duration {
-    if failures < ENCODER_FAILURES_BEFORE_BACKOFF {
-        return Duration::ZERO;
+        self.be_quiet();
+        self.has_news = true;
     }
-    let exp = (failures - ENCODER_FAILURES_BEFORE_BACKOFF).min(5);
-    Duration::from_millis((250u64 << exp).min(5_000))
+
+    /// An error in LumaClip itself. What is stored is not touched by it.
+    fn has_crashed(&mut self, why: &str) {
+        tracing::error!("The recorder crashed and begins again: {why}");
+        self.camera = None;
+        self.stop_camera("The recorder had stopped");
+        let text = "The recorder stopped because of an error in LumaClip. It tries again by itself.";
+        let restart = Some(HealthFix::RestartRecorder);
+        self.retry.failed(problem("recorder_crashed", "", text, restart), Instant::now());
+        self.has_news = true;
+        // Should it happen at every turn, it does not happen a thousand times a second.
+        thread::sleep(LOOK_AGAIN_EVERY);
+    }
+
+    /// Ends the piece and lets go of the camera, for a reason that may last.
+    fn stop_camera(&mut self, why: &str) {
+        self.break_off(why);
+        (self.camera, self.hidden_since, self.is_blind) = (None, None, false);
+        self.be_quiet();
+    }
+
+    /// There are no more pictures for a while, because of `why`.
+    fn break_off(&mut self, why: &str) {
+        self.note_break(why);
+        self.end_piece(Next::Nothing);
+    }
+
+    fn note_break(&mut self, why: &str) {
+        if let (Some(session), Some(ended_us)) = (&mut self.session, self.reel.ended_us()) {
+            let ago = chrono::Duration::microseconds((qpc_now_us() - ended_us).max(0));
+            session.breaks_off(Utc::now() - ago, why);
+        }
+    }
+
+    fn end_piece(&mut self, next: Next) {
+        let light = self.light();
+        self.reel.end_piece(light, next);
+    }
+
+    /// How bright the open piece was.
+    fn light(&mut self) -> HdrLightStats {
+        match &mut self.camera {
+            Some(camera) if self.reel.pictures() > 0 => camera.take_light(),
+            _ => HdrLightStats::default(),
+        }
+    }
+
+    fn listen(&mut self) {
+        let game = self.session.as_ref().and_then(|session| session.subject.game());
+        self.sound.listen_to(game.map_or(0, |game| game.pid));
+        self.sound.record(true);
+        self.shared.vitals.set_capturing(true);
+    }
+
+    /// The microphone is let go of whenever nothing is recorded.
+    fn be_quiet(&mut self) {
+        self.sound.record(false);
+        self.shared.vitals.set_capturing(false);
+    }
+
+    fn begin_session(&mut self, subject: Subject, source: Source) {
+        let goes_on = |kept: &mut Kept| {
+            kept.closed_at.elapsed() < SAME_GAME_WITHIN && kept.session.goes_on_with(&subject)
+        };
+        let waits = waits_for_next_game(&self.cfg, &self.wanted);
+        if let Some(kept) = self.kept.take_if(|kept| !waits && goes_on(kept)) {
+            tracing::info!("'{}' is back", subject.name());
+            let mut session = kept.session;
+            // It can be another process by now.
+            session.subject = subject;
+            (self.session, self.recording_ends_at) = (Some(session), None);
+            return;
+        }
+        if self.recording_ends_at.is_some() {
+            // It was of the game before.
+            self.end_recording();
+        }
+        self.use_settings(self.wanted.clone());
+        let height = source.monitor_height(self.card.as_ref(), &self.cfg.video).unwrap_or(2160);
+        self.reel.store.begin(RingPlan::of(&self.cfg, &self.shared.paths, height));
+        self.session = Some(Session::new(subject));
+        (self.counted, self.lateness, self.is_late) = (Counted::default(), Lateness::default(), false);
+    }
+
+    /// `next`: what there is to record now.
+    fn end_session(&mut self, next: Option<&Subject>, now: Instant) {
+        self.stop_camera("The game was closed");
+        let Some(session) = self.session.take() else { return };
+        (self.retry, self.no_window, self.is_locked) = (Retry::default(), None, false);
+        (self.recording_ended, self.has_news) = (None, true);
+        let next_is_a_game = next.is_some_and(|next| next.game().is_some());
+        let is_wanted = match &session.subject {
+            Subject::Game(game) => {
+                tracing::info!("'{}' has closed", game.name);
+                self.desktop_from = Some(now + DESKTOP_WAITS);
+                if self.is_recording() {
+                    self.recording_ends_at = Some(now + RECORDING_WAITS_FOR_THE_GAME);
+                }
+                let ignored = &self.cfg.video.ignored_game_executables;
+                !is_user_ignored_exe(&game.exe, game.path.as_deref(), ignored)
+            }
+            // A recording goes on from the desktop into a game.
+            Subject::Desktop | Subject::Trial => {
+                if !next_is_a_game {
+                    self.recording_ends_at = Some(now);
+                }
+                self.cfg.video.allow_desktop_recording && !session.is_trial()
+            }
+        };
+        let has_footage = !self.reel.store.begins_anew() || self.reel.waits();
+        if has_footage {
+            self.kept = Some(Kept { session, closed_at: now });
+        } else {
+            self.reel.store.do_not_begin();
+        }
+        if has_footage && !is_wanted {
+            self.forget(now);
+        }
+    }
+
+    /// Lets go of the replay.
+    fn forget(&mut self, now: Instant) {
+        // Whoever has asked for some of it still gets it.
+        self.reel.keep_only_clean(HdrLightStats::default());
+        if self.is_ending || self.recording_ends_at.is_some() {
+            self.end_recording();
+        }
+        self.serve_waiting(now);
+        self.reel.store.forget();
+        self.kept = None;
+        if waits_for_next_game(&self.cfg, &self.wanted) {
+            self.use_settings(self.wanted.clone());
+        }
+        self.has_news = true;
+    }
+
+    /// Takes the newest picture on the next beat.
+    fn take_picture(&mut self) -> Result<()> {
+        let Some(camera) = &mut self.camera else { return Ok(()) };
+        let at_us = camera.pacer.wait_next_frame();
+        if self.area.is_some() {
+            let front = unsafe { GetForegroundWindow() }.0 as isize;
+            if std::mem::replace(&mut self.front_window, front) != front {
+                self.lookout.look_now();
+            }
+        }
+        let Some(picture) = camera.look()? else {
+            if camera.saw_at.elapsed() >= BLIND_AFTER {
+                let is_locked = matches!(camera.why_blind(), Some(NoPicture::LockScreen));
+                (self.is_blind, self.has_news) = (true, true);
+                self.break_off(if is_locked { "Windows was locked" } else { "The screen showed nothing" });
+            }
+            return Ok(());
+        };
+        if at_us < self.begin_at_us {
+            return Ok(());
+        }
+        self.photograph(&picture, at_us);
+        self.make_room_for(at_us)?;
+        self.record(&picture, at_us)
+    }
+
+    /// Ends the piece when it is full, or when what comes now does not fit to it.
+    fn make_room_for(&mut self, at_us: i64) -> Result<()> {
+        if self.reel.ended_us().is_some_and(|ended| at_us - ended > CAPTURE_GAP_SEAL_US) {
+            let slept = slept_us();
+            let has_slept = slept - std::mem::replace(&mut self.slept_us, slept) > 1_000_000;
+            self.break_off(if has_slept { "The PC was asleep" } else { "The recorder had stopped" });
+        }
+        let Some(camera) = &self.camera else { return Ok(()) };
+        let is_full = self.reel.pictures() >= camera.pictures_in_a_piece();
+        let is_another = camera.needs_another_encoder(&self.cfg.video);
+        if is_full || is_another {
+            self.end_piece(Next::PictureAt(at_us));
+        }
+        if is_another {
+            let area = self.camera.as_ref().and_then(Camera::area);
+            self.watch(area.or(self.area));
+            if let (Some(camera), Some(card)) = (&mut self.camera, &self.card) {
+                camera.change_encoder(card, &self.cfg.video)?;
+            }
+            self.has_news = true;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, picture: &ID3D11Texture2D, at_us: i64) -> Result<()> {
+        let (Some(camera), Some(card)) = (&mut self.camera, &self.card) else { return Ok(()) };
+        let nth = self.reel.pictures();
+        let Some(encoded) = camera.encode(card, picture, at_us, nth)? else { return Ok(()) };
+        let is_first = self.reel.ended_us().is_none();
+        self.reel.add(encoded, || camera.new_piece(at_us));
+        self.shared.vitals.frame_encoded();
+        self.counted.pictures += 1;
+        if let Some(test) = &mut self.test {
+            test.pictures += 1;
+        }
+        if is_first {
+            self.retry.goes_well();
+            if let Some(session) = &mut self.session {
+                session.goes_on();
+            }
+            if matches!(self.source, Some(Source::Window(_))) {
+                self.no_window = None;
+            }
+            self.has_news = true;
+        }
+        self.record_sound();
+        Ok(())
+    }
+
+    fn record_sound(&mut self) {
+        let marks_itself = self.cfg.audio.auto_highlight_audio_spikes;
+        let is_loud_from = loud_from(self.cfg.audio.spike_threshold_db);
+        // What a private window plays is not for a clip either.
+        for packet in self.sound.packets(self.look.private_window_is_in_front) {
+            let is_time = packet.pts_us - self.last_mark_us >= requests::MARKS_APART_US;
+            if marks_itself && packet.rms_db >= is_loud_from && is_time {
+                self.last_mark_us = packet.pts_us;
+                self.reel.mark(HighlightMarker {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp_ms: (packet.pts_us / 1000).max(0) as u64,
+                    kind: MarkerKind::AutoAudioSpike,
+                    label: Some(format!("{} Spike", packet.track_name)),
+                });
+            }
+            self.reel.add_sound(packet);
+        }
+    }
+
+    /// Whether the pictures are back.
+    fn look_again(&mut self) {
+        let Some(camera) = &mut self.camera else { return };
+        match camera.look() {
+            Ok(Some(_)) => {
+                camera.rest();
+                (self.is_blind, self.is_locked, self.has_news) = (false, false, true);
+                self.listen();
+            }
+            Ok(None) => {
+                let since = camera.saw_at.elapsed();
+                let is_locked = matches!(camera.why_blind(), Some(NoPicture::LockScreen));
+                self.has_news |= is_locked != self.is_locked;
+                self.is_locked = is_locked;
+                if let (Source::Window(hwnd_raw), false) = (camera.source, camera.has_seen) {
+                    if since >= WINDOW_ANSWERS_WITHIN {
+                        let now = Instant::now();
+                        self.no_window =
+                            Some(NoWindow { hwnd_raw, since: now, tried_at: now, is_blank: true });
+                    }
+                }
+                self.shared.vitals.set_capturing(!self.is_locked);
+                if since >= DEAF_AFTER {
+                    self.sound.record(false);
+                }
+            }
+            Err(e) => self.failed(&e),
+        }
+    }
+
+    /// The monitor can be given another place among the others, and a game for which the
+    /// whole screen stands in can be moved to another one.
+    fn follow_the_monitor(&mut self) {
+        let Some(camera) = &self.camera else { return };
+        if let Source::MonitorOf(hwnd_raw) = camera.source {
+            if monitor_of(hwnd_raw).is_some_and(|monitor| Some(monitor) != camera.area()) {
+                return self.stop_camera("The recorder had stopped");
+            }
+        }
+        if let Some(area) = camera.area() {
+            self.watch(Some(area));
+        }
+    }
+
+    /// While the whole screen stands in for the game's window: whether that is still needed.
+    fn try_the_window_again(&mut self, now: Instant) {
+        let (Some(no_window), Some(card)) = (&mut self.no_window, &self.card) else { return };
+        let is_idle = self.camera.is_none();
+        let is_cheap = is_idle && !no_window.is_blank;
+        let every = if is_cheap { WINDOW_ANSWERS_WITHIN } else { TRY_THE_WINDOW_EVERY };
+        if !no_window.is_given_up() || now.duration_since(no_window.tried_at) < every {
+            return;
+        }
+        no_window.tried_at = now;
+        let can_be_had = if no_window.is_blank {
+            // Only time can tell whether pictures come now, and that is not taken from a
+            // recording that works.
+            is_idle
+        } else {
+            Capture::start(card, Source::Window(no_window.hwnd_raw), &self.cfg.video).is_ok()
+        };
+        if can_be_had {
+            self.no_window = None;
+        }
+    }
+
+    /// Hands over what is there, and lets go of everything.
+    fn finish(mut self) -> Result<(), HealthProblem> {
+        // The next recorder can be at work already: what this one still does is not for the
+        // light.
+        self.shared.vitals = Arc::default();
+        self.stop_camera("The recorder had stopped");
+        if self.reel.waits() {
+            self.lookout.look_now();
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while self.reel.waits() {
+                let Ok(look) = self.lookout.looks.recv_deadline(deadline) else { break };
+                self.saw(look);
+            }
+            self.reel.keep_only_clean(HdrLightStats::default());
+        }
+        self.end_recording();
+        self.serve_waiting(Instant::now());
+        self.refuse_what_waits();
+        let Self { reel, over, .. } = self;
+        reel.store.close();
+        over.map_or(Ok(()), Err)
+    }
 }
 
-pub(super) fn note_encoder_failure(
-    failures: &mut u32,
-    retry_at: &mut Instant,
-    ui_notifier: &UiNotifier,
-    error: &str,
-) {
-    *failures = failures.saturating_add(1);
-    *retry_at = Instant::now() + encoder_retry_delay(*failures);
-    if *failures == ENCODER_FAILURES_BEFORE_NOTICE {
-        ui_notifier.notify(DaemonUiEvent::PipelineError {
-            message: format!(
-                "The video encoder keeps failing, so nothing is being recorded right now ({error}). LumaClip will keep retrying; updating the NVIDIA driver or lowering the recording quality may help."
-            ),
-        });
+/// How loud a moment has to be to be marked by itself, as the mean of a short stretch. The
+/// settings file can still hold the peak levels of earlier versions, which hardly any sound
+/// reaches with its mean.
+fn loud_from(setting_db: f32) -> f32 {
+    if setting_db >= -9.0 {
+        -6.0
+    } else if setting_db >= -15.0 {
+        -12.0
+    } else {
+        -18.0
     }
 }

@@ -337,6 +337,11 @@ impl Store {
         self.ring.as_ref()?.shared.reader.get()
     }
 
+    /// The drive has answered: what it holds can be read.
+    pub(super) fn is_open(&self) -> bool {
+        self.reader().is_some()
+    }
+
     /// Seconds a save would hold.
     pub(super) fn ready_secs(&self) -> u32 {
         self.reader().map_or(0, RingSnapshotter::saveable_secs)
