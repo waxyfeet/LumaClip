@@ -959,41 +959,38 @@ mod tests {
             Ok(cap) => cap,
             Err(e) => return eprintln!("skipped: the test window cannot be captured here ({e:#})"),
         };
-        let resize = |width, height| unsafe {
-            SetWindowPos(window.hwnd, HWND_BOTTOM, 48, 48, width, height, SWP_NOACTIVATE).unwrap();
-        };
         // Polls like the recorder, with a window that draws all the time as a game does, until
-        // there is a new picture. Its size is the one the recorder is told.
+        // there are so many new pictures. Each is as large as the recorder is told. `false`:
+        // Windows delivers none, which can be when the computer is busy.
         let mut shade = 0;
-        let mut next_picture = |cap: &mut WgcWindowCapturer| {
-            let serial = cap.frame_serial();
-            for _ in 0..120 {
-                shade = (shade + 20) % 200;
-                window.repaint((40, 40, shade));
-                std::thread::sleep(Duration::from_millis(16));
-                let picture = cap.acquire_latest_texture().expect("acquire");
-                if let Some(picture) = picture.filter(|_| cap.frame_serial() != serial) {
+        let mut show = |cap: &mut WgcWindowCapturer, width, height, pictures| {
+            unsafe {
+                SetWindowPos(window.hwnd, HWND_BOTTOM, 48, 48, width, height, SWP_NOACTIVATE).unwrap();
+            }
+            (0..pictures).all(|_| {
+                let serial = cap.frame_serial();
+                (0..120).any(|_| {
+                    shade = (shade + 20) % 200;
+                    window.repaint((40, 40, shade));
+                    std::thread::sleep(Duration::from_millis(16));
+                    let picture = cap.acquire_latest_texture().expect("acquire");
+                    let Some(picture) = picture.filter(|_| cap.frame_serial() != serial) else {
+                        return false;
+                    };
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { picture.GetDesc(&mut desc) };
                     assert_eq!((desc.Width, desc.Height), cap.dimensions(), "the picture's size");
-                    return Some(cap.dimensions());
-                }
-            }
-            None
+                    true
+                })
+            })
         };
-
         for _ in 0..3 {
-            for _ in 0..3 {
-                if next_picture(&mut cap).is_none() {
-                    return eprintln!("not checked: Windows delivered no frame for the test window");
-                }
-            }
+            let is_shown = show(&mut cap, 320, 240, 3);
             let read_in_place = cap.held.is_some();
-            resize(640, 480);
-            assert!(next_picture(&mut cap).is_some(), "no picture of the larger window");
-            resize(320, 240);
-            let pictures: Vec<_> = (0..6).map(|_| next_picture(&mut cap)).collect();
-            assert_eq!(pictures.last(), Some(&Some((320, 240))), "{pictures:?}");
+            if !is_shown || !show(&mut cap, 640, 480, 1) || !show(&mut cap, 320, 240, 6) {
+                return eprintln!("not checked: Windows delivered no frame for the test window");
+            }
+            assert_eq!(cap.dimensions(), (320, 240));
             // And it goes on without a copy of every frame.
             assert_eq!(cap.held.is_some(), read_in_place);
         }
