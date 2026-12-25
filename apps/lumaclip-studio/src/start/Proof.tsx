@@ -1,6 +1,5 @@
 // The foot of the first start: the player's own key press is the test.
 import { useEffect, useState } from "react";
-import { prepareEditorSound } from "../api";
 import { useLaneSound, useRestingFilm } from "../kit/film";
 import { Icon } from "../kit/icons";
 import { keyCap } from "../kit/keys";
@@ -9,6 +8,7 @@ import { useForm } from "../settings/form";
 import { KeyField } from "../settings/KeyField";
 import { lastName, waitingText } from "../settings/words";
 import { pictureOf, useLibrary } from "../state/library";
+import { waitForSound } from "../state/making";
 import { isRecording, telemetry, useHealth } from "../state/recorder";
 import { useStore } from "../state/store";
 import type { AppConfig, PreparedAudioLane } from "../types";
@@ -160,13 +160,7 @@ function useLanes(id: string | null): PreparedAudioLane[] | null {
   const [made, setMade] = useState<{ id: string; lanes: PreparedAudioLane[] } | null>(null);
   useEffect(() => {
     if (!id) return;
-    let isGone = false;
-    prepareEditorSound(id)
-      .then((lanes) => !isGone && setMade({ id, lanes }))
-      .catch(console.error);
-    return () => {
-      isGone = true;
-    };
+    return waitForSound(id, (lanes) => setMade({ id, lanes }), console.error);
   }, [id]);
   return made && made.id === id ? made.lanes : null;
 }
