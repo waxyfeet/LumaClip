@@ -10,13 +10,16 @@ pub(super) struct Counted {
     pub(super) pictures: u64,
     late: u64,
     written_bytes: u64,
+    card_memory_mb: f32,
 }
 
 impl Recorder {
-    /// Once a second: what went to the drives, which pictures are missing, and what the
-    /// sound tracks do.
+    /// Once a second: what went to the drives, what the graphics card holds for LumaClip,
+    /// which pictures are missing, and what the sound tracks do.
     pub(super) fn count(&mut self) {
         self.counted.written_bytes += self.reel.store.take_written_bytes();
+        let memory = self.card.as_ref().and_then(|card| card.gpu.process_video_memory_mb());
+        self.counted.card_memory_mb = memory.unwrap_or(0.0);
         let Some(camera) = self.camera.as_ref().filter(|_| self.is_rolling()) else { return };
         let missed = camera.pacer.missed_frames() + camera.skipped;
         let new = missed.saturating_sub(std::mem::replace(&mut self.missed_before, missed));
@@ -167,8 +170,7 @@ impl Recorder {
         telemetry.ring_disk_mb = self.reel.store.disk_mb();
         telemetry.dropped_gops = self.reel.store.lost_pieces();
         telemetry.dropped_frames = self.counted.late;
-        let memory = self.card.as_ref().and_then(|card| card.gpu.process_video_memory_mb());
-        telemetry.gpu_vram_mb = memory.unwrap_or(0.0);
+        telemetry.gpu_vram_mb = self.counted.card_memory_mb;
         telemetry.replay_enabled = true;
 
         let camera = self.camera.as_ref();

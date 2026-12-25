@@ -1,6 +1,7 @@
 //! What the recorder does with footage, sessions and wishes, without a graphics card: the
 //! pictures are made up, and no camera is ever started.
 
+use super::requests::in_a_sentence;
 use super::*;
 use crate::pipeline::tests::{temp_paths, tiny_gop};
 use lumaclip_core::{Lamp, RecorderHealth};
@@ -287,6 +288,54 @@ fn a_recording_that_ran_when_the_recorder_ends_is_saved() {
 }
 
 #[test]
+fn a_recording_that_cannot_go_on_ends_with_a_word_and_the_replay_does_not() {
+    let mut stage = Stage::new(|_| {});
+    let nightline = game(1, "Nightline GT");
+    stage.see(playing(&nightline));
+    let nightline = Subject::Game(nightline);
+    let begin = |stage: &mut Stage| {
+        stage.recorder.retry = Retry::default();
+        stage.recorder.obey(PipelineCommand::ToggleManualRecord);
+        assert_eq!(recording(stage), [true]);
+        stage.film(&nightline, 2);
+    };
+    // While there is still room for the finished clip, not when nothing fits any more.
+    begin(&mut stage);
+    stage.recorder.look_after_recording();
+    assert!(stage.recorder.is_recording());
+    stage.recorder.folders.free_bytes = Some(1);
+    stage.recorder.look_after_recording();
+    assert!(!stage.recorder.is_recording());
+    let drive = in_a_sentence(&drive_name(&stage.folder));
+    let ended = stage.light().problems[0].clone();
+    let expected =
+        format!("The recording stopped at 0:00, because {drive} is almost full. The part until then is saved.");
+    assert_eq!((ended.code.as_str(), ended.text), ("recording_ended", expected));
+    assert!(stage.recorder.has_footage());
+    stage.wait_for_saves();
+    let told: Vec<_> = stage.events.try_iter().collect();
+    let count = |is_it: fn(&DaemonUiEvent) -> bool| told.iter().filter(|event| is_it(event)).count();
+    assert_eq!(count(|e| matches!(e, DaemonUiEvent::ManualRecordToggled { recording: false })), 1);
+    assert_eq!(count(|e| matches!(e, DaemonUiEvent::ReplaySaved { .. })), 1, "{told:?}");
+
+    // A folder that nothing can be written to.
+    let in_the_way = stage.folder.join("a file");
+    std::fs::write(&in_the_way, "").unwrap();
+    (stage.recorder.folders.recordings, stage.recorder.folders.free_bytes) = (in_the_way, None);
+    begin(&mut stage);
+    assert_eq!(stage.light().problems, [], "the next one begins without the old word");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stage.recorder.is_recording() {
+        assert!(Instant::now() < deadline, "it goes on for ever");
+        thread::sleep(Duration::from_millis(1));
+        stage.recorder.look_after_recording();
+    }
+    assert_eq!(recording(&stage), [false]);
+    assert_eq!(stage.light().problems[0].code, "recording_ended");
+    stage.end();
+}
+
+#[test]
 fn a_recording_does_not_start_where_nothing_is_recorded() {
     let refused = |stage: &mut Stage| {
         stage.recorder.obey(PipelineCommand::ToggleManualRecord);
@@ -348,13 +397,36 @@ fn a_change_that_would_empty_the_replay_waits_for_the_next_game() {
 }
 
 #[test]
-fn a_trial_is_told_as_the_screen_and_ends_with_the_first_game() {
+fn neither_a_trial_nor_a_test_takes_the_place_of_a_closed_game() {
     let mut stage = Stage::new(|_| {});
     let nightline = game(1, "Nightline GT");
     stage.see(playing(&nightline));
-    stage.film(&Subject::Game(Arc::clone(&nightline)), 1);
+    stage.film(&Subject::Game(nightline), 2);
+    *stage.recorder.shared.trial_until.lock() = Some(Instant::now() + SECOND);
     stage.see(Look::default());
+    stage.see(Look::default());
+    assert_eq!(stage.light().lamp, Lamp::Closed);
+    assert!(stage.recorder.subject(Instant::now()).is_none());
 
+    let (reply, answer) = bounded(1);
+    stage.recorder.obey(PipelineCommand::CaptureTestClip { secs: 1, reply });
+    stage.recorder.look_after_requests(Instant::now());
+    stage.wait_for_saves();
+    answer.try_recv().expect("an answer").expect("a clip");
+    assert!(stage.recorder.test.is_none() && stage.recorder.has_footage());
+
+    // Half an hour later there is nothing left that could be lost.
+    let later = Instant::now() + Duration::from_secs(31 * 60);
+    stage.recorder.every_second(later);
+    *stage.recorder.shared.trial_until.lock() = Some(later + SECOND);
+    assert!(matches!(stage.recorder.subject(later), Some(Subject::Trial)));
+    stage.end();
+}
+
+#[test]
+fn a_trial_is_told_as_the_screen_and_ends_with_the_first_game() {
+    let mut stage = Stage::new(|_| {});
+    let nightline = game(1, "Nightline GT");
     *stage.recorder.shared.trial_until.lock() = Some(Instant::now() + SECOND);
     stage.see(Look::default());
     let subject = stage.recorder.subject(Instant::now()).unwrap();

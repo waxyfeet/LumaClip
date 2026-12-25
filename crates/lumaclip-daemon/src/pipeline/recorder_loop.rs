@@ -425,7 +425,9 @@ impl Recorder {
         if let Some(game) = &self.look.game {
             return Some(Subject::Game(Arc::clone(game)));
         }
-        if self.shared.trial_until.lock().is_some_and(|until| now < until) {
+        // What there is of a closed game can still be saved, and is not given up for a trial.
+        let has_room = self.session.as_ref().is_some_and(Session::is_trial) || !self.has_footage();
+        if has_room && self.shared.trial_until.lock().is_some_and(|until| now < until) {
             return Some(Subject::Trial);
         }
         let is_due = self.desktop_from.map_or(true, |from| now >= from);

@@ -538,7 +538,9 @@ impl Recorder {
 
     fn look_after_test(&mut self, now: Instant) {
         let pictures = |test: &TestClip| test.secs * self.cfg.video.fps.max(1);
-        if let Some(test) = self.test.take_if(|test| test.pictures >= pictures(test)) {
+        // What there is of a closed game proves as much, and is not given up for a test.
+        let is_there = self.session.is_none() && self.has_footage();
+        if let Some(test) = self.test.take_if(|test| is_there || test.pictures >= pictures(test)) {
             self.has_news = true;
             self.save_replay(Some(test.secs), Some(test.reply));
         } else if let Some(test) = self.test.take_if(|test| now >= test.until) {
@@ -549,7 +551,7 @@ impl Recorder {
 }
 
 /// A sentence that goes on after "because". "Drive F: is full" does so in lower case.
-fn in_a_sentence(why: &str) -> String {
+pub(super) fn in_a_sentence(why: &str) -> String {
     match why.strip_prefix("Drive ") {
         Some(rest) => format!("drive {rest}"),
         None => why.to_string(),
