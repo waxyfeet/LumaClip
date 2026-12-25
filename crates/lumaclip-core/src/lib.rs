@@ -6,6 +6,7 @@ pub mod hdr;
 pub mod in_use;
 pub mod ipc;
 pub mod lost;
+pub mod rescue;
 pub mod sessions;
 
 use anyhow::{Context, Result};

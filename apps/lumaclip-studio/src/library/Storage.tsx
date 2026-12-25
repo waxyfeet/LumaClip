@@ -3,10 +3,11 @@ import { Dialog } from "../kit/Dialog";
 import { Icon } from "../kit/icons";
 import { star, useLibrary } from "../state/library";
 import { openSettings } from "../state/view";
+import type { StorageOutlook } from "../types";
 import { ownName, playedAt } from "../utils/clips";
 import { dateOf, eveningOf } from "../utils/evenings";
 import { SmallPicture } from "./SmallPicture";
-import { nextIsNear, ruleText, shortName, sizeText, usedText } from "./words";
+import { nextIsNear, nextText, ruleText, shortName, sizeText, usedText } from "./words";
 
 /** How much room the clips take, what the limit is, and what it does next. */
 export function Storage() {
@@ -39,29 +40,22 @@ export function Storage() {
           </button>
         )
       )}
-      {shown && <GoesNext onClose={() => setShown(false)} />}
+      {shown && <GoesNext outlook={outlook} onClose={() => setShown(false)} />}
     </section>
   );
 }
 
 /** The clips the storage rule takes first. A star keeps one. */
-function GoesNext({ onClose }: { onClose: () => void }) {
-  const ids = useLibrary((l) => l.outlook?.next_ids) ?? [];
+function GoesNext({ outlook, onClose }: { outlook: StorageOutlook; onClose: () => void }) {
+  const { next_ids } = outlook;
   const clips = useLibrary((l) => l.clips);
-  const over = useLibrary((l) => l.outlook?.over_count ?? 0);
-  const starred = useLibrary((l) => l.outlook?.starred_bytes ?? 0);
   // One that was kept stays where it is, so that nothing moves under the mouse.
   const listed = useRef<string[]>([]);
-  listed.current = [...listed.current, ...ids.filter((id) => !listed.current.includes(id))];
+  listed.current = [...listed.current, ...next_ids.filter((id) => !listed.current.includes(id))];
   const rows = listed.current.map((id) => clips.find((c) => c.id === id)).filter((c) => c !== undefined);
   return (
     <Dialog title="What goes next" onClose={onClose} className="lib-next">
-      <p className="soft">
-        {over > 0
-          ? "The first of these go to the Recycle Bin at the next save."
-          : "When the limit is reached, these go to the Recycle Bin, the first one first."}{" "}
-        Clips with a star stay{starred > 0 && `, and their ${sizeText(starred)} do not count`}.
-      </p>
+      <p className="soft">{nextText(outlook)}</p>
       <ul>
         {rows.map((clip) => (
           <li key={clip.id}>

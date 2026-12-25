@@ -160,12 +160,16 @@ export interface DeleteBatch {
   token: string;
   clip_ids: string[];
   undo_secs: number;
-  /** False: at least one is on a drive without a Recycle Bin and will be deleted for good. */
+  /** What Undo brings back: these, and the ones deleted just before. */
+  undo_count: number;
+  /** So many of those will be deleted for good: there is no Recycle Bin for them. */
+  for_good_count: number;
+  /** False: at least one will be deleted for good. */
   to_recycle_bin: boolean;
   kept: NotDeleted[];
 }
 
-/** The storage rule in figures. */
+/** The storage rule in figures. They are all about the drive that new clips go to. */
 export interface StorageOutlook {
   used_bytes: number;
   starred_bytes: number;
@@ -179,6 +183,12 @@ export interface StorageOutlook {
   /** Clips that go at the next save, because the limit is already passed. */
   over_count: number;
   over_bytes: number;
+  /** So many of those are deleted for good. */
+  over_for_good: number;
+  /** Why what goes next is deleted for good; null: it goes to the Recycle Bin. */
+  for_good: "no_bin" | "nearly_full" | null;
+  /** Clips on other drives: they stay, and do not count. */
+  elsewhere: number;
   drive: string;
   drive_free_bytes: number | null;
 }
@@ -340,6 +350,8 @@ export type RecorderUiEvent =
   | { kind: "nothing_to_save"; message: string }
   /** The storage rule removed clips after a save. */
   | { kind: "library_tidied"; receipt: TidyReceipt }
+  /** Clips that could not be deleted when the time for Undo was over: they are back. */
+  | { kind: "clips_kept"; kept: NotDeleted[] }
   | { kind: "thumbnail_ready"; clip_id: string; thumbnail_path: string }
   | {
       kind: "screenshot_saved";

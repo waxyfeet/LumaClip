@@ -35,7 +35,7 @@ LumaClip is a native Windows 11 zero-copy D3D11 + HLSL + NVENC gameplay recorder
 - **`Ctrl+C` in the Library, `Ctrl+V` in Discord**: LumaClip makes a copy that fits what your Discord takes (`10 / 20 / 25 / 50 / 100 MB`, or any size from `5` to `500 MB`), in the best picture that size can hold and never below `720` lines, and puts it on the clipboard. Or it posts to a channel of yours, with your own words and nothing added. Clips can also be dragged into any other program.
 - **A Library of evenings**: clips stand by the evening they were played, below a line of the whole session: which games, where each clip is, and what was not recorded and why. The small bars under a clip show how bright it was, in amber where it went beyond a normal screen. Several saves of one moment lie on a pile.
 - **Go through the night**: plays the clips of an evening one after the other. `&uarr;` gives a star, `Enter` keeps, `&darr;` bins, typing names. Nothing is deleted before you finish.
-- **Nothing is lost quietly**: a deleted clip can be brought back for 10 seconds, then it goes to the Recycle Bin. The storage limit takes the oldest clips without a star, also to the Recycle Bin, and says which. A clip that could not be saved waits and is tried again. One light tells what the recorder does, and the last 10 seconds can be played at any time as proof.
+- **Nothing is lost quietly**: a deleted clip can be brought back for 10 seconds, then it goes to the Recycle Bin. The storage limit takes the oldest clips without a star on the drive you record to, also to the Recycle Bin, and says which. Clips are deleted for good only where the drive has no Recycle Bin, or when the limit needs room on a drive that is nearly full, and LumaClip says so before. A clip that could not be saved waits and is tried again. One light tells what the recorder does, and the last 10 seconds can be played at any time as proof.
 
 ---
 
@@ -72,7 +72,7 @@ LumaClip is a native Windows 11 zero-copy D3D11 + HLSL + NVENC gameplay recorder
 | **Replay Ring** | Circular SSD/disk ring (or RAM ring), `15s–20m`, `3s` IDR GOP, partial-GOP flush on Save Replay |
 | **Audio Routing** | 4-track WASAPI process loopback (48 kHz stereo AAC), band-limited resampler, mute / volume / noise reduction |
 | **Storage Layout** | Flat folders under chosen root: `&lt;Root&gt;\LumaClip\Clips` &amp; `&lt;Root&gt;\LumaClip\Exports` |
-| **Library** | One SQLite file with a daily copy (the last 7); clips are ordinary MP4 files that any player opens |
+| **Library** | One SQLite file, copied on every day LumaClip runs (the last 7 days and one copy of each of the last 7 months are kept); clips are ordinary MP4 files that any player opens |
 | **Privacy &amp; Diagnostics** | Program and title lists that leave picture and sound out + redacted 1-click `.zip` report (zero usernames, webhooks, or window titles) |
 | **Distribution** | Single `LumaClipSetup.exe` bundling `LumaClip.exe` + pinned shared FFmpeg `9.1` |
 

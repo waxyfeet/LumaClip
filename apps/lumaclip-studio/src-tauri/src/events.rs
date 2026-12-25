@@ -1,5 +1,6 @@
 //! What the recorder reports, passed on: to the window, to the ear, as a balloon.
 
+use crate::commands::library::NotDeleted;
 use crate::{keys, sounds, tray, tray_menu};
 use anyhow::{Context, Result};
 use lumaclip_core::{DaemonTelemetry, RecorderState, SaveInProgress, TidyReceipt};
@@ -28,6 +29,10 @@ pub enum RecorderEventPayload {
     /// The storage rule removed clips; the receipt lists them.
     LibraryTidied {
         receipt: TidyReceipt,
+    },
+    /// Clips that could not be deleted when the time for Undo was over: they are back.
+    ClipsKept {
+        kept: Vec<NotDeleted>,
     },
     ThumbnailReady {
         clip_id: String,
@@ -158,8 +163,10 @@ fn tell_window(app: &AppHandle, event: DaemonUiEvent) {
 
 /// Title and text of the balloon for an event. `announce`: the setting for good news.
 /// What went wrong is always told: with the window closed there is no other place for it.
+/// So are clips that are gone for good.
 fn balloon_for(event: &DaemonUiEvent, status: &DaemonTelemetry, announce: bool) -> Option<(&'static str, String)> {
     match event {
+        DaemonUiEvent::LibraryTidied { receipt } => return Some(("Deleted to make room", gone_for_good(receipt)?)),
         DaemonUiEvent::PipelineError { message } => return Some(("LumaClip", message.clone())),
         DaemonUiEvent::NothingToSave { message } => return Some(("Nothing to save", message.clone())),
         _ if !announce => return None,
@@ -187,6 +194,18 @@ fn balloon_for(event: &DaemonUiEvent, status: &DaemonTelemetry, announce: bool) 
         }
         _ => return None,
     })
+}
+
+/// The clips that the storage rule could not move to the Recycle Bin. `None`: they are all
+/// in it, and the Library says so when it is looked at.
+fn gone_for_good(receipt: &TidyReceipt) -> Option<String> {
+    let mut clips = receipt.removed.iter().filter(|clip| clip.for_good);
+    let first = &clips.next()?.title;
+    let which = match clips.count() {
+        0 => format!("\"{first}\" was"),
+        more => format!("\"{first}\" and {more} more were"),
+    };
+    Some(format!("{which} deleted for good: the drive is nearly full, or has no Recycle Bin."))
 }
 
 #[cfg(test)]
@@ -234,6 +253,35 @@ mod tests {
         ] {
             assert!(balloon(&good, true).is_some());
             assert_eq!(balloon(&good, false), None);
+        }
+    }
+
+    #[test]
+    fn clips_that_are_gone_for_good_are_told_whatever_the_settings_say() {
+        let tidied = |clips: &[(&str, bool)]| DaemonUiEvent::LibraryTidied {
+            receipt: TidyReceipt {
+                removed: clips
+                    .iter()
+                    .map(|(title, for_good)| lumaclip_core::TidiedClip {
+                        id: "c".into(),
+                        title: title.to_string(),
+                        game_name: "Hades II".into(),
+                        recorded_at: Default::default(),
+                        file_size_bytes: 1,
+                        for_good: *for_good,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        };
+        let why = "deleted for good: the drive is nearly full, or has no Recycle Bin.";
+        for announce in [true, false] {
+            let one = balloon(&tidied(&[("In the bin", false), ("Boss", true)]), announce);
+            assert_eq!(one, Some(("Deleted to make room", format!("\"Boss\" was {why}"))));
+            let three = balloon(&tidied(&[("Boss", true), ("Second", true), ("Third", true)]), announce);
+            assert_eq!(three.unwrap().1, format!("\"Boss\" and 2 more were {why}"));
+            // From the Recycle Bin they can be taken back: the Library tells that later.
+            assert_eq!(balloon(&tidied(&[("In the bin", false)]), announce), None);
         }
     }
 

@@ -5,15 +5,16 @@
 // set or a clip that was deleted here while a read was open is not in its answer yet; that
 // answer is not shown, or the change would jump back for a moment.
 import {
+  confirmTidyReceipt,
   getMediaBase,
   getOfflineState,
   getStorageOutlook,
+  getTidyReceipt,
   getUnsavedRecordings,
   listClips,
   listPlaySessions,
   reconcileLibrary,
 } from "../api";
-import { withReceipt } from "../library/words";
 import type {
   ClipRecord,
   OfflineState,
@@ -26,7 +27,7 @@ import { momentOf } from "../utils/clips";
 import { refreshedMessage, summarizeOfflineClips } from "../utils/offline";
 import { clipsListed, type PendingSave } from "../utils/pendingSaves";
 import { createStore, useStore } from "./store";
-import { sentence, toast } from "./toasts";
+import { sentence, toast, toastError } from "./toasts";
 
 export * from "./clipChanges";
 
@@ -127,6 +128,8 @@ function question<T>(ask: () => Promise<T>, show: (answer: T) => void) {
 /** Asks Windows about drives, which can take many seconds with a share that is switched off. */
 const readDrives = question(getOfflineState, (now) => changeWhenNew("offline", now));
 export const readOutlook = question(getStorageOutlook, (now) => changeWhenNew("outlook", now));
+/** Also what the storage rule did while no window was open. */
+const readReceipt = question(getTidyReceipt, (now) => changeWhenNew("receipt", now));
 const readSessions = question(
   () => listPlaySessions(SESSION_DAYS),
   (now) => changeWhenNew("sessions", now)
@@ -173,6 +176,7 @@ async function readList(): Promise<ClipRecord[] | null> {
     // One question about drives at a time: with a share that is off each takes long.
     if (readDrives.nr.open === 0) void readDrives();
     void readOutlook();
+    void readReceipt();
     void readSessions();
     const made = told.made;
     try {
@@ -307,10 +311,20 @@ export function seen(ids: readonly string[]) {
   if (ids.some((id) => fresh.has(id))) change({ fresh: new Set([...fresh].filter((id) => !ids.includes(id))) });
 }
 
-export const showReceipt = (receipt: TidyReceipt) =>
-  change({ receipt: withReceipt(library.get().receipt, receipt) });
-/** The one on screen has been read; another kind may come after it. */
-export const receiptRead = () => change({ receipt: null });
+/** The receipt on screen has been read. What went since then is told next. */
+export async function receiptRead() {
+  const { receipt } = library.get();
+  try {
+    await confirmTidyReceipt(receipt?.removed.map((c) => c.id) ?? []);
+  } catch (e) {
+    toastError("LumaClip will tell you this again", e);
+    return;
+  }
+  // An answer that is still on its way is from before.
+  readReceipt.nr.shown = readReceipt.nr.asked;
+  change({ receipt: null });
+  void readReceipt();
+}
 
 /** Every change of the saves under way goes through here. */
 export function changeSaves(next: (saves: PendingSave[]) => PendingSave[]) {

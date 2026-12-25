@@ -2,7 +2,7 @@
 //! copies of the catalogue.
 
 use crate::*;
-use lumaclip_core::copies::{copies_in, is_damaged};
+use lumaclip_core::copies::{copies_in, is_damaged, CopyFile};
 use lumaclip_core::lost::{OwnFileName, UnlistedVideo};
 use lumaclip_core::HdrLightStats;
 use std::collections::{HashMap, HashSet};
@@ -403,25 +403,16 @@ pub(crate) async fn list_catalogue_copies(state: State<'_, StudioState>) -> Resu
 /// it is now is kept as a copy too.
 #[tauri::command]
 pub(crate) async fn restore_catalogue_copy(state: State<'_, StudioState>, name: String) -> Result<u32, String> {
-    let dir = state.paths.catalogue_copies_dir();
+    let paths = state.paths.clone();
     let db = Arc::clone(&state.db);
     let recorder = Arc::clone(&state.recorder);
     tokio::task::spawn_blocking(move || -> Result<u32, String> {
-        let copy = copies_in(&dir)
+        let copy = copies_in(&paths.catalogue_copies_dir())
             .into_iter()
             .find(|copy| copy.name() == name)
             .ok_or("This copy is not there any more. Choose another one.")?;
-        let mut cat = db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
-        cat.go_back_to(&copy, chrono::Local::now().naive_local()).map_err(|e| {
-            tracing::error!("Could not go back to the copy {name} of the catalogue: {e:#}");
-            if is_damaged(&e) {
-                "This copy is damaged. Nothing was changed. Choose another one.".to_string()
-            } else {
-                format!("Could not go back to this copy. Nothing was changed. ({e:#})")
-            }
-        })?;
-        let clips = cat.clip_count().map_err(|e| format!("{e:#}"))?;
-        drop(cat);
+        let clips_dir = resolve_storage_layout(&recorder.config.read().buffer.clips_dir).clips_dir;
+        let clips = go_back_to(&copy, &db, &paths.db_file, &clips_dir)?;
         tracing::info!("Went back to the copy {name} of the catalogue: {clips} clips");
         // Pictures of clips that were deleted since then are gone.
         recorder.thumbnails.request_missing();
@@ -429,6 +420,31 @@ pub(crate) async fn restore_catalogue_copy(state: State<'_, StudioState>, name: 
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Makes `copy` the catalogue, and says how many clips the Library has then: the ones whose
+/// files were deleted since the copy was made are not back.
+fn go_back_to(
+    copy: &CopyFile,
+    db: &Mutex<ClipCatalog>,
+    db_file: &Path,
+    clips_dir: &Path,
+) -> Result<u32, String> {
+    let lock = || db.lock().map_err(|_| "Catalog lock poisoned".to_string());
+    lock()?.go_back_to(copy, chrono::Local::now().naive_local()).map_err(|e| {
+        tracing::error!("Could not go back to the copy {} of the catalogue: {e:#}", copy.name());
+        if is_damaged(&e) {
+            "This copy is damaged. Nothing was changed. Choose another one.".to_string()
+        } else {
+            format!("Could not go back to this copy. Nothing was changed. ({e:#})")
+        }
+    })?;
+    // Without the lock: a drive that has gone to sleep takes seconds to answer.
+    let looked = ClipCatalog::open(db_file).and_then(|cat| cat.reconcile_missing_files(clips_dir));
+    if let Err(e) = looked {
+        tracing::warn!("Could not compare the Library with the files: {e:#}");
+    }
+    lock()?.clip_count().map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(test)]
@@ -570,6 +586,26 @@ mod tests {
         assert!(ask(&["here", "unknown"]).is_err());
         assert!(ask(&["../here"]).is_err());
         assert!(ask(&[]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_brings_back_the_clips_that_have_a_file() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_back_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("clips.db");
+        let cat = ClipCatalog::open(&db_file).unwrap();
+        for id in ["here", "deleted", "away"] {
+            let file = if id == "away" { dir.join("moved").join("a.mp4") } else { dir.join(format!("{id}.mp4")) };
+            cat.insert_clip(&ClipRecord { id: id.into(), file_path: file, ..Default::default() }).unwrap();
+        }
+        std::fs::write(dir.join("here.mp4"), "video").unwrap();
+        let copy = cat.copy_to(&dir.join("copies"), chrono::NaiveDateTime::default()).unwrap();
+        assert_eq!(copy.clips().unwrap(), 3);
+        let db = Mutex::new(cat);
+        assert_eq!(go_back_to(&copy, &db, &db_file, &dir), Ok(2));
+        assert!(db.lock().unwrap().get_clip("deleted").unwrap().is_none());
+        drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

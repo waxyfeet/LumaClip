@@ -295,19 +295,22 @@ impl ClipCatalog {
             }));
         }
         let mut given = Vec::new();
+        // The storage rule spares what has just come back.
+        let now = Utc::now().to_rfc3339();
         for &(o, v) in &pairs {
             if pairs.iter().filter(|(other_o, other_v)| *other_o == o || *other_v == v).count() > 1 {
                 continue;
             }
             let (orphan, video) = (&orphans[o], &videos[v]);
             let changed = self.conn.execute(
-                "UPDATE clips SET file_path = ?3, title = COALESCE(?4, title), missing_since = NULL
-                 WHERE id = ?1 AND file_path = ?2 AND trashed_at IS NULL",
+                "UPDATE clips SET file_path = ?3, title = COALESCE(?4, title), missing_since = NULL,
+                 taken_back_at = ?5 WHERE id = ?1 AND file_path = ?2 AND trashed_at IS NULL",
                 params![
                     orphan.id,
                     orphan.file_path.to_string_lossy(),
                     video.path.to_string_lossy(),
                     orphan.title_from(&video.path),
+                    now,
                 ],
             )?;
             if changed > 0 {
@@ -368,7 +371,7 @@ fn find_box(file: &mut File, from: u64, to: u64, name: &[u8; 4]) -> Option<(u64,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ClipRecord;
+    use crate::{ClipRecord, TidyRules};
 
     /// A clips folder of its own, and a catalogue.
     struct Library {
@@ -473,6 +476,32 @@ mod tests {
             names.sort();
             names
         }
+    }
+
+    /// As after a new drive: the folder of the older clips was moved into the clips folder,
+    /// and "Look for lost clips" finds it.
+    #[test]
+    fn a_clip_that_has_its_file_again_is_not_the_first_to_go() {
+        let lib = Library::new("spared");
+        lib.clip("old", "old drive/old.mp4", "Old", 60_000, 500);
+        lib.set("old", "created_at");
+        lib.clip("just-saved", "Clips/new.mp4", "New", 30_000, 900);
+        // As large as the limit by itself.
+        lib.cat
+            .conn
+            .execute_batch(
+                "UPDATE clips SET starred = 0;
+                 UPDATE clips SET file_size_bytes = 1 << 30 WHERE id = 'just-saved';",
+            )
+            .unwrap();
+        std::fs::rename(lib.path("old drive"), lib.path("Clips/old drive")).unwrap();
+        let clips_dir = lib.path("Clips");
+        let videos = lib.cat.unlisted_videos(&clips_dir).unwrap();
+        assert_eq!(lib.cat.reattach_videos(&videos).unwrap()[0].0, "old");
+        let rules =
+            TidyRules { max_gb: 1, keep: &|id| id == "just-saved", clips_dir: &clips_dir, now: Utc::now() };
+        let receipt = lib.cat.tidy(&rules, &mut |file| panic!("{}", file.display())).unwrap();
+        assert!(receipt.over_bytes > 0, "over the limit, and still it stays");
     }
 
     const AUTOMATIC: &str = "Hades II — Mar 14 20:11";

@@ -261,7 +261,7 @@ export const ROWS = [
     id: "limit",
     part: "storage",
     name: "Use at most",
-    note: "Above it, the oldest clips without a star go to the Recycle Bin",
+    note: "Above it, the oldest clips without a star make room for new ones",
     words: "storage limit cap gb space room full delete clean disk",
     fields: ["buffer.max_unstarred_storage_gb"],
     normal: "50 GB",

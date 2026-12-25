@@ -3,7 +3,7 @@
 use crate::db::SCHEMA_VERSION;
 use crate::ClipCatalog;
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Utc};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use std::fs::File;
@@ -20,7 +20,7 @@ const COPY_NAME: &str = "clips-%Y-%m-%d_%H-%M-%S.db";
 const DAMAGED_NAME: &str = "clips.damaged-%Y-%m-%d_%H-%M-%S.db";
 
 /// The files of a catalogue: two that SQLite keeps next to it, and the catalogue itself.
-const PARTS: [&str; 3] = ["-wal", "-shm", ""];
+pub(crate) const PARTS: [&str; 3] = ["-wal", "-shm", ""];
 
 /// What Windows says about a place on the disk that cannot be read any more:
 /// ERROR_CRC and ERROR_FILE_CORRUPT.
@@ -141,7 +141,7 @@ impl CopyFile {
         std::fs::copy(&self.path, &unfinished)?;
         std::fs::rename(&unfinished, db_file)?;
         let catalog = ClipCatalog::open(db_file)?;
-        catalog.call_off_deletes()?;
+        catalog.settle_after_copy(Utc::now())?;
         Ok(catalog)
     }
 
@@ -237,7 +237,7 @@ impl ClipCatalog {
         let work = with_suffix(&copy.path, ".tmp");
         std::fs::copy(&copy.path, &work)?;
         let done = Self::open_checked(&work, &mut Vec::new()).and_then(|source| {
-            source.call_off_deletes()?;
+            source.settle_after_copy(Utc::now())?;
             self.copy_to(copy.path.parent().unwrap_or(Path::new("")), now)?;
             match Backup::new(&source.conn, &mut self.conn)?.step(-1)? {
                 StepResult::Done => Ok(()),
@@ -256,7 +256,7 @@ impl ClipCatalog {
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();
     path.push(suffix);
     path.into()
@@ -273,7 +273,7 @@ fn count_clips(conn: &Connection) -> rusqlite::Result<u32> {
 }
 
 /// Whether every page of the file is what it should be.
-fn check(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn check(conn: &Connection) -> rusqlite::Result<()> {
     let answer: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     // Damage to the file comes first and has this heading. The other answers are about values
     // that do not belong in their column: those keep nobody from reading the rest.
@@ -293,13 +293,13 @@ fn read_ahead(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::ClipRecord;
+    use crate::{ClipRecord, TidyRules};
     use std::io::{Seek, SeekFrom, Write};
 
     /// A folder of its own with a catalogue and copies.
-    struct Place(PathBuf);
+    pub(crate) struct Place(pub(crate) PathBuf);
 
     impl Drop for Place {
         fn drop(&mut self) {
@@ -308,13 +308,13 @@ mod tests {
     }
 
     impl Place {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("lumaclip_copies_{label}_{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
 
-        fn db_file(&self) -> PathBuf {
+        pub(crate) fn db_file(&self) -> PathBuf {
             self.0.join("clips.db")
         }
 
@@ -323,7 +323,7 @@ mod tests {
         }
 
         /// The names of all files next to the catalogue, or in the folder of the copies.
-        fn files(&self, dir: &Path) -> Vec<String> {
+        pub(crate) fn files(&self, dir: &Path) -> Vec<String> {
             let mut names: Vec<String> = std::fs::read_dir(dir)
                 .unwrap()
                 .flatten()
@@ -339,7 +339,7 @@ mod tests {
         NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()
     }
 
-    fn add_clips(cat: &ClipCatalog, ids: std::ops::Range<u32>) {
+    pub(crate) fn add_clips(cat: &ClipCatalog, ids: std::ops::Range<u32>) {
         for id in ids {
             let clip = ClipRecord {
                 id: format!("clip-{id}"),
@@ -658,7 +658,7 @@ mod tests {
         add_clips(&cat, 0..5);
         let now = Local::now().to_utc();
         let taken_out = [("clip-1".to_string(), false), ("clip-2".to_string(), true)];
-        assert_eq!(cat.begin_delete("evening", &taken_out, now).unwrap().len(), 2);
+        assert_eq!(cat.begin_delete("evening", &taken_out, now).unwrap().taken_out.len(), 2);
         let copy = cat.copy_to(&place.copies(), at("2026-03-13 20:11")).unwrap();
         let waiting = |cat: &ClipCatalog| -> i64 {
             let sql = "SELECT COUNT(*) FROM clips WHERE trash_batch IS NOT NULL";
@@ -673,6 +673,39 @@ mod tests {
         put_aside(&place.db_file(), at("2026-03-15 08:00")).unwrap();
         let cat = copy.put_in_place(&place.db_file()).unwrap();
         assert_eq!((waiting(&cat), cat.clip_count().unwrap()), (0, 5));
+    }
+
+    #[test]
+    fn going_back_to_a_copy_does_not_cost_the_clips_that_got_a_star_since() {
+        let place = Place::new("stars");
+        let mut cat = ClipCatalog::open(&place.db_file()).unwrap();
+        let now = Utc::now();
+        for (id, days) in [("starred-since", 40), ("just-saved", 0)] {
+            let file = place.0.join(format!("{id}.mp4"));
+            std::fs::write(&file, "video").unwrap();
+            let clip = ClipRecord {
+                id: id.into(),
+                file_path: file,
+                file_size_bytes: 700 << 20,
+                created_at: now - chrono::TimeDelta::days(days),
+                ..Default::default()
+            };
+            cat.insert_clip(&clip).unwrap();
+        }
+        let copy = cat.copy_to(&place.copies(), at("2026-03-13 20:11")).unwrap();
+        cat.set_starred(&["starred-since".into()], true).unwrap();
+        let next_save = |cat: &ClipCatalog| {
+            let rules = TidyRules { max_gb: 1, keep: &|id| id == "just-saved", clips_dir: &place.0, now };
+            cat.tidy(&rules, &mut |file| panic!("{}", file.display())).unwrap().over_bytes
+        };
+        assert_eq!(next_save(&cat), 0);
+        cat.go_back_to(&copy, at("2026-03-14 20:11")).unwrap();
+        assert!(next_save(&cat) > 0, "over the limit, and still nothing goes");
+
+        // And when the copy takes the place of a catalogue that was damaged.
+        drop(cat);
+        put_aside(&place.db_file(), at("2026-03-15 08:00")).unwrap();
+        assert!(next_save(&copy.put_in_place(&place.db_file()).unwrap()) > 0);
     }
 
     #[test]

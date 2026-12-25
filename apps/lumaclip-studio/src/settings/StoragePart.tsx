@@ -2,14 +2,13 @@ import { useEffect, useState } from "react";
 import { getStorageOutlook, openClipsFolder, pickFolder } from "../api";
 import { config } from "../state/config";
 import type { StorageOutlook } from "../types";
-import { about, count } from "../utils/format";
 import { roughSize } from "../utils/recording";
 import { PathField, pathProblem } from "./controls";
 import { EarlierRow, LostRow, WaitingRow } from "./BackAgain";
 import { useForm } from "./form";
 import { OwnNumber } from "./OwnNumber";
 import { Part, Row } from "./Row";
-import { clipsRoot } from "./words";
+import { clipsRoot, limitText } from "./words";
 
 const NO_LIMIT = 0;
 const MAX_LIMIT_GB = 2000;
@@ -18,16 +17,17 @@ const MAX_LIMIT_GB = 2000;
 const TYPING_MS = 250;
 
 /**
- * What a limit would mean; null while that is being worked out. Asked again when `folder`,
- * the saved one, is another: the free space is that of its drive.
+ * What a limit would mean on the drive of this clips folder; null while that is being
+ * worked out. A folder that cannot be right yet: on the drive of the one that is saved.
  */
-export function useOutlook(capGb: number, folder = ""): StorageOutlook | null {
+export function useOutlook(capGb: number, clipsDir: string): StorageOutlook | null {
+  const folder = pathProblem(clipsDir, false) ? null : clipsDir;
   const [outlook, setOutlook] = useState<StorageOutlook | null>(null);
   useEffect(() => {
     let gone = false;
     const timer = window.setTimeout(
       () =>
-        void getStorageOutlook(capGb)
+        void getStorageOutlook(capGb, folder)
           .then((now) => !gone && setOutlook(now))
           .catch(console.error),
       // The first answer is not waited for.
@@ -41,25 +41,10 @@ export function useOutlook(capGb: number, folder = ""): StorageOutlook | null {
   return outlook;
 }
 
-/** "38 GB used, room for about 40 more", or what a lower limit costs. */
-export function limitText(outlook: StorageOutlook): string {
-  const used = `${roughSize(outlook.used_bytes)} used${
-    outlook.starred_bytes > 0 ? `, and ${roughSize(outlook.starred_bytes)} by starred clips, which never go and do not count` : ""
-  }`;
-  if (outlook.cap_bytes === 0) return `${used}. Nothing is deleted by itself`;
-  if (outlook.over_count > 0) {
-    return `${count(outlook.over_count, "clip")} (${roughSize(outlook.over_bytes)}) would go to the Recycle Bin with the next clip you save. ${roughSize(outlook.used_bytes)} used now`;
-  }
-  if (outlook.room_for === null) return used;
-  return outlook.room_for > 0
-    ? `${roughSize(outlook.used_bytes)} used, room for about ${about(outlook.room_for).toLocaleString("en")} more. Then the oldest without a star goes`
-    : `${used}. The oldest clip without a star goes with the next one`;
-}
-
 export function StoragePart() {
   const { draft, change } = useForm();
   const limit = draft.buffer.max_unstarred_storage_gb;
-  const outlook = useOutlook(limit);
+  const outlook = useOutlook(limit, draft.buffer.clips_dir);
 
   return (
     <Part id="storage">

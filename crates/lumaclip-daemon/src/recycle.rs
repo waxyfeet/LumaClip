@@ -213,10 +213,14 @@ fn read_number(hive: HKEY, key: &str, name: PCWSTR) -> Option<u32> {
     answer.is_ok().then_some(number)
 }
 
-/// `path` as the shell takes it: ended with a zero, and without the `\\?\` that it does not
-/// understand in front of a drive letter.
-fn for_the_shell(path: &Path) -> Vec<u16> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+/// `path` as the shell takes it: ended with a zero, with `\` where somebody wrote "D:/Clips"
+/// (the rest of Windows understands that, the shell does not), and without the `\\?\` that
+/// it does not understand in front of a drive letter.
+pub fn for_the_shell(path: &Path) -> Vec<u16> {
+    const SLASH: u16 = b'/' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let wide: Vec<u16> =
+        path.as_os_str().encode_wide().map(|c| if c == SLASH { BACKSLASH } else { c }).collect();
     let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
     let plain = match wide.strip_prefix(prefix.as_slice()) {
         Some(rest) if rest.get(1) == Some(&u16::from(b':')) => rest,
@@ -468,6 +472,15 @@ pub fn delete_for_good(path: &Path) -> Result<Removal> {
 /// takes as much room as before, and the next recording needs it.
 const NEARLY_FULL: u64 = 10 << 30;
 
+/// Why the storage rule deletes a file for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForGood {
+    /// There is no Recycle Bin for it.
+    NoBin,
+    /// The drive is nearly full.
+    NearlyFull,
+}
+
 /// How long to wait before each new try when another program has the file open: a virus
 /// scanner, or a picture that is being made of it, lets go soon.
 const PATIENCE: [Duration; 3] =
@@ -483,13 +496,18 @@ pub fn remove_as_told(path: &Path, for_good: bool) -> Result<bool> {
 /// Bin: for good only when there is no bin for it or the drive is nearly full.
 pub fn remove_by_the_rule(path: &Path) -> Result<bool> {
     let free = path.parent().and_then(free_space_bytes);
-    let use_bin = rule_uses_the_bin(free, has_recycle_bin(path));
+    let use_bin = rule_deletes_for_good(free, has_recycle_bin(path)).is_none();
     remove(path, use_bin, true, &mut to_recycle_bin, &mut delete_for_good)
 }
 
-/// `free`: `None` when it cannot be told, which is no reason to delete anything for good.
-fn rule_uses_the_bin(free: Option<u64>, has_bin: bool) -> bool {
-    has_bin && free.is_none_or(|free| free >= NEARLY_FULL)
+/// Whether the storage rule deletes a file for good, and why. `None`: it goes to the
+/// Recycle Bin. `free`: what is free on its drive then; `None` when that cannot be told,
+/// which is no reason to delete anything for good.
+pub fn rule_deletes_for_good(free: Option<u64>, has_bin: bool) -> Option<ForGood> {
+    if !has_bin {
+        return Some(ForGood::NoBin);
+    }
+    free.is_some_and(|free| free < NEARLY_FULL).then_some(ForGood::NearlyFull)
 }
 
 fn remove(
@@ -563,6 +581,19 @@ mod tests {
         assert_eq!(what_became_of_it(performed, answer, is_there(&file)), Err(NotRemoved::NoRecycleBin));
     }
 
+    /// The listener stops the delete, as in the test above.
+    #[test]
+    fn a_folder_that_was_written_with_other_slashes_is_the_same_one() {
+        let dir = TestDir::new();
+        let file = dir.file("clip.mp4");
+        let written = Path::new(&dir.0.to_string_lossy().replace('\\', "/")).join("clip.mp4");
+        let (performed, answer) = ask_windows(&written, FOF_NO_UI).unwrap();
+        assert!(answer.was_for_good, "Windows did not find it: {performed:?}");
+        assert!(file.exists());
+        assert_eq!(for_the_shell(&written), for_the_shell(&file));
+        assert!(Drive::of(Path::new("//no-such-server-lumaclip/share/clip.mp4")).is_none());
+    }
+
     #[test]
     fn what_became_of_a_file_is_told_from_where_it_is() {
         let went = Answer { ended: Some(S_OK), is_in_the_bin: true, was_for_good: false };
@@ -612,6 +643,9 @@ mod tests {
     fn windows_knows_the_drive_of_a_file() {
         let dir = TestDir::new();
         let drive = Drive::of(&dir.file("clip.mp4")).expect("the drive of the folder for temporary files");
+        // Asked before the first clip: there is no folder yet.
+        let not_yet = Drive::of(&dir.0.join("LumaClip").join("Clips")).unwrap();
+        assert_eq!((&not_yet.id, not_yet.is_a_disk), (&drive.id, drive.is_a_disk));
         assert!(drive.id.starts_with('{') && drive.id.ends_with('}'), "{}", drive.id);
         assert_eq!(drive.id.len(), 38);
         assert!(drive.bytes > 0);
@@ -622,13 +656,13 @@ mod tests {
 
     #[test]
     fn the_storage_rule_uses_the_bin_unless_there_is_none_or_no_room() {
-        for (free, has_bin, uses_it) in [
-            (Some(NEARLY_FULL), true, true),
-            (Some(NEARLY_FULL - 1), true, false),
-            (Some(NEARLY_FULL), false, false),
-            (None, true, true),
+        for (free, has_bin, for_good) in [
+            (Some(NEARLY_FULL), true, None),
+            (Some(NEARLY_FULL - 1), true, Some(ForGood::NearlyFull)),
+            (Some(NEARLY_FULL), false, Some(ForGood::NoBin)),
+            (None, true, None),
         ] {
-            assert_eq!(rule_uses_the_bin(free, has_bin), uses_it, "{free:?}, {has_bin}");
+            assert_eq!(rule_deletes_for_good(free, has_bin), for_good, "{free:?}, {has_bin}");
         }
     }
 

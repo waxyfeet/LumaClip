@@ -75,7 +75,15 @@ beforeEach(() => {
   page.answers = {
     list_clips: () => m.library.get().clips,
     get_offline_state: () => m.library.get().offline,
-    delete_clips: ({ clipIds }) => ({ token: "t", clip_ids: clipIds, undo_secs: 10, to_recycle_bin: true, kept: [] }),
+    delete_clips: ({ clipIds }) => ({
+      token: "t",
+      clip_ids: clipIds,
+      undo_secs: 10,
+      undo_count: clipIds.length,
+      for_good_count: 0,
+      to_recycle_bin: true,
+      kept: [],
+    }),
     plan_discord_lengths: ({ seconds }) =>
       seconds.map((secs) => ({ secs, width: 1280, height: 720, fps: 60, estimated_size_bytes: 1000, fits: true, soft: false })),
   };

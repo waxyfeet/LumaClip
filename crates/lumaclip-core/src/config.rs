@@ -463,6 +463,8 @@ pub fn names_program(entry: &str, exe_name: &str) -> bool {
 
 pub const MIN_REPLAY_DURATION_SECS: u32 = 15;
 pub const MAX_REPLAY_DURATION_SECS: u32 = 1200; // 20 minutes
+/// The storage limit of a computer that has no clips yet.
+pub const USUAL_STORAGE_LIMIT_GB: u32 = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BufferConfig {
@@ -473,7 +475,8 @@ pub struct BufferConfig {
     pub ring_dir: Option<PathBuf>,
     /// Output folder where saved `.mp4` clips are written.
     pub clips_dir: PathBuf,
-    /// Optional storage cap in GB for unstarred raw replays (`0` = unlimited).
+    /// The most that clips without a star may take on the drive of `clips_dir`, in GB
+    /// (`0` = no limit).
     pub max_unstarred_storage_gb: u32,
 }
 
@@ -484,7 +487,7 @@ impl BufferConfig {
             replay_duration_secs: 120,
             ring_dir: None,
             clips_dir,
-            max_unstarred_storage_gb: 50,
+            max_unstarred_storage_gb: USUAL_STORAGE_LIMIT_GB,
         }
     }
 
@@ -762,9 +765,20 @@ pub struct ConfigLoad {
     pub notes: Vec<String>,
     /// `true` when a damaged `config.toml` was replaced with defaults.
     pub config_was_reset: bool,
+    /// Nobody has chosen these settings: there was no file, or a damaged one. They have no
+    /// storage limit until somebody has looked whether there are clips.
+    pub is_new: bool,
 }
 
 impl AppConfig {
+    /// For a settings file that is not there, or no longer. Without a storage limit: this
+    /// may be a computer full of clips, and a limit that nobody chose must not delete any.
+    fn for_a_new_file(clips_dir: PathBuf) -> Self {
+        let mut cfg = Self::default_with_clips_dir(clips_dir);
+        cfg.buffer.max_unstarred_storage_gb = 0;
+        cfg
+    }
+
     pub fn default_with_clips_dir(clips_dir: PathBuf) -> Self {
         Self {
             video: VideoConfig::default(),
@@ -798,7 +812,7 @@ impl AppConfig {
             toml::from_str::<Self>(&text)
                 .with_context(|| format!("Failed to parse config at {}", path.display()))?
         } else {
-            let cfg = Self::default_with_clips_dir(default_clips_dir);
+            let cfg = Self::for_a_new_file(default_clips_dir);
             cfg.save(path)?;
             cfg
         };
@@ -820,6 +834,7 @@ impl AppConfig {
     pub fn load_or_recover(path: &Path, default_clips_dir: PathBuf) -> Result<ConfigLoad> {
         let mut notes = Vec::new();
         let mut config_was_reset = false;
+        let mut is_new = false;
 
         let config = if path.exists() {
             let bytes = std::fs::read(path)
@@ -854,13 +869,15 @@ impl AppConfig {
                         backup.display()
                     ));
                     config_was_reset = true;
-                    let cfg = Self::default_with_clips_dir(default_clips_dir);
+                    is_new = true;
+                    let cfg = Self::for_a_new_file(default_clips_dir);
                     cfg.save(path)?;
                     cfg
                 }
             }
         } else {
-            let cfg = Self::default_with_clips_dir(default_clips_dir);
+            is_new = true;
+            let cfg = Self::for_a_new_file(default_clips_dir);
             cfg.save(path)?;
             cfg
         };
@@ -880,6 +897,7 @@ impl AppConfig {
             config,
             notes,
             config_was_reset,
+            is_new,
         })
     }
 
@@ -942,7 +960,7 @@ impl AppConfig {
                 true,
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (Self::default_with_clips_dir(default_clips_dir), false)
+                (Self::for_a_new_file(default_clips_dir), false)
             }
             Err(e) => {
                 return Err(e)
@@ -1323,6 +1341,41 @@ mod tests {
         std::fs::write(&cfg_path, [0xFFu8, 0xFE, 0x00, 0xC3, 0x28]).unwrap();
         let binary = AppConfig::load_or_recover(&cfg_path, clips).unwrap();
         assert!(binary.config_was_reset);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_settings_file_that_nobody_chose_has_no_storage_limit() {
+        let root = temp_root("new");
+        let (file, clips) = (root.join("config.toml"), root.join("Clips"));
+        let limit = |cfg: AppConfig| cfg.buffer.max_unstarred_storage_gb;
+        let on_disk = || limit(toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap());
+
+        // No file: at the start, and when it goes away while LumaClip runs.
+        let started = AppConfig::load_or_recover(&file, clips.clone()).unwrap();
+        assert_eq!((started.is_new, limit(started.config), on_disk()), (true, 0, 0));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!((limit(AppConfig::load_or_create(&file, clips.clone()).unwrap()), on_disk()), (0, 0));
+        std::fs::remove_file(&file).unwrap();
+        AppConfig::update_on_disk(&file, clips.clone(), |cfg| {
+            cfg.onboarding_completed = true;
+            true
+        })
+        .unwrap();
+        assert_eq!(on_disk(), 0);
+
+        // The limit that somebody chose stays, until the file is damaged.
+        AppConfig::update_on_disk(&file, clips.clone(), |cfg| {
+            cfg.buffer.max_unstarred_storage_gb = 200;
+            true
+        })
+        .unwrap();
+        let chosen = AppConfig::load_or_recover(&file, clips.clone()).unwrap();
+        assert_eq!((chosen.is_new, limit(chosen.config)), (false, 200));
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, good.replace("fps = 60", "fps = 6o")).unwrap();
+        let reset = AppConfig::load_or_recover(&file, clips).unwrap();
+        assert_eq!((reset.is_new, limit(reset.config), on_disk()), (true, 0, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 

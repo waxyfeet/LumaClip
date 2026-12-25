@@ -159,7 +159,7 @@ fn main() {
 
     // What the user has to be told, once everything runs.
     let mut notes: Vec<String> = Vec::new();
-    let config = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
+    let (mut config, is_new) = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
     {
         Ok(loaded) => {
             for note in &loaded.notes {
@@ -170,7 +170,7 @@ fn main() {
             if loaded.config_was_reset {
                 notes.extend(loaded.notes);
             }
-            loaded.config
+            (loaded.config, loaded.is_new)
         }
         Err(e) => {
             show_fatal_error(&format!(
@@ -181,7 +181,7 @@ fn main() {
         }
     };
 
-    let db = match catalogue_copy::open_or_recover(&paths) {
+    let db = match catalogue_copy::open_or_recover(&paths, is_new.then_some(&mut config)) {
         Ok((catalog, about_it)) => {
             for note in &about_it {
                 tracing::warn!("Clip catalogue: {note}");
@@ -337,6 +337,8 @@ fn main() {
             commands::library::delete_clips,
             commands::library::undo_delete,
             commands::library::get_storage_outlook,
+            commands::library::get_tidy_receipt,
+            commands::library::confirm_tidy_receipt,
             commands::extras::list_play_sessions,
             commands::extras::start_drag_out,
             commands::extras::copy_clip_files,

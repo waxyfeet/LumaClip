@@ -336,9 +336,30 @@ pub struct TidyRules<'a> {
     /// Clips that stay whatever happens: the one just saved (every part of it, when a
     /// recording was saved in parts), and those in use ([`ClipsInUse`]).
     pub keep: &'a dyn Fn(&str) -> bool,
-    /// Where clips are saved: a clip that was moved there by hand is found again.
+    /// Where clips are saved. The rule is about the drive that this folder is on. A clip
+    /// that was moved into it by hand is found again.
     pub clips_dir: &'a Path,
     pub now: DateTime<Utc>,
+}
+
+/// Whether two files or folders are on the same drive or network share, by the way they are
+/// written: `D:\`, `d:/` and `\\?\D:\` are the same one. Nothing is asked of Windows, so
+/// this also works for a drive that is away.
+pub fn on_same_drive(a: &Path, b: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let drive = |path: &Path| {
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return None;
+        };
+        Some(match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter).to_lowercase().to_string(),
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                format!("{}\\{}", server.to_string_lossy(), share.to_string_lossy()).to_lowercase()
+            }
+            _ => prefix.as_os_str().to_string_lossy().to_lowercase(),
+        })
+    };
+    drive(a).is_some_and(|a| drive(b) == Some(a))
 }
 
 /// What the storage rule goes by, of one clip in the library
@@ -373,6 +394,9 @@ pub struct StorageFigures {
     /// The clips that go at the next save because the limit is passed already.
     pub over_count: u32,
     pub over_bytes: u64,
+    /// The files of those clips and their sizes, in the order in which they go. When the
+    /// limit is not passed: the one that goes first when it is.
+    pub going: Vec<(PathBuf, u64)>,
 }
 
 /// The storage rule leaves a clip alone for this long after it was made, and after it came
@@ -403,8 +427,9 @@ fn may_go(clips: &[StoredClip], now: DateTime<Utc>) -> Vec<&StoredClip> {
     old
 }
 
-/// What the storage rule would do with a limit of `max_gb`. `clips`: the ones whose place
-/// can be reached, because the rule neither counts nor takes any other.
+/// What the storage rule would do with a limit of `max_gb`. `clips`: the ones on the drive
+/// that new clips go to ([`on_same_drive`]) whose place can be reached, because the rule
+/// neither counts nor takes any other.
 pub fn storage_outlook(clips: &[StoredClip], max_gb: u32, now: DateTime<Utc>) -> StorageFigures {
     let taken_by = |starred: bool| -> u64 {
         clips.iter().filter(|c| c.starred == starred).map(|c| c.file_size_bytes).sum()
@@ -436,10 +461,14 @@ pub fn storage_outlook(clips: &[StoredClip], max_gb: u32, now: DateTime<Utc>) ->
             figures.next_ids.push(clip.id.clone());
             figures.next_bytes += clip.file_size_bytes;
         }
-        if left > figures.cap_bytes {
+        let goes_at_once = left > figures.cap_bytes;
+        if goes_at_once {
             left = left.saturating_sub(clip.file_size_bytes);
             figures.over_count += 1;
             figures.over_bytes += clip.file_size_bytes;
+        }
+        if goes_at_once || figures.going.is_empty() {
+            figures.going.push((clip.file_path.clone(), clip.file_size_bytes));
         }
     }
     figures
@@ -599,6 +628,17 @@ pub struct KeptClip {
     pub reason: String,
 }
 
+/// What [`ClipCatalog::begin_delete`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteBegun {
+    /// The clips that are out of the library now.
+    pub taken_out: Vec<String>,
+    /// What Undo brings back: these, and the ones of the deletes just before.
+    pub undo_count: u32,
+    /// So many of those are to be deleted for good.
+    pub for_good_count: u32,
+}
+
 /// What [`ClipCatalog::finish_deletes`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeletesFinished {
@@ -626,6 +666,17 @@ impl Reconciled {
     pub fn changed_the_library(&self) -> bool {
         self.missing + self.came_back.len() > 0
     }
+}
+
+/// Who removes the file of a clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By<'a> {
+    /// The user, with a delete that waits in this batch.
+    Batch(&'a str),
+    /// The user, at once.
+    TheUser,
+    /// The storage rule. What it did is noted for the user.
+    TheRule,
 }
 
 /// What became of a clip whose file was to be removed.
@@ -849,6 +900,7 @@ impl ClipCatalog {
                 ALTER TABLE clips ADD COLUMN trashed_at TEXT;
                 ALTER TABLE clips ADD COLUMN trash_batch TEXT;
                 ALTER TABLE clips ADD COLUMN trash_for_good INTEGER;
+                ALTER TABLE clips ADD COLUMN tidied_for_good INTEGER;
                 ALTER TABLE clips ADD COLUMN taken_back_at TEXT;
                 ALTER TABLE clips ADD COLUMN edit_json TEXT;
                 CREATE TABLE IF NOT EXISTS play_sessions (
@@ -893,8 +945,8 @@ impl ClipCatalog {
         "(trash_batch IS NOT NULL OR (trashed_at IS NULL AND missing_since IS NULL))";
 
     /// Makes a hidden row a clip in the library again.
-    const SHOW_AGAIN: &'static str =
-        "trashed_at = NULL, trash_batch = NULL, trash_for_good = NULL, missing_since = NULL";
+    const SHOW_AGAIN: &'static str = "trashed_at = NULL, trash_batch = NULL, trash_for_good = NULL, \
+         tidied_for_good = NULL, missing_since = NULL";
 
     /// Runs `write` so that what it commits is on the disk when this returns. Otherwise the
     /// last commits can be gone after a power cut. That is no loss for most of them; it is
@@ -1470,7 +1522,8 @@ impl ClipCatalog {
     /// there is hidden, with everything that belongs to it, and is there again as soon as
     /// its file is: restored from the Recycle Bin, moved back, or on the card that was in
     /// the reader before this one. A clip that has been hidden for [`REMEMBERED_DAYS`] is
-    /// forgotten. Nothing is concluded about a place that cannot be reached.
+    /// forgotten, unless the storage rule took it and nobody has read that yet. Nothing is
+    /// concluded about a place that cannot be reached.
     ///
     /// `clips_dir`: where files that were renamed or moved in Explorer are looked for.
     pub fn reconcile_missing_files(&self, clips_dir: &Path) -> Result<Reconciled> {
@@ -1492,12 +1545,13 @@ impl ClipCatalog {
             hidden: bool,
             /// Since when; `None` also when that cannot be read.
             since: Option<DateTime<Utc>>,
+            is_news: bool,
         }
         // Not the ones that Undo can still bring back: their files are where they were, and
         // [`Self::finish_deletes`] deals with them.
         let mut stmt = self.conn.prepare(
-            "SELECT id, file_path, COALESCE(missing_since, trashed_at), file_size_bytes FROM clips \
-             WHERE trash_batch IS NULL",
+            "SELECT id, file_path, COALESCE(missing_since, trashed_at), file_size_bytes, \
+             tidied_for_good IS NOT NULL FROM clips WHERE trash_batch IS NULL",
         )?;
         let rows: Vec<Row> = stmt
             .query_map([], |r| {
@@ -1508,6 +1562,7 @@ impl ClipCatalog {
                     bytes: r.get(3)?,
                     hidden: since.is_some(),
                     since: Self::optional_time(since),
+                    is_news: r.get(4)?,
                 })
             })?
             .collect::<std::result::Result<_, _>>()?;
@@ -1539,7 +1594,8 @@ impl ClipCatalog {
                 }
                 continue;
             }
-            let long_gone = row.since.is_some_and(|t| now - t > chrono::Duration::days(REMEMBERED_DAYS));
+            let long_gone = !row.is_news
+                && row.since.is_some_and(|t| now - t > chrono::Duration::days(REMEMBERED_DAYS));
             // The folder is asked once more after the miss, and Windows is asked, not the
             // answer from above: a drive that goes away between the two questions makes
             // every file on it look deleted.
@@ -1619,12 +1675,8 @@ impl ClipCatalog {
                 Ok(0) => {}
                 Ok(found) => {
                     tracing::info!("Found under another name: the files of {found} clip(s)");
-                    let is_back = format!(
-                        "UPDATE clips SET taken_back_at = ?2 WHERE id = ?1 AND {}",
-                        Self::IN_LIBRARY
-                    );
                     for (id, _) in still_missing {
-                        if self.conn.execute(&is_back, params![id, now.to_rfc3339()])? > 0 {
+                        if self.is_in_library(&id)? {
                             done.came_back.push(id);
                         }
                     }
@@ -1677,14 +1729,17 @@ impl ClipCatalog {
     /// delete. [`Self::undo_delete`] takes it back, [`Self::finish_deletes`] completes it.
     ///
     /// `clips`: ids, each with whether the user is told that the file will be deleted for
-    /// good because its drive has no Recycle Bin. `batch` names them all together. Returns
-    /// the clips that were taken out; one that is not in the library any more is not.
+    /// good because its drive has no Recycle Bin. `batch` names them all together. A clip
+    /// that is not in the library any more is not taken out.
+    ///
+    /// The user has one Undo for everything he has deleted in the last seconds. So earlier
+    /// deletes whose time is not over become a part of this one and wait as long as it does.
     pub fn begin_delete(
         &self,
         batch: &str,
         clips: &[(String, bool)],
         now: DateTime<Utc>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<DeleteBegun> {
         let tx = ImmediateTxGuard::begin(&self.conn)?;
         let mut taken_out = Vec::with_capacity(clips.len());
         for (id, for_good) in clips {
@@ -1700,8 +1755,29 @@ impl ClipCatalog {
                 taken_out.push(id.clone());
             }
         }
+        if !taken_out.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT trash_batch, trashed_at FROM clips WHERE trash_batch <> ?1")?;
+            let earlier: Vec<(String, Option<String>)> = stmt
+                .query_map(params![batch], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            for (other, trashed_at) in earlier {
+                if !undo_is_over(Self::optional_time(trashed_at), now) {
+                    self.conn.execute(
+                        "UPDATE clips SET trash_batch = ?2, trashed_at = ?3 WHERE trash_batch = ?1",
+                        params![other, batch, now.to_rfc3339()],
+                    )?;
+                }
+            }
+        }
+        let (undo_count, for_good_count) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(trash_for_good), 0) FROM clips WHERE trash_batch = ?1",
+            params![batch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         tx.commit()?;
-        Ok(taken_out)
+        Ok(DeleteBegun { taken_out, undo_count, for_good_count })
     }
 
     /// Takes a delete back and returns the clips that are in the library again: the ones
@@ -1721,15 +1797,18 @@ impl ClipCatalog {
         })
     }
 
-    /// Calls off every delete that is not finished, for a catalogue that was put back from a
-    /// copy: what was being deleted when the copy was made has been deleted or taken back
-    /// since. Returns how many clips are in the library again.
-    pub fn call_off_deletes(&self) -> Result<usize> {
+    /// For a catalogue that was put back from a copy. What was being deleted when the copy
+    /// was made has been deleted or taken back since: those deletes are called off. And the
+    /// storage rule spares every clip as if it had just come back, because the stars that
+    /// were given since then are not in the copy.
+    pub fn settle_after_copy(&self, now: DateTime<Utc>) -> Result<()> {
         self.surely_written(|| {
-            Ok(self.conn.execute(
-                &format!("UPDATE clips SET {} WHERE trash_batch IS NOT NULL", Self::SHOW_AGAIN),
-                [],
-            )?)
+            let tx = ImmediateTxGuard::begin(&self.conn)?;
+            let deletes = format!("UPDATE clips SET {} WHERE trash_batch IS NOT NULL", Self::SHOW_AGAIN);
+            self.conn.execute(&deletes, [])?;
+            let spared = format!("UPDATE clips SET taken_back_at = ?1 WHERE {}", Self::IN_LIBRARY);
+            self.conn.execute(&spared, params![now.to_rfc3339()])?;
+            tx.commit()
         })
     }
 
@@ -1804,7 +1883,7 @@ impl ClipCatalog {
                 },
                 None => {
                     let mut remove = |file: &Path| remove(file, clip.for_good);
-                    match self.take_file_away(&clip.id, &clip.file, Some(&clip.batch), now, &mut remove) {
+                    match self.take_file_away(&clip.id, &clip.file, By::Batch(&clip.batch), now, &mut remove) {
                         Ok(Taken::Removed { .. } | Taken::GoneAlready) => {
                             done.gone.push(clip.id);
                             continue;
@@ -1843,8 +1922,8 @@ impl ClipCatalog {
         Ok(rows > 0)
     }
 
-    /// Removes the file of one clip: one that waits in `batch`, or (`None`) one that is in
-    /// the library. An error is one of the catalogue, and the file has not been touched.
+    /// Removes the file of one clip: one that waits in a batch, or one that is in the
+    /// library. An error is one of the catalogue, and the file has not been touched.
     ///
     /// The row says first that the file is gone, and that is on the disk before the file is
     /// touched. Whatever ends LumaClip in between - a crash, a power cut, a drive that is
@@ -1856,11 +1935,15 @@ impl ClipCatalog {
         &self,
         id: &str,
         file: &Path,
-        batch: Option<&str>,
+        by: By<'_>,
         now: DateTime<Utc>,
         remove: &mut dyn FnMut(&Path) -> Result<bool>,
     ) -> Result<Taken> {
         let _one_at_a_time = one_removal_at_a_time();
+        let batch = match by {
+            By::Batch(batch) => Some(batch),
+            By::TheUser | By::TheRule => None,
+        };
         // Two entries can name the same file (a copy of the catalogue was put back after the
         // file had been added again). Then only this entry goes: the file belongs to the
         // other one as well.
@@ -1872,12 +1955,14 @@ impl ClipCatalog {
             params![file.to_string_lossy(), id],
             |r| r.get(0),
         )?;
+        // For the storage rule it says "for good" until it is known where the file went.
+        let news = (by == By::TheRule).then_some(true);
         let ours = self.surely_written(|| {
             Ok(self.conn.execute(
-                "UPDATE clips SET trashed_at = COALESCE(trashed_at, ?2), missing_since = ?2, trash_batch = NULL \
-                 WHERE id = ?1 AND missing_since IS NULL AND trash_batch IS ?3 \
+                "UPDATE clips SET trashed_at = COALESCE(trashed_at, ?2), missing_since = ?2, trash_batch = NULL, \
+                 tidied_for_good = ?4 WHERE id = ?1 AND missing_since IS NULL AND trash_batch IS ?3 \
                  AND (trashed_at IS NULL) = (?3 IS NULL)",
-                params![id, now.to_rfc3339(), batch],
+                params![id, now.to_rfc3339(), batch, news],
             )?)
         })?;
         if ours == 0 {
@@ -1911,7 +1996,52 @@ impl ClipCatalog {
         if let Err(e) = self.drop_picture(id) {
             tracing::warn!(clip_id = %id, "Could not remove the clip's picture: {e:#}");
         }
+        if news.is_some() {
+            let for_good = match taken {
+                Taken::Removed { recycled } => Some(!recycled),
+                _ => None,
+            };
+            let noted = self
+                .conn
+                .execute("UPDATE clips SET tidied_for_good = ?2 WHERE id = ?1", params![id, for_good]);
+            if let Err(e) = noted {
+                tracing::warn!(clip_id = %id, "Could not note where its file went: {e:#}");
+            }
+        }
         Ok(taken)
+    }
+
+    /// What the storage rule has removed since the user last read about it
+    /// ([`Self::receipt_was_read`]), however many saves and starts ago that was. A clip that
+    /// is in the library again is not in it. `None`: there is nothing to read.
+    pub fn unread_receipt(&self) -> Result<Option<TidyReceipt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, game_name, COALESCE(recorded_at, created_at), file_size_bytes, tidied_for_good \
+             FROM clips WHERE tidied_for_good IS NOT NULL ORDER BY trashed_at, created_at",
+        )?;
+        let removed: Vec<TidiedClip> = stmt
+            .query_map([], |r| {
+                Ok(TidiedClip {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    game_name: r.get(2)?,
+                    recorded_at: Self::optional_time(r.get(3)?).unwrap_or_default(),
+                    file_size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                    for_good: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok((!removed.is_empty()).then(|| TidyReceipt {
+            freed_bytes: removed.iter().map(|c| c.file_size_bytes).sum(),
+            to_recycle_bin: removed.iter().all(|c| !c.for_good),
+            removed,
+            ..Default::default()
+        }))
+    }
+
+    /// The user has read that these clips are gone.
+    pub fn receipt_was_read(&self, ids: &[String]) -> Result<()> {
+        self.update_each(ids, "UPDATE clips SET tidied_for_good = ?2 WHERE id = ?1", &None::<bool>)
     }
 
     fn drop_picture(&self, id: &str) -> Result<()> {
@@ -1963,7 +2093,7 @@ impl ClipCatalog {
         };
         let video = Path::new(&file);
         match (keep_file, Self::unreachable_location(video)) {
-            (false, None) => match self.take_file_away(id, video, None, Utc::now(), remove)? {
+            (false, None) => match self.take_file_away(id, video, By::TheUser, Utc::now(), remove)? {
                 Taken::Changed => Ok(ConfirmedDelete::NotFound),
                 Taken::Removed { .. } | Taken::GoneAlready => Ok(ConfirmedDelete::Deleted),
                 // Whatever Windows answered: when the place is away now, that is the reason
@@ -2123,11 +2253,16 @@ impl ClipCatalog {
     /// `remove` takes a video file away and says where it went (`true`: the Recycle Bin,
     /// `false`: deleted for good). The library is compared with the files first.
     ///
+    /// The rule is about the drive that new clips go to. Clips on other drives, and in a
+    /// folder that cannot be reached, are neither counted nor taken: nothing is freed there
+    /// for the next clip, and a drive that is plugged in again must not lose its clips.
+    ///
     /// Left alone, even when the limit is not met that way: what [`TidyRules::keep`] names,
-    /// everything from the last days (so also the other parts of a recording that was
-    /// saved in parts), and clips in a place that cannot be reached. Those are not
-    /// counted either: nothing can be freed there, and clips that are here must not go to
-    /// make room for ones that are not. A clip whose file cannot be removed stays.
+    /// and everything from the last days (so also the other parts of a recording that was
+    /// saved in parts). A clip whose file cannot be removed stays.
+    ///
+    /// What went is also noted in the catalogue, until somebody has read it
+    /// ([`Self::unread_receipt`]).
     pub fn tidy(
         &self,
         rules: &TidyRules<'_>,
@@ -2143,7 +2278,9 @@ impl ClipCatalog {
 
         let mut places = UnreachableFolders::default();
         let mut clips = self.stored_clips()?;
-        clips.retain(|c| !c.starred && places.is_reachable(&c.file_path));
+        clips.retain(|c| {
+            !c.starred && on_same_drive(&c.file_path, rules.clips_dir) && places.is_reachable(&c.file_path)
+        });
 
         let cap_bytes = gigabytes(rules.max_gb);
         let mut used: u64 = clips.iter().map(|c| c.file_size_bytes).sum();
@@ -2164,7 +2301,7 @@ impl ClipCatalog {
             if (rules.keep)(&clip.id) {
                 continue;
             }
-            let taken = self.take_file_away(&clip.id, &clip.file_path, None, rules.now, &mut |file| {
+            let taken = self.take_file_away(&clip.id, &clip.file_path, By::TheRule, rules.now, &mut |file| {
                 // And once more now that nobody can get at the clip any longer: it can have
                 // been opened or starred since.
                 anyhow::ensure!(!(rules.keep)(&clip.id) && !self.is_starred(&clip.id)?, "it is wanted after all");
@@ -2518,6 +2655,7 @@ mod tests {
         ALTER TABLE clips DROP COLUMN trashed_at;
         ALTER TABLE clips DROP COLUMN trash_batch;
         ALTER TABLE clips DROP COLUMN trash_for_good;
+        ALTER TABLE clips DROP COLUMN tidied_for_good;
         ALTER TABLE clips DROP COLUMN taken_back_at;
         DROP TABLE play_sessions;
         PRAGMA user_version = 3;";
@@ -3711,10 +3849,10 @@ mod tests {
         let batch: Vec<(String, bool)> =
             listed(&db).into_iter().map(|id| (id.clone(), id == "no-bin")).collect();
         let asked_for = db.begin_delete("batch", &batch, Utc::now()).unwrap();
-        assert_eq!(asked_for.len(), 6);
+        assert_eq!((asked_for.taken_out.len(), asked_for.undo_count, asked_for.for_good_count), (6, 6, 1));
         assert!(listed(&db).is_empty(), "out of the Library at once");
         assert!(dir.file("ordinary").exists() && dir.picture("ordinary").exists(), "the files stay for now");
-        assert!(db.begin_delete("again", &batch, Utc::now()).unwrap().is_empty());
+        assert_eq!(db.begin_delete("again", &batch, Utc::now()).unwrap(), DeleteBegun::default());
         std::fs::remove_file(dir.file("deleted-by-hand")).unwrap();
 
         let mut told_for_good = Vec::new();
@@ -3819,6 +3957,47 @@ mod tests {
         assert!(undone.iter().all(|id| dir.file(id).exists()));
     }
 
+    #[test]
+    fn a_delete_waits_as_long_as_the_one_that_came_after_it() {
+        let dir = TestDir::new("together");
+        let db = dir.catalog();
+        let begun = Utc::now();
+        let at = |secs: i64| begun + ChronoDuration::seconds(secs);
+        let delete = |id: &str, for_good: bool, secs: i64| {
+            dir.add_clip(&db, id, 1, GB);
+            db.begin_delete(id, &[(id.into(), for_good)], at(secs)).unwrap()
+        };
+        delete("yesterday", false, -86_400);
+        delete("first", true, 0);
+        let second = delete("second", false, 8);
+        assert_eq!((second.taken_out.len(), second.undo_count, second.for_good_count), (1, 2, 1));
+
+        // Twelve seconds after the first: whoever was to finish it has nothing to do, and a
+        // new start of LumaClip finishes only what was over before.
+        let mut nothing = |file: &Path, _: bool| -> Result<bool> { panic!("{}", file.display()) };
+        let done = db.finish_deletes(Some("first"), at(12), &|_| false, &mut nothing).unwrap();
+        assert_eq!(done, DeletesFinished::default());
+        let done = db.finish_deletes(None, at(12), &|_| false, &mut |file, _| dir.recycle(file)).unwrap();
+        assert_eq!(done.gone, ["yesterday"]);
+        let mut back = db.undo_delete("second", at(17)).unwrap();
+        back.sort();
+        assert_eq!(back, ["first", "second"], "all that the notice named");
+
+        // Without Undo each goes the way the user was told.
+        delete("third", true, 20);
+        delete("fourth", false, 28);
+        // One that takes nothing out has no Undo of its own and changes nothing.
+        assert_eq!(db.begin_delete("none", &[("unknown".into(), false)], at(29)).unwrap(), DeleteBegun::default());
+        let mut told = Vec::new();
+        db.finish_deletes(Some("fourth"), at(40), &|_| false, &mut |file, for_good| {
+            told.push((file.to_path_buf(), for_good));
+            dir.recycle(file)
+        })
+        .unwrap();
+        told.sort();
+        assert_eq!(told, [(dir.file("fourth"), false), (dir.file("third"), true)]);
+    }
+
     /// Undo and the end of the ten seconds at the same moment, many times: every clip goes
     /// one way or the other, and the file with it.
     #[test]
@@ -3909,7 +4088,7 @@ mod tests {
         let copy = after_a_crash(&dir);
         assert_eq!(db.undo_delete("batch", Utc::now()).unwrap(), ["a"]);
 
-        assert_eq!(copy.call_off_deletes().unwrap(), 1);
+        copy.settle_after_copy(Utc::now()).unwrap();
         next_start(&copy, &dir, 60 * 24, &mut |file, _| panic!("{}", file.display()));
         assert_eq!(listed(&copy), ["a"]);
     }
@@ -4158,6 +4337,89 @@ mod tests {
         let went: Vec<_> = receipt.removed.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(went, ["c"], "not the one the user has just put back");
         assert!(receipt.to_recycle_bin);
+    }
+
+    #[test]
+    fn a_drive_that_is_written_in_different_ways_is_the_same_one() {
+        for (a, b, same) in [
+            (r"D:\Clips\a.mp4", "d:/LumaClip", true),
+            (r"\\?\D:\a.mp4", r"D:\", true),
+            (r"\\nas\clips\a.mp4", r"\\NAS\Clips\2026", true),
+            (r"\\?\UNC\nas\clips\a.mp4", r"\\nas\clips", true),
+            (r"D:\a.mp4", r"E:\", false),
+            (r"\\nas\clips\a.mp4", r"\\nas\films", false),
+            (r"\\nas\clips\a.mp4", r"N:\", false),
+            // Nobody knows which drive this is.
+            ("Clips/a.mp4", "Clips", false),
+        ] {
+            assert_eq!(on_same_drive(Path::new(a), Path::new(b)), same, "{a}, {b}");
+        }
+    }
+
+    #[test]
+    fn the_storage_rule_is_about_the_drive_that_new_clips_go_to() {
+        let Some(letter) = unused_drive_letter() else { return };
+        let dir = TestDir::new("rule_drive");
+        let db = dir.catalog();
+        dir.add_clip(&db, "old", 50, GB);
+        dir.add_clip(&db, "older", 60, GB);
+
+        // Another folder was chosen: what is on this drive neither counts nor goes.
+        let other = PathBuf::from(format!("{letter}:\\LumaClip\\Clips"));
+        let receipt = db
+            .tidy(&rules(&other, 1, &|_| false), &mut |file| panic!("{}", file.display()))
+            .unwrap();
+        assert_eq!(receipt, TidyReceipt::default());
+        // Back again, and so is the rule.
+        let receipt = db.tidy(&rules(&dir.clips(), 1, &|_| false), &mut |file| dir.recycle(file)).unwrap();
+        assert_eq!(receipt.removed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["older"]);
+    }
+
+    #[test]
+    fn what_the_storage_rule_took_is_told_until_somebody_has_read_it() {
+        let dir = TestDir::new("receipt");
+        let db = dir.catalog();
+        for (id, days) in [("a", 50), ("b", 40), ("c", 30), ("d", 20)] {
+            dir.add_clip(&db, id, days, GB);
+        }
+        let unread = || dir.catalog().unread_receipt().unwrap();
+        assert_eq!(unread(), None);
+
+        // Two saves, and no window is open. The drive is nearly full at the second.
+        let nothing = |_: &str| false;
+        let first = db.tidy(&rules(&dir.clips(), 3, &nothing), &mut |file| dir.recycle(file)).unwrap();
+        assert_eq!(unread(), Some(first.clone()));
+        let second = db
+            .tidy(&rules(&dir.clips(), 1, &nothing), &mut |file| {
+                std::fs::remove_file(file)?;
+                // One that another program was faster with is no work of the rule.
+                anyhow::ensure!(!file.ends_with("c.mp4"), "it is not there");
+                Ok(false)
+            })
+            .unwrap();
+        let both = unread().unwrap();
+        assert_eq!(both.removed, [first.removed, second.removed].concat());
+        assert_eq!(both.removed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!((both.freed_bytes, both.to_recycle_bin), (2 * GB, false));
+
+        // Not forgotten with the clip, however long nobody looks.
+        let look = |days: i64| {
+            let then = Utc::now() + ChronoDuration::days(days);
+            db.reconcile_missing_files_asking(&dir.clips(), then, &mut ClipCatalog::is_clip_folder_available)
+                .unwrap();
+        };
+        look(REMEMBERED_DAYS + 1);
+        assert_eq!(unread().unwrap().removed.len(), 2);
+        // What the user takes back from the Recycle Bin is no news any more.
+        std::fs::rename(dir.in_bin("a"), dir.file("a")).unwrap();
+        look(REMEMBERED_DAYS + 2);
+        assert_eq!(unread().unwrap().removed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["b"]);
+
+        db.receipt_was_read(&["b".into()]).unwrap();
+        assert_eq!(unread(), None);
+        assert_eq!(db.clip_files().unwrap().len(), 3, "it is known until the next look");
+        look(REMEMBERED_DAYS + 3);
+        assert_eq!(db.clip_files().unwrap().len(), 2);
     }
 
     #[test]

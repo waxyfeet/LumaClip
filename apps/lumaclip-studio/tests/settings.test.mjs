@@ -145,7 +145,7 @@ test("the normal values are the recorder's own", () => {
     eq(/"([^"]+)"/.exec(field(keys, name))?.[1] ?? null, key, name);
   }
   eq(Number(/replay_duration_secs: (\d+)/.exec(rust)[1]), normal.NORMAL.buffer.replay_duration_secs, "length");
-  eq(Number(/max_unstarred_storage_gb: (\d+)/.exec(rust)[1]), normal.NORMAL.buffer.max_unstarred_storage_gb, "limit");
+  eq(Number(/USUAL_STORAGE_LIMIT_GB: u32 = (\d+)/.exec(rust)[1]), normal.NORMAL.buffer.max_unstarred_storage_gb, "limit");
 });
 
 test("a row knows when it is not normal, and the way back", () => {
@@ -303,21 +303,57 @@ test("the foot names up to three changes and counts the rest", () => {
   eq(words.changesText(["Keep ready", "Quality", "Sounds", "Capture"]), "4 changes: Keep ready, Quality and 2 more");
 });
 
-test("only a lower limit can cost clips", () => {
-  const at = (gb) => ({ buffer: { max_unstarred_storage_gb: gb } });
-  eq(words.isLowerLimit(at(50), at(25)), true);
-  eq(words.isLowerLimit(at(0), at(500)), true, "from no limit to one");
-  eq(words.isLowerLimit(at(50), at(0)), false);
-  eq(words.isLowerLimit(at(50), at(50)), false);
-  eq(words.isLowerLimit(at(25), at(50)), false);
+test("only a lower limit, or a limit on another drive, can cost clips", () => {
+  const at = (gb, clips_dir = "D:\\Clips") => ({ buffer: { max_unstarred_storage_gb: gb, clips_dir } });
+  eq(words.mayTakeMore(at(50), at(25)), true);
+  eq(words.mayTakeMore(at(0), at(500)), true, "from no limit to one");
+  eq(words.mayTakeMore(at(50), at(0)), false);
+  eq(words.mayTakeMore(at(50), at(50)), false);
+  eq(words.mayTakeMore(at(25), at(50)), false);
+  eq(words.mayTakeMore(at(50), at(50, "d:/Games")), false, "another folder on the same drive");
+  eq(words.mayTakeMore(at(50), at(50, "E:\\Clips")), true);
+  eq(words.mayTakeMore(at(50), at(0, "E:\\Clips")), false);
+  eq(words.mayTakeMore(at(50, "\\\\nas\\clips"), at(50, "\\\\NAS\\Clips\\2026")), false);
+  eq(words.mayTakeMore(at(50, "\\\\nas\\clips"), at(50, "\\\\nas\\films")), true);
+});
+
+test("a limit says what it costs, how the clips go and on which drive", () => {
+  const GB = 1024 ** 3;
+  const outlook = (over) => ({
+    used_bytes: 60 * GB, starred_bytes: 0, cap_bytes: 100 * GB, room_for: 41, over_count: 0, over_bytes: 0,
+    over_for_good: 0, for_good: null, elsewhere: 0, drive: "D:\\", ...over,
+  });
+  const said = (over) => words.limitText(outlook(over));
+  eq(said(), "60 GB used, room for about 40 more. Then the oldest without a star goes to the Recycle Bin");
+  eq(said({ room_for: 0 }), "60 GB used. With the next clip the oldest without a star goes to the Recycle Bin");
+  eq(said({ cap_bytes: 0, elsewhere: 3 }), "60 GB used on D:. Nothing is deleted by itself");
+  eq(
+    said({ for_good: "no_bin" }),
+    "60 GB used, room for about 40 more. Then the oldest without a star is deleted for good: that drive has no Recycle Bin"
+  );
+  const lower = { over_count: 5, over_bytes: 10 * GB, room_for: 0 };
+  eq(said(lower), "With the next clip you save, 5 clips (10 GB) would go to the Recycle Bin. 60 GB used now");
+  eq(
+    said({ ...lower, for_good: "nearly_full", over_for_good: 5 }),
+    "With the next clip you save, 5 clips (10 GB) would be deleted for good: the drive is nearly full. 60 GB used now"
+  );
+
+  const asked = (over) => words.limitQuestion(outlook({ ...lower, ...over }), 50);
+  eq(asked().title, "Use at most 50 GB?");
+  eq(asked().text, "With the next clip you save, the oldest 5 clips without a star (10 GB) go to the Recycle Bin. A star keeps a clip.");
+  const forGood = asked({ elsewhere: 1, over_count: 1, over_for_good: 1, for_good: "no_bin" });
+  eq(forGood.title, "Use at most 50 GB on D:?");
+  eq(forGood.text, "With the next clip you save, the oldest clip without a star (10 GB) is deleted for good: that drive has no Recycle Bin. A star keeps a clip.");
 });
 
 test("the first start says what is set, and nothing else", () => {
-  const said = (change, around = { microphone: null, startsWithWindows: true }) => {
+  const said = (change, around) => {
     const config = structuredClone(normal.NORMAL);
     config.buffer.clips_dir = "D:\\Videos";
     change?.(config);
-    return start.sentences(config, around).map((s) => s.map((p) => (typeof p === "string" ? p : p.text)).join(""));
+    return start
+      .sentences(config, { microphone: null, startsWithWindows: true, forGood: null, ...around })
+      .map((s) => s.map((p) => (typeof p === "string" ? p : p.text)).join(""));
   };
   same(said(), [
     "While I play, always keep the last 2 minutes, at the game's own size, 60 fps and balanced quality.",
@@ -334,12 +370,14 @@ test("the first start says what is set, and nothing else", () => {
       c.buffer.max_unstarred_storage_gb = 0;
       c.buffer.replay_duration_secs = 60;
     },
-    { microphone: null, startsWithWindows: false }
+    { startsWithWindows: false, forGood: "that drive has no Recycle Bin" }
   );
   assert.match(off[0], /keep the last minute,/);
   eq(off[1], "Record no sound.");
   assert.match(off[2], /Let them take as much room as they need\.$/);
   eq(off[4], "Start only when I open it, and say nothing when a clip is safe.");
+  const [, , room] = said(undefined, { forGood: "that drive has no Recycle Bin" });
+  eq(room, "Put clips in D:\\Videos\\LumaClip. Above 50 GB, delete the oldest ones without a star for good, because that drive has no Recycle Bin.");
 });
 
 test("a voice is only named when the microphone's own track holds one", () => {

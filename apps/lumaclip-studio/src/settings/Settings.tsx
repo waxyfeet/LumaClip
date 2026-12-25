@@ -26,7 +26,7 @@ import { SharingPart } from "./SharingPart";
 import { SoundPart } from "./SoundPart";
 import { StoragePart } from "./StoragePart";
 import { focusRow, useColumn } from "./useColumn";
-import { changesText, isLowerLimit, listed, rowOfError, summary, waitingText } from "./words";
+import { changesText, limitQuestion, listed, mayTakeMore, rowOfError, summary, waitingText } from "./words";
 import "./settings.css";
 
 /** A row that was asked for stays marked at least this long, and then until the next move. */
@@ -45,18 +45,12 @@ function typedProblem({ buffer, ffmpeg_path }: AppConfig): Problem | null {
   return wrong ? { row: wrong[0], text: wrong[1] ?? "" } : null;
 }
 
-/** Less room can mean that clips go: that is said with their number, and asked. */
+/** Less room, or another drive, can mean that clips go: that is said, and asked. */
 async function agreesToLimit({ saved, draft }: Form): Promise<boolean> {
-  if (!isLowerLimit(saved, draft)) return true;
-  const gb = draft.buffer.max_unstarred_storage_gb;
-  const outlook = await getStorageOutlook(gb);
-  if (outlook.over_count === 0) return true;
-  return ask({
-    title: `Use at most ${gb.toLocaleString("en")} GB?`,
-    text: `The oldest ${count(outlook.over_count, "clip")} without a star (${roughSize(outlook.over_bytes)}) then ${outlook.over_count === 1 ? "goes" : "go"} to the Recycle Bin with the next clip you save. A star keeps a clip.`,
-    yes: `Use at most ${gb.toLocaleString("en")} GB`,
-    danger: true,
-  });
+  if (!mayTakeMore(saved, draft)) return true;
+  const { max_unstarred_storage_gb: gb, clips_dir } = draft.buffer;
+  const outlook = await getStorageOutlook(gb, clips_dir);
+  return outlook.over_count === 0 || ask(limitQuestion(outlook, gb));
 }
 
 export function Settings({ part, row }: { part: SettingsPart | null; row: string | null }) {
