@@ -32,10 +32,11 @@ export function Send({ inert }: { inert: boolean }) {
     toast(`Too long for ${limit_mb} MB. Keep less of it first.`, { key: "too long" });
     return null;
   });
-  useKeys((key) => {
+  useKeys((key, e) => {
     if (key !== "Ctrl+C") return false;
     // A piece of text that is marked is meant.
     if (window.getSelection()?.toString()) return false;
+    if (e.repeat) return true;
     goTo("discord", open);
     void copy.run();
     return true;

@@ -13,9 +13,9 @@ import { friendStill } from "./stills";
 export function SeenSwitch() {
   const { friends } = useOpen();
   const on = useStore(friends);
-  useKeys((key) => {
+  useKeys((key, e) => {
     if (key !== "H") return false;
-    friends.set(!friends.get());
+    if (!e.repeat) friends.set(!friends.get());
     return true;
   });
   return (

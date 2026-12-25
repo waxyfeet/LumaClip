@@ -151,9 +151,9 @@ function CutOut() {
     // On from behind what is gone now.
     else if (marked) player.seek(Math.max(marked.from, marked.to ?? at));
   };
-  useKeys((key) => {
+  useKeys((key, e) => {
     if (key !== "X") return false;
-    cut();
+    if (!e.repeat) cut();
     return true;
   });
   return (

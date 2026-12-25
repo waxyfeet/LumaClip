@@ -11,8 +11,9 @@ import { clipNow, useClip, useOpen } from "./open";
 
 export function Head() {
   const { session } = useOpen();
-  useKeys((key) => {
+  useKeys((key, e) => {
     if (key !== "Escape") return false;
+    if (e.repeat) return true;
     // First what is half done, then the screen.
     if (session.marked.get()) session.marked.set(null);
     else openLibrary();
@@ -44,10 +45,12 @@ function Name() {
 
   // What a screen reader says first, and where Tab starts.
   useEffect(() => heading.current?.focus({ preventScroll: true }), []);
-  useKeys((key) => {
+  useKeys((key, e) => {
+    if (key !== "F2" && key !== "S") return false;
+    // Held down it is still one press.
+    if (e.repeat) return true;
     if (key === "F2") setEditing(true);
-    else if (key === "S") void star([clip.id], !clip.starred);
-    else return false;
+    else void star([clip.id], !clip.starred);
     return true;
   });
 
