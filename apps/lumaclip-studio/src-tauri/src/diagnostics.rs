@@ -275,11 +275,11 @@ mod tests {
         r"C:\Windows\System32\cmd.exe - ping secret-host",
     ];
     /// Words from everything that must not be found in the archive.
-    const PRIVATE: [&str; 33] = [
+    const PRIVATE: [&str; 34] = [
         "Banking", "s Mine", "s_Mine", "Smith", "Diary", "part 2", "Tax", "Goodbye", "Laura", "Hades",
         "secret-host", "Alice", "Bob", "Mary", "Jane", "Carl", "O'Brien", "Brien", "nas-", "Family",
         "secretapp", "workthing", "oddgame", "myvoice", "my bank", "Raid", "wh-id", "mic-device",
-        "SERIAL", "api/webhooks", "Tools", "Deon", "Second line",
+        "SERIAL", "api/webhooks", "Tools", "Mira", "AirPods", "Second line",
     ];
 
     /// What the recorder and the program write down, with a title in it.
@@ -343,7 +343,7 @@ mod tests {
         tel.health.problems = vec![lumaclip_core::HealthProblem {
             code: "no_microphone".into(),
             short: "without your voice".into(),
-            text: "\"Deon's Headset\" cannot be opened.".into(),
+            text: "Headset (Mira's AirPods) cannot be opened.".into(),
             fix: None,
         }];
 
@@ -387,6 +387,13 @@ mod tests {
                 "Clip 7d: 306 MB, 120.0 s of footage; read 240 ms, written 310 ms, drive flush 190 ms",
                 "The recording doesn't need the monitor's own rate",
                 "Active game detected: 'Hades II\nSecond line' (game.exe, PID 5)",
+                // As the sound lanes write them.
+                r#"Track Microphone: listening to "Headset (Mira's AirPods)". "#,
+                r#"Track Microphone: "Headset (Mira's AirPods)" broke off: The device is gone (0x88890004)"#,
+                r#"Track Voice: listening to "Discord", "myvoice". "#,
+                r#"Track Voice: the sound of "myvoice.exe" cannot be opened: Access is denied. (0x80070005)"#,
+                r#"Track Other: listening to everything except "TeamSpeak". "#,
+                "MyVoice is not running any more",
             ]
             .map(String::from),
         );
@@ -458,6 +465,12 @@ mod tests {
                     "read 240 ms, written 310 ms, drive flush 190 ms",
                     "The recording doesn't need the monitor's own rate",
                     "(game.exe, PID 5)",
+                    r#"Track Microphone: listening to "[hidden]"."#,
+                    r#"Track Microphone: "[hidden]" broke off: The device is gone (0x88890004)"#,
+                    r#"Track Voice: listening to "Discord", "[hidden]"."#,
+                    r#"the sound of "[listed program]" cannot be opened: Access is denied. (0x80070005)"#,
+                    r#"listening to everything except "TeamSpeak"."#,
+                    "[listed program] is not running any more",
                     "thread='lumaclip-tray'",
                     r"\src\lib.rs:12:5: byte index 1 is not a char boundary",
                     "0: std::backtrace::Backtrace::create",
@@ -491,5 +504,25 @@ mod tests {
         assert_eq!(out, big);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Sentences call a program by its bare name. That can also be a word of the log.
+    #[test]
+    fn what_is_on_a_list_is_hidden_in_sentences_too_and_the_log_stays_readable() {
+        let mut cfg = AppConfig::default_with_clips_dir(PathBuf::new());
+        cfg.privacy.blocked_executables =
+            vec!["Signal.exe".into(), r"D:\Tools\My Diary.exe".into(), "Zq.exe".into()];
+        cfg.privacy.blocked_title_substrings = vec!["My Bank".into(), " ".into()];
+        cfg.video.ignored_game_executables = vec!["game.exe".into(), "x.exe".into()];
+        let redactor = Redactor::new(&cfg, None);
+        for (line, shown) in [
+            ("signal and My diary have closed", "[listed program] and [listed program] have closed"),
+            ("The recording did not start: Zq is on screen", "The recording did not start: [listed program] is on screen"),
+            ("Nothing to save: Hidden while my bank is on screen", "Nothing to save: Hidden while [hidden] is on screen"),
+            ("Signals from (SIGNAL.EXE, PID 7)", "Signals from ([listed program], PID 7)"),
+            ("The game runs in game.exe at 3840 x 2160", "The game runs in [listed program] at 3840 x 2160"),
+        ] {
+            assert_eq!(redactor.log(line), shown);
+        }
     }
 }
