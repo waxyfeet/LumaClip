@@ -108,6 +108,22 @@ fn an_uninstall_that_fails_leaves_everything_as_it_was() {
     assert_eq!(world.computer.done().last(), Some(&restarted));
 }
 
+/// Security software often does not let the entry for "Start with Windows" be changed.
+#[test]
+fn a_protected_start_with_windows_does_not_stop_the_uninstall() {
+    let mut world = World::new("protected");
+    let dir = world.dir.join("LumaClip");
+    world.install(&dir).unwrap();
+    world.computer.set_autostart(Some(&dir.join(APP_EXE_NAME))).unwrap();
+    world.computer.autostart_is_protected.set(true);
+
+    let notes = world.uninstall(&dir).unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("\"Start with Windows\" could not be turned off"), "{notes:?}");
+    assert_eq!(names_in(&dir), [UNINSTALLER_EXE_NAME], "it goes when it has ended");
+    assert_eq!(world.computer.registered_dir(), None);
+}
+
 #[test]
 fn an_export_stops_an_uninstall_before_anything_is_gone() {
     let mut world = World::new("remove_export");

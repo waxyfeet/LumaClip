@@ -29,8 +29,8 @@ pub(crate) fn perform_uninstall(
 
     let mut closed = None;
     let removed = remove_files(install_dir, own_exe, is_registered, user, computer, front, &mut closed);
-    let all_gone = match removed {
-        Ok(all_gone) => all_gone,
+    let Removed { all_gone, still_autostarts } = match removed {
+        Ok(removed) => removed,
         Err(e) => {
             if let Some(app) = closed {
                 let _ = computer.start(&app, &["--minimized"]);
@@ -47,6 +47,11 @@ pub(crate) fn perform_uninstall(
             "Some files are still in use. You can delete this folder yourself after a restart: {}",
             install_dir.display()
         ));
+    }
+    if still_autostarts {
+        notes.push(
+            "\"Start with Windows\" could not be turned off. Security software may protect it. With LumaClip gone it does nothing.".into(),
+        );
     }
     if is_registered || registered.is_none() {
         notes.extend(remove_last_minutes(user));
@@ -68,7 +73,13 @@ pub(crate) fn perform_uninstall(
     Ok(notes)
 }
 
-/// Returns whether all of them are gone.
+struct Removed {
+    /// Otherwise some files are still in use.
+    all_gone: bool,
+    /// Windows still has an entry to start LumaClip with.
+    still_autostarts: bool,
+}
+
 fn remove_files(
     install_dir: &Path,
     own_exe: Option<&Path>,
@@ -77,7 +88,7 @@ fn remove_files(
     computer: &dyn Computer,
     front: &mut dyn Front,
     closed: &mut Option<PathBuf>,
-) -> Result<bool> {
+) -> Result<Removed> {
     front.progress(10, "Closing LumaClip...");
     make_way(computer, &[install_dir.to_path_buf()], false, front, closed)?;
 
@@ -91,9 +102,12 @@ fn remove_files(
     // as it is, with everything that belongs to it.
     let aside = SetAside::new(install_dir, &names)?;
 
+    // Security software often protects these entries. An entry that stays starts nothing, so it
+    // is no reason to keep the rest.
+    let mut still_autostarts = false;
     for (name, command) in computer.autostart() {
         if program_in_command(&command).is_some_and(|exe| is_path_inside_dir(&exe, install_dir)) {
-            computer.remove_autostart(name)?;
+            still_autostarts |= computer.remove_autostart(name).is_err();
         }
     }
     remove_shortcuts_into(install_dir, user, false);
@@ -102,7 +116,7 @@ fn remove_files(
     if is_registered {
         computer.unregister()?;
     }
-    Ok(aside.finish())
+    Ok(Removed { all_gone: aside.finish(), still_autostarts })
 }
 
 /// The environment variables the self-delete helper reads its targets from.

@@ -162,6 +162,7 @@ struct StandIn {
     jobs: RefCell<Vec<(u32, Duration)>>,
     registered: RefCell<Option<PathBuf>>,
     autostart: RefCell<Vec<(&'static str, String)>>,
+    autostart_is_protected: Cell<bool>,
     registering_fails: Cell<bool>,
     starting_fails: Cell<bool>,
     /// What was done to programs and with programs, in this order.
@@ -343,6 +344,9 @@ impl Computer for StandIn {
     }
 
     fn remove_autostart(&self, name: &str) -> Result<()> {
+        if self.autostart_is_protected.get() {
+            bail!("the registry said no");
+        }
         self.autostart.borrow_mut().retain(|(n, _)| *n != name);
         Ok(())
     }
