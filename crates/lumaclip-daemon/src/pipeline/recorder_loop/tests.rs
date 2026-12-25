@@ -96,9 +96,14 @@ impl Stage {
         }
     }
 
+    /// Waits for the save of a recording that was still going on as well: it would make the
+    /// folder again.
     fn end(self) {
-        self.wait_for_saves();
+        let workers = Arc::clone(&self.recorder.shared.save_workers);
         let _ = self.recorder.finish();
+        for save in std::mem::take(&mut *workers.lock()) {
+            save.join().unwrap();
+        }
         let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
