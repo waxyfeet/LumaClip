@@ -10,17 +10,25 @@ const NAMES: [RegExp, string][] = [
 export const laneName = (stored: string): string =>
   NAMES.find(([like]) => like.test(stored.trim()))?.[1] ?? stored;
 
-/** What is in a track that its name does not say; null when the name says it all. */
-export const laneNote = (stored: string): string | null =>
-  laneName(stored) === "Music and browser"
-    ? "Everything except the game: your friends' voices and LumaClip's own sounds too"
-    : null;
+/**
+ * What is in a track that its name does not say; null when the name says it all. A clip of
+ * the desktop has no game: there the whole PC is in the track of the game, and the voice chat
+ * is left out of the other one (`open_source` in crates/lumaclip-audio/src/lane.rs).
+ */
+export function laneNote(stored: string, gameExe: string): string | null {
+  const name = laneName(stored);
+  if (gameExe.toLowerCase() === "explorer.exe") {
+    return name === "Game" ? "The whole PC, because no game ran: your friends' voices and LumaClip's own sounds too" : null;
+  }
+  return name === "Music and browser" ? "Everything except the game: your friends' voices and LumaClip's own sounds too" : null;
+}
 
 /** What the button of a track says about itself. `sent`: the stored names of all that are on. */
-export function laneTitle(stored: string, isOn: boolean, sent: readonly string[]): string {
-  const note = laneNote(stored);
+export function laneTitle(stored: string, gameExe: string, isOn: boolean, sent: readonly string[]): string {
+  const note = laneNote(stored, gameExe);
   if (isOn) return note ? `On. ${note}` : "On";
-  return laneName(stored) === "Voice chat" && sent.some((other) => laneNote(other) !== null)
-    ? "Off, but your friends' voices are also in Music and browser"
+  const also = sent.find((other) => laneNote(other, gameExe) !== null);
+  return also !== undefined && laneName(stored) === "Voice chat"
+    ? `Off, but your friends' voices are also in "${laneName(also)}"`
     : "Off: it is not sent";
 }

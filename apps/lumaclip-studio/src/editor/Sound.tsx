@@ -43,11 +43,11 @@ interface TrackProps {
 }
 
 function Track({ track, stored, sent, heardHere }: TrackProps) {
-  const { session } = useOpen();
+  const { clip, session } = useOpen();
   const beside = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const name = laneName(stored);
-  const note = laneNote(stored);
+  const note = laneNote(stored, clip.game_exe);
   const isVoice = /^mic/i.test(stored.trim());
   const change = (part: Partial<TrackMixSetting>, kind = "") =>
     session.change(
@@ -61,7 +61,12 @@ function Track({ track, stored, sent, heardHere }: TrackProps) {
   const unusual = [percent !== 100 && `${percent} %`, track.noise_reduction && "cleaned up"].filter(Boolean).join(", ");
   return (
     <div className="ed-track">
-      <button type="button" aria-pressed={!track.muted} title={laneTitle(stored, !track.muted, sent)} onClick={() => change({ muted: !track.muted })}>
+      <button
+        type="button"
+        aria-pressed={!track.muted}
+        title={laneTitle(stored, clip.game_exe, !track.muted, sent)}
+        onClick={() => change({ muted: !track.muted })}
+      >
         <i />
         <span className="cut">{name}</span>
         {unusual && !track.muted && <small>{unusual}</small>}
