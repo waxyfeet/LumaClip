@@ -1,5 +1,9 @@
 {
   "version": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "archive": {
+    "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip",
+    "sha256": "d010a19b78d5eae62dca8d4c7f195acd56dae8ed6fb85f72821edd9437da2898"
+  },
   "files": {
     "avcodec-63.dll": "681867c13355a458bfed0cd0308811947dbf7c0966980da8bf6fc1d8e3bb3c12",
     "avdevice-63.dll": "37b6e1e1d24644c161cfb3f4fa960ee83f04d826403edfd3905a5dc8b76daa16",

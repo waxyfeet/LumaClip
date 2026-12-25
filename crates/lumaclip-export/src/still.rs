@@ -17,7 +17,8 @@
 //!
 //! Both files are written by the imaging component that ships with Windows (WIC).
 
-use crate::tonemap::{ToneMapAlgorithm, ToneMapParams};
+use crate::drive;
+use crate::tonemap::{contrast_curve, ToneMapAlgorithm, ToneMapParams};
 use anyhow::{anyhow, bail, Context, Result};
 use lumaclip_core::{RawFrame, RawPixelFormat};
 use std::os::windows::ffi::OsStrExt;
@@ -60,9 +61,9 @@ pub struct WrittenStill {
 /// `captured_in_hdr`: the display was in HDR mode when the frame was captured.
 ///
 /// `sdr_white_nits`: how bright Windows showed SDR white on that display ("SDR content
-/// brightness"). A frame with nothing brighter than that is SDR content - the desktop, an
-/// SDR game - and its PNG is that content as the program drew it, not a tone-mapped one
-/// (which came out dark whenever the brightness was set below the tone-map's own white).
+/// brightness"). By that, SDR content - the desktop, an SDR game - is told from HDR, and its
+/// PNG is that content as the program drew it, not a tone-mapped one (which came out dark
+/// whenever the brightness was set below the tone-map's own white).
 ///
 /// The alpha channel of `frame` is overwritten (set opaque): capture sources leave
 /// anything in it.
@@ -368,6 +369,7 @@ struct ToneMapper {
     /// the dark end, where the eye sees small differences, most of the entries.
     gain: Vec<f32>,
     srgb: Vec<u8>,
+    /// For [`contrast_curve`].
     contrast: f32,
     saturation: f32,
 }
@@ -411,7 +413,7 @@ impl ToneMapper {
         Self {
             gain,
             srgb: Self::srgb_table(),
-            contrast: finite_or(params.contrast, 1.0, 0.5, 1.8),
+            contrast: params.contrast_strength(),
             saturation: finite_or(params.saturation, 1.05, 0.0, 2.0),
         }
     }
@@ -422,7 +424,7 @@ impl ToneMapper {
         Self {
             gain: vec![1.0 / white_nits; GAIN_STEPS],
             srgb: Self::srgb_table(),
-            contrast: 1.0,
+            contrast: 0.0,
             saturation: 1.0,
         }
     }
@@ -444,9 +446,9 @@ impl ToneMapper {
             self.srgb[idx.min(SRGB_STEPS - 1)] as f32 / 255.0
         };
         let mut e = [enc(rgb[0]), enc(rgb[1]), enc(rgb[2])];
-        if (self.contrast - 1.0).abs() > 0.001 {
+        if self.contrast.abs() > 0.001 {
             for c in &mut e {
-                *c = (*c - 0.5) * self.contrast + 0.5;
+                *c = contrast_curve(*c, self.contrast);
             }
         }
         if (self.saturation - 1.0).abs() > 0.001 {
@@ -545,12 +547,43 @@ fn frame_peak_nits(frame: &RawFrame, reader: &HdrReader) -> f32 {
     0.0
 }
 
-/// A frame whose peak is at most this far above the display's SDR white still counts as
-/// SDR content: the peak is read from a histogram, and 10-bit PQ rounds.
-const SDR_CONTENT_HEADROOM: f32 = 1.05;
+/// How far a frame's peak may be off the display's SDR white and still be that white: the
+/// peak is read from a histogram, and 10-bit PQ rounds.
+const SDR_WHITE_TOLERANCE: f32 = 0.05;
+
+/// Whether a frame is SDR content that Windows put on an HDR display. Its brightest part is
+/// then SDR white. A dark picture may have no white in it, and a dark HDR scene is not SDR
+/// because it is dark, so with less than that the colours decide.
+fn is_sdr_content(frame: &RawFrame, reader: &HdrReader, peak: f32, white_nits: f32) -> bool {
+    peak <= white_nits * (1.0 + SDR_WHITE_TOLERANCE)
+        && (peak >= white_nits * (1.0 - SDR_WHITE_TOLERANCE)
+            || drawn_in_sdr_steps(frame, reader, white_nits))
+}
+
+/// Whether the colours are the 256 steps of a program that draws in SDR: Windows only makes
+/// them brighter, all by the same factor. An HDR game's lie anywhere in between. `false` when
+/// there is too little to tell by, and always for 10-bit PQ, which is too coarse to show it.
+fn drawn_in_sdr_steps(frame: &RawFrame, reader: &HdrReader, white_nits: f32) -> bool {
+    if frame.format != RawPixelFormat::RgbaF16 {
+        return false;
+    }
+    let pixels = frame.data.chunks_exact(reader.bytes_per_pixel());
+    let every = (pixels.len() / 4096).max(1);
+    let (mut on_a_step, mut looked_at) = (0u32, 0u32);
+    for nits in pixels.step_by(every).flat_map(|px| reader.nits(px)) {
+        let step = srgb_encode((nits / white_nits).clamp(0.0, 1.0)) * 255.0;
+        // Near black everything is close to a step.
+        if (8.0..=250.0).contains(&step) {
+            looked_at += 1;
+            on_a_step += u32::from((step - step.round()).abs() < 0.1);
+        }
+    }
+    // By chance it is every fifth.
+    looked_at >= 100 && on_a_step * 10 > looked_at * 6
+}
 
 /// An HDR frame as packed 8-bit blue, green, red, and the frame's peak in nits. Tone-mapped,
-/// unless nothing in it is brighter than `sdr_white_nits` (see [`write_still`]).
+/// unless it is SDR content shown at `sdr_white_nits` (see [`write_still`]).
 fn tone_map_to_bgr8(
     frame: &RawFrame,
     params: &ToneMapParams,
@@ -561,7 +594,7 @@ fn tone_map_to_bgr8(
     // Windows offers 80 to 480 nits; anything far outside is not a reading to trust.
     let sdr_white = sdr_white_nits.filter(|w| w.is_finite() && (40.0..=1000.0).contains(w));
     let mapper = match sdr_white {
-        Some(white) if peak <= white * SDR_CONTENT_HEADROOM => ToneMapper::sdr_content(white),
+        Some(white) if is_sdr_content(frame, &reader, peak, white) => ToneMapper::sdr_content(white),
         _ => ToneMapper::new(params, peak),
     };
     let px = frame.width as usize * frame.height as usize;
@@ -640,11 +673,11 @@ fn write_image(path: &Path, spec: &ImageSpec<'_>) -> Result<u64> {
     let tmp = temp_sibling(path);
     let encoded = encode_to(&tmp, spec, stride);
     if let Err(e) = encoded {
-        let _ = std::fs::remove_file(&tmp);
+        drive::remove(&tmp);
         return Err(e.context(format!("could not write '{}'", path.display())));
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = drive::rename(&tmp, path) {
+        drive::remove(&tmp);
         return Err(anyhow!(e).context(format!("could not write '{}'", path.display())));
     }
     Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
@@ -1224,9 +1257,39 @@ mod tests {
         }
         // Known: restored.
         assert_eq!(tone_map_to_bgr8(&sdr, &params, Some(80.0)).0[0], 255);
-        // Just over the SDR white (rounding) still counts as SDR content; clearly over does not.
+        // Just off the SDR white (rounding) still counts as SDR content; clearly off does not.
         assert_eq!(tone_map_to_bgr8(&frame(83.0), &params, Some(80.0)).0[99 * 3], 255);
         assert!(tone_map_to_bgr8(&frame(100.0), &params, Some(80.0)).0[99 * 3] < 255);
+    }
+
+    #[test]
+    fn a_dark_scene_is_sdr_or_hdr_by_its_colours_and_not_by_being_dark() {
+        let params = ToneMapParams::default();
+        // 600 pixels without any white, in the steps of an SDR program or between them.
+        let frame = |white: f32, off_step: f32| RawFrame {
+            width: 600,
+            height: 1,
+            format: RawPixelFormat::RgbaF16,
+            data: (0..600)
+                .flat_map(|i| {
+                    let drawn = |v: i32| {
+                        let e = (v as f32 + off_step * (v % 7) as f32 / 7.0) / 255.0;
+                        ((e + 0.055) / 1.055).powf(2.4) * white / 80.0
+                    };
+                    half_px(drawn(20 + i % 130), drawn(12 + i % 90), drawn(15 + i % 50), 1.0)
+                })
+                .collect(),
+        };
+        for white in [120.0, 200.0, 480.0] {
+            // A night scene of an SDR game comes back as it was drawn.
+            let (mapped, peak) = tone_map_to_bgr8(&frame(white, 0.0), &params, Some(white));
+            assert!(peak < 0.5 * white);
+            assert!((mapped[100 * 3 + 2] as i32 - 120).abs() <= 1, "{white}: {}", mapped[100 * 3 + 2]);
+            // One of an HDR game looks the same whatever Windows' slider says.
+            let hdr = frame(white, 1.0);
+            let plain = tone_map_to_bgr8(&hdr, &params, None).0;
+            assert_eq!(tone_map_to_bgr8(&hdr, &params, Some(white)).0, plain, "{white}");
+        }
     }
 
     /// Not a check: prints how long a 4K screenshot takes and how large its files are.

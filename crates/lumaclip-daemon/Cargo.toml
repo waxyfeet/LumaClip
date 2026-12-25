@@ -14,10 +14,8 @@ lumaclip-core.workspace = true
 lumaclip-encode.workspace = true
 lumaclip-export.workspace = true
 parking_lot.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 uuid.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_RemoteDesktop"] }
+windows-core.workspace = true

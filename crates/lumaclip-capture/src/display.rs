@@ -5,17 +5,20 @@ use windows::core::{Interface, PCWSTR};
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HWND};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput6, DXGI_ADAPTER_DESC1,
-    DXGI_OUTPUT_DESC1,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory4, IDXGIOutput6,
+    DXGI_ADAPTER_DESC1, DXGI_OUTPUT_DESC1,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
@@ -117,6 +120,157 @@ pub fn probe_system_hardware() -> Result<HardwareCapabilities> {
     })
 }
 
+/// A monitor as Settings shows it and as the settings file keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorEntry {
+    /// Stays the same when monitors are plugged in, unplugged or put in another order.
+    pub id: String,
+    /// Its place in the list right now: what [`crate::DxgiOutputCapturer::new`] takes.
+    pub index: u32,
+    /// "DELL AW3423DW". Two of the same model are numbered from left to right.
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    pub hdr: bool,
+    pub primary: bool,
+}
+
+/// The monitors that can be recorded in Full Monitor mode.
+pub fn list_monitors() -> Result<Vec<MonitorEntry>> {
+    let (adapter, _) = find_nvidia_adapter()?;
+    let connected = connected_monitors();
+    let mut found = Vec::new();
+    for (index, _, desc) in outputs(&adapter) {
+        let gdi_name = utf16_to_string(&desc.DeviceName);
+        let area = desc.DesktopCoordinates;
+        for monitor in connected.iter().filter(|m| m.shows(&gdi_name)) {
+            let entry = MonitorEntry {
+                id: monitor.id.clone(),
+                index,
+                name: monitor.name.clone(),
+                width: (area.right - area.left).unsigned_abs(),
+                height: (area.bottom - area.top).unsigned_abs(),
+                hz: query_monitor_refresh_hz(&desc.DeviceName).unwrap_or(60),
+                hdr: desc_to_color_epoch(&desc, &gdi_name).is_hdr(),
+                // The desktop's coordinates begin at the primary monitor.
+                primary: (area.left, area.top) == (0, 0),
+            };
+            found.push(((area.left, area.top), entry));
+        }
+    }
+    Ok(number_equal_names(found))
+}
+
+/// The place of the monitor the user chose. `id` decides when there is one; `index` is what
+/// settings from before monitors had an id hold. `None`: that monitor is not connected.
+pub fn resolve_monitor(id: Option<&str>, index: u32) -> Option<u32> {
+    let (adapter, _) = find_nvidia_adapter().ok()?;
+    match id {
+        Some(id) => {
+            let connected = connected_monitors();
+            let monitor = connected.iter().find(|m| m.id.eq_ignore_ascii_case(id))?;
+            output_showing(&adapter, monitor).map(|(idx, _)| idx)
+        }
+        None => outputs(&adapter).map(|(idx, ..)| idx).find(|idx| *idx == index),
+    }
+}
+
+/// Numbers monitors of the same name from left to right, as they stand on the desktop.
+fn number_equal_names(mut found: Vec<((i32, i32), MonitorEntry)>) -> Vec<MonitorEntry> {
+    found.sort_by(|a, b| (a.0, &a.1.id).cmp(&(b.0, &b.1.id)));
+    let names: Vec<String> = found.iter().map(|(_, m)| m.name.clone()).collect();
+    for (i, (_, monitor)) in found.iter_mut().enumerate() {
+        if names.iter().filter(|name| **name == names[i]).count() > 1 {
+            let nth = names[..=i].iter().filter(|name| **name == names[i]).count();
+            monitor.name = format!("{} ({nth})", names[i]);
+        }
+    }
+    found.sort_by_key(|(_, m)| m.index);
+    found.into_iter().map(|(_, m)| m).collect()
+}
+
+/// A monitor that is connected and switched on.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectedMonitor {
+    /// Windows' path of the device. It names the model and the socket, not the place in any
+    /// list, so it is the same after a restart and after unplugging and plugging in again.
+    /// (In another socket the monitor gets another one.)
+    pub id: String,
+    pub name: String,
+    /// The picture it shows, by the name DXGI gives its outputs (`\\.\DISPLAY1`). Monitors
+    /// that mirror each other show the same one.
+    gdi_name: String,
+}
+
+impl ConnectedMonitor {
+    pub fn shows(&self, gdi_name: &str) -> bool {
+        self.gdi_name.eq_ignore_ascii_case(gdi_name)
+    }
+}
+
+pub(crate) fn connected_monitors() -> Vec<ConnectedMonitor> {
+    active_display_paths()
+        .iter()
+        .filter_map(|path| {
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            target.header.adapterId = path.targetInfo.adapterId;
+            target.header.id = path.targetInfo.id;
+            if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
+                return None;
+            }
+            Some(ConnectedMonitor {
+                id: utf16_to_string(&target.monitorDevicePath),
+                name: monitor_name(
+                    &utf16_to_string(&target.monitorFriendlyDeviceName),
+                    target.outputTechnology,
+                ),
+                gdi_name: source_gdi_name(path)?,
+            })
+        })
+        .collect()
+}
+
+/// The model, when the monitor tells it. The screen of a laptop usually does not.
+fn monitor_name(model: &str, connection: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> String {
+    let built_in = [
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+    ]
+    .contains(&connection);
+    match model.trim() {
+        "" if built_in => "Built-in display".into(),
+        "" => "Monitor".into(),
+        model => model.into(),
+    }
+}
+
+/// The outputs of an adapter with their place in the list.
+fn outputs(
+    adapter: &IDXGIAdapter1,
+) -> impl Iterator<Item = (u32, IDXGIOutput6, DXGI_OUTPUT_DESC1)> + '_ {
+    (0u32..)
+        .map_while(|idx| Some((idx, unsafe { adapter.EnumOutputs(idx) }.ok()?)))
+        .filter_map(|(idx, output)| {
+            let output6 = output.cast::<IDXGIOutput6>().ok()?;
+            let desc = unsafe { output6.GetDesc1() }.ok()?;
+            Some((idx, output6, desc))
+        })
+}
+
+/// The output whose picture the monitor shows, and its place in the list.
+pub(crate) fn output_showing(
+    adapter: &IDXGIAdapter1,
+    monitor: &ConnectedMonitor,
+) -> Option<(u32, IDXGIOutput6)> {
+    outputs(adapter)
+        .find(|(_, _, desc)| monitor.shows(&utf16_to_string(&desc.DeviceName)))
+        .map(|(idx, output6, _)| (idx, output6))
+}
+
 fn detect_rtx_capabilities(info: &NvidiaAdapterInfo) -> (bool, bool, bool, bool) {
     let lower = info.name.to_ascii_lowercase();
     let is_ada_or_newer_id = (0x2600..=0x2FFF).contains(&info.device_id);
@@ -177,7 +331,7 @@ fn query_monitor_refresh_hz(device_name_utf16: &[u16]) -> Option<u32> {
     }
 }
 
-/// Finds the primary NVIDIA GPU adapter (RTX 40-series+ target).
+/// Finds the primary NVIDIA GPU adapter.
 pub fn find_nvidia_adapter() -> Result<(IDXGIAdapter1, NvidiaAdapterInfo)> {
     unsafe {
         let factory: IDXGIFactory1 =
@@ -198,7 +352,7 @@ pub fn find_nvidia_adapter() -> Result<(IDXGIAdapter1, NvidiaAdapterInfo)> {
             idx += 1;
         }
         Err(anyhow!(
-            "No NVIDIA GPU adapter found. LumaClip requires an NVIDIA RTX 40-series or newer GPU."
+            "No NVIDIA graphics card was found. LumaClip records with the video encoder of a GeForce RTX card."
         ))
     }
 }
@@ -213,12 +367,24 @@ pub fn is_adapter_factory_current(adapter: &IDXGIAdapter1) -> bool {
     }
 }
 
-fn refresh_adapter_if_stale(adapter: &IDXGIAdapter1) -> Result<IDXGIAdapter1> {
+/// Whether what an output says about itself still holds. Any change of the displays ends that.
+pub(crate) fn is_output_current(output6: &IDXGIOutput6) -> bool {
+    unsafe { output6.GetParent::<IDXGIAdapter1>() }
+        .is_ok_and(|adapter| is_adapter_factory_current(&adapter))
+}
+
+/// The same adapter from a factory that knows the displays as they are now.
+pub(crate) fn refresh_adapter_if_stale(adapter: &IDXGIAdapter1) -> Result<IDXGIAdapter1> {
     if is_adapter_factory_current(adapter) {
         return Ok(adapter.clone());
     }
-    let (fresh, _) = find_nvidia_adapter()?;
-    Ok(fresh)
+    unsafe {
+        let factory: IDXGIFactory4 = all_adapters_factory()?.cast()?;
+        factory
+            .EnumAdapterByLuid(adapter.GetDesc1()?.AdapterLuid)
+            // Not as the cause: "not found" further up means a monitor.
+            .map_err(|e| anyhow!("The NVIDIA graphics card is no longer there ({e})"))
+    }
 }
 
 /// Resolves an `IDXGIOutput6` by monitor index on the given adapter (refreshing if DXGI factory is stale).
@@ -262,9 +428,11 @@ pub fn get_output6_for_window(adapter: &IDXGIAdapter1, hwnd: HWND) -> Result<IDX
 }
 
 thread_local! {
-    /// Factory used to look at adapters other than the NVIDIA one. The capture thread asks
-    /// for the monitor's colour state twice a second; creating a factory each time would be
-    /// wasteful, so it is kept until DXGI reports it stale (display or adapter change).
+    /// Factory used to look at the displays after they have changed (the one the device was
+    /// made with knows only the old ones) and at adapters other than the NVIDIA one. The
+    /// capture thread asks for the monitor's colour state twice a second; creating a factory
+    /// each time would be wasteful, so it is kept until DXGI reports it stale (display or
+    /// adapter change).
     static ALL_ADAPTERS_FACTORY: std::cell::RefCell<Option<IDXGIFactory1>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -401,6 +569,49 @@ fn desc_to_color_epoch(desc: &DXGI_OUTPUT_DESC1, device_name: &str) -> ColorSpac
     }
 }
 
+/// The pictures Windows puts out right now, each with the monitor it goes to.
+fn active_display_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
+    // The displays can change between the two calls; the room asked for is too small then.
+    for _ in 0..3 {
+        let (mut path_count, mut mode_count) = (0u32, 0u32);
+        unsafe {
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+                .is_err()
+            {
+                break;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let result = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if result.is_ok() {
+                paths.truncate(path_count as usize);
+                return paths;
+            }
+            if result != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn source_gdi_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    src_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    src_name.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+    src_name.header.adapterId = path.sourceInfo.adapterId;
+    src_name.header.id = path.sourceInfo.id;
+    (unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } == 0)
+        .then(|| utf16_to_string(&src_name.viewGdiDeviceName))
+}
+
 /// Queries `(os_hdr_active, sdr_white_level_nits)` for a GDI display name (e.g., `\\.\DISPLAY1`).
 /// `os_hdr_active` uses `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` when available (Win11 24H2+),
 /// returning `None` on earlier OS builds so callers fall back to `DXGI_OUTPUT_DESC1::ColorSpace`.
@@ -409,41 +620,8 @@ pub fn query_display_color_state(gdi_device_name: &str) -> (Option<bool>, Option
         return (None, None);
     }
     unsafe {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).0
-            != 0
-        {
-            return (None, None);
-        }
-
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .0 != 0
-        {
-            return (None, None);
-        }
-
-        for path in paths.iter().take(path_count as usize) {
-            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            src_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            src_name.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-            src_name.header.adapterId = path.sourceInfo.adapterId;
-            src_name.header.id = path.sourceInfo.id;
-
-            if DisplayConfigGetDeviceInfo(&mut src_name.header) != 0 {
-                continue;
-            }
-            let name = utf16_to_string(&src_name.viewGdiDeviceName);
-            if !name.eq_ignore_ascii_case(gdi_device_name) {
+        for path in active_display_paths() {
+            if !source_gdi_name(&path).is_some_and(|name| name.eq_ignore_ascii_case(gdi_device_name)) {
                 continue;
             }
 
@@ -534,6 +712,122 @@ mod tests {
         assert!(caps("NVIDIA RTX 5000 Ada Generation", 0x26B2, 32_000).3);
         // An Ada-or-newer device id qualifies whatever the name says.
         assert!(caps("NVIDIA Quadro Something", 0x26B1, 48_000).1);
+    }
+
+    #[test]
+    fn av1_is_offered_on_the_cards_that_have_it_and_on_no_other() {
+        // Names and ids of the desktop and workstation cards as NVIDIA's driver lists them;
+        // a laptop card has the id range of the chip it is made with.
+        for (name, id) in [
+            ("NVIDIA GeForce RTX 4060", 0x2882),
+            ("NVIDIA GeForce RTX 5050", 0x2D83),
+            ("NVIDIA GeForce RTX 5060", 0x2F06),
+            ("NVIDIA GeForce RTX 4050 Laptop GPU", 0x28A1),
+            ("NVIDIA GeForce RTX 4090 Laptop GPU", 0x2717),
+            ("NVIDIA GeForce RTX 5090 Laptop GPU", 0x2C18),
+            ("NVIDIA RTX 2000 Ada Generation", 0x28B0),
+            ("NVIDIA RTX 500 Ada Generation Laptop GPU", 0x28BA),
+            ("NVIDIA RTX 4000 SFF Ada Generation", 0x27B0),
+            ("NVIDIA RTX PRO 2000 Blackwell", 0x2D30),
+            ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 0x2BB1),
+        ] {
+            assert!(caps(name, id, 8_000).1, "{name}");
+        }
+        for (name, id) in [
+            ("NVIDIA GeForce RTX 3050", 0x2582),
+            ("NVIDIA GeForce RTX 3060", 0x2504),
+            ("NVIDIA GeForce RTX 3080 Ti Laptop GPU", 0x2420),
+            ("NVIDIA GeForce RTX 2050", 0x25AD),
+            ("NVIDIA RTX A400", 0x25B2),
+            ("NVIDIA RTX A4000", 0x24B0),
+            ("NVIDIA RTX A6000", 0x2230),
+            ("NVIDIA T1000", 0x1FF0),
+        ] {
+            assert!(!caps(name, id, 8_000).1, "{name}");
+        }
+    }
+
+    #[test]
+    fn monitors_of_the_same_model_are_numbered_from_left_to_right() {
+        let entry = |index: u32, name: &str, id: &str| MonitorEntry {
+            id: id.into(),
+            index,
+            name: name.into(),
+            width: 2560,
+            height: 1440,
+            hz: 144,
+            hdr: false,
+            primary: index == 0,
+        };
+        let names = |found| -> Vec<String> {
+            number_equal_names(found).into_iter().map(|m| m.name).collect()
+        };
+        // The primary one comes first in the list and stands in the middle.
+        assert_eq!(
+            names(vec![
+                ((0, 0), entry(0, "DELL U2720Q", "b")),
+                ((2560, 0), entry(1, "DELL U2720Q", "a")),
+                ((-1920, 0), entry(2, "DELL U2720Q", "c")),
+                ((5120, 0), entry(3, "VG27AQL1A", "d")),
+            ]),
+            ["DELL U2720Q (2)", "DELL U2720Q (3)", "DELL U2720Q (1)", "VG27AQL1A"]
+        );
+        // Two that mirror each other stand in the same place and still differ.
+        assert_eq!(
+            names(vec![((0, 0), entry(0, "TV", "b")), ((0, 0), entry(0, "TV", "a"))]),
+            ["TV (1)", "TV (2)"]
+        );
+    }
+
+    #[test]
+    fn a_monitor_that_does_not_tell_its_model_still_has_a_name() {
+        let hdmi = DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY(5);
+        assert_eq!(monitor_name("DELL AW3423DW", hdmi), "DELL AW3423DW");
+        assert_eq!(monitor_name(" ", hdmi), "Monitor");
+        for built_in in [i32::MIN, 11, 6] {
+            let connection = DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY(built_in);
+            assert_eq!(monitor_name("", connection), "Built-in display");
+        }
+    }
+
+    /// Reads the displays of this computer; skips itself where the NVIDIA card has none.
+    #[test]
+    fn a_monitor_is_found_again_by_its_id() {
+        let monitors = match list_monitors() {
+            Ok(monitors) if !monitors.is_empty() => monitors,
+            _ => return eprintln!("skipping: no monitor on an NVIDIA card"),
+        };
+        for m in &monitors {
+            assert!(!m.name.is_empty() && m.id.len() > 10 && m.width > 0 && m.height > 0, "{m:?}");
+            // The place in the settings is wrong on purpose: the id decides.
+            assert_eq!(resolve_monitor(Some(&m.id), 99), Some(m.index));
+            assert_eq!(resolve_monitor(Some(&m.id.to_uppercase()), 99), Some(m.index));
+            assert_eq!(resolve_monitor(None, m.index), Some(m.index));
+            assert_eq!(monitors.iter().filter(|o| o.id == m.id || o.name == m.name).count(), 1);
+        }
+        assert!(monitors.iter().filter(|m| m.primary).count() <= 1);
+        let gone = format!("{}x", monitors[0].id);
+        assert_eq!(resolve_monitor(Some(&gone), monitors[0].index), None);
+        assert_eq!(resolve_monitor(None, 99), None);
+    }
+
+    #[test]
+    fn the_adapter_is_found_again_after_a_display_change() {
+        let Ok((adapter, info)) = find_nvidia_adapter() else {
+            return eprintln!("skipping: no NVIDIA card");
+        };
+        // What refresh_adapter_if_stale does once the factory is stale; a real display change
+        // is not for a test to make.
+        let again: IDXGIAdapter1 = unsafe {
+            let factory: IDXGIFactory4 = all_adapters_factory().unwrap().cast().unwrap();
+            factory.EnumAdapterByLuid(adapter.GetDesc1().unwrap().AdapterLuid).unwrap()
+        };
+        let desc = unsafe { again.GetDesc1() }.unwrap();
+        assert_eq!((desc.VendorId, desc.DeviceId), (info.vendor_id, info.device_id));
+        assert_eq!(outputs(&again).count(), outputs(&adapter).count());
+        for (_, output6, _) in outputs(&again) {
+            assert!(is_output_current(&output6));
+        }
     }
 
     #[test]

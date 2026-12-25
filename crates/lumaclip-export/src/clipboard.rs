@@ -4,7 +4,8 @@ use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
@@ -62,23 +63,46 @@ fn strip_verbatim_prefix(path: &str) -> String {
     }
 }
 
-/// Copies a local file path directly to the Windows clipboard as `CF_HDROP`
-/// so the user can literally press `Ctrl+V` into Discord to upload the clip immediately!
-pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    // Strip `\\?\` verbatim prefix which some apps (including Electron/Discord) dislike in CF_HDROP
-    let path_str = canonical.to_string_lossy();
-    let clean = strip_verbatim_prefix(&path_str);
-
-    // Double-null-terminated UTF-16 path list required by DROPFILES
-    let mut wide: Vec<u16> = clean.encode_utf16().collect();
+/// UTF-16 paths, each ended by a zero and the list by one more, as DROPFILES wants them. A
+/// file that is not there is refused: pasting it would do nothing, without a word.
+fn drop_list(paths: &[&Path]) -> Result<Vec<u16>> {
+    if paths.is_empty() {
+        return Err(anyhow!("There is no file to copy"));
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        if !path.is_file() {
+            return Err(anyhow!("'{}' is not there any more", path.display()));
+        }
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Strip `\\?\` verbatim prefix which some apps (including Electron/Discord) dislike in CF_HDROP
+        wide.extend(strip_verbatim_prefix(&canonical.to_string_lossy()).encode_utf16());
+        wide.push(0);
+    }
     wide.push(0);
-    wide.push(0);
+    Ok(wide)
+}
 
+/// What is on the clipboard gets another number with every change, whoever makes it. 0: Windows
+/// does not say.
+pub fn clipboard_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Puts files on the Windows clipboard as `CF_HDROP`, so that `Ctrl+V` in Discord uploads
+/// them: one paste sends them all.
+pub fn copy_files_to_clipboard(paths: &[&Path]) -> Result<()> {
+    copy_files_to_clipboard_if(paths, |_| true).map(|_| ())
+}
+
+/// The same if `may` agrees. It hears the [`clipboard_number`] of what is there, at a time when
+/// nobody else can change that. Gives the number before and after, `None` when it did not agree.
+pub fn copy_files_to_clipboard_if(paths: &[&Path], may: impl FnOnce(u32) -> bool) -> Result<Option<(u32, u32)>> {
+    let wide = drop_list(paths)?;
     let header_size = std::mem::size_of::<DROPFILES>();
     let total_bytes = header_size + wide.len() * 2;
 
-    unsafe {
+    let before = unsafe {
         let mut opened = false;
         let mut last_err = None;
         for attempt in 0..3 {
@@ -99,6 +123,10 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
             return Err(last_err.unwrap()).context("OpenClipboard failed");
         }
         let _clipboard_guard = ClipboardGuard;
+        let before = clipboard_number();
+        if !may(before) {
+            return Ok(None);
+        }
 
         EmptyClipboard().context("EmptyClipboard failed")?;
         let raw_hglobal = GlobalAlloc(GHND, total_bytes).context("GlobalAlloc for CF_HDROP failed")?;
@@ -131,8 +159,10 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
             .context("SetClipboardData(CF_HDROP) failed")?;
         // Ownership transferred to the Windows clipboard; prevent GlobalFree on drop.
         hglobal_guard.disarm();
-        Ok(())
-    }
+        before
+    };
+    // Closed by now: that can count as a change of its own.
+    Ok(Some((before, clipboard_number())))
 }
 
 fn write_clipboard_bytes(format_id: u32, data: &[u8], label: &str) -> Result<()> {
@@ -210,5 +240,18 @@ mod tests {
             r"\\nas\share\a.mp4"
         );
         assert_eq!(strip_verbatim_prefix(r"D:\a.mp4"), r"D:\a.mp4");
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_refused_before_the_clipboard_is_opened() {
+        let there = std::env::temp_dir().join(format!("lumaclip_drop_list_{}.mp4", std::process::id()));
+        std::fs::write(&there, "a clip").unwrap();
+        let list = String::from_utf16(&drop_list(&[&there, &there]).unwrap()).unwrap();
+        let names: Vec<&str> = list.split('\0').collect();
+        assert!(matches!(names[..], [first, second, "", ""] if first == second && Path::new(first).is_file()), "{list:?}");
+
+        assert!(drop_list(&[&there, &there.with_extension("gone")]).is_err());
+        assert!(drop_list(&[]).is_err());
+        std::fs::remove_file(&there).unwrap();
     }
 }

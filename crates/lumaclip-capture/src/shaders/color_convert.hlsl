@@ -2,8 +2,9 @@
 // Targets:
 //   1. CS_ScrgbToP010    : DXGI_FORMAT_R16G16B16A16_FLOAT (scRGB linear, 1.0 = 80 nits) -> BT.2020 PQ P010 (TV/Limited Range)
 //   2. CS_Rgb10PqToP010  : DXGI_FORMAT_R10G10B10A2_UNORM (already Rec.2020 PQ via Direct Flip MPO) -> BT.2020 PQ P010 (no double-PQ!)
-//   3. CS_BgraToP010Sdr  : DXGI_FORMAT_B8G8R8A8_UNORM (SDR Rec.709) -> BT.709 10-bit P010 (banding-free 10-bit SDR)
-//   4. CS_BgraToNv12     : DXGI_FORMAT_B8G8R8A8_UNORM (SDR Rec.709) -> BT.709 8-bit NV12
+//   3. CS_BgraToP010Pq   : DXGI_FORMAT_B8G8R8A8_UNORM (an SDR game that has an HDR display to itself) -> BT.2020 PQ P010
+//   4. CS_BgraToP010Sdr  : DXGI_FORMAT_B8G8R8A8_UNORM (SDR Rec.709) -> BT.709 10-bit P010 (banding-free 10-bit SDR)
+//   5. CS_BgraToNv12     : DXGI_FORMAT_B8G8R8A8_UNORM (SDR Rec.709) -> BT.709 8-bit NV12
 
 cbuffer ConvertParams : register(b0) {
     uint src_width;
@@ -11,7 +12,7 @@ cbuffer ConvertParams : register(b0) {
     uint dst_width;
     uint dst_height;
     uint collect_histogram; // 1 = accumulate 64-bin nit histogram this frame
-    uint _pad0;
+    float sdr_white_nits;   // brightness of SDR white on the HDR display
     uint _pad1;
     uint _pad2;
 };
@@ -92,6 +93,19 @@ float4 sample_source(uint2 dst_xy) {
     return max(acc / max(w_sum, 1e-6), 0.0);
 }
 
+// One pixel of the output as linear Rec.2020 light in nits, from scRGB (linear Rec.709,
+// 1.0 = 80 nits) or from sRGB, which is as bright as Windows shows SDR on the HDR display.
+float3 sample_nits(uint2 dst_xy, bool is_srgb) {
+    float3 c = sample_source(dst_xy).rgb;
+    float white_nits = 80.0;
+    if (is_srgb) {
+        c = saturate(c);
+        c = lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
+        white_nits = sdr_white_nits;
+    }
+    return max(mul(REC709_TO_REC2020, c), 0.0) * white_nits;
+}
+
 void record_nit_sample_shared(float3 rgb2020_nits) {
     // MaxRGB per SMPTE ST 2086 / MaxCLL definition
     float peak = max(rgb2020_nits.r, max(rgb2020_nits.g, rgb2020_nits.b));
@@ -137,20 +151,19 @@ float2 quantize_uv_nv12(float2 cbcr) {
 }
 
 // Each thread processes one 2x2 pixel quad -> 4 Y samples + 1 UV sample.
-[numthreads(16, 16, 1)]
-void CS_ScrgbToP010(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+// `is_srgb` is a constant in both callers, so each is compiled for its own kind of picture.
+void linear_to_p010_pq(uint2 uv_xy, uint gidx, bool is_srgb) {
     if (gidx < 64) {
         s_hist[gidx] = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint2 uv_xy = tid.xy;
     uint2 base_xy = uv_xy * 2;
     if (base_xy.x + 1 < dst_width && base_xy.y + 1 < dst_height) {
-        float3 nits00 = max(mul(REC709_TO_REC2020, sample_source(base_xy + uint2(0, 0)).rgb), 0.0) * 80.0;
-        float3 nits10 = max(mul(REC709_TO_REC2020, sample_source(base_xy + uint2(1, 0)).rgb), 0.0) * 80.0;
-        float3 nits01 = max(mul(REC709_TO_REC2020, sample_source(base_xy + uint2(0, 1)).rgb), 0.0) * 80.0;
-        float3 nits11 = max(mul(REC709_TO_REC2020, sample_source(base_xy + uint2(1, 1)).rgb), 0.0) * 80.0;
+        float3 nits00 = sample_nits(base_xy + uint2(0, 0), is_srgb);
+        float3 nits10 = sample_nits(base_xy + uint2(1, 0), is_srgb);
+        float3 nits01 = sample_nits(base_xy + uint2(0, 1), is_srgb);
+        float3 nits11 = sample_nits(base_xy + uint2(1, 1), is_srgb);
 
         // Subsample histogram at 1/4 resolution (1 per 2x2 quad) accumulated in threadgroup shared memory
         if (collect_histogram != 0 && ((uv_xy.x & 1) == 0) && ((uv_xy.y & 1) == 0)) {
@@ -179,6 +192,16 @@ void CS_ScrgbToP010(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) 
             InterlockedAdd(NitHist[gidx], count);
         }
     }
+}
+
+[numthreads(16, 16, 1)]
+void CS_ScrgbToP010(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+    linear_to_p010_pq(tid.xy, gidx, false);
+}
+
+[numthreads(16, 16, 1)]
+void CS_BgraToP010Pq(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+    linear_to_p010_pq(tid.xy, gidx, true);
 }
 
 [numthreads(16, 16, 1)]

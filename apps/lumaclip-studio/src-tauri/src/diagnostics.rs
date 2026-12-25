@@ -1,3 +1,5 @@
+use crate::log_file::{LOG, PREVIOUS_LOG};
+use crate::redact::{starts_record, Redactor};
 use anyhow::{Context, Result};
 use flate2::{write::DeflateEncoder, Compression};
 use lumaclip_capture::{probe_system_hardware, HardwareCapabilities};
@@ -28,6 +30,7 @@ struct FfmpegDiagInfo {
 #[derive(Debug, Serialize)]
 struct SystemDiagnostics {
     app_version: &'static str,
+    app_commit: Option<&'static str>,
     generated_at_utc: String,
     windows: WindowsOsInfo,
     hardware: Option<HardwareCapabilities>,
@@ -76,272 +79,6 @@ fn query_windows_os_info() -> WindowsOsInfo {
         display_version: read_hklm_string(NT_CV, w!("DisplayVersion")),
         current_build: read_hklm_string(NT_CV, w!("CurrentBuildNumber")),
     }
-}
-
-/// Scrubs Windows user profile paths (`C:\Users\<name>`, JSON-escaped `C:\\Users\\<name>`,
-/// or `%USERPROFILE%`) so exports never leak usernames.
-pub fn redact_user_paths(input: &str, userprofile: Option<&str>, username: Option<&str>) -> String {
-    let mut out = input.to_string();
-    if let Some(up) = userprofile.filter(|s| !s.trim().is_empty()) {
-        let trimmed = up.trim().trim_end_matches(['\\', '/']);
-        let forward = trimmed.replace('\\', "/");
-        let json_escaped = trimmed.replace('\\', "\\\\");
-        out = replace_case_insensitive(&out, &json_escaped, "%USERPROFILE%");
-        out = replace_case_insensitive(&out, trimmed, "%USERPROFILE%");
-        out = replace_case_insensitive(&out, &forward, "%USERPROFILE%");
-    }
-    if let Some(user) = username.filter(|s| !s.trim().is_empty()) {
-        let u = user.trim();
-        for pat in [
-            format!(r"C:\\Users\\{u}"),
-            format!(r"C:\Users\{u}"),
-            format!("C:/Users/{u}"),
-        ] {
-            out = replace_case_insensitive(&out, &pat, "%USERPROFILE%");
-        }
-    }
-    // Also scrub any generic `C:\Users\<segment>` or JSON-escaped `C:\\Users\\<segment>` occurrences
-    redact_generic_users_prefix(&out)
-}
-
-fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return haystack.to_string();
-    }
-    let h_lower = haystack.to_ascii_lowercase();
-    let n_lower = needle.to_ascii_lowercase();
-    let mut result = String::with_capacity(haystack.len());
-    let mut idx = 0usize;
-    while let Some(pos) = h_lower[idx..].find(&n_lower) {
-        let abs = idx + pos;
-        result.push_str(&haystack[idx..abs]);
-        result.push_str(replacement);
-        idx = abs + needle.len();
-    }
-    result.push_str(&haystack[idx..]);
-    result
-}
-
-fn redact_generic_users_prefix(input: &str) -> String {
-    let mut out = input.to_string();
-    for prefix in [r":\\Users\\", r":\Users\", ":/Users/"] {
-        let needle = prefix.to_ascii_lowercase();
-        let mut search_from = 0usize;
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(rel) = lower[search_from..].find(&needle) else {
-                break;
-            };
-            let pos = search_from + rel;
-            let user_start = pos + prefix.len();
-            if pos < 1 {
-                search_from = user_start;
-                continue;
-            }
-            let drive_start = pos - 1;
-            let rest = &out[user_start..];
-            // A profile name may contain spaces: it ends at the next separator or quote.
-            let user_len = rest
-                .find(['\\', '/', '"', '\'', '\r', '\n'])
-                .unwrap_or(rest.len());
-            let user_seg = &out[user_start..user_start + user_len];
-            if user_len == 0
-                || user_seg.eq_ignore_ascii_case("Public")
-                || user_seg.eq_ignore_ascii_case("Default")
-            {
-                // Not a personal profile: keep scanning instead of giving up on the rest.
-                search_from = user_start;
-                continue;
-            }
-            let mut next = String::with_capacity(out.len());
-            next.push_str(&out[..drive_start]);
-            next.push_str("%USERPROFILE%");
-            next.push_str(&out[user_start + user_len..]);
-            search_from = drive_start + "%USERPROFILE%".len();
-            out = next;
-        }
-    }
-    out
-}
-
-/// Keeps only the drive of a path the user chose outside their profile (`D:\<redacted>`):
-/// folder and server names can identify people and are not needed for support.
-fn redact_custom_path(path: &Path, userprofile: Option<&str>) -> PathBuf {
-    let text = path.to_string_lossy();
-    let in_profile = userprofile
-        .map(|up| up.trim().trim_end_matches(['\\', '/']))
-        .filter(|up| !up.is_empty())
-        .is_some_and(|up| text.to_ascii_lowercase().starts_with(&up.to_ascii_lowercase()));
-    if in_profile {
-        return path.to_path_buf(); // becomes %USERPROFILE%\... in the path scrub below
-    }
-    let bytes = text.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        PathBuf::from(format!("{}:\\<redacted>", bytes[0] as char))
-    } else {
-        PathBuf::from("<redacted network or relative path>")
-    }
-}
-
-fn redact_list(items: &mut Vec<String>) {
-    if !items.is_empty() {
-        *items = vec![format!("[{} entries redacted]", items.len())];
-    }
-}
-
-/// Removes window titles and file locations from log text. Titles can be anything the user
-/// had open (including windows the Privacy Guard exists to hide), and saved-clip file names
-/// are derived from them. Run this after the profile-path scrub.
-pub fn redact_log_details(log: &str) -> String {
-    log.lines()
-        .map(redact_log_line)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The words that come right before a quoted window title in the recorder's log lines
-/// ("Active game detected: '…'", "Active app '…'", "Capture onto '…'", "capture for '…'",
-/// "Game window '…'").
-const TITLE_MARKERS: [&str; 5] = ["detected: '", "app '", "onto '", "for '", "window '"];
-
-fn redact_log_line(line: &str) -> String {
-    let mut line = line.to_string();
-    // 1. Window titles: from the opening quote to the last quote on the line, because a
-    //    title may itself contain apostrophes.
-    let open = TITLE_MARKERS
-        .iter()
-        .filter_map(|m| line.find(m).map(|p| p + m.len()))
-        .min();
-    if let Some(open) = open {
-        if let Some(len) = line[open..].rfind('\'') {
-            line.replace_range(open..open + len, "[title]");
-        }
-    }
-    // 2. "… -> <file>": the file name of a saved clip is the window title.
-    if let Some(arrow) = line.rfind(" -> ") {
-        let tail = line[arrow + 4..].trim_start();
-        let b = tail.as_bytes();
-        let is_path = tail.starts_with("%USERPROFILE%")
-            || tail.starts_with(r"\\")
-            || (b.len() > 2
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'));
-        if is_path {
-            line.truncate(arrow + 4);
-            line.push_str("[path]");
-        }
-    }
-    // 3. Any other location outside the profile and the system folders.
-    redact_absolute_paths(&line)
-}
-
-/// The recorder's status as it goes into the export. A "game" name is a window title: the
-/// active game's, and that of every save under way (a save keeps the title it was started
-/// under, which may be one the active game no longer shows). The executable is kept for
-/// troubleshooting. Where the game is installed is nobody else's business either.
-fn redact_telemetry(mut tel: serde_json::Value) -> serde_json::Value {
-    fn redact_title(title: &mut serde_json::Value) {
-        if title.as_str().is_some_and(|t| !t.is_empty() && t != "Desktop") {
-            *title = serde_json::Value::String("[title redacted]".into());
-        }
-    }
-    if let Some(title) = tel.get_mut("active_game") {
-        redact_title(title);
-    }
-    if let Some(saves) = tel.get_mut("saves_in_progress").and_then(|s| s.as_array_mut()) {
-        for title in saves.iter_mut().filter_map(|save| save.get_mut("game_name")) {
-            redact_title(title);
-        }
-    }
-    if let Some(obj) = tel.as_object_mut() {
-        obj.remove("active_game_path");
-    }
-    tel
-}
-
-/// Replaces drive and network paths with `X:\[path]` / `\\[path]`. Paths under the user
-/// profile are already `%USERPROFILE%\…` at this point and are left readable, as are the
-/// system folders (they say which FFmpeg or driver file was involved, not who the user is).
-fn redact_absolute_paths(line: &str) -> String {
-    const KEEP: [&str; 3] = ["program files", "windows", "programdata"];
-    const PATH_END: [char; 12] = ['"', '\'', ':', ',', ';', '(', ')', '<', '>', '|', '\r', '\n'];
-    let b = line.as_bytes();
-    let is_sep = |c: u8| c == b'\\' || c == b'/';
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    while i < b.len() {
-        let boundary =
-            i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'\\' || b[i - 1] == b'%');
-        let has3 = i + 2 < b.len();
-        let drive =
-            boundary && has3 && b[i].is_ascii_alphabetic() && b[i + 1] == b':' && is_sep(b[i + 2]);
-        let unc = boundary
-            && has3
-            && b[i] == b'\\'
-            && b[i + 1] == b'\\'
-            && b[i + 2].is_ascii_alphanumeric();
-        if !(drive || unc) {
-            let Some(ch) = line[i..].chars().next() else {
-                break;
-            };
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        let body_start = if drive { i + 3 } else { i + 2 };
-        let end = line[body_start..]
-            .find(PATH_END)
-            .map_or(line.len(), |p| body_start + p);
-        let body = &line[body_start..end];
-        let first = body.trim_start_matches(['\\', '/']).to_ascii_lowercase();
-        if drive && KEEP.iter().any(|k| first.starts_with(k)) {
-            out.push_str(&line[i..end]);
-        } else {
-            out.push_str(if drive { &line[i..i + 3] } else { r"\\" });
-            out.push_str("[path]");
-            if body.ends_with(' ') {
-                out.push(' ');
-            }
-        }
-        i = end;
-    }
-    out
-}
-
-/// Returns a redacted copy of `AppConfig` serialized as pretty JSON (zero webhook names/IDs
-/// or local user profile paths).
-pub fn redact_config_json(
-    cfg: &AppConfig,
-    userprofile: Option<&str>,
-    username: Option<&str>,
-) -> String {
-    let mut sanitized = cfg.clone();
-    for (idx, wh) in sanitized.upload.discord_webhooks.iter_mut().enumerate() {
-        wh.id = format!("redacted-{}", idx + 1);
-        wh.name = format!("Webhook #{}", idx + 1);
-    }
-    // What the user chose to hide or ignore is itself private: report only how many entries.
-    redact_list(&mut sanitized.privacy.blocked_title_substrings);
-    redact_list(&mut sanitized.privacy.blocked_executables);
-    redact_list(&mut sanitized.video.ignored_game_executables);
-    redact_list(&mut sanitized.video.forced_game_executables);
-    if sanitized.audio.mic_device_id.is_some() {
-        sanitized.audio.mic_device_id = Some("[REDACTED]".into());
-    }
-    sanitized.buffer.clips_dir = redact_custom_path(&sanitized.buffer.clips_dir, userprofile);
-    sanitized.buffer.ring_dir = sanitized
-        .buffer
-        .ring_dir
-        .as_deref()
-        .map(|p| redact_custom_path(p, userprofile));
-    sanitized.ffmpeg_path = sanitized
-        .ffmpeg_path
-        .as_deref()
-        .map(|p| redact_custom_path(p, userprofile));
-    let raw = serde_json::to_string_pretty(&sanitized)
-        .unwrap_or_else(|e| format!("{{\"serialize_error\": \"{e}\"}}"));
-    redact_user_paths(&raw, userprofile, username)
 }
 
 /// Writes a standard DEFLATE-compressed PKZIP archive containing `(filename, content_bytes)` entries.
@@ -414,65 +151,112 @@ pub fn write_zip_archive(dest_path: &Path, entries: &[(&str, &[u8])]) -> Result<
         .with_context(|| format!("Failed to write diagnostics zip {}", dest_path.display()))
 }
 
+/// Texts that are the same for many people. Every other one is replaced ([`Redactor`]).
+const SYSTEM_TEXTS: &[&str] = &[
+    "app_version",
+    "app_commit",
+    "generated_at_utc",
+    "windows.",
+    "hardware.gpu_name",
+    "hardware.monitors.name",
+    "hardware.monitors.device_name",
+    "hardware_error",
+    "ffmpeg.version",
+];
+const CONFIG_TEXTS: &[&str] = &[
+    "video.capture_mode",
+    "video.resolution",
+    "video.codec",
+    "video.quality_tier",
+    "video.encoder_mode",
+    "buffer.storage_mode",
+    "hotkeys.",
+    "export_choices.",
+];
+const CONFIG_PATHS: &[&str] = &["ffmpeg_path", "buffer.clips_dir", "buffer.ring_dir"];
+const STATUS_TEXTS: &[&str] = &[
+    "state",
+    "capture_mode",
+    "codec",
+    "active_game_exe",
+    "active_audio_tracks",
+    "hotkey_warnings",
+    "saves_in_progress.save_id",
+    "saves_in_progress.kind",
+    // Not the sentences of the health: they name the game and devices, and the codes say
+    // the same.
+    "health.lamp",
+    "health.problems.code",
+    "health.problems.fix",
+];
+
+/// Everything the archive holds, by file name.
+fn entries(
+    redactor: &Redactor,
+    system: &SystemDiagnostics,
+    cfg: &AppConfig,
+    telemetry: &DaemonTelemetry,
+    log_dir: &Path,
+) -> Result<Vec<(&'static str, String)>> {
+    let record = |mut value: serde_json::Value, known, paths| -> Result<String> {
+        redactor.record(&mut value, known, paths);
+        Ok(serde_json::to_string_pretty(&value)?)
+    };
+    let log_tail = |name: &str, max_lines: usize| -> Option<String> {
+        let content = std::fs::read(log_dir.join(name)).ok()?;
+        let content = String::from_utf8_lossy(&content);
+        let lines: Vec<&str> = content.lines().collect();
+        let mut tail = &lines[lines.len().saturating_sub(max_lines)..];
+        // The end of a record says nothing without its beginning.
+        while tail.first().is_some_and(|line| !starts_record(line)) {
+            tail = &tail[1..];
+        }
+        Some(redactor.log(&tail.join("\n")))
+    };
+    Ok(vec![
+        ("system_info.json", record(serde_json::to_value(system)?, SYSTEM_TEXTS, &["ffmpeg.path"])?),
+        ("config_redacted.json", record(serde_json::to_value(cfg)?, CONFIG_TEXTS, CONFIG_PATHS)?),
+        ("telemetry.json", record(serde_json::to_value(telemetry)?, STATUS_TEXTS, &[])?),
+        ("lumaclip_recent.log", log_tail(LOG, 500).unwrap_or_else(|| "There is no log yet.".into())),
+        // The end of what was written before, for example a record of a crash.
+        ("lumaclip_previous.log", log_tail(PREVIOUS_LOG, 300).unwrap_or_default()),
+    ])
+}
+
 pub fn create_sanitized_diagnostics_zip(
     paths: &LumaClipPaths,
     cfg: &AppConfig,
     telemetry: &DaemonTelemetry,
 ) -> Result<PathBuf> {
-    let userprofile = std::env::var("USERPROFILE").ok();
-    let username = std::env::var("USERNAME").ok();
-    let scrub = |s: &str| redact_user_paths(s, userprofile.as_deref(), username.as_deref());
-
+    let redactor = Redactor::new(cfg, std::env::var("USERPROFILE").ok());
     let (hardware, hardware_error) = match probe_system_hardware() {
         Ok(hw) => (Some(hw), None),
-        Err(e) => (None, Some(scrub(&format!("{e:#}")))),
+        Err(e) => (None, Some(redactor.log(&format!("{e:#}")))),
     };
-    let (ff_found, ff_path, ff_ver) = probe_ffmpeg_status(cfg.ffmpeg_path.as_deref());
-    let sys_diag = SystemDiagnostics {
+    let (found, path, version) = probe_ffmpeg_status(cfg.ffmpeg_path.as_deref());
+    let system = SystemDiagnostics {
         app_version: env!("CARGO_PKG_VERSION"),
+        app_commit: crate::commands::shell::COMMIT,
         generated_at_utc: Utc::now().to_rfc3339(),
         windows: query_windows_os_info(),
         hardware,
         hardware_error,
         ffmpeg: FfmpegDiagInfo {
-            found: ff_found,
-            path: ff_path.map(|p| scrub(&p.to_string_lossy())),
-            version: ff_ver,
+            found,
+            path: path.map(|p| p.to_string_lossy().into_owned()),
+            version,
         },
     };
-
-    let sys_json = scrub(&serde_json::to_string_pretty(&sys_diag)?);
-    let tel_value = redact_telemetry(serde_json::to_value(telemetry)?);
-    let tel_json = scrub(&serde_json::to_string_pretty(&tel_value)?);
-    let cfg_json = redact_config_json(cfg, userprofile.as_deref(), username.as_deref());
-
-    let log_tail = |name: &str, max_lines: usize| -> Option<String> {
-        let content = std::fs::read_to_string(paths.data_dir.join(name)).ok()?;
-        let lines: Vec<&str> = content.lines().collect();
-        let start = lines.len().saturating_sub(max_lines);
-        Some(redact_log_details(&scrub(&lines[start..].join("\n"))))
-    };
-    let recent_log = log_tail("lumaclip.log", 500)
-        .unwrap_or_else(|| "No lumaclip.log file recorded yet.".to_string());
-    // The rotated log holds the end of the previous session(s), e.g. a crash record.
-    let previous_log = log_tail("lumaclip.prev.log", 300).unwrap_or_default();
+    let entries = entries(&redactor, &system, cfg, telemetry, &paths.data_dir)?;
+    let entries: Vec<(&str, &[u8])> =
+        entries.iter().map(|(name, text)| (*name, text.as_bytes())).collect();
 
     let zip_name = format!(
         "lumaclip-diagnostics-{}.zip",
         Utc::now().format("%Y%m%d-%H%M%S")
     );
     let zip_path = paths.data_dir.join(zip_name);
-    write_zip_archive(
-        &zip_path,
-        &[
-            ("system_info.json", sys_json.as_bytes()),
-            ("config_redacted.json", cfg_json.as_bytes()),
-            ("telemetry.json", tel_json.as_bytes()),
-            ("lumaclip_recent.log", recent_log.as_bytes()),
-            ("lumaclip_previous.log", previous_log.as_bytes()),
-        ],
-    )?;
-
+    write_zip_archive(&zip_path, &entries)?;
     Ok(zip_path)
 }
 
@@ -481,136 +265,219 @@ mod tests {
     use super::*;
     use lumaclip_core::DiscordWebhookTarget;
 
-    #[test]
-    fn redacts_user_paths_and_secrets_in_config_and_logs() {
-        let mut cfg = AppConfig::default_with_clips_dir(PathBuf::from(r"C:\Users\Alice\Videos\LumaClip"));
-        cfg.ffmpeg_path = Some(PathBuf::from(r"C:\Users\Alice\Tools\ffmpeg.exe"));
+    /// Titles as they come: with quotes, commas, brackets and things that look like a log.
+    const TITLES: [&str; 6] = [
+        "Online Banking - It's Mine",
+        "The Smiths' Diary (2026), part 2",
+        "Tax Return 2026",
+        r#"Say "Goodbye", Laura"#,
+        "Hades II",
+        r"C:\Windows\System32\cmd.exe - ping secret-host",
+    ];
+    /// Words from everything that must not be found in the archive.
+    const PRIVATE: [&str; 34] = [
+        "Banking", "s Mine", "s_Mine", "Smith", "Diary", "part 2", "Tax", "Goodbye", "Laura", "Hades",
+        "secret-host", "Alice", "Bob", "Mary", "Jane", "Carl", "O'Brien", "Brien", "nas-", "Family",
+        "secretapp", "workthing", "oddgame", "myvoice", "my bank", "Raid", "wh-id", "mic-device",
+        "SERIAL", "api/webhooks", "Tools", "Mira", "AirPods", "Second line",
+    ];
+
+    /// What the recorder and the program write down, with a title in it.
+    fn log_lines(title: &str) -> Vec<String> {
+        let stem: String = title.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+        [
+            format!("Active game detected: '{title}' (chrome.exe, PID 4)"),
+            format!("Active app '{title}' (secretapp.exe) ignored or blocked — returning to standby"),
+            format!("Locked WGC Game-Window Capture onto '{title}' (PID 77) — survives alt-tab!"),
+            format!("WGC attach failed (access denied), falling back to DXGI monitor capture for '{title}'"),
+            format!("Game window '{title}' closed — returning to standby"),
+            format!("MAIN_THREAD_STALL elapsed_ms=2100 state=Buffering active_game=Some({title:?})"),
+            format!(r"Saved replay 7d in 812 ms (35 ms of it) -> D:\Family Clips\{stem}_1.mp4"),
+            format!(r"Saved manual recording 9f -> C:\Users\Alice\Videos\LumaClip\Clips\{stem}_2.mp4"),
+            format!(r"Screenshot saved: D:\Family (old), Clips\{stem} (2).png (3840x2160, HDR)"),
+            format!(r"Screenshot saved without its HDR original '\\nas-smith\share\{stem}.jxr': access denied"),
+            format!(r"Failed to create temp MP4 at C:\Users\Alice\Videos\LumaClip\Clips\{stem}.mp4: Access is denied. (os error 5)"),
+            format!(r"Skipping reconcile check for 'D:\It's mine\{stem}.mp4': not ready (os error 21)"),
+            format!(r"Error opening input file D:\Clips\{stem}, two.mp4."),
+            format!("Could not read {stem} 4.mp4 at all"),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn everything_private() -> (AppConfig, DaemonTelemetry, SystemDiagnostics, String) {
+        let mut cfg = AppConfig::default_with_clips_dir(PathBuf::from(r"D:\Family Videos\Smith"));
+        cfg.ffmpeg_path = Some(PathBuf::from(r"D:\Tools\Carl\ffmpeg.exe"));
+        cfg.buffer.ring_dir = Some(PathBuf::from(r"\\nas-smith\share\buffer"));
         cfg.audio.mic_device_id = Some("secret-mic-device-id".into());
+        cfg.audio.voice_app_executables.push("myvoice.exe".into());
+        cfg.video.monitor_id = Some(r"\\?\DISPLAY#DELA1C3#SERIAL&0&UID1#{e6f0}".into());
+        cfg.video.ignored_game_executables = vec![r"D:\Tools\workthing.exe".into()];
+        cfg.video.forced_game_executables = vec!["oddgame.exe".into()];
+        cfg.privacy.blocked_title_substrings = vec!["my bank".into(), "private".into()];
+        cfg.privacy.blocked_executables = vec!["SecretApp.exe".into()];
         cfg.upload.discord_webhooks.push(DiscordWebhookTarget {
             id: "secret-wh-id".into(),
             name: "Private Raid Channel".into(),
             has_secret: true,
         });
+        let profile = r#"{"resolution":null,"fps":60,"replay_duration_secs":null,"capture_mode":null,"capture_cursor":null}"#;
+        cfg.game_profiles.insert("oddgame.exe".into(), serde_json::from_str(profile).unwrap());
 
-        let cfg_out = redact_config_json(&cfg, Some(r"C:\Users\Alice"), Some("Alice"));
-        assert!(!cfg_out.contains("Alice"));
-        assert!(!cfg_out.contains("secret-mic-device-id"));
-        assert!(!cfg_out.contains("secret-wh-id"));
-        assert!(!cfg_out.contains("Private Raid Channel"));
-        assert!(cfg_out.contains("[REDACTED]"));
-        assert!(cfg_out.contains("%USERPROFILE%"));
-
-        let log_out = redact_user_paths(
-            r"Saved C:\Users\Bob\AppData\Local\LumaClip\clip.mp4",
-            Some(r"C:\Users\Alice"),
-            Some("Alice"),
-        );
-        assert!(!log_out.contains("Bob"));
-        assert!(log_out.contains("%USERPROFILE%"));
-
-        // A Public/Default path earlier in the text must not stop the scan, and a profile
-        // name with a space is removed whole.
-        let multi = redact_user_paths(
-            r"font C:\Users\Public\x.ttf then C:\Users\Mary Jane\clip.mp4 and D:\Users\Carl\a",
-            None,
-            None,
-        );
-        assert!(multi.contains(r"C:\Users\Public"));
-        assert!(!multi.contains("Mary") && !multi.contains("Jane") && !multi.contains("Carl"));
-    }
-
-    #[test]
-    fn diagnostics_do_not_ship_titles_lists_or_custom_folder_names() {
-        let mut cfg = AppConfig::default_with_clips_dir(PathBuf::from(r"D:\Family Videos\Smith"));
-        cfg.privacy.blocked_title_substrings = vec!["my bank".into(), "private".into()];
-        cfg.privacy.blocked_executables = vec!["secretapp.exe".into()];
-        cfg.video.ignored_game_executables = vec!["workthing.exe".into()];
-        cfg.buffer.ring_dir = Some(PathBuf::from(r"\\nas-smith\share\buffer"));
-        let out = redact_config_json(&cfg, Some(r"C:\Users\Alice"), Some("Alice"));
-        for leaked in ["my bank", "secretapp", "workthing", "Smith", "nas-smith", "Family"] {
-            assert!(!out.contains(leaked), "{leaked} leaked: {out}");
-        }
-        assert!(out.contains("[2 entries redacted]"));
-        assert!(out.contains("<redacted>"));
-
-        // Every recorder log line that carries a title or a saved-clip location.
-        let raw = [
-            "INFO Active game detected: 'Online Banking - It's Mine' (chrome.exe, PID 4)",
-            "INFO Active app 'My Diary' (notepad.exe) ignored or blocked — returning to standby",
-            "INFO Locked WGC Game-Window Capture onto 'Tax Return 2026' (PID 77) — survives alt-tab!",
-            "INFO Locked WGC Game-Window Capture onto 'Tax Return 2026' (game.exe, PID 77) — survives alt-tab!",
-            "WARN WGC attach failed (access denied), falling back to DXGI monitor capture for 'Tax Return 2026'",
-            "INFO Game window 'Tax Return 2026' closed — returning to standby",
-            r"INFO Saved replay 1b2c -> D:\Clips\Secret Game.mp4",
-            r"INFO Saved replay 7d in 812 ms (35 ms of it until the newest frames were in the buffer) -> D:\Clips\Secret Game 4.mp4",
-            "INFO Clip 7d: 306 MB, 120.0 s of footage; read 240 ms, written 310 ms, drive flush 190 ms, named 0 ms, library 4 ms",
-            r"INFO Saved manual recording 9f -> %USERPROFILE%\Videos\LumaClip\Clips\Secret Game 2.mp4",
-            r"INFO Recovered manual recording 9f (12 GOPs) -> \\nas-smith\share\Secret Game 3.mp4",
-            r"INFO Started disk-spilled manual recording at E:\Smith Family\buffer\manual_1.spill",
-            r"WARN could not open D:\Smith Family\x.bin: Access is denied. (os error 5)",
-            r"INFO using C:\Program Files\LumaClip\ffmpeg.exe",
-            "INFO Hot-reconfiguring pipeline: 1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
-            "INFO ok",
-        ]
-        .join("\n");
-        let log = redact_log_details(&raw);
-        for leaked in [
-            "Banking", "Diary", "Tax Return", "Secret Game", "Smith", "nas-smith", "manual_1",
-        ] {
-            assert!(!log.contains(leaked), "{leaked} leaked:\n{log}");
-        }
-        // What support needs is still there.
-        for kept in [
-            "(chrome.exe, PID 4)",
-            "(notepad.exe) ignored or blocked",
-            "WGC attach failed (access denied)",
-            "Access is denied. (os error 5)",
-            r"C:\Program Files\LumaClip\ffmpeg.exe",
-            "1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
-            // How long a save took, and where the time went.
-            "Saved replay 7d in 812 ms (35 ms of it until the newest frames were in the buffer) -> [path]",
-            "read 240 ms, written 310 ms, drive flush 190 ms, named 0 ms, library 4 ms",
-            "INFO ok",
-        ] {
-            assert!(log.contains(kept), "{kept} was lost:\n{log}");
-        }
-        assert_eq!(log.lines().count(), raw.lines().count());
-    }
-
-    #[test]
-    fn the_status_in_the_export_names_no_window_title() {
+        let title = TITLES[0].to_string();
         let mut tel = DaemonTelemetry {
-            active_game: Some("Online Banking - Mine".into()),
+            active_game: Some(title.clone()),
             active_game_exe: Some("chrome.exe".into()),
-            active_game_path: Some(r"D:\Games\Secret Publisher\chrome.exe".into()),
+            active_game_path: Some(r"D:\Games\Smith\chrome.exe".into()),
+            hotkey_warnings: vec!["Save clip: Alt+F10 is taken by another program.".into()],
             ..Default::default()
         };
-        // A save keeps the title it was started under, also when the active one has changed.
-        tel.saves_in_progress = vec![
-            lumaclip_core::SaveInProgress {
-                save_id: "save-1".into(),
-                kind: lumaclip_core::SaveKind::Recording,
-                game_name: "Tax Return 2026".into(),
+        tel.saves_in_progress = vec![lumaclip_core::SaveInProgress {
+            save_id: "save-1".into(),
+            kind: lumaclip_core::SaveKind::Recording,
+            game_name: title.clone(),
+        }];
+        tel.health.game = Some(title.clone());
+        tel.health.title = format!("Recording {title}");
+        tel.health.line = "last 2:00 ready, without your voice".into();
+        tel.health.problems = vec![lumaclip_core::HealthProblem {
+            code: "no_microphone".into(),
+            short: "without your voice".into(),
+            text: "Headset (Mira's AirPods) cannot be opened.".into(),
+            fix: None,
+        }];
+
+        let system = SystemDiagnostics {
+            app_version: "1.2.1",
+            app_commit: Some("49f2e01"),
+            generated_at_utc: "2026-12-25T10:00:00+00:00".into(),
+            windows: WindowsOsInfo {
+                product_name: Some("Windows 11 Pro".into()),
+                display_version: Some("25H2".into()),
+                current_build: Some("26200".into()),
             },
-            lumaclip_core::SaveInProgress {
-                save_id: "save-2".into(),
-                kind: lumaclip_core::SaveKind::Replay,
-                game_name: "Desktop".into(),
+            hardware: None,
+            hardware_error: None,
+            ffmpeg: FfmpegDiagInfo {
+                found: true,
+                path: Some(r"D:\Tools\Carl\ffmpeg.exe".into()),
+                version: Some("ffmpeg version 9.1".into()),
             },
-        ];
-        let out = redact_telemetry(serde_json::to_value(&tel).unwrap());
-        let text = out.to_string();
-        for leaked in ["Banking", "Tax Return", "Secret Publisher"] {
-            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+        };
+
+        let mut log = Vec::new();
+        for title in TITLES {
+            log.extend(log_lines(title));
         }
-        assert_eq!(out["active_game"], "[title redacted]");
-        assert_eq!(out["active_game_exe"], "chrome.exe");
-        assert!(out.get("active_game_path").is_none());
-        // What a save is, and that one is under way, stays readable.
-        assert_eq!(out["saves_in_progress"][0]["game_name"], "[title redacted]");
-        assert_eq!(out["saves_in_progress"][0]["kind"], "recording");
-        assert_eq!(out["saves_in_progress"][0]["save_id"], "save-1");
-        assert_eq!(out["saves_in_progress"][1]["game_name"], "Desktop");
+        log.extend(
+            [
+                r"Data directory 'C:\Users\Mary Jane\AppData\Local' is not writable (denied); falling back to 'D:\Smith's Tools\x'",
+                r"could not open D:\Smith Family\x.bin: Access is denied. (os error 5)",
+                r"Clips folder D:\Videos (Smith, Family) is not available (The device is not ready. (os error 21))",
+                r"Recovered manual recording 9f (12 GOPs) -> \\?\UNC\nas-smith\share\Hades_II_3.mp4",
+                r"using \\?\D:\Tools\Bob\ffmpeg.exe",
+                r"font C:\Users\Public\x.ttf then C:/Users/Bob/clip.mp4 and 'C:\Users\O'Brien\a'",
+                "error sending request for url (https://discord.com/api/webhooks/1/abc)",
+                r"using C:\Program Files\LumaClip\ffmpeg.exe",
+                r"Active game detected: 'C:\Windows\Temp\my bank.txt' (notepad.exe, PID 6)",
+                "Registered global hotkey 'Alt+F10' for Save clip (id=1)",
+                r#"Alt+F1 is the key for "Take a picture""#,
+                "No such filter: 'libplacebo'",
+                "Hot-reconfiguring pipeline: 1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
+                "Clip 7d: 306 MB, 120.0 s of footage; read 240 ms, written 310 ms, drive flush 190 ms",
+                "The recording doesn't need the monitor's own rate",
+                "Active game detected: 'Hades II\nSecond line' (game.exe, PID 5)",
+                // As the sound lanes write them.
+                r#"Track Microphone: listening to "Headset (Mira's AirPods)". "#,
+                r#"Track Microphone: "Headset (Mira's AirPods)" broke off: The device is gone (0x88890004)"#,
+                r#"Track Voice: listening to "Discord", "myvoice". "#,
+                r#"Track Voice: the sound of "myvoice.exe" cannot be opened: Access is denied. (0x80070005)"#,
+                r#"Track Other: listening to everything except "TeamSpeak". "#,
+                "MyVoice is not running any more",
+            ]
+            .map(String::from),
+        );
+        let mut log: Vec<String> = log
+            .into_iter()
+            .map(|line| format!("2026-12-25T10:00:00.000000Z  INFO lumaclip_daemon::pipeline::recorder_loop: {line}"))
+            .collect();
+        log.push(String::new());
+        log.push(
+            r"[PANIC] 2026-12-25 10:00:01.000 thread='lumaclip-tray' at C:\Users\Bob\.cargo\registry\src\index\x-1.0\src\lib.rs:12:5: byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of `Hades II`".into(),
+        );
+        log.push("Backtrace:\n   0: std::backtrace::Backtrace::create".into());
+        (cfg, tel, system, log.join("\n"))
+    }
+
+    /// The README promises: no names of users, no Discord channels, no titles of windows.
+    #[test]
+    fn nothing_in_the_archive_names_a_person_a_window_or_a_folder() {
+        let (cfg, tel, system, log) = everything_private();
+        let dir = std::env::temp_dir().join(format!("lumaclip_diag_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LOG), &log).unwrap();
+        std::fs::write(dir.join(PREVIOUS_LOG), format!("Second line of a title' is left over\n{log}")).unwrap();
+        let redactor = Redactor::new(&cfg, Some(r"C:\Users\Alice".into()));
+        let entries = entries(&redactor, &system, &cfg, &tel, &dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for (name, text) in &entries {
+            for private in PRIVATE {
+                let found = text.lines().find(|line| line.to_lowercase().contains(&private.to_lowercase()));
+                assert_eq!(found, None, "{private} is in {name}");
+            }
+        }
+        let entry = |name: &str| &entries.iter().find(|(n, _)| *n == name).unwrap().1;
+        let has = |name: &str, texts: &[&str]| {
+            for text in texts {
+                assert!(entry(name).contains(text), "{text} is missing in {name}:\n{}", entry(name));
+            }
+        };
+        // The same place is shown in the same way everywhere.
+        has("system_info.json", &[r"D:\\[path]\\ffmpeg.exe", "Windows 11 Pro", "ffmpeg version 9.1", "49f2e01"]);
+        has("config_redacted.json", &[r"D:\\[path]\\ffmpeg.exe", r#""save_replay": "Alt+F10""#, "av110_bit"]);
+        has("config_redacted.json", &[r#""blocked_title_substrings": "[2 hidden]""#, r#""game_profiles": "[1 hidden]""#]);
+        has("telemetry.json", &["no_microphone", "chrome.exe", "save-1", "Alt+F10 is taken by another program."]);
+        for log in ["lumaclip_recent.log", "lumaclip_previous.log"] {
+            has(
+                log,
+                &[
+                    "Active game detected: '[hidden]' (chrome.exe, PID 4)",
+                    "Active app '[hidden]' ([listed program]) ignored or blocked",
+                    "WGC attach failed (access denied), falling back",
+                    "state=Buffering active_game=Some(\"[hidden]\")",
+                    r"Saved replay 7d in 812 ms (35 ms of it) -> D:\[path]",
+                    r"Saved manual recording 9f -> %USERPROFILE%\Videos\LumaClip\Clips\[path]",
+                    r"Screenshot saved: D:\[path] (3840x2160, HDR)",
+                    r"at %USERPROFILE%\Videos\LumaClip\Clips\[path]: Access is denied. (os error 5)",
+                    r"Skipping reconcile check for 'D:\[path]': not ready (os error 21)",
+                    r"is not writable (denied); falling back to 'D:\[path]'",
+                    r"could not open D:\[path]: Access is denied. (os error 5)",
+                    r"Clips folder D:\[path] (os error 21)",
+                    r"(12 GOPs) -> \\[path]",
+                    r"using D:\[path]\ffmpeg.exe",
+                    r"using C:\Program Files\LumaClip\ffmpeg.exe",
+                    "error sending request for url ([hidden])",
+                    "Registered global hotkey 'Alt+F10' for Save clip (id=1)",
+                    r#"Alt+F1 is the key for "Take a picture""#,
+                    "No such filter: 'libplacebo'",
+                    "1920x1080 (Hevc10Bit, 60) -> 2560x1440 (Hevc10Bit, 60)",
+                    "read 240 ms, written 310 ms, drive flush 190 ms",
+                    "The recording doesn't need the monitor's own rate",
+                    "(game.exe, PID 5)",
+                    r#"Track Microphone: listening to "[hidden]"."#,
+                    r#"Track Microphone: "[hidden]" broke off: The device is gone (0x88890004)"#,
+                    r#"Track Voice: listening to "Discord", "[hidden]"."#,
+                    r#"the sound of "[listed program]" cannot be opened: Access is denied. (0x80070005)"#,
+                    r#"listening to everything except "TeamSpeak"."#,
+                    "[listed program] is not running any more",
+                    "thread='lumaclip-tray'",
+                    r"\src\lib.rs:12:5: byte index 1 is not a char boundary",
+                    "0: std::backtrace::Backtrace::create",
+                ],
+            );
+        }
+        assert_eq!(entry("lumaclip_recent.log").lines().count(), log.lines().count());
     }
 
     #[test]
@@ -637,5 +504,25 @@ mod tests {
         assert_eq!(out, big);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Sentences call a program by its bare name. That can also be a word of the log.
+    #[test]
+    fn what_is_on_a_list_is_hidden_in_sentences_too_and_the_log_stays_readable() {
+        let mut cfg = AppConfig::default_with_clips_dir(PathBuf::new());
+        cfg.privacy.blocked_executables =
+            vec!["Signal.exe".into(), r"D:\Tools\My Diary.exe".into(), "Zq.exe".into()];
+        cfg.privacy.blocked_title_substrings = vec!["My Bank".into(), " ".into()];
+        cfg.video.ignored_game_executables = vec!["game.exe".into(), "x.exe".into()];
+        let redactor = Redactor::new(&cfg, None);
+        for (line, shown) in [
+            ("signal and My diary have closed", "[listed program] and [listed program] have closed"),
+            ("The recording did not start: Zq is on screen", "The recording did not start: [listed program] is on screen"),
+            ("Nothing to save: Hidden while my bank is on screen", "Nothing to save: Hidden while [hidden] is on screen"),
+            ("Signals from (SIGNAL.EXE, PID 7)", "Signals from ([listed program], PID 7)"),
+            ("The game runs in game.exe at 3840 x 2160", "The game runs in [listed program] at 3840 x 2160"),
+        ] {
+            assert_eq!(redactor.log(line), shown);
+        }
     }
 }

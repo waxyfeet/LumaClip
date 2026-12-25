@@ -1,0 +1,203 @@
+/* What every screen shares. Colour has a job or it is not there:
+   white  the one main action of a screen
+   cyan   LumaClip is recording, or this is selected (the icon's own colour)
+   amber  light that only an HDR screen can show
+   red    something is wrong */
+:root {
+  --ground: #0b0c0e;
+  --raised: #14161a;
+  --lifted: #1e2127;
+  --hover: #282c34;
+  --line: #292d34;
+  --edge: #3a3f47;
+  --ink: #f3f4f5;
+  --soft: #b6bbc2;
+  --dim: #8a9099;
+  --act: #f5f4f0;
+  --act-ink: #0b0c0e;
+  --live: #00cffc;
+  --live-ink: #002430;
+  --light: #ffb02e;
+  --bad: #ff7466;
+  --bad-ink: #160403;
+  --unlit: #3a4149;
+  --strip: #646a72;
+  --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  /* Figures that stand below each other or change while one looks. */
+  --num: Bahnschrift, "Segoe UI Variable Text", system-ui, sans-serif;
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  min-width: 0;
+}
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  background: var(--ground);
+  color: var(--ink);
+  font: 14px/1.45 var(--sans);
+  overflow: hidden;
+  user-select: none;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+input,
+textarea,
+.selectable {
+  user-select: text;
+}
+button {
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: inherit;
+}
+button:disabled {
+  opacity: 0.45;
+}
+:focus-visible {
+  outline: 2px solid var(--live);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+[tabindex="-1"]:focus-visible {
+  outline: none;
+}
+h1,
+h2,
+h3 {
+  font-family: var(--display);
+  font-weight: 600;
+  text-wrap: balance;
+}
+h1 {
+  font-size: 30px;
+  line-height: 1.1;
+}
+h2 {
+  font-size: 20px;
+  line-height: 1.2;
+}
+h3 {
+  font: 600 14px/1.45 var(--sans);
+}
+ul,
+ol {
+  list-style: none;
+  padding: 0;
+}
+hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+kbd {
+  font: 12px/1 var(--num);
+  color: var(--soft);
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  padding: 3px 5px 2px;
+  white-space: nowrap;
+}
+svg.i {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+svg.i.solid {
+  fill: currentColor;
+}
+
+.soft {
+  color: var(--soft);
+}
+.dim {
+  color: var(--dim);
+}
+.bad {
+  color: var(--bad);
+}
+.small {
+  font-size: 13px;
+}
+.num {
+  font-family: var(--num);
+  font-variant-numeric: tabular-nums;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.row.end {
+  justify-content: flex-end;
+}
+.grow {
+  flex: 1;
+}
+.cut {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Read out, not seen. */
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+/* A button that reads like a link inside a sentence. */
+.link {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--dim);
+  text-underline-offset: 3px;
+}
+.link:hover {
+  text-decoration-color: currentColor;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: #30353d;
+  border-radius: 6px;
+  border: 2px solid var(--ground);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #474d57;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

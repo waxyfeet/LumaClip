@@ -1822,7 +1822,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumaclip-audio"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-buffer"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-capture"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-core"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1871,7 +1871,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "toml 0.8.23",
  "tracing",
  "uuid",
@@ -1879,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-daemon"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1891,18 +1890,16 @@ dependencies = [
  "lumaclip-encode",
  "lumaclip-export",
  "parking_lot",
- "serde",
  "serde_json",
- "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "windows 0.58.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
 name = "lumaclip-encode"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "libloading 0.8.9",
@@ -1914,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-export"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "lumaclip-core",
@@ -1926,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-studio"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -1951,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "lumaclip-upload"
-version = "1.2.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "keyring",
@@ -1959,7 +1956,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1971,15 +1967,6 @@ dependencies = [
  "log",
  "tendril",
  "web_atoms",
-]
-
-[[package]]
-name = "matchers"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
-dependencies = [
- "regex-automata",
 ]
 
 [[package]]
@@ -3944,14 +3931,10 @@ version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
- "matchers",
  "nu-ansi-term",
- "once_cell",
- "regex-automata",
  "sharded-slab",
  "smallvec",
  "thread_local",
- "tracing",
  "tracing-core",
  "tracing-log",
 ]

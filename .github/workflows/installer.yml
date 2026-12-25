@@ -1,0 +1,131 @@
+name: Installer
+
+# Builds LumaClipSetup.exe from a tag, or by hand from the branch that is chosen, and keeps
+# the files with this run. It cannot make a release: a person looks at the files and does that.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  build:
+    name: Build the setup
+    needs: check
+    runs-on: windows-latest
+    # A signature may have to wait for a person who allows it.
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read # SignPath reads this run and the files that it is to sign.
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      # Off until the repository has all four: see "Signing" in CONTRIBUTING.md.
+      CAN_SIGN: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_POLICY_SLUG != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+    steps:
+      # No caches here: what is shipped is made from what is in the repository only.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/prepare
+
+      - run: npm --prefix apps/lumaclip-studio ci
+
+      - name: Build the programs
+        run: scripts/build-release.ps1 -FfmpegDir target/ffmpeg/bin -Only Programs
+
+      - name: Hand over the programs to be signed
+        id: programs
+        if: env.CAN_SIGN == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-to-sign
+          path: |
+            dist/LumaClip.exe
+            dist/LumaClipUninstaller.exe
+
+      - name: Sign the programs
+        if: env.CAN_SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.programs.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+
+      - name: Pack the setup
+        run: |
+          if (Test-Path signed) { Move-Item -Force signed/*.exe dist }
+          scripts/build-release.ps1 -Only Setup
+
+      - name: Hand over the setup to be signed
+        id: setup
+        if: env.CAN_SIGN == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: setup-to-sign
+          path: dist/LumaClipSetup.exe
+
+      - name: Sign the setup
+        if: env.CAN_SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+
+      # The texts say whether the setup is signed, and what its hash is.
+      - name: Write the texts for the release
+        run: |
+          if (Test-Path signed) { Move-Item -Force signed/*.exe dist }
+          scripts/build-release.ps1 -Only Texts
+          Get-Content dist/release-notes.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: Install, update and remove it
+        run: scripts/try-setup.ps1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LumaClipSetup
+          compression-level: 0 # It is compressed already.
+          if-no-files-found: error
+          path: |
+            dist/LumaClipSetup.exe
+            dist/SHA256SUMS.txt
+            dist/release-notes.md
+            dist/build-info.json
+
+  # In a job of its own: no code of a package can use these permissions.
+  attest:
+    name: Confirm where the setup was built
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: LumaClipSetup
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: LumaClipSetup.exe

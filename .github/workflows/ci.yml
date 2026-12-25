@@ -4,9 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # installer.yml runs these checks before it builds a setup.
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -22,41 +24,45 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/prepare
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             apps/lumaclip-studio/src-tauri -> target
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/lumaclip-studio/package-lock.json
-
-      # FFmpeg lets the export tests run against a real binary. They skip themselves when it
-      # is missing, so a flaky package download must not fail the build.
-      - name: Install FFmpeg (optional)
-        continue-on-error: true
-        run: choco install ffmpeg --no-progress -y
+      - name: Script tests
+        shell: bash
+        run: |
+          node --test "scripts/tests/*.test.mjs"
+          pwsh -NoProfile -File scripts/test-scripts.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-scripts.ps1
 
       # Hosted runners have no NVIDIA GPU, no audio endpoint and (on Server SKUs) possibly no
       # Media Foundation AAC encoder. Tests that need that hardware are excluded here and run
       # in the informational step below. Tests that need a GPU *and* can detect its absence
       # (lumaclip-daemon) skip themselves instead.
+      # The export tests skip themselves as well, when there is no FFmpeg that works. Here is
+      # one, so that is an error: they would count as passed without having tested anything.
       - name: Rust tests (workspace, hardware-independent)
-        run: >
-          cargo test --workspace --locked --
-          --skip gpu_color_bars_conversion_matches_bt709_and_bt2020_specs
-          --skip process_loopback_activates_and_initializes_on_windows_11
-          --skip list_input_devices_enumerates_without_error
-          --skip encodes_stereo_pcm_without_com_leaks
-          --skip mf_aac_sine_wave_roundtrips_through_mp4_muxer_with_expected_volume
-          --skip mf_aac_output_lines_up_with_its_input
+        shell: pwsh
+        run: |
+          cargo test --workspace --locked -- --show-output `
+            --skip gpu_color_bars_conversion_matches_bt709_and_bt2020_specs `
+            --skip process_loopback_activates_and_initializes_on_windows_11 `
+            --skip list_input_devices_enumerates_without_error `
+            --skip encodes_stereo_pcm_without_com_leaks `
+            --skip mf_aac_sine_wave_roundtrips_through_mp4_muxer_with_expected_volume `
+            --skip mf_aac_output_lines_up_with_its_input |
+            Tee-Object -Variable output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $skipped = @($output | Select-String "skipping:.*ffmpeg")
+          if ($skipped) { throw "Tests that need FFmpeg did not run: $($skipped -join '; ')" }
 
       - name: Rust tests (hardware-dependent, informational)
         continue-on-error: true
@@ -69,19 +75,45 @@ jobs:
           mf_aac_sine_wave
           mf_aac_output_lines_up
 
-      - name: Frontend type-check & build
+      - name: Frontend type-check, build & unit tests
         working-directory: apps/lumaclip-studio
+        shell: bash
         run: |
           npm ci
           npm run build
-
-      # Its own step: in a step with several commands only the last one decides the result.
-      - name: Frontend unit tests
-        working-directory: apps/lumaclip-studio
-        run: npm test
+          npm test
 
       # The Tauri host embeds the built frontend (apps/lumaclip-studio/dist), so it is checked
       # after the frontend build.
       - name: Tauri host tests
         working-directory: apps/lumaclip-studio/src-tauri
         run: cargo test --locked
+
+  # What users get, made and installed the way they get it.
+  setup:
+    name: Build & install the setup
+    # installer.yml does this itself.
+    if: github.event_name == 'pull_request' || github.ref_type == 'branch' && github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/prepare
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release
+          workspaces: |
+            . -> target
+            apps/lumaclip-studio/src-tauri -> target
+
+      - run: npm --prefix apps/lumaclip-studio ci
+
+      - name: Build the setup
+        run: scripts/build-release.ps1 -FfmpegDir target/ffmpeg/bin
+
+      - name: Install, update and remove it
+        run: scripts/try-setup.ps1

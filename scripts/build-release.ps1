@@ -1,28 +1,57 @@
+# Builds LumaClip.exe and packs it with FFmpeg into dist\LumaClipSetup.exe. Nothing is
+# downloaded, except crates that Cargo has not seen yet, and nothing is published.
 [CmdletBinding()]
 param(
     [string]$FfmpegDir = "",
-    [switch]$AllowStaticFfmpeg,
-    [switch]$SkipFrontend,
+    # Only one step, so that what it makes can be signed before the next one: the programs,
+    # the setup with the programs in it, or the texts that go with the finished setup.
+    [ValidateSet("Programs", "Setup", "Texts")]
+    [string]$Only,
     [switch]$Offline,
-    # Build an installer without FFmpeg (development only: exports will not work
-    # unless the user has FFmpeg on PATH).
-    [switch]$NoFfmpeg,
     # Record the FFmpeg build found now in scripts\ffmpeg-pin.json as the one releases
-    # are made with. Do this on purpose after updating FFmpeg, and commit the file.
+    # are made with, and build nothing. Do this on purpose after updating FFmpeg, and
+    # commit the file.
     [switch]$WriteFfmpegPin,
-    # Build although the FFmpeg found is not the pinned one (development only).
+
+    # The rest is for development. A setup made with one of these is called
+    # LumaClipSetup-dev.exe.
+    # Build from files that are not committed, or a commit that is not on GitHub.
+    [switch]$AllowLocalChanges,
+    [switch]$SkipFrontend,
+    [switch]$AllowStaticFfmpeg,
+    # Build an installer without FFmpeg: exports will not work unless the user has FFmpeg
+    # on PATH.
+    [switch]$NoFfmpeg,
+    # Build although the FFmpeg found is not the pinned one.
     [switch]$IgnoreFfmpegPin,
-    # Build although the FFmpeg found lacks a filter or encoder LumaClip uses
-    # (development only).
+    # Build although the FFmpeg found lacks a filter or encoder LumaClip uses.
     [switch]$AllowIncompleteFfmpeg
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$distDir = Join-Path $RepoRoot "dist"
+$stubSrc = Join-Path $RepoRoot "target\release\lumaclip-installer.exe"
+. (Join-Path $PSScriptRoot "release-parts.ps1")
 Push-Location $RepoRoot
 
 try {
+    function Complete-Setup {
+        Write-Host "[build-release] Packing the setup..."
+        $setup = New-Setup $distDir $stubSrc
+        Write-Host "[build-release] Packed $setup"
+    }
+
+    function Complete-Texts {
+        Write-ReleaseTexts $distDir
+        Write-Host "[build-release] Wrote SHA256SUMS.txt, release-notes.md and build-info.json in ${distDir}:"
+        Get-Content (Join-Path $distDir "SHA256SUMS.txt") | Write-Host
+    }
+
+    if ($Only -eq "Setup") { Complete-Setup; return }
+    if ($Only -eq "Texts") { Complete-Texts; return }
+
     function Test-SharedFfmpegDir {
         param([string]$DirPath)
         $hasDll = $null -ne (Get-ChildItem -Path $DirPath -Filter "avcodec-*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -159,8 +188,12 @@ try {
         Write-Host "[build-release] FFmpeg: $($ffIdentity.version)"
         Write-Host "[build-release] ffmpeg.exe SHA-256: $($ffIdentity.files['ffmpeg.exe'])"
         if ($WriteFfmpegPin) {
-            Write-FfmpegPin $ffIdentity $ffPinFile
-            Write-Host "[build-release] Pinned this FFmpeg build in $ffPinFile. Commit that file."
+            $ffHasArchive = Write-FfmpegPin $ffIdentity $ffPinFile
+            Write-Host "[build-release] Pinned this FFmpeg build in $ffPinFile. Commit that file, then build."
+            if (-not $ffHasArchive) {
+                Write-Warning "[build-release] The automatic builds have to download this FFmpeg: add ""archive"" to the file, with the ""url"" of its ZIP file and the ""sha256"" of that."
+            }
+            return
         } elseif (Test-Path $ffPinFile) {
             $ffPinDiff = Compare-FfmpegPin $ffIdentity $ffPinFile
             if ($ffPinDiff.Count -gt 0) {
@@ -178,6 +211,63 @@ try {
         }
     }
 
+    # Which source this is. A setup has to say that itself, and others have to be able to
+    # look at the same source.
+    $commitState = Get-CommitState $RepoRoot
+    if ($commitState.Problems.Count -gt 0 -and -not $AllowLocalChanges) {
+        throw "[build-release] This is not something to release: $($commitState.Problems -join ', and '). Commit and push first, or pass -AllowLocalChanges for a development build."
+    }
+    $version = Get-ReleaseVersion $RepoRoot $commitState.Tags
+    $notARelease = @()
+    foreach ($name in @("AllowLocalChanges", "SkipFrontend", "AllowStaticFfmpeg", "NoFfmpeg", "IgnoreFfmpegPin", "AllowIncompleteFfmpeg")) {
+        if ($PSBoundParameters[$name]) { $notARelease += "made with -$name" }
+    }
+    $notARelease += $commitState.Problems
+    Write-Host "[build-release] LumaClip $version from commit $($commitState.Commit) of $($commitState.Day)"
+    # The build scripts of LumaClip and of setup write them into the programs.
+    $env:LUMACLIP_COMMIT = $commitState.Commit
+    $env:LUMACLIP_BUILD_DATE = $commitState.Day
+    # Rust keeps the names of source files in a program, to say where it crashed. The folders of
+    # this PC are left out: they would tell everybody who is signed in here.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+    $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$RepoRoot=lumaclip") -join [char]0x1f
+
+    if (-not $SkipFrontend) {
+        node "scripts\check-node-modules.mjs"
+        if ($LASTEXITCODE -ne 0) {
+            throw "[build-release] The window would be built with other packages than the ones in package-lock.json. Run: npm --prefix apps\lumaclip-studio ci"
+        }
+    }
+
+    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+    # What an earlier build left must not get into this one, or be taken for it.
+    Get-ChildItem -Path $distDir -Filter "*.dll" -ErrorAction SilentlyContinue | Remove-Item -Force
+    foreach ($name in @("LumaClip.exe", "LumaClipUninstaller.exe", "LumaClipSetup.exe", "LumaClipSetup-dev.exe", "ffmpeg.exe", "ffprobe.exe",
+            "LUMACLIP-LICENSE.txt", "THIRD-PARTY-NOTICES.txt", "FFMPEG-LICENSE.txt", "FFMPEG-README.txt",
+            "build-info.json", "SHA256SUMS.txt", "release-notes.md")) {
+        $stale = Join-Path $distDir $name
+        if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
+    }
+
+    $cargoOfflineArgs = @()
+    if ($Offline) {
+        $cargoOfflineArgs = @("--offline")
+    }
+
+    Write-Host "[build-release] Collecting the licences of everything LumaClip is made of..."
+    # They are in the sources of the crates. Cargo gets the ones it does not have yet.
+    foreach ($manifest in @("Cargo.toml", "apps\lumaclip-studio\src-tauri\Cargo.toml")) {
+        & cargo fetch --locked --target x86_64-pc-windows-msvc --manifest-path $manifest @cargoOfflineArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo fetch for $manifest failed with exit code $LASTEXITCODE"
+        }
+    }
+    Copy-Item -Path "LICENSE" -Destination (Join-Path $distDir "LUMACLIP-LICENSE.txt")
+    node "scripts\licenses.mjs" (Join-Path $distDir "THIRD-PARTY-NOTICES.txt")
+    if ($LASTEXITCODE -ne 0) {
+        throw "[build-release] The licences could not be collected (see above)."
+    }
+
     Ensure-MsvcEnv
 
     if (-not $SkipFrontend) {
@@ -188,74 +278,55 @@ try {
         }
     }
 
-    $cargoOfflineArgs = @()
-    if ($Offline) {
-        $cargoOfflineArgs = @("--offline")
-    }
-
     Write-Host "[build-release] Building release LumaClip.exe (custom-protocol enabled)..."
-    & cargo build --manifest-path "apps\lumaclip-studio\src-tauri\Cargo.toml" --release --features custom-protocol @cargoOfflineArgs
+    & cargo build --manifest-path "apps\lumaclip-studio\src-tauri\Cargo.toml" --release --locked --features custom-protocol @cargoOfflineArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build for LumaClip.exe failed with exit code $LASTEXITCODE"
     }
 
     Write-Host "[build-release] Building release lumaclip-installer stub..."
-    & cargo build --release -p lumaclip-installer @cargoOfflineArgs
+    & cargo build --release --locked -p lumaclip-installer @cargoOfflineArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build for lumaclip-installer failed with exit code $LASTEXITCODE"
     }
 
-    $distDir = Join-Path $RepoRoot "dist"
-    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+    # The uninstaller is setup without the files it carries.
+    Copy-Item -Force -Path "apps\lumaclip-studio\src-tauri\target\release\LumaClip.exe" -Destination $distDir
+    Copy-Item -Force -Path $stubSrc -Destination (Join-Path $distDir "LumaClipUninstaller.exe")
+    foreach ($name in @("LumaClip.exe", "LumaClipUninstaller.exe")) {
+        if (Test-NamesFolder (Join-Path $distDir $name) $env:USERPROFILE) {
+            throw "[build-release] $name names the folder '$env:USERPROFILE', which tells everybody who built it."
+        }
+    }
 
-    # Clean stale staged FFmpeg exes/DLLs so dist\ matches the current bundle
-    Get-ChildItem -Path $distDir -Filter "*.dll" -ErrorAction SilentlyContinue | Remove-Item -Force
-    Remove-Item -Force (Join-Path $distDir "ffmpeg.exe"), (Join-Path $distDir "ffprobe.exe") -ErrorAction SilentlyContinue
-
-    $appSrc = Join-Path $RepoRoot "apps\lumaclip-studio\src-tauri\target\release\LumaClip.exe"
-    $stubSrc = Join-Path $RepoRoot "target\release\lumaclip-installer.exe"
-    $distApp = Join-Path $distDir "LumaClip.exe"
-    $distSetup = Join-Path $distDir "LumaClipSetup.exe"
-    $tempZip = Join-Path $distDir "lumaclip_bundle.tmp.zip"
-
-    Copy-Item -Force -Path $appSrc -Destination $distApp
-
-    $bundleItems = New-Object System.Collections.Generic.List[hashtable]
-    $bundleItems.Add(@{ Path = $distApp; Entry = "LumaClip.exe" })
+    $bundleItems = @("LumaClip.exe", "LUMACLIP-LICENSE.txt", "THIRD-PARTY-NOTICES.txt")
 
     if ($ffBinDir) {
         $distFfmpeg = Join-Path $distDir "ffmpeg.exe"
         $distFfprobe = Join-Path $distDir "ffprobe.exe"
         Copy-Item -Force -Path (Join-Path $ffBinDir "ffmpeg.exe") -Destination $distFfmpeg
         Copy-Item -Force -Path (Join-Path $ffBinDir "ffprobe.exe") -Destination $distFfprobe
-        $bundleItems.Add(@{ Path = $distFfmpeg; Entry = "ffmpeg.exe" })
-        $bundleItems.Add(@{ Path = $distFfprobe; Entry = "ffprobe.exe" })
+        $bundleItems += @("ffmpeg.exe", "ffprobe.exe")
 
         # The same files the pin covers (in Windows PowerShell, -Filter "*.dll" alone also
         # matches names such as x.dll_old).
         foreach ($dll in (Get-ChildItem -Path $ffBinDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq ".dll" })) {
-            $dstDll = Join-Path $distDir $dll.Name
-            Copy-Item -Force -Path $dll.FullName -Destination $dstDll
-            $bundleItems.Add(@{ Path = $dstDll; Entry = $dll.Name })
+            Copy-Item -Force -Path $dll.FullName -Destination $distDir
+            $bundleItems += $dll.Name
         }
 
         # FFmpeg is GPL/LGPL: its licence text and build notice must travel with the binaries.
         # Release packages keep them one level above bin\.
         $ffRoot = Split-Path -Parent $ffBinDir
         $noticeMap = [ordered]@{ "LICENSE" = "FFMPEG-LICENSE.txt"; "README.txt" = "FFMPEG-README.txt" }
-        $licenseBundled = $false
         foreach ($srcName in $noticeMap.Keys) {
             $noticeSrc = @((Join-Path $ffRoot $srcName), (Join-Path $ffBinDir $srcName)) |
                 Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
-            if ($noticeSrc) {
-                $noticeDst = Join-Path $distDir $noticeMap[$srcName]
-                Copy-Item -Force -Path $noticeSrc -Destination $noticeDst
-                $bundleItems.Add(@{ Path = $noticeDst; Entry = $noticeMap[$srcName] })
-                if ($srcName -eq "LICENSE") { $licenseBundled = $true }
+            if (-not $noticeSrc) {
+                throw "[build-release] No $srcName of FFmpeg in '$ffRoot' or '$ffBinDir'. FFmpeg's licence and the notice where its source is must ship with its binaries: put that file of this FFmpeg build there and run again."
             }
-        }
-        if (-not $licenseBundled) {
-            throw "[build-release] No FFmpeg LICENSE file found in '$ffRoot' or '$ffBinDir'. FFmpeg's licence text must ship with its binaries: put the LICENSE file of that FFmpeg build there and run again."
+            Copy-Item -Force -Path $noticeSrc -Destination (Join-Path $distDir $noticeMap[$srcName])
+            $bundleItems += $noticeMap[$srcName]
         }
 
         # Prove the staged copies start (all DLLs present) before they go into a release.
@@ -271,70 +342,18 @@ try {
         }
     }
 
-    if (Test-Path $tempZip) {
-        Remove-Item -Force $tempZip
+    $tools = [ordered]@{
+        rustc = "$(rustc --version)"
+        node  = "$(node --version)"
     }
+    if ($ffBinDir) { $tools.ffmpeg = $ffIdentity.version }
+    Write-BuildInfo $distDir (New-BuildInfo $version $commitState $bundleItems $tools $notARelease)
 
-    Write-Host "[build-release] Compressing release payload ($($bundleItems.Count) file(s))..."
-    Add-Type -AssemblyName System.IO.Compression
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zipArchive = [System.IO.Compression.ZipFile]::Open($tempZip, [System.IO.Compression.ZipArchiveMode]::Create)
-    try {
-        foreach ($item in $bundleItems) {
-            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $zipArchive,
-                $item.Path,
-                $item.Entry,
-                [System.IO.Compression.CompressionLevel]::Optimal
-            ) | Out-Null
-        }
-    } finally {
-        $zipArchive.Dispose()
-    }
-
-    Write-Host "[build-release] Writing self-extracting dist\LumaClipSetup.exe..."
-    $tempSetup = Join-Path $distDir "LumaClipSetup.tmp.exe"
-    $stubLen = (Get-Item $stubSrc).Length
-    $zipLen = (Get-Item $tempZip).Length
-
-    $outStream = [System.IO.File]::Create($tempSetup)
-    try {
-        $stubStream = [System.IO.File]::OpenRead($stubSrc)
-        try {
-            $stubStream.CopyTo($outStream)
-        } finally {
-            $stubStream.Dispose()
-        }
-
-        $zipStream = [System.IO.File]::OpenRead($tempZip)
-        try {
-            $zipStream.CopyTo($outStream)
-        } finally {
-            $zipStream.Dispose()
-        }
-
-        $bw = New-Object System.IO.BinaryWriter($outStream, [System.Text.Encoding]::ASCII, $true)
-        try {
-            $bw.Write([UInt64]$stubLen)
-            $bw.Write([UInt64]$zipLen)
-            $bw.Write([System.Text.Encoding]::ASCII.GetBytes("LUMAPKG1"))
-        } finally {
-            $bw.Dispose()
-        }
-    } finally {
-        $outStream.Dispose()
-        if (Test-Path $tempZip) {
-            Remove-Item -Force $tempZip
-        }
-    }
-
-    if (Test-Path $distSetup) {
-        Remove-Item -Force $distSetup
-    }
-    Move-Item -Force -Path $tempSetup -Destination $distSetup
-
-    Write-Host "[build-release] Staged artifacts in dist\:"
-    Get-Item $distApp, $distSetup | Select-Object Name, Length | Format-Table -AutoSize
+    if ($Only -eq "Programs") { return }
+    Complete-Setup
+    Complete-Texts
 } finally {
+    # Or a later build in this window would say that it is this one.
+    Remove-Item Env:LUMACLIP_COMMIT, Env:LUMACLIP_BUILD_DATE, Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     Pop-Location
 }

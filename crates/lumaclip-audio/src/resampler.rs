@@ -101,9 +101,14 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-/// Downmixes Mono/Stereo/Quad/5.1/7.1 (ITU-R BS.775 with headroom normalization) and resamples
-/// to uniform 48 kHz Stereo `i16` required by Windows Media Foundation's hardware-friendly AAC-LC
-/// encoder, while also computing peak RMS dB for optional auto-highlight spike detection.
+/// Downmixes Mono/Stereo/Quad/5.1/7.1 (ITU-R BS.775) and resamples to uniform 48 kHz Stereo
+/// `i16` required by Windows Media Foundation's hardware-friendly AAC-LC encoder, while also
+/// computing peak RMS dB for optional auto-highlight spike detection.
+///
+/// The front pair passes at full level, the centre and the surrounds are added 3 dB lower.
+/// Most of what is played on a surround output is stereo and uses the front pair only: it
+/// used to be turned down by 8 dB (5.1) or 10 dB (7.1) to leave room for all channels at full
+/// level at once. Where a loud scene adds up to more than full scale it is clipped there.
 ///
 /// The rate conversion is band-limited (a windowed-sinc filter). It used to interpolate
 /// linearly between neighbouring samples: from a 44.1 kHz device that lost about 3 dB at
@@ -231,11 +236,7 @@ impl AudioResampler {
 
         let mut energy_sum = 0.0_f64;
 
-        // Headroom normalization factors so worst-case coherent ITU-R BS.775 downmix sums <= 1.0
         const SQRT1_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-        const GAIN_QUAD: f32 = 1.0 / (1.0 + SQRT1_2);
-        const GAIN_5_1: f32 = 1.0 / (1.0 + 2.0 * SQRT1_2);
-        const GAIN_7_1: f32 = 1.0 / (1.0 + 3.0 * SQRT1_2);
 
         for f in 0..frame_count {
             let base = f * frame_stride;
@@ -294,11 +295,11 @@ impl AudioResampler {
                     let bl = read_ch(2);
                     let br = read_ch(3);
                     (
-                        ((fl + SQRT1_2 * bl) * GAIN_QUAD).clamp(-1.0, 1.0),
-                        ((fr + SQRT1_2 * br) * GAIN_QUAD).clamp(-1.0, 1.0),
+                        (fl + SQRT1_2 * bl).clamp(-1.0, 1.0),
+                        (fr + SQRT1_2 * br).clamp(-1.0, 1.0),
                     )
                 }
-                // ITU-R BS.775 5.1 surround -> Stereo downmix with headroom normalization
+                // ITU-R BS.775 5.1 surround -> Stereo downmix
                 6 => {
                     let fl = read_ch(0);
                     let fr = read_ch(1);
@@ -306,11 +307,11 @@ impl AudioResampler {
                     let sl = read_ch(4);
                     let sr = read_ch(5);
                     (
-                        ((fl + SQRT1_2 * c + SQRT1_2 * sl) * GAIN_5_1).clamp(-1.0, 1.0),
-                        ((fr + SQRT1_2 * c + SQRT1_2 * sr) * GAIN_5_1).clamp(-1.0, 1.0),
+                        (fl + SQRT1_2 * c + SQRT1_2 * sl).clamp(-1.0, 1.0),
+                        (fr + SQRT1_2 * c + SQRT1_2 * sr).clamp(-1.0, 1.0),
                     )
                 }
-                // ITU-R BS.775 7.1 surround -> Stereo downmix with headroom normalization
+                // ITU-R BS.775 7.1 surround -> Stereo downmix
                 8 => {
                     let fl = read_ch(0);
                     let fr = read_ch(1);
@@ -320,10 +321,8 @@ impl AudioResampler {
                     let sl = read_ch(6);
                     let sr = read_ch(7);
                     (
-                        ((fl + SQRT1_2 * c + SQRT1_2 * bl + SQRT1_2 * sl) * GAIN_7_1)
-                            .clamp(-1.0, 1.0),
-                        ((fr + SQRT1_2 * c + SQRT1_2 * br + SQRT1_2 * sr) * GAIN_7_1)
-                            .clamp(-1.0, 1.0),
+                        (fl + SQRT1_2 * c + SQRT1_2 * bl + SQRT1_2 * sl).clamp(-1.0, 1.0),
+                        (fr + SQRT1_2 * c + SQRT1_2 * br + SQRT1_2 * sr).clamp(-1.0, 1.0),
                     )
                 }
                 _ => (read_ch(0), read_ch(1)),
@@ -474,61 +473,42 @@ mod tests {
         assert_eq!(outf[2], 0);
     }
 
-    #[test]
-    fn downmixes_5_1_and_7_1_without_clipping() {
-        // 5.1 full-scale coherent signal across FL, FR, C, LFE, SL, SR
-        let mut r51 = AudioResampler::new(
+    /// The left and right level one frame of a surround device becomes, full scale = 1.
+    fn downmixed(frame: &[f32]) -> (f32, f32) {
+        let mut r = AudioResampler::new(
             ChannelFormat {
                 sample_rate: 48000,
-                channels: 6,
+                channels: frame.len() as u16,
                 is_float: true,
                 bits_per_sample: 32,
             },
             48000,
         );
-        // Frame 0: full scale (+1.0), Frame 1: only FL = +1.0 (rest 0) -> must preserve distinction (no flat-top clip!)
-        let frame_all_ones = [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0];
-        let frame_only_fl = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let raw51: Vec<u8> = frame_all_ones
-            .iter()
-            .chain(frame_only_fl.iter())
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        let (out51, _) = r51.process(&raw51, 2);
-        // Must not saturate at 32767 for only FL vs all-ones: all_ones should be ~32767 and > only_fl
-        assert!(out51[0] >= 32700, "got {}", out51[0]);
-        assert!(
-            (out51[0] as i32) > (out51[2] as i32) * 2,
-            "clipped! all={}, fl={}",
-            out51[0],
-            out51[2]
-        );
+        let bytes: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let (out, _) = r.process(&bytes, 1);
+        (out[0] as f32 / 32767.0, out[1] as f32 / 32767.0)
+    }
 
-        // 7.1 full-scale coherent signal across FL, FR, C, LFE, BL, BR, SL, SR
-        let mut r71 = AudioResampler::new(
-            ChannelFormat {
-                sample_rate: 48000,
-                channels: 8,
-                is_float: true,
-                bits_per_sample: 32,
-            },
-            48000,
-        );
-        let f71_all = [1.0f32; 8];
-        let f71_half = [0.5f32; 8];
-        let raw71: Vec<u8> = f71_all
-            .iter()
-            .chain(f71_half.iter())
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        let (out71, _) = r71.process(&raw71, 2);
-        assert!(out71[0] >= 32700, "got {}", out71[0]);
-        assert!(
-            ((out71[0] as i32) - (out71[2] as i32) * 2).abs() <= 2,
-            "non-linear clip: {} vs {}",
-            out71[0],
-            out71[2]
-        );
+    #[test]
+    fn stereo_on_a_surround_output_keeps_its_level() {
+        let close = |got: (f32, f32), left: f32, right: f32| {
+            assert!((got.0 - left).abs() < 0.001 && (got.1 - right).abs() < 0.001, "{got:?}");
+        };
+        // Front left and right only, as a stereo program plays it (quad, 5.1, 7.1).
+        close(downmixed(&[0.5, -0.25, 0.0, 0.0]), 0.5, -0.25);
+        close(downmixed(&[0.5, -0.25, 0.0, 0.0, 0.0, 0.0]), 0.5, -0.25);
+        close(downmixed(&[0.5, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 0.5, -0.25);
+
+        // The centre goes to both sides and each surround to its own, 3 dB lower. The bass
+        // channel is left out, as usual.
+        close(downmixed(&[0.0, 0.0, 0.5, 0.9, 0.0, 0.0]), 0.3536, 0.3536);
+        close(downmixed(&[0.0, 0.0, 0.0, 0.0, 0.5, 0.0]), 0.3536, 0.0);
+        close(downmixed(&[0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.2]), 0.3536, 0.1414);
+        close(downmixed(&[0.0, 0.0, 0.0, 0.4]), 0.0, 0.2828);
+
+        // Everything at full level at once: clipped at full scale, not wrapped around.
+        close(downmixed(&[1.0; 6]), 1.0, 1.0);
+        close(downmixed(&[-1.0; 8]), -1.0, -1.0);
     }
 
     #[test]

@@ -238,7 +238,14 @@ pub struct VideoConfig {
     /// Use 10-bit P010 even for SDR capture (eliminates dark banding + ~10% better AV1 compression).
     pub ten_bit_sdr: bool,
     pub capture_cursor: bool,
+    /// Which monitor Full Monitor capture records: its place in Windows' list. Only the
+    /// fallback since [`Self::monitor_id`]: the place changes when a monitor is added,
+    /// removed or switched off.
     pub monitor_index: u32,
+    /// The monitor itself, by the device path Windows gives it (`None`: chosen by an
+    /// earlier version, or never chosen). An older LumaClip ignores it.
+    #[serde(default)]
+    pub monitor_id: Option<String>,
     /// Opt-in desktop/non-game recording. Defaults to `false` (Game-Only Standby by default).
     #[serde(default)]
     pub allow_desktop_recording: bool,
@@ -268,6 +275,7 @@ impl Default for VideoConfig {
             ten_bit_sdr: true,
             capture_cursor: false,
             monitor_index: 0,
+            monitor_id: None,
             allow_desktop_recording: false,
             ignored_game_executables: Vec::new(),
             forced_game_executables: Vec::new(),
@@ -378,7 +386,7 @@ impl VideoConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub capture_game_track: bool,
     pub capture_voice_track: bool,
@@ -405,6 +413,7 @@ impl Default for AudioConfig {
                 "DiscordPTB.exe".into(),
                 "DiscordCanary.exe".into(),
                 "ts3client_win64.exe".into(),
+                "TeamSpeak.exe".into(),
             ],
             mic_device_id: None,
             aac_bitrate_kbps: 192,
@@ -414,8 +423,48 @@ impl Default for AudioConfig {
     }
 }
 
+impl AudioConfig {
+    /// The bitrate a sound track really has: the encoder and the file both go by this.
+    pub fn track_kbps(&self) -> u32 {
+        nearest_aac_kbps(self.aac_bitrate_kbps)
+    }
+}
+
+/// The bitrate Windows' AAC encoder uses when it is asked for this one. It knows four; more
+/// than that (256 and 320 used to be offered) means the best of them.
+pub fn nearest_aac_kbps(asked_kbps: u32) -> u32 {
+    match asked_kbps {
+        0..=112 => 96,
+        113..=144 => 128,
+        145..=176 => 160,
+        _ => 192,
+    }
+}
+
+/// Whether an entry in a list of programs means the program with this file name, whatever
+/// way it was written: `1password`, `1Password.exe`, `"C:\Program Files\1Password\1Password.exe"`.
+/// Of a whole path only the file name counts.
+pub fn names_program(entry: &str, exe_name: &str) -> bool {
+    fn bare_name(text: &str) -> &str {
+        let text = text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\u{201C}' | '\u{201D}'));
+        let file = text.rsplit(['\\', '/']).next().unwrap_or(text);
+        match file.len().checked_sub(4).and_then(|at| file.split_at_checked(at)) {
+            Some((name, ending)) if ending.eq_ignore_ascii_case(".exe") => name,
+            _ => file,
+        }
+    }
+    let (entry, exe_name) = (bare_name(entry), bare_name(exe_name));
+    !entry.is_empty()
+        && entry
+            .chars()
+            .flat_map(char::to_lowercase)
+            .eq(exe_name.chars().flat_map(char::to_lowercase))
+}
+
 pub const MIN_REPLAY_DURATION_SECS: u32 = 15;
 pub const MAX_REPLAY_DURATION_SECS: u32 = 1200; // 20 minutes
+/// The storage limit of a computer that has no clips yet.
+pub const USUAL_STORAGE_LIMIT_GB: u32 = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BufferConfig {
@@ -426,7 +475,8 @@ pub struct BufferConfig {
     pub ring_dir: Option<PathBuf>,
     /// Output folder where saved `.mp4` clips are written.
     pub clips_dir: PathBuf,
-    /// Optional storage cap in GB for unstarred raw replays (`0` = unlimited).
+    /// The most that clips without a star may take on the drive of `clips_dir`, in GB
+    /// (`0` = no limit).
     pub max_unstarred_storage_gb: u32,
 }
 
@@ -437,7 +487,7 @@ impl BufferConfig {
             replay_duration_secs: 120,
             ring_dir: None,
             clips_dir,
-            max_unstarred_storage_gb: 50,
+            max_unstarred_storage_gb: USUAL_STORAGE_LIMIT_GB,
         }
     }
 
@@ -462,6 +512,10 @@ pub struct HotkeyConfig {
     /// combination the user never chose. New installs start with [`Self::default`].
     #[serde(default)]
     pub take_screenshot: Option<String>,
+    /// Saves the last 30 seconds instead of the whole replay. Nobody has this key until
+    /// they set one, new installs included: it is a second key to learn.
+    #[serde(default)]
+    pub save_last_30: Option<String>,
 }
 
 impl Default for HotkeyConfig {
@@ -472,6 +526,27 @@ impl Default for HotkeyConfig {
             toggle_manual_record: "Alt+F8".into(),
             toggle_replay: None,
             take_screenshot: Some("Alt+F1".into()),
+            save_last_30: None,
+        }
+    }
+}
+
+/// The sounds LumaClip makes for a save: one when the key is pressed, one when the clip is
+/// safe on the disk, and one when there was nothing to save. They are played on the
+/// default output device, so they are not in the game's own sound track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundConfig {
+    pub enabled: bool,
+    /// 0 to 100.
+    pub volume: u8,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 60,
         }
     }
 }
@@ -542,7 +617,9 @@ impl Default for UploadConfig {
     fn default() -> Self {
         Self {
             discord_webhooks: Vec::new(),
-            default_discord_limit_mb: 10,
+            // What Discord takes from everybody since August 2026. Settings from before
+            // keep the limit they name.
+            default_discord_limit_mb: 20,
             default_discord_use_av1: false,
         }
     }
@@ -644,6 +721,8 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     #[serde(default)]
     pub screenshots: ScreenshotConfig,
+    #[serde(default)]
+    pub sounds: SoundConfig,
     pub privacy: PrivacyGuardConfig,
     pub upload: UploadConfig,
     /// What the Export tab starts with: the choices last made there by hand.
@@ -686,9 +765,20 @@ pub struct ConfigLoad {
     pub notes: Vec<String>,
     /// `true` when a damaged `config.toml` was replaced with defaults.
     pub config_was_reset: bool,
+    /// Nobody has chosen these settings: there was no file, or a damaged one. They have no
+    /// storage limit until somebody has looked whether there are clips.
+    pub is_new: bool,
 }
 
 impl AppConfig {
+    /// For a settings file that is not there, or no longer. Without a storage limit: this
+    /// may be a computer full of clips, and a limit that nobody chose must not delete any.
+    fn for_a_new_file(clips_dir: PathBuf) -> Self {
+        let mut cfg = Self::default_with_clips_dir(clips_dir);
+        cfg.buffer.max_unstarred_storage_gb = 0;
+        cfg
+    }
+
     pub fn default_with_clips_dir(clips_dir: PathBuf) -> Self {
         Self {
             video: VideoConfig::default(),
@@ -696,6 +786,7 @@ impl AppConfig {
             buffer: BufferConfig::with_default_clips_dir(clips_dir),
             hotkeys: HotkeyConfig::default(),
             screenshots: ScreenshotConfig::default(),
+            sounds: SoundConfig::default(),
             privacy: PrivacyGuardConfig::default(),
             upload: UploadConfig::default(),
             export_choices: OutputOptions::default(),
@@ -721,7 +812,7 @@ impl AppConfig {
             toml::from_str::<Self>(&text)
                 .with_context(|| format!("Failed to parse config at {}", path.display()))?
         } else {
-            let cfg = Self::default_with_clips_dir(default_clips_dir);
+            let cfg = Self::for_a_new_file(default_clips_dir);
             cfg.save(path)?;
             cfg
         };
@@ -743,6 +834,7 @@ impl AppConfig {
     pub fn load_or_recover(path: &Path, default_clips_dir: PathBuf) -> Result<ConfigLoad> {
         let mut notes = Vec::new();
         let mut config_was_reset = false;
+        let mut is_new = false;
 
         let config = if path.exists() {
             let bytes = std::fs::read(path)
@@ -777,13 +869,15 @@ impl AppConfig {
                         backup.display()
                     ));
                     config_was_reset = true;
-                    let cfg = Self::default_with_clips_dir(default_clips_dir);
+                    is_new = true;
+                    let cfg = Self::for_a_new_file(default_clips_dir);
                     cfg.save(path)?;
                     cfg
                 }
             }
         } else {
-            let cfg = Self::default_with_clips_dir(default_clips_dir);
+            is_new = true;
+            let cfg = Self::for_a_new_file(default_clips_dir);
             cfg.save(path)?;
             cfg
         };
@@ -803,6 +897,7 @@ impl AppConfig {
             config,
             notes,
             config_was_reset,
+            is_new,
         })
     }
 
@@ -830,7 +925,7 @@ impl AppConfig {
         }
         if self.buffer.ring_dir != current.buffer.ring_dir {
             if let Some(dir) = self.buffer.ring_dir.as_deref() {
-                check("The buffer folder", r"D:\LumaClipBuffer", dir)?;
+                check("The replay folder", r"D:\LumaClip Replay", dir)?;
             }
         }
         if self.ffmpeg_path != current.ffmpeg_path {
@@ -865,7 +960,7 @@ impl AppConfig {
                 true,
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (Self::default_with_clips_dir(default_clips_dir), false)
+                (Self::for_a_new_file(default_clips_dir), false)
             }
             Err(e) => {
                 return Err(e)
@@ -944,6 +1039,36 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_recognised_however_it_was_written_down() {
+        for entry in [
+            "1password",
+            "1Password.exe",
+            "  1PASSWORD.EXE  ",
+            "\"1Password\"",
+            r"C:\Program Files\1Password\app\8\1Password.exe",
+            r#""C:\Program Files\1Password\app\8\1Password.exe" "#,
+            "C:/Program Files/1Password/1password",
+        ] {
+            assert!(names_program(entry, "1Password.exe"), "{entry}");
+        }
+        for entry in ["", "  ", "\"\"", ".exe", "password", "1Password Helper.exe", r"C:\1Password\"] {
+            assert!(!names_program(entry, "1Password.exe"), "{entry}");
+        }
+        assert!(names_program("M\u{FC}sli", "M\u{DC}SLI.exe"));
+        assert!(!names_program("", ""));
+    }
+
+    #[test]
+    fn a_sound_bitrate_is_one_the_encoder_can_do() {
+        for (stored, real) in
+            [(0, 96), (96, 96), (128, 128), (160, 160), (192, 192), (256, 192), (320, 192)]
+        {
+            let audio = AudioConfig { aac_bitrate_kbps: stored, ..Default::default() };
+            assert_eq!(audio.track_kbps(), real, "{stored}");
+        }
+    }
 
     /// The way the recorder uses the two kinds of save: a change to one setting goes to
     /// memory first and then onto what is on disk, while a whole-settings save is made from
@@ -1132,7 +1257,7 @@ mod tests {
             assert!(format!("{err}").starts_with("The clips folder"), "{bad}: {err}");
         }
         let err = with(&|c| c.buffer.ring_dir = Some(PathBuf::from("buffer"))).unwrap_err();
-        assert!(format!("{err}").starts_with("The buffer folder"), "{err}");
+        assert!(format!("{err}").starts_with("The replay folder"), "{err}");
         let err = with(&|c| c.ffmpeg_path = Some(PathBuf::from("ffmpeg.exe"))).unwrap_err();
         assert!(format!("{err}").starts_with("The FFmpeg location"), "{err}");
 
@@ -1216,6 +1341,41 @@ mod tests {
         std::fs::write(&cfg_path, [0xFFu8, 0xFE, 0x00, 0xC3, 0x28]).unwrap();
         let binary = AppConfig::load_or_recover(&cfg_path, clips).unwrap();
         assert!(binary.config_was_reset);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_settings_file_that_nobody_chose_has_no_storage_limit() {
+        let root = temp_root("new");
+        let (file, clips) = (root.join("config.toml"), root.join("Clips"));
+        let limit = |cfg: AppConfig| cfg.buffer.max_unstarred_storage_gb;
+        let on_disk = || limit(toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap());
+
+        // No file: at the start, and when it goes away while LumaClip runs.
+        let started = AppConfig::load_or_recover(&file, clips.clone()).unwrap();
+        assert_eq!((started.is_new, limit(started.config), on_disk()), (true, 0, 0));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!((limit(AppConfig::load_or_create(&file, clips.clone()).unwrap()), on_disk()), (0, 0));
+        std::fs::remove_file(&file).unwrap();
+        AppConfig::update_on_disk(&file, clips.clone(), |cfg| {
+            cfg.onboarding_completed = true;
+            true
+        })
+        .unwrap();
+        assert_eq!(on_disk(), 0);
+
+        // The limit that somebody chose stays, until the file is damaged.
+        AppConfig::update_on_disk(&file, clips.clone(), |cfg| {
+            cfg.buffer.max_unstarred_storage_gb = 200;
+            true
+        })
+        .unwrap();
+        let chosen = AppConfig::load_or_recover(&file, clips.clone()).unwrap();
+        assert_eq!((chosen.is_new, limit(chosen.config)), (false, 200));
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, good.replace("fps = 60", "fps = 6o")).unwrap();
+        let reset = AppConfig::load_or_recover(&file, clips).unwrap();
+        assert_eq!((reset.is_new, limit(reset.config), on_disk()), (true, 0, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1566,12 +1726,27 @@ mod tests {
         let def = AppConfig::default();
         let toml_text = toml::to_string_pretty(&def).unwrap();
         let with_legacy = toml_text.replace(
-            "default_discord_limit_mb = 10",
+            "default_discord_limit_mb = 20",
             "youtube_client_id = \"legacy-oauth-client\"\ndefault_discord_limit_mb = 10",
         );
         assert!(with_legacy.contains("youtube_client_id"));
         let parsed: AppConfig = toml::from_str(&with_legacy).unwrap();
-        assert_eq!(parsed.upload.default_discord_limit_mb, def.upload.default_discord_limit_mb);
+        // 20 MB is for new installs: what a settings file names is what the user has.
+        assert_eq!(def.upload.default_discord_limit_mb, 20);
+        assert_eq!(parsed.upload.default_discord_limit_mb, 10);
+    }
+
+    #[test]
+    fn settings_from_before_the_sounds_and_the_second_key_get_their_defaults() {
+        let text = toml::to_string_pretty(&AppConfig::default()).unwrap();
+        let mut table: toml::Table = toml::from_str(&text).unwrap();
+        table.remove("sounds").expect("the sounds have a table of their own");
+        let video = table.get_mut("video").unwrap().as_table_mut().unwrap();
+        assert!(video.remove("monitor_id").is_none(), "no monitor chosen: nothing is written");
+        let old: AppConfig = toml::from_str(&toml::to_string(&table).unwrap()).unwrap();
+        assert_eq!(old.sounds, SoundConfig { enabled: true, volume: 60 });
+        assert_eq!(old.hotkeys.save_last_30, None);
+        assert_eq!(old.video.monitor_id, None);
     }
 }
 

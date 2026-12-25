@@ -1,3 +1,4 @@
+use crate::commands::editor::prepared_in;
 use lumaclip_core::{is_safe_id, ClipCatalog, LumaClipPaths};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6,12 +7,16 @@ use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 type VideoPathCache = Arc<RwLock<HashMap<String, PathBuf>>>;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const STREAM_BUF_BYTES: usize = 256 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// The Library can ask for hundreds of pictures at once. This many files are open for them
+/// at a time.
+static PICTURES: Semaphore = Semaphore::const_new(8);
 
 /// Lightweight local HTTP/1.1 Range-capable media server (`127.0.0.1:<port>`) serving:
 /// - `/video/<clip_id>` -> direct Range-capable playback of the original `.mp4` (<150 ms editor open)
@@ -19,11 +24,19 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/filmstrip/<clip_id>/<idx>` -> timeline filmstrip JPEG frames
 /// - `/proxy/<clip_id>` -> optional on-demand GPU tone-mapped H.264 preview proxy
 /// - `/audio/<clip_id>/<track_idx>` -> demuxed `.m4a` audio lanes for real-time Web Audio mixing
+/// - `/friend/<clip_id>` -> the picture of a clip as a friend's normal screen shows it
+/// - `/proof/<name>.mp4` -> the film of the last seconds that proves the recorder works
+///
+/// A picture asked for with a version (`?v=...`) may be kept by the window: another picture
+/// gets another version. The filmstrip, the proxy and the audio lanes are made from one file of
+/// a clip, and are only there under the version of that file.
 ///
 /// Every path is prefixed with a random per-launch token (`/<token>/video/<clip_id>`), handed
 /// only to the Studio window. Without it any web page open in the user's browser could read
 /// clips from this port once it learned a clip id, and ids are written to the log.
 pub async fn start_media_server(paths: LumaClipPaths) -> anyhow::Result<MediaServer> {
+    // Films of the last session. Nobody can ask for them any more.
+    let _ = tokio::fs::remove_dir_all(paths.proof_dir()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let video_cache: VideoPathCache = Arc::new(RwLock::new(HashMap::new()));
@@ -129,7 +142,7 @@ async fn handle_conn(
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
-    let clean_path = raw_path.split('?').next().unwrap_or("/");
+    let (clean_path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
 
     let mut range_hdr: Option<String> = None;
     let mut host_hdr: Option<String> = None;
@@ -164,7 +177,7 @@ async fn handle_conn(
     }
 
     let resolved: Option<(PathBuf, &'static str)> = match strip_access_token(clean_path, &token) {
-        Some(route) => resolve_route_async(route, &paths, &video_cache).await,
+        Some(route) => resolve_route_async(route, version_in(query), &paths, &video_cache).await,
         None => None,
     };
     let Some((file_path, mime)) = resolved else {
@@ -181,8 +194,19 @@ async fn handle_conn(
         return Ok(());
     }
 
-    let meta = tokio::fs::metadata(&file_path).await?;
-    let total = meta.len();
+    // Pictures are small: they are read at once, so that their file is closed again before
+    // the window has taken them.
+    let picture = if mime.starts_with("image/") {
+        let _turn = PICTURES.acquire().await?;
+        Some(tokio::fs::read(&file_path).await?)
+    } else {
+        None
+    };
+    let total = match &picture {
+        Some(picture) => picture.len() as u64,
+        None => tokio::fs::metadata(&file_path).await?.len(),
+    };
+    let cache = cache_rule(picture.is_some(), query);
 
     let (start, end, is_partial) = if let Some(rh) = range_hdr {
         match parse_byte_range(&rh, total) {
@@ -209,7 +233,7 @@ async fn handle_conn(
              Content-Length: {len}\r\n\
              Content-Range: bytes {start}-{end}/{total}\r\n\
              Accept-Ranges: bytes\r\n\
-             Cache-Control: no-store\r\n\
+             Cache-Control: {cache}\r\n\
              Access-Control-Allow-Origin: *\r\n\
              Connection: close\r\n\r\n"
         )
@@ -219,7 +243,7 @@ async fn handle_conn(
              Content-Type: {mime}\r\n\
              Content-Length: {len}\r\n\
              Accept-Ranges: bytes\r\n\
-             Cache-Control: no-store\r\n\
+             Cache-Control: {cache}\r\n\
              Access-Control-Allow-Origin: *\r\n\
              Connection: close\r\n\r\n"
         )
@@ -230,10 +254,15 @@ async fn handle_conn(
         return Ok(());
     }
 
+    if let Some(picture) = picture {
+        stream.write_all(&picture[start as usize..=end as usize]).await?;
+        return Ok(());
+    }
+
     let mut file = File::open(&file_path).await?;
     file.seek(SeekFrom::Start(start)).await?;
     let mut remaining = len;
-    let mut chunk = vec![0u8; STREAM_BUF_BYTES];
+    let mut chunk = vec![0u8; len.min(STREAM_BUF_BYTES as u64) as usize];
     while remaining > 0 {
         let to_read = remaining.min(chunk.len() as u64) as usize;
         let read_n = file.read(&mut chunk[..to_read]).await?;
@@ -246,12 +275,26 @@ async fn handle_conn(
     Ok(())
 }
 
+/// Empty when none is asked for.
+fn version_in(query: &str) -> &str {
+    query.split('&').find_map(|part| part.strip_prefix("v=")).unwrap_or_default()
+}
+
+fn cache_rule(is_picture: bool, query: &str) -> &'static str {
+    if is_picture && !version_in(query).is_empty() {
+        "private, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    }
+}
+
 async fn resolve_route_async(
     path: &str,
+    version: &str,
     paths: &LumaClipPaths,
     video_cache: &VideoPathCache,
 ) -> Option<(PathBuf, &'static str)> {
-    if let Some(static_hit) = resolve_route(path, paths) {
+    if let Some(static_hit) = resolve_route(path, version, paths) {
         return Some(static_hit);
     }
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -286,32 +329,25 @@ async fn resolve_route_async(
     None
 }
 
-fn resolve_route(path: &str, paths: &LumaClipPaths) -> Option<(PathBuf, &'static str)> {
+fn resolve_route(path: &str, version: &str, paths: &LumaClipPaths) -> Option<(PathBuf, &'static str)> {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let prepared = |id: &str, file: String| {
+        (is_safe_id(id) && is_safe_id(version)).then(|| prepared_in(paths, id, version).join(file))
+    };
+    let is_number = |idx: &str| !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit());
     match segs.as_slice() {
         ["thumb", id] if is_safe_id(id) => {
             Some((paths.thumbnails_dir.join(format!("{id}.webp")), "image/webp"))
         }
-        ["proxy", id] if is_safe_id(id) => Some((
-            paths.previews_dir.join(id).join("proxy.mp4"),
-            "video/mp4",
-        )),
-        ["filmstrip", id, idx]
-            if is_safe_id(id) && !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) =>
-        {
-            Some((
-                paths.previews_dir.join(id).join(format!("filmstrip_{idx}.jpg")),
-                "image/jpeg",
-            ))
+        ["friend", id] if is_safe_id(id) => Some((paths.friend_still(id), "image/jpeg")),
+        ["proof", name] if name.strip_suffix(".mp4").is_some_and(is_safe_id) => {
+            Some((paths.proof_dir().join(name), "video/mp4"))
         }
-        ["audio", id, idx]
-            if is_safe_id(id) && !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) =>
-        {
-            Some((
-                paths.previews_dir.join(id).join(format!("track_{idx}.m4a")),
-                "audio/mp4",
-            ))
+        ["proxy", id] => Some((prepared(id, "proxy.mp4".into())?, "video/mp4")),
+        ["filmstrip", id, idx] if is_number(idx) => {
+            Some((prepared(id, format!("filmstrip_{idx}.jpg"))?, "image/jpeg"))
         }
+        ["audio", id, idx] if is_number(idx) => Some((prepared(id, format!("track_{idx}.m4a"))?, "audio/mp4")),
         _ => None,
     }
 }
@@ -424,13 +460,92 @@ mod tests {
             previews_dir: root.join("cache\\previews"),
         };
 
-        assert!(resolve_route("/audio/clip-1/", &paths).is_none());
-        assert!(resolve_route("/audio/clip-1/abc", &paths).is_none());
-        assert!(resolve_route("/filmstrip/clip-1/abc", &paths).is_none());
-        assert!(resolve_route("/proxy/../secret", &paths).is_none());
-        assert!(resolve_route("/audio/clip-1/0", &paths).is_some());
-        assert!(resolve_route("/filmstrip/clip-1/0", &paths).is_some());
-        assert!(resolve_route("/thumb/clip_1", &paths).is_some());
+        let route = |path: &str| resolve_route(path, "1000-60000", &paths);
+        assert!(route("/audio/clip-1/").is_none());
+        assert!(route("/audio/clip-1/abc").is_none());
+        assert!(route("/filmstrip/clip-1/abc").is_none());
+        assert!(route("/proxy/../secret").is_none());
+        assert!(route("/thumb/clip_1").is_some());
+
+        // What is made of a recording is only there under the version of that recording.
+        let folder = paths.previews_dir.join("clip-1").join("1000-60000");
+        assert_eq!(route("/proxy/clip-1").unwrap().0, folder.join("proxy.mp4"));
+        assert_eq!(route("/audio/clip-1/0").unwrap().0, folder.join("track_0.m4a"));
+        assert_eq!(route("/filmstrip/clip-1/7").unwrap().0, folder.join("filmstrip_7.jpg"));
+        for version in ["", "..", "a/b", "C:"] {
+            for path in ["/proxy/clip-1", "/audio/clip-1/0", "/filmstrip/clip-1/7"] {
+                assert!(resolve_route(path, version, &paths).is_none(), "{path} {version}");
+            }
+        }
+
+        let friend = route("/friend/clip-1").unwrap();
+        assert_eq!(friend, (paths.friend_still("clip-1"), "image/jpeg"));
+        let proof = route("/proof/a1b2.mp4").unwrap();
+        assert_eq!(proof, (paths.proof_dir().join("a1b2.mp4"), "video/mp4"));
+        for outside in [
+            "/friend/../clip-1",
+            "/friend/",
+            "/proof/",
+            "/proof/.mp4",
+            "/proof/..",
+            "/proof/..\\clips.db",
+            "/proof/a.b.mp4",
+            "/proof/a1b2.mp4/x",
+            "/proof/C:x.mp4",
+            "/proof/a1b2.db",
+        ] {
+            assert!(route(outside).is_none(), "{outside}");
+        }
+    }
+
+    #[test]
+    fn only_a_picture_with_a_version_may_be_kept() {
+        let kept = "private, max-age=31536000, immutable";
+        assert_eq!(cache_rule(true, "v=1766650000"), kept);
+        assert_eq!(cache_rule(true, "w=320&v=2"), kept);
+        assert_eq!(cache_rule(true, ""), "no-store");
+        assert_eq!(cache_rule(true, "v="), "no-store");
+        assert_eq!(cache_rule(true, "rev=3"), "no-store");
+        assert_eq!(cache_rule(false, "v=1"), "no-store", "a film can be replaced under its name");
+    }
+
+    #[tokio::test]
+    async fn two_hundred_pictures_at_once_all_arrive() {
+        let root = std::env::temp_dir().join(format!("lumaclip_media_many_{}", Uuid::new_v4()));
+        let paths = LumaClipPaths {
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            cache_dir: root.clone(),
+            default_clips_dir: root.clone(),
+            config_file: root.join("config.toml"),
+            db_file: root.join("clips.db"),
+            ring_file: root.join("ring.luma"),
+            thumbnails_dir: root.join("thumbnails"),
+            previews_dir: root.join("previews"),
+        };
+        std::fs::create_dir_all(&paths.thumbnails_dir).unwrap();
+        std::fs::create_dir_all(paths.proof_dir()).unwrap();
+        std::fs::write(paths.proof_dir().join("old.mp4"), b"from the last session").unwrap();
+        for id in 0..200 {
+            std::fs::write(paths.thumbnails_dir.join(format!("c{id}.webp")), format!("picture {id}")).unwrap();
+        }
+        let server = start_media_server(paths.clone()).await.unwrap();
+        assert!(!paths.proof_dir().exists());
+
+        let (port, token) = (server.port, server.token);
+        let asked: Vec<_> = (0..200)
+            .map(|id| {
+                let raw = format!("GET /{token}/thumb/c{id}?v=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+                tokio::spawn(async move { request(port, &raw).await })
+            })
+            .collect();
+        for (id, answer) in asked.into_iter().enumerate() {
+            let answer = answer.await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+            assert!(answer.contains("immutable"), "{answer}");
+            assert!(answer.ends_with(&format!("\r\n\r\npicture {id}")), "{answer}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -480,6 +595,7 @@ mod tests {
             markers: vec![],
             nit_timeline: vec![],
             uploads: vec![],
+            ..Default::default()
         })
         .unwrap();
         drop(db);
@@ -518,8 +634,8 @@ mod tests {
         let thumbs = root.join("thumbnails");
         let previews = root.join("previews");
         std::fs::create_dir_all(&thumbs).unwrap();
-        std::fs::create_dir_all(previews.join("clip1")).unwrap();
-        std::fs::write(previews.join("clip1").join("proxy.mp4"), b"0123456789").unwrap();
+        std::fs::create_dir_all(previews.join("clip1").join("7-60")).unwrap();
+        std::fs::write(previews.join("clip1").join("7-60").join("proxy.mp4"), b"0123456789").unwrap();
 
         let paths = LumaClipPaths {
             config_dir: root.clone(),
@@ -538,7 +654,7 @@ mod tests {
 
         // 1. HEAD must return Content-Length: 10 and zero body bytes
         let mut s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s1.write_all(format!("HEAD /{token}/proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+        s1.write_all(format!("HEAD /{token}/proxy/clip1?v=7-60 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
             .await
             .unwrap();
         let mut head_resp = Vec::new();
@@ -550,7 +666,7 @@ mod tests {
 
         // 2. Suffix range bytes=-4 must return "6789" with 206 Partial Content
         let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s2.write_all(format!("GET /{token}/proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=-4\r\n\r\n").as_bytes())
+        s2.write_all(format!("GET /{token}/proxy/clip1?v=7-60 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=-4\r\n\r\n").as_bytes())
             .await
             .unwrap();
         let mut range_resp = Vec::new();
@@ -562,7 +678,7 @@ mod tests {
 
         // 3. Invalid range must return 416
         let mut s3 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s3.write_all(format!("GET /{token}/proxy/clip1 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=50-60\r\n\r\n").as_bytes())
+        s3.write_all(format!("GET /{token}/proxy/clip1?v=7-60 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=50-60\r\n\r\n").as_bytes())
             .await
             .unwrap();
         let mut r416 = Vec::new();

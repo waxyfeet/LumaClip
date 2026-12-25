@@ -1,0 +1,170 @@
+/* The row of tools under the picture, the sound at the bottom, and the panels of both. */
+.ed-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 58px;
+}
+.ed-tools > * {
+  flex: none;
+}
+.ed-tools > .grow {
+  flex: 1 1 0;
+}
+.ed-tools .btn {
+  height: 36px;
+  padding: 0 10px;
+}
+.ed-tools .btn.square {
+  width: 36px;
+  padding: 0;
+}
+.ed-play {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--act);
+  color: var(--act-ink);
+}
+.ed-play:hover {
+  background: #fff;
+}
+.ed-time {
+  min-width: 122px;
+  padding-left: 6px;
+  font-size: 16px;
+  line-height: 1;
+  white-space: nowrap;
+}
+/* On is bright, off is dim, without a box around it. */
+.ed-toggle[aria-pressed="false"] {
+  color: var(--dim);
+}
+.ed-tools .btn.plain.on {
+  background: var(--hover);
+}
+.ed-keep {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 6px;
+}
+.ed-keep .seg button {
+  min-height: 42px;
+  min-width: 58px;
+  padding: 0 10px;
+  line-height: 1.25;
+  color: var(--ink);
+}
+.ed-keep .seg button[aria-pressed="true"] {
+  color: var(--act-ink);
+}
+.ed-keep .seg button:not([aria-pressed="true"]) small {
+  color: var(--soft);
+}
+
+/* --- "Your friends hear" --- */
+.ed-sound {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin-top: 6px;
+  padding-right: 40px;
+}
+.ed-sound > .ed-wide {
+  margin-right: 4px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ed-track {
+  display: flex;
+  border-radius: 8px;
+  background: var(--lifted);
+}
+.ed-track button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 36px;
+  padding: 0 6px 0 12px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.ed-track button + button {
+  flex: none;
+  justify-content: center;
+  width: 30px;
+  padding: 0;
+  color: var(--soft);
+}
+.ed-track button:hover {
+  background: var(--hover);
+}
+.ed-track i {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--ink);
+}
+.ed-track small {
+  font-size: 13px;
+  color: var(--soft);
+}
+.ed-track [aria-pressed="false"] {
+  color: var(--dim);
+  text-decoration: line-through;
+}
+.ed-track [aria-pressed="false"] i {
+  background: none;
+  box-shadow: inset 0 0 0 2px var(--dim);
+}
+.ed-sound .btn {
+  height: 36px;
+  padding: 0 10px;
+}
+.ed-help {
+  position: absolute;
+  right: 14px;
+  bottom: 11px;
+  color: var(--dim);
+}
+
+/* Panels that open at a button. */
+.ed-panel {
+  display: grid;
+  gap: 12px;
+  width: 300px;
+  padding: 14px 16px;
+}
+.ed-slider {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 10px;
+}
+.ed-slider output {
+  color: var(--soft);
+}
+.ed-slider input {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  accent-color: var(--act);
+}
+.ed-switchrow {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.ed-switchrow > span {
+  flex: 1;
+}
+.ed-switchrow small {
+  display: block;
+  font-size: 13px;
+  color: var(--soft);
+}

@@ -1,8 +1,5 @@
-use crate::config::{AppConfig, CaptureMode, VideoCodec};
+use crate::config::{CaptureMode, VideoCodec};
 use serde::{Deserialize, Serialize};
-
-/// Windows Named Pipe exposed by `lumaclip-daemon` for zero-overhead IPC with `lumaclip-studio`.
-pub const DAEMON_PIPE_NAME: &str = r"\\.\pipe\lumaclip-daemon";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +32,91 @@ pub struct SaveInProgress {
     pub save_id: String,
     pub kind: SaveKind,
     pub game_name: String,
+}
+
+/// What the lamp says: the one answer to "is it recording, and what would a save hold?".
+/// The tray icon, the window and the balloons all show the same one (see
+/// `lumaclip_daemon::health`, which is the only place that decides it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lamp {
+    /// Instant Replay is switched off.
+    #[default]
+    Off,
+    /// Switched on, and there is nothing to record: no game is running.
+    Waiting,
+    /// The game has closed. What it left in the buffer can still be saved.
+    Closed,
+    /// Recording, with less in the buffer than the chosen length.
+    Filling,
+    /// Recording, and the whole chosen length is ready.
+    Recording,
+    /// Recording, and something the user asked for is not in it (no microphone, the whole
+    /// screen instead of the game window, no Save key).
+    Missing,
+    /// Paused, or a private window is in front.
+    Hidden,
+    /// Something should be recorded and nothing is.
+    Stopped,
+}
+
+/// What a button next to a problem does about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthFix {
+    /// Stop the recorder and start it again.
+    RestartRecorder,
+    /// Settings, sound.
+    SoundSettings,
+    /// Settings, keys.
+    KeySettings,
+    /// Settings, where clips are saved.
+    ClipsFolder,
+    /// Settings, picture.
+    PictureSettings,
+    /// Settings, Privacy Guard.
+    PrivacySettings,
+}
+
+/// One thing that is wrong, in the words the user reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthProblem {
+    /// Stable name for tests and the log ("no_microphone").
+    pub code: String,
+    /// What follows "last 2:00 ready, " in the status line ("without your voice"). Empty
+    /// for a problem that has a line of its own.
+    #[serde(default)]
+    pub short: String,
+    /// One sentence ("The microphone cannot be opened: another program is using it.").
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<HealthFix>,
+}
+
+/// The state of the recorder as the user should read it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecorderHealth {
+    pub lamp: Lamp,
+    /// Seconds a save would really hold right now.
+    pub ready_secs: u32,
+    /// The length the user chose.
+    pub target_secs: u32,
+    /// The game being recorded, or the one that has just closed ([`Lamp::Closed`]).
+    #[serde(default)]
+    pub game: Option<String>,
+    /// Pictures were written in the last seconds: the disc in the lamp is lit.
+    #[serde(default)]
+    pub frames_arrive: bool,
+    /// Length of the manual recording under way.
+    #[serde(default)]
+    pub recording_secs: Option<u32>,
+    /// Worst first.
+    #[serde(default)]
+    pub problems: Vec<HealthProblem>,
+    /// Short, for the lamp's own label ("Recording Hades II").
+    pub title: String,
+    /// One line below it ("The last 2:00 are ready to save").
+    pub line: String,
 }
 
 /// Real-time telemetry displayed in Clip Studio's broadcast status bar and tray tooltip.
@@ -84,6 +166,10 @@ pub struct DaemonTelemetry {
     /// one as it starts and ends; this is for a window that was not listening then.
     #[serde(default)]
     pub saves_in_progress: Vec<SaveInProgress>,
+    /// What the figures above mean for the user. Everything that is shown as a state comes
+    /// from here.
+    #[serde(default)]
+    pub health: RecorderHealth,
 }
 
 impl Default for DaemonTelemetry {
@@ -115,94 +201,14 @@ impl Default for DaemonTelemetry {
             gpu_vram_mb: 0.0,
             repeated_frames: 0,
             saves_in_progress: Vec::new(),
+            health: RecorderHealth::default(),
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum IpcRequest {
-    GetTelemetry,
-    SaveReplay { duration_secs: Option<u32> },
-    DropMarker { label: Option<String> },
-    ToggleManualRecord,
-    SetPaused { paused: bool },
-    SetReplayEnabled { enabled: bool },
-    IgnoreGameExe { exe_name: String },
-    GetConfig,
-    UpdateConfig { config: Box<AppConfig> },
-    Shutdown,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum IpcResponse {
-    Ok,
-    Telemetry(DaemonTelemetry),
-    Config(Box<AppConfig>),
-    SavedClip { clip_id: String, file_path: String },
-    Error { message: String },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ipc_request_response_roundtrip() {
-        let requests = vec![
-            IpcRequest::GetTelemetry,
-            IpcRequest::SaveReplay { duration_secs: Some(60) },
-            IpcRequest::DropMarker { label: Some("Ace".into()) },
-            IpcRequest::ToggleManualRecord,
-            IpcRequest::SetPaused { paused: true },
-            IpcRequest::SetReplayEnabled { enabled: true },
-            IpcRequest::SetReplayEnabled { enabled: false },
-            IpcRequest::IgnoreGameExe { exe_name: "WaveLink.exe".into() },
-            IpcRequest::GetConfig,
-            IpcRequest::UpdateConfig { config: Box::new(AppConfig::default()) },
-            IpcRequest::Shutdown,
-        ];
-
-        for req in requests {
-            let json = serde_json::to_string(&req).unwrap();
-            let decoded: IpcRequest = serde_json::from_str(&json).unwrap();
-            let json2 = serde_json::to_string(&decoded).unwrap();
-            assert_eq!(json, json2);
-        }
-
-        let mut tel = DaemonTelemetry::default();
-        assert_eq!(tel.audio_peak_db, -96.0);
-        tel.state = RecorderState::Buffering;
-        tel.replay_enabled = true;
-        tel.hotkey_warnings = vec!["Alt+F10 conflict".into()];
-        tel.dropped_gops = 3;
-        tel.audio_peak_db = -14.5;
-
-        let mut tel_off = DaemonTelemetry::default();
-        tel_off.state = RecorderState::Off;
-        tel_off.replay_enabled = false;
-        assert_eq!(serde_json::to_string(&RecorderState::Off).unwrap(), "\"off\"");
-
-        let responses = vec![
-            IpcResponse::Ok,
-            IpcResponse::Telemetry(tel),
-            IpcResponse::Telemetry(tel_off),
-            IpcResponse::Config(Box::new(AppConfig::default())),
-            IpcResponse::SavedClip {
-                clip_id: "clip_1".into(),
-                file_path: "C:\\Clips\\test.mp4".into(),
-            },
-            IpcResponse::Error { message: "boom".into() },
-        ];
-
-        for resp in responses {
-            let json = serde_json::to_string(&resp).unwrap();
-            let decoded: IpcResponse = serde_json::from_str(&json).unwrap();
-            let json2 = serde_json::to_string(&decoded).unwrap();
-            assert_eq!(json, json2);
-        }
-    }
 
     #[test]
     fn telemetry_deserializes_without_new_optional_fields() {

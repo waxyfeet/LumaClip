@@ -1,228 +1,201 @@
+// The keys that work while playing: what a pressed key is called in the settings, which
+// ones can be chosen, and what happens when two actions want the same one.
 import type { AppConfig } from "../types";
 
-export type HotkeyField =
-  | "save_replay"
-  | "drop_marker"
-  | "toggle_manual_record"
-  | "toggle_replay"
-  | "take_screenshot";
+export type HotkeyField = keyof AppConfig["hotkeys"];
 
-/** The hotkeys that may be left without a key. */
-const OPTIONAL_HOTKEY_FIELDS: ReadonlySet<HotkeyField> = new Set<HotkeyField>([
-  "toggle_replay",
-  "take_screenshot",
-]);
+export interface HotkeyAction {
+  field: HotkeyField;
+  name: string;
+  /** What the recorder calls it when it says what is wrong with its key. */
+  recorderName: string;
+  /** It may be without a key. */
+  optional: boolean;
+}
 
-/** Every hotkey, in the order Settings lists them. */
-const HOTKEY_FIELDS: HotkeyField[] = [
-  "save_replay",
-  "drop_marker",
-  "toggle_manual_record",
-  "toggle_replay",
-  "take_screenshot",
+/** Every action that has a key, in the order of Settings. */
+export const HOTKEYS: readonly HotkeyAction[] = [
+  { field: "save_replay", name: "Save the last minutes", recorderName: "Save clip", optional: false },
+  {
+    field: "save_last_30",
+    name: "Save only the last 30 seconds",
+    recorderName: "Save the last 30 seconds",
+    optional: true,
+  },
+  {
+    field: "toggle_manual_record",
+    name: "Record until I stop",
+    recorderName: "Record until I stop",
+    optional: false,
+  },
+  { field: "drop_marker", name: "Mark this moment", recorderName: "Mark this moment", optional: false },
+  { field: "take_screenshot", name: "Take a picture", recorderName: "Take a picture", optional: true },
+  {
+    field: "toggle_replay",
+    name: "Instant Replay on and off",
+    recorderName: "Instant Replay on or off",
+    optional: true,
+  },
 ];
 
-export const HOTKEY_FIELD_LABELS: Record<HotkeyField, string> = {
-  save_replay: "Save Replay",
-  drop_marker: "Drop Highlight Pin",
-  toggle_manual_record: "Toggle Manual Recording",
-  toggle_replay: "Toggle Instant Replay",
-  take_screenshot: "Take Screenshot",
-};
+export const hotkeyAction = (field: HotkeyField): HotkeyAction =>
+  HOTKEYS.find((h) => h.field === field) as HotkeyAction;
 
-const SINGLE_KEY_ALLOWED = new Set([
-  "F1",
-  "F2",
-  "F3",
-  "F4",
-  "F5",
-  "F6",
-  "F7",
-  "F8",
-  "F9",
-  "F10",
-  "F11",
-  "F12",
-  "PageUp",
-  "PageDown",
-  "Insert",
-  "Home",
-  "End",
-  "Pause",
-  "Numpad0",
-  "Numpad1",
-  "Numpad2",
-  "Numpad3",
-  "Numpad4",
-  "Numpad5",
-  "Numpad6",
-  "Numpad7",
-  "Numpad8",
-  "Numpad9",
-]);
+/** What of a `KeyboardEvent` counts. */
+export type KeyPress = Pick<
+  KeyboardEvent,
+  "key" | "code" | "keyCode" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey"
+> &
+  Partial<Pick<KeyboardEvent, "getModifierState">>;
 
-const RESERVED_COMBOS = new Set([
-  "Ctrl+C",
-  "Ctrl+V",
-  "Ctrl+X",
-  "Ctrl+Z",
-  "Ctrl+Y",
+export interface KeyAnswer {
+  /** As the settings write it ("Ctrl+Alt+K"); null: nothing can be chosen yet, or not this. */
+  key: string | null;
+  /** Why not this one, and what goes instead. */
+  why: string | null;
+}
+
+/** Keys that nobody types with: these can be chosen alone. F12 belongs to Windows. */
+const GOES_ALONE = /^(F([1-9]|1[01])|PageUp|PageDown|Insert|Home|End|Pause|PrintScreen|Numpad\d)$/;
+
+const WHAT_GOES =
+  "F1 to F11, Page Up, Page Down, Insert, Home, End, Pause, Print Screen and the number pad work alone, letters and digits together with Ctrl or Alt.";
+
+/** Shortcuts people rely on in every program: a key that LumaClip has reaches nobody else. */
+const IN_EVERY_PROGRAM = new Set([
   "Ctrl+A",
-  "Ctrl+S",
+  "Ctrl+C",
   "Ctrl+F",
-  "Ctrl+W",
-  "Ctrl+T",
   "Ctrl+N",
   "Ctrl+P",
+  "Ctrl+S",
+  "Ctrl+T",
+  "Ctrl+V",
+  "Ctrl+W",
+  "Ctrl+X",
+  "Ctrl+Y",
+  "Ctrl+Z",
   "Alt+F4",
-  "Alt+Tab",
   "Alt+Space",
   "Ctrl+Alt+Delete",
-  "Ctrl+Shift+Escape",
 ]);
 
-function normalizeMainKey(e: KeyboardEvent): string | null {
-  const modKeys = new Set(["Control", "Alt", "Shift", "Meta"]);
-  if (modKeys.has(e.key)) return null;
+const BY_NUMBER: Record<number, string> = {
+  9: "Tab",
+  19: "Pause",
+  32: "Space",
+  33: "PageUp",
+  34: "PageDown",
+  35: "End",
+  36: "Home",
+  37: "Left",
+  38: "Up",
+  39: "Right",
+  40: "Down",
+  44: "PrintScreen",
+  45: "Insert",
+  46: "Delete",
+};
 
-  const numMatch = /^Numpad([0-9])$/.exec(e.code);
-  if (numMatch) {
-    return `Numpad${numMatch[1]}`;
+/** An input method (Japanese, Chinese, Korean) has the key; only its place is known. */
+const INPUT_METHOD = 229;
+
+/**
+ * The name the recorder knows the pressed key by, or null. The recorder registers keys by
+ * Windows' own numbers, and `keyCode` is that number whatever the keyboard types: the key
+ * is 65 ("A") where it types "ф", and 49 ("1") where Shift makes it "!" or a French
+ * keyboard "&". What it types (`key`) would only work on an English keyboard.
+ */
+function keyName({ keyCode, code }: KeyPress): string | null {
+  if (keyCode === INPUT_METHOD) return /^(?:Key([A-Z])|Digit(\d))$/.exec(code)?.slice(1).join("") ?? null;
+  if ((keyCode >= 48 && keyCode <= 57) || (keyCode >= 65 && keyCode <= 90)) {
+    return String.fromCharCode(keyCode);
   }
-  if (/^F([1-9]|1[0-2])$/i.test(e.key)) {
-    return e.key.toUpperCase();
-  }
-  switch (e.key) {
-    case " ":
-      return "Space";
-    case "PageUp":
-    case "PageDown":
-    case "Insert":
-    case "Home":
-    case "End":
-    case "Pause":
-    case "Tab":
-    case "Delete":
-      return e.key;
-    case "ArrowUp":
-      return "Up";
-    case "ArrowDown":
-      return "Down";
-    case "ArrowLeft":
-      return "Left";
-    case "ArrowRight":
-      return "Right";
-    default:
-      if (e.key.length === 1 && /^[a-z0-9]$/i.test(e.key)) {
-        return e.key.toUpperCase();
-      }
-      return null;
-  }
+  if (keyCode >= 96 && keyCode <= 105) return `Numpad${keyCode - 96}`;
+  if (keyCode >= 112 && keyCode <= 123) return `F${keyCode - 111}`;
+  return BY_NUMBER[keyCode] ?? null;
 }
 
-export function formatHotkeyFromEvent(e: KeyboardEvent): {
-  combo?: string;
-  hint?: string;
-} {
-  const main = normalizeMainKey(e);
-  if (!main) {
-    return {};
+/** What was pressed while a key is being chosen: the key, or why it cannot be this one. */
+export function readKeyPress(e: KeyPress): KeyAnswer {
+  const no = (why: string): KeyAnswer => ({ key: null, why });
+  if (["Control", "Alt", "AltGraph", "Shift", "Meta"].includes(e.key)) return { key: null, why: null };
+  if (e.metaKey) return no("Windows keeps everything with the Windows key for itself.");
+  if (e.getModifierState?.("AltGraph")) {
+    return no("Alt Gr types signs like @ on many keyboards. Use the Alt key at the left.");
   }
 
-  const parts: string[] = [];
-  if (e.ctrlKey) parts.push("Ctrl");
-  if (e.altKey) parts.push("Alt");
-  if (e.shiftKey) parts.push("Shift");
-
-  if (parts.length === 0 && !SINGLE_KEY_ALLOWED.has(main)) {
-    return {
-      hint: `Add Alt, Ctrl, or Shift with "${main}" so typing/movement keys aren't blocked in games. Single keys work for F1–F12, PageUp/Down, Insert, Home, End, Pause, and Numpad 0–9.`,
-    };
+  const name = keyName(e);
+  if (/^Numpad\d$/.test(e.code) && !name?.startsWith("Numpad")) {
+    return no(
+      e.getModifierState?.("NumLock")
+        ? "The number pad does not go together with Shift. Use Ctrl or Alt."
+        : "Switch on Num Lock first. Without it the number pad has no digits."
+    );
+  }
+  if (!name) return no(`LumaClip cannot use this key. ${WHAT_GOES}`);
+  if (name === "Tab") return no("Tab switches between windows and tabs. Choose another key.");
+  if (name === "F12" && !e.ctrlKey && !e.altKey) {
+    return no("Windows keeps F12 for itself. F1 to F11 work, and F12 together with Ctrl or Alt.");
   }
 
-  parts.push(main);
-  const combo = parts.join("+");
-
-  // A global hotkey swallows the keystroke in every application. Shift alone with a
-  // typing key is ordinary typing ("A", "!"), and the combos below are shortcuts people
-  // rely on everywhere: registering them would silently break copy/paste and friends.
-  const isTypingKey = /^[A-Z0-9]$/.test(main) || main === "Space" || main === "Tab";
-  if (parts.length === 2 && e.shiftKey && isTypingKey) {
-    return {
-      hint: `"${combo}" is used for normal typing. Combine "${main}" with Ctrl or Alt instead.`,
-    };
+  const key = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", name].filter(Boolean).join("+");
+  if (!e.ctrlKey && !e.altKey && !GOES_ALONE.test(name)) {
+    return no(
+      e.shiftKey
+        ? `Shift and ${name} is used for typing. Press it together with Ctrl or Alt.`
+        : `${name} alone is needed for typing and playing. Press it together with Ctrl or Alt.`
+    );
   }
-  if (RESERVED_COMBOS.has(combo)) {
-    return {
-      hint: `"${combo}" is a standard Windows shortcut and would stop working in every other app. Pick another combination.`,
-    };
+  if (IN_EVERY_PROGRAM.has(key)) {
+    return no(`${key.replaceAll("+", " ")} means something in every program. Choose another key.`);
   }
-
-  return { combo };
+  return { key, why: null };
 }
 
-export function assignExclusiveHotkey(
-  hotkeys: AppConfig["hotkeys"],
-  targetField: HotkeyField,
-  newCombo: string
-): {
-  nextHotkeys: AppConfig["hotkeys"];
-  swappedWithLabel: string | null;
-  /** Set when nothing was changed: the action that has the key and cannot give it up. */
-  takenByLabel: string | null;
-} {
-  const norm = newCombo.trim().toLowerCase();
-  const currentTargetVal = hotkeys[targetField] ?? null;
-  let swappedWith: HotkeyField | null = null;
-  for (const f of HOTKEY_FIELDS) {
-    if (f === targetField) continue;
-    const val = hotkeys[f];
-    if (val && val.trim().toLowerCase() === norm) {
-      swappedWith = f;
-      break;
-    }
-  }
+const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
-  // A swap hands the other action the target's old key. An optional action can take "no
-  // key" in exchange; a required one cannot, so an unset hotkey does not take its key
-  // (that used to leave both on one key under a notice that said "swapped").
-  if (swappedWith && !currentTargetVal && !OPTIONAL_HOTKEY_FIELDS.has(swappedWith)) {
-    return {
-      nextHotkeys: hotkeys,
-      swappedWithLabel: null,
-      takenByLabel: HOTKEY_FIELD_LABELS[swappedWith],
-    };
-  }
-
-  // Typed as plain strings for the writes below; an optional hotkey may also hold null.
-  const next: Partial<Record<HotkeyField, string | null>> = { ...hotkeys };
-  next[targetField] = newCombo;
-  if (swappedWith) {
-    next[swappedWith] = currentTargetVal;
-  }
-  const nextHotkeys = next as AppConfig["hotkeys"];
-
-  return {
-    nextHotkeys,
-    swappedWithLabel: swappedWith ? HOTKEY_FIELD_LABELS[swappedWith] : null,
-    takenByLabel: null,
-  };
+/** Another action that has the same key, if there is one. */
+export function sharesKeyWith(hotkeys: AppConfig["hotkeys"], field: HotkeyField): HotkeyField | null {
+  const key = hotkeys[field]?.trim();
+  if (!key) return null;
+  return HOTKEYS.find((h) => h.field !== field && same(hotkeys[h.field] ?? "", key))?.field ?? null;
 }
 
-export function findDuplicateHotkeys(hotkeys: AppConfig["hotkeys"]): string | null {
-  const seen = new Map<string, string>();
-  const entries: Array<[HotkeyField, string | null | undefined]> = HOTKEY_FIELDS.map(
-    (field) => [field, hotkeys[field]]
+export interface KeyChange {
+  hotkeys: AppConfig["hotkeys"];
+  /** This action had the key; it has the other one's old key now (or none). */
+  swappedWith: HotkeyField | null;
+  /** Nothing has changed: this action has the key and cannot be without one. */
+  takenBy: HotkeyField | null;
+}
+
+/** Gives a key to an action. The action that had it gets the old key in exchange. */
+export function giveKey(hotkeys: AppConfig["hotkeys"], field: HotkeyField, key: string): KeyChange {
+  const before = hotkeys[field]?.trim() || null;
+  const next: AppConfig["hotkeys"] = { ...hotkeys, [field]: key };
+  const other = sharesKeyWith(next, field);
+  if (!other) return { hotkeys: next, swappedWith: null, takenBy: null };
+  if (!before && !hotkeyAction(other).optional) return { hotkeys, swappedWith: null, takenBy: other };
+  return { hotkeys: { ...next, [other]: before }, swappedWith: other, takenBy: null };
+}
+
+/**
+ * What the recorder says about the key of an action (another program has it, say), out of
+ * everything it says. `key` is the one the recorder knows: a new one is only tried once
+ * it is saved.
+ */
+export function keyWarning(field: HotkeyField, key: string, said: readonly string[]): string | null {
+  const start = `${hotkeyAction(field).recorderName}: `;
+  const own = said.find((text) => text.startsWith(start));
+  if (own) return own.slice(start.length);
+  // Otherwise the sentence names the key itself, "Alt+F1" and not the start of "Alt+F10".
+  const written = key.split("+").map((part) => part.trim().replace(/\W/g, "\\$&"));
+  if (written.some((part) => !part)) return null;
+  const named = new RegExp(`(?<![\\w+])${written.join("[+ ]")}(?!\\w)`, "i");
+  return (
+    said.find(
+      (text) => named.test(text) && !HOTKEYS.some((h) => text.startsWith(`${h.recorderName}: `))
+    ) ?? null
   );
-  for (const [field, val] of entries) {
-    const trimmed = val?.trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    const prev = seen.get(key);
-    if (prev) {
-      return `"${trimmed}" is assigned to both ${prev} and ${HOTKEY_FIELD_LABELS[field]}. Each action needs a unique hotkey.`;
-    }
-    seen.set(key, HOTKEY_FIELD_LABELS[field]);
-  }
-  return null;
 }

@@ -29,21 +29,27 @@ pub struct NvencApi {
 unsafe impl Send for NvencApi {}
 unsafe impl Sync for NvencApi {}
 
-static NVENC_API: OnceLock<Result<NvencApi, String>> = OnceLock::new();
+static NVENC_API: OnceLock<NvencApi> = OnceLock::new();
 
+/// Loads the encoder library of the graphics driver, once it can be loaded: after a failure
+/// the next call looks again, because a new driver may have been installed since.
 pub fn load_nvenc_api() -> Result<&'static NvencApi> {
-    let res = NVENC_API.get_or_init(|| load_nvenc_api_inner().map_err(|e| format!("{e:#}")));
-    match res {
-        Ok(api) => Ok(api),
-        Err(msg) => Err(anyhow!("{msg}")),
+    get_or_try(&NVENC_API, load_nvenc_api_inner)
+}
+
+/// What `cell` holds, or else what `attempt` makes now. A failure is not kept.
+fn get_or_try<T>(cell: &OnceLock<T>, attempt: impl FnOnce() -> Result<T>) -> Result<&T> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
     }
+    let value = attempt()?;
+    Ok(cell.get_or_init(|| value))
 }
 
 fn load_nvenc_api_inner() -> Result<NvencApi> {
     unsafe {
-        let lib = Library::new("nvEncodeAPI64.dll").context(
-            "Failed to load nvEncodeAPI64.dll — ensure an NVIDIA RTX 40-series+ driver is installed",
-        )?;
+        let lib = Library::new("nvEncodeAPI64.dll")
+            .context("no NVIDIA graphics driver with a video encoder is installed")?;
 
         let get_ver: libloading::Symbol<FnGetMaxSupportedVersion> = lib
             .get(b"NvEncodeAPIGetMaxSupportedVersion\0")
@@ -62,8 +68,8 @@ fn load_nvenc_api_inner() -> Result<NvencApi> {
         let req_ver = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
         if max_ver < req_ver {
             return Err(anyhow!(
-                "Installed NVIDIA driver supports NVENC {driver_major}.{driver_minor}, \
-                 but LumaClip requires NVENC {}.{} or newer (RTX 40-series+).",
+                "the installed NVIDIA driver is too old (its encoder has version \
+                 {driver_major}.{driver_minor}, LumaClip needs {}.{} or newer)",
                 NVENCAPI_MAJOR_VERSION,
                 NVENCAPI_MINOR_VERSION
             ));
@@ -97,5 +103,18 @@ fn load_nvenc_api_inner() -> Result<NvencApi> {
             driver_major,
             driver_minor,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_attempt_is_made_again_and_a_success_is_kept() {
+        let cell = OnceLock::new();
+        assert!(get_or_try(&cell, || Err::<u32, _>(anyhow!("the driver is too old"))).is_err());
+        assert_eq!(*get_or_try(&cell, || Ok(1)).unwrap(), 1);
+        assert_eq!(*get_or_try(&cell, || panic!("not needed any more")).unwrap(), 1);
     }
 }
