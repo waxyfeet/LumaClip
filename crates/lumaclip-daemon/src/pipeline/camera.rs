@@ -65,6 +65,15 @@ impl Card {
     pub(super) fn codec_for(&self, asked: VideoCodec) -> VideoCodec {
         select_effective_codec(asked, self.av1, self.hevc).unwrap_or(asked)
     }
+
+    /// To be called when a camera was let go of. Direct3D frees its memory only with the
+    /// next work for the card, and while nothing is recorded there is none.
+    pub(super) fn give_memory_back(&self) {
+        unsafe {
+            self.gpu.context.ClearState();
+            self.gpu.context.Flush();
+        }
+    }
 }
 
 /// Chooses the effective hardware 10-bit codec for the active GPU, automatically falling back

@@ -505,7 +505,7 @@ impl Recorder {
         }
         let waited = self.hidden_since.map_or(Duration::ZERO, |since| now.duration_since(since));
         if shows_it_itself || waited >= CAMERA_WAITS {
-            (self.camera, self.hidden_since) = (None, None);
+            self.close_camera();
         }
     }
 
@@ -638,7 +638,7 @@ impl Recorder {
     /// An error in LumaClip itself. What is stored is not touched by it.
     fn has_crashed(&mut self, why: &str) {
         tracing::error!("The recorder crashed and begins again: {why}");
-        self.camera = None;
+        self.close_camera();
         self.stop_camera("The recorder had stopped");
         let text = "The recorder stopped because of an error in LumaClip. It tries again by itself.";
         let restart = Some(HealthFix::RestartRecorder);
@@ -651,8 +651,17 @@ impl Recorder {
     /// Ends the piece and lets go of the camera, for a reason that may last.
     fn stop_camera(&mut self, why: &str) {
         self.break_off(why);
-        (self.camera, self.hidden_since, self.is_blind) = (None, None, false);
+        self.close_camera();
         self.be_quiet();
+    }
+
+    fn close_camera(&mut self) {
+        (self.hidden_since, self.is_blind) = (None, false);
+        let Some(camera) = self.camera.take() else { return };
+        drop(camera);
+        if let Some(card) = &self.card {
+            card.give_memory_back();
+        }
     }
 
     /// There are no more pictures for a while, because of `why`.

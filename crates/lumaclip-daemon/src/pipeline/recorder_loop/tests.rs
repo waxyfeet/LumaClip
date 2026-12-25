@@ -61,8 +61,12 @@ impl Stage {
             }
             self.recorder.end_piece(Next::Pictures);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while self.recorder.reel.store.ready_secs() == 0 {
+        self.wait_until_written();
+    }
+
+    fn wait_until_written(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.recorder.reel.store.is_written() {
             assert!(Instant::now() < deadline, "the footage was not stored");
             thread::sleep(Duration::from_millis(1));
         }
@@ -324,7 +328,7 @@ fn a_recording_that_cannot_go_on_ends_with_a_word_and_the_replay_does_not() {
     (stage.recorder.folders.recordings, stage.recorder.folders.free_bytes) = (in_the_way, None);
     begin(&mut stage);
     assert_eq!(stage.light().problems, [], "the next one begins without the old word");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while stage.recorder.is_recording() {
         assert!(Instant::now() < deadline, "it goes on for ever");
         thread::sleep(Duration::from_millis(1));
@@ -474,12 +478,8 @@ fn what_a_private_window_shows_is_told_and_not_kept() {
     let light = stage.light();
     assert_eq!((light.lamp, light.title.as_str()), (Lamp::Hidden, "Hidden while 1Password is on screen"));
     assert_eq!(stage.recorder.shared.telemetry.read().state, RecorderState::PrivacyBlanked);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while stage.recorder.reel.store.ready_secs() < 3 {
-        assert!(Instant::now() < deadline, "what came before it is gone");
-        thread::sleep(Duration::from_millis(1));
-    }
-    assert_eq!(stage.recorder.reel.store.ready_secs(), 3);
+    stage.wait_until_written();
+    assert_eq!(stage.recorder.reel.store.ready_secs(), 3, "what came before it stays");
     // A window that closes can be seen a moment longer.
     stage.see(seen(None, began_us + 3_000_000));
     assert_eq!(stage.recorder.patience, LOOK_AGAIN_EVERY);

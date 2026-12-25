@@ -352,6 +352,13 @@ impl Store {
         self.ready_secs() > 0 || self.ring.as_ref().is_some_and(|ring| !ring.on_the_way.is_empty())
     }
 
+    /// Whether everything that was sent has been stored.
+    #[cfg(test)]
+    pub(super) fn is_written(&mut self) -> bool {
+        self.look_after();
+        self.ring.as_ref().map_or(true, |ring| ring.on_the_way.is_empty())
+    }
+
     /// `None`: the drive has not answered yet.
     pub(super) fn order(&self, secs: u32) -> Option<ReplayOrder> {
         let last_sent = self.ring.as_ref()?.last_sent;
