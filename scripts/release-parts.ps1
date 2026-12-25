@@ -117,6 +117,19 @@ function Write-TextFile {
     [System.IO.File]::WriteAllText($Path, ($Lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 }
 
+# Whether a folder is named in a program, whatever the program does with it.
+function Test-NamesFolder {
+    param([string]$Program, [string]$Folder)
+    # One character for each byte: a program is no text, but this finds text in it.
+    $bytes = [System.Text.Encoding]::GetEncoding(28591)
+    $content = $bytes.GetString([System.IO.File]::ReadAllBytes($Program))
+    foreach ($form in @([System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode)) {
+        $name = $bytes.GetString($form.GetBytes($Folder))
+        if ($content.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    return $false
+}
+
 # Whether Windows accepts the signature of a file.
 function Test-Signed {
     param([string]$Path)

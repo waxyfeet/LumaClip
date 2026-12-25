@@ -227,6 +227,10 @@ try {
     # The build scripts of LumaClip and of setup write them into the programs.
     $env:LUMACLIP_COMMIT = $commitState.Commit
     $env:LUMACLIP_BUILD_DATE = $commitState.Day
+    # Rust keeps the names of source files in a program, to say where it crashed. The folders of
+    # this PC are left out: they would tell everybody who is signed in here.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+    $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$RepoRoot=lumaclip") -join [char]0x1f
 
     if (-not $SkipFrontend) {
         node "scripts\check-node-modules.mjs"
@@ -289,6 +293,11 @@ try {
     # The uninstaller is setup without the files it carries.
     Copy-Item -Force -Path "apps\lumaclip-studio\src-tauri\target\release\LumaClip.exe" -Destination $distDir
     Copy-Item -Force -Path $stubSrc -Destination (Join-Path $distDir "LumaClipUninstaller.exe")
+    foreach ($name in @("LumaClip.exe", "LumaClipUninstaller.exe")) {
+        if (Test-NamesFolder (Join-Path $distDir $name) $env:USERPROFILE) {
+            throw "[build-release] $name names the folder '$env:USERPROFILE', which tells everybody who built it."
+        }
+    }
 
     $bundleItems = @("LumaClip.exe", "LUMACLIP-LICENSE.txt", "THIRD-PARTY-NOTICES.txt")
 
@@ -345,6 +354,6 @@ try {
     Complete-Texts
 } finally {
     # Or a later build in this window would say that it is this one.
-    Remove-Item Env:LUMACLIP_COMMIT, Env:LUMACLIP_BUILD_DATE -ErrorAction SilentlyContinue
+    Remove-Item Env:LUMACLIP_COMMIT, Env:LUMACLIP_BUILD_DATE, Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     Pop-Location
 }

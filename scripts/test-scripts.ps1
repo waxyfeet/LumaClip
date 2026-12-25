@@ -112,6 +112,18 @@ try {
         try { Assert-Fails "*is not a git repository*" { Get-CommitState $dir } } finally { $env:GIT_CEILING_DIRECTORIES = $null }
     }
 
+    Test-That "a program that names a folder of the PC it was built on is found" {
+        param($dir)
+        $folder = "C:\Users\J$([char]0xFC)rgen"
+        $program = Join-Path $dir "x.exe"
+        foreach ($encoding in @([System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode)) {
+            [System.IO.File]::WriteAllBytes($program, [byte[]](0, 255) + $encoding.GetBytes("c:\users\J$([char]0xFC)rgen\.cargo\x.rs") + [byte[]](7))
+            Assert-Equal (Test-NamesFolder $program $folder) $true
+        }
+        [System.IO.File]::WriteAllBytes($program, [byte[]](0, 255) + [System.Text.Encoding]::UTF8.GetBytes("cargo\x.rs"))
+        Assert-Equal (Test-NamesFolder $program $folder) $false
+    }
+
     Test-That "a setup holds what was built, and the texts describe it" {
         param($dir)
         $program = Join-Path $dir "stub.exe"
