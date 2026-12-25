@@ -1,6 +1,6 @@
 //! From recorded footage to clips in the Library.
 
-use super::recovery_tests::{all_clips, listener, record};
+use super::recovery_tests::{all_clips, listener, look, record};
 use super::tests::{elden_ring, save_events, temp_paths, tiny_gop, RemoveFolder};
 use super::*;
 use lumaclip_buffer::{ClipGap, LeftOut, LeftOutWhy, ReplayNotes};
@@ -75,6 +75,22 @@ fn a_recording_whose_picture_changes_becomes_two_clips() {
     assert!(!spill.exists() && !spill_progress_path(&spill).exists());
 }
 
+/// A clock in the past: to it, the clips that are there are all from the future.
+#[test]
+fn a_clip_saved_with_a_clock_in_the_past_is_dated_like_the_newest_one() {
+    let (root, paths, cfg) = temp_paths("clock");
+    let _cleanup = RemoveFolder(root.clone());
+    stop_and_save(&root.join("manual_before.luma"), [tiny_gop(0)], &cfg, &paths);
+    let before = all_clips(&paths).remove(0);
+    let newest = Utc::now() + chrono::Duration::days(1_800);
+    let catalog = ClipCatalog::open(&paths.db_file).unwrap();
+    catalog.insert_clip(&ClipRecord { created_at: newest, ..before.clone() }).unwrap();
+
+    stop_and_save(&root.join("manual_after.luma"), [tiny_gop(0)], &cfg, &paths);
+    let saved = all_clips(&paths).into_iter().find(|clip| clip.id != before.id).unwrap();
+    assert!(saved.recorded_at.unwrap() > newest && saved.created_at >= saved.recorded_at.unwrap());
+}
+
 #[test]
 fn when_a_later_part_fails_the_clips_before_it_stay_and_are_named() {
     let (root, paths, cfg) = temp_paths("second_part");
@@ -96,7 +112,7 @@ fn when_a_later_part_fails_the_clips_before_it_stay_and_are_named() {
         other => panic!("unexpected events: {other:?}"),
     }
     // The next try goes on after the first part, and needs no room for it.
-    let rest = look_into_spill(&spill).unwrap().pieces[2].offset;
+    let rest = look(&spill).pieces[2].offset;
     assert_eq!(SpillProgress::read_beside(&spill), SpillProgress { pieces: 2, bytes: rest });
     assert_eq!(bytes_to_save(&spill), spill_size(&spill) - rest);
     assert_eq!(AboutFootage::read_beside(&spill).unwrap().game_name, "Elden Ring");
@@ -169,6 +185,58 @@ fn save_by_key(order: ReplayOrder, cfg: &AppConfig, paths: &LumaClipPaths) -> Ve
     let save = spawn_replay_save_job(order, 30, elden_ring(), cfg, paths, true, ui, None, ticket);
     save.expect("spawn save job").join().unwrap();
     save_events(&heard)
+}
+
+/// The game went from full screen to a window a second ago: the moment before that is what
+/// the key was pressed for, and it is in the Library too.
+#[test]
+fn a_replay_whose_picture_has_changed_becomes_two_clips() {
+    let (root, paths, cfg) = temp_paths("two_parts_replay");
+    let _cleanup = RemoveFolder(root);
+    let order = replay_of([tiny_gop(0), tiny_gop(1), tiny_gop(2), larger(3)], &paths);
+    let events = save_by_key(order, &cfg, &paths);
+
+    let mut clips = all_clips(&paths);
+    clips.sort_by_key(|clip| clip.recorded_at);
+    let made: Vec<_> = clips.iter().map(|clip| (clip.width, clip.duration_ms)).collect();
+    assert_eq!(made, [(1920, 3_000), (2560, 1_000)]);
+    let apart = clips[1].recorded_at.unwrap() - clips[0].recorded_at.unwrap();
+    assert_eq!(apart.num_milliseconds(), 1_000);
+    assert!(clips.iter().all(|clip| clip.file_path.is_file()));
+    assert!(clips.iter().all(|clip| clip.origin == ClipOrigin::Replay));
+    // One save, one word: with the longer one, and how much there is of both.
+    match events.as_slice() {
+        [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: Some(made), .. }, DaemonUiEvent::ReplaySaved { clip_id, duration_ms, notes, .. }] =>
+        {
+            assert_eq!((made, clip_id), (&clips[0].id, &clips[0].id));
+            assert_eq!(*duration_ms, 3_000);
+            let more = "and 1 more clip: the picture settings changed on the way";
+            assert_eq!(notes, &["0:04 of 0:30", more]);
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
+}
+
+#[test]
+fn when_the_part_before_cannot_be_saved_the_newest_is_and_the_player_is_told() {
+    let (root, paths, cfg) = temp_paths("second_part_replay");
+    let _cleanup = RemoveFolder(root);
+    let before = [without_header(0), without_header(1), without_header(2)];
+    let order = replay_of(before.into_iter().chain([tiny_gop(3)]), &paths);
+    let events = save_by_key(order, &cfg, &paths);
+
+    let clips = all_clips(&paths);
+    assert_eq!(clips.iter().map(|clip| clip.duration_ms).collect::<Vec<_>>(), [1_000]);
+    assert_eq!(files_in(&clips_folder(&cfg)).len(), 1, "a failed part leaves no file");
+    match events.as_slice() {
+        [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: Some(_), .. }, DaemonUiEvent::ReplaySaved { clip_id, notes, .. }, DaemonUiEvent::PipelineError { message }] =>
+        {
+            assert_eq!(clip_id, &clips[0].id);
+            assert_eq!(notes, &["0:01 of 0:30"]);
+            assert!(message.starts_with("The part before the picture changed was not saved: "), "{message}");
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
 }
 
 /// The buffer goes on, so this file may soon be the only copy of the footage.
@@ -345,11 +413,11 @@ fn a_clip_knows_when_it_was_recorded_where_it_comes_from_and_its_moment() {
     let (ui, _heard) = listener();
     let replay = replay_of(pieces(), &paths).wait(Duration::ZERO);
     let before = Utc::now();
-    let saved = save_replay(&replay, &elden_ring(), &cfg, &paths, &ui).unwrap();
+    let (saved, _) = save_replay(&replay, &elden_ring(), &cfg, &paths, &ui).unwrap();
     let row = |id: &str| {
         ClipCatalog::open(&paths.db_file).unwrap().get_clip(id).unwrap().expect("in the library")
     };
-    let clip = row(&saved.id);
+    let clip = row(&saved[0].id);
     assert_eq!((clip.game_name.as_str(), clip.game_exe.as_str()), ("Elden Ring", "eldenring.exe"));
     assert_eq!(clip.origin, ClipOrigin::Replay);
     assert!(clip.created_at >= before);
@@ -369,13 +437,60 @@ fn a_clip_knows_when_it_was_recorded_where_it_comes_from_and_its_moment() {
         wall: "2026-12-24T20:15:00Z".parse().unwrap(),
         clock_us: 0,
     };
-    let save = save_recording(&spill, &parts, &about, about.wall, &cfg, &paths, &ui);
+    let save = save_recording(&spill, &parts, &about, about.wall, &cfg, &paths, &ui, &|| false);
     assert!(save.error.is_none());
     let clip = row(&save.clips[0].id);
     assert_eq!(clip.origin, ClipOrigin::Recording);
     assert_eq!(clip.moment_ms, Some(2_400));
     let last = tiny_gop(3).video_packets.pop().unwrap();
     assert_eq!(clip.recorded_at, Some(about.time_of(last.pts_us + last.duration_us)));
+}
+
+/// Quitting took as long as it takes to write the whole film, minutes on a slow drive.
+#[test]
+fn a_long_recording_is_left_for_the_next_start_when_lumaclip_closes() {
+    let (root, paths, cfg) = temp_paths("closing");
+    let _cleanup = RemoveFolder(root.clone());
+    let spill = root.join("manual_long.luma");
+    let pieces = || (0..4).map(tiny_gop);
+    let parts = record(&spill, pieces());
+    let about = AboutFootage::now("Elden Ring", "eldenring.exe");
+    let (ui, _heard) = listener();
+    // Told to close when two pieces are in the film already.
+    let asked = std::cell::Cell::new(0);
+    let is_over = || asked.replace(asked.get() + 1) >= 2;
+    let save = save_recording(&spill, &parts, &about, about.wall, &cfg, &paths, &ui, &is_over);
+    assert!(save.error.is_some_and(|e| e.is::<LumaClipCloses>()));
+    assert_eq!(asked.get(), 3, "it does not go on to the end");
+    assert!(save.clips.is_empty() && all_clips(&paths).is_empty());
+    assert!(files_in(&clips_folder(&cfg)).is_empty(), "no half of a film");
+    std::fs::remove_file(&spill).unwrap();
+
+    let stop_while = |closing: Closing| {
+        let recording = SpillWriter::create(&spill).unwrap();
+        pieces().for_each(|piece| assert!(recording.push(Arc::new(piece))));
+        let (mut ui, heard) = listener();
+        ui.closing = closing;
+        let save = spawn_manual_save_job(recording, elden_ring(), cfg.clone(), paths.clone(), ui);
+        save.expect("spawn save job").join().unwrap();
+        save_events(&heard)
+    };
+    // It has some time. When that is over nobody is told of a failure: there is none.
+    let events = stop_while(Closing::since(Instant::now() - CLOSING_WAITS));
+    assert!(
+        matches!(events[..], [DaemonUiEvent::SaveStarted { .. }, DaemonUiEvent::SaveEnded { clip_id: None, .. }]),
+        "{events:?}"
+    );
+    assert!(spill.exists() && !spill_failures_path(&spill).exists());
+    let (ui, _heard) = listener();
+    save_waiting(&cfg, &paths, &ui);
+    assert!(!spill.exists());
+    let clips = all_clips(&paths);
+    assert_eq!((clips.len(), clips[0].duration_ms, clips[0].game_name.as_str()), (1, 4_000, "Elden Ring"));
+
+    stop_while(Closing::since(Instant::now()));
+    assert!(!spill.exists());
+    assert_eq!(all_clips(&paths).len(), 2, "a short one is finished before LumaClip goes");
 }
 
 /// Its clip lies in the clips folder and is so many GB by the catalogue.
@@ -583,8 +698,16 @@ fn the_notes_say_what_is_not_as_the_player_expects() {
         ),
     ];
     for (clip, footage, replay, expected) in cases {
-        assert_eq!(notes::on_a_replay(&clip, 120, &footage, &replay), expected, "{clip:?}");
+        assert_eq!(notes::on_a_replay(&[clip.clone()], 120, &footage, &replay), expected, "{clip:?}");
     }
+    // Two clips are as long as they are together.
+    let in_two = [clip_of(5, &[]), SavedClip { ended_at: secs_before_end(5), ..clip_of(115, &[]) }];
+    let more = "and 1 more clip: the picture settings changed on the way";
+    assert_eq!(notes::on_a_replay(&in_two, 120, &began(4_000), &plain()), [more]);
+    let shorter = "0:05 of 2:00: the recording had only just started";
+    assert_eq!(notes::on_a_replay(&in_two[..1], 120, &began(6), &plain()), [shorter]);
+    let shorter = "2:00 of 3:00: the recording had only just started";
+    assert_eq!(notes::on_a_replay(&in_two, 180, &began(121), &plain()), [shorter, more]);
 
     let clips = [clip_of(600, &[]), clip_of(60, &[]), clip_of(60, &[])];
     assert_eq!(notes::on_a_recording(&clips[..1], &nothing_special(), None), Vec::<String>::new());

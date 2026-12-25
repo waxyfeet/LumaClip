@@ -23,6 +23,12 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 const COLOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// An outage is over when the new duplication has worked for so long. One that Windows takes
+/// away sooner belongs to the outage before.
+const WORKS_AFTER: Duration = Duration::from_secs(1);
+/// So many of one outage are replaced on the spot, and pictures go on. A switch to another
+/// mode takes one or two away. A game that has the screen to itself takes them all.
+const REPLACED_AT_ONCE: u32 = 3;
 
 fn default_dxgi_format_for_epoch(epoch: &ColorSpaceEpoch) -> DXGI_FORMAT {
     if epoch.is_hdr() {
@@ -40,8 +46,9 @@ pub enum NoPicture {
     /// Windows shows its lock screen or asks for permission, where no program may look. That
     /// is normal and passes.
     LockScreen,
-    /// The screen is in a mode that Windows cannot copy, which takes a program that has it
-    /// to itself.
+    /// The screen is in a mode that Windows cannot copy, or it takes the screen away from
+    /// everyone again and again. Both need a program that has it to itself: a game in
+    /// exclusive full screen.
     ExclusiveAccess,
     /// Windows lets four programs at a time record the screen this way.
     TooManyRecorders,
@@ -54,7 +61,9 @@ impl std::fmt::Display for NoPicture {
             Self::LockScreen => {
                 f.write_str("The lock screen or a Windows security question is in front.")
             }
-            Self::ExclusiveAccess => f.write_str("Another program has the screen to itself."),
+            Self::ExclusiveAccess => f.write_str(
+                "LumaClip gets no picture of this game. Choose borderless or windowed in the game's settings.",
+            ),
             Self::TooManyRecorders => {
                 f.write_str("Too many programs are recording the screen at the same time.")
             }
@@ -91,12 +100,50 @@ struct Outage {
     /// logging at capture frame rate.
     attempts: u32,
     retry_at: Instant,
+    /// How many duplications Windows has taken away.
+    taken_away: u32,
+    /// Since when the one there is now has answered.
+    works_since: Option<Instant>,
 }
 
 impl Outage {
     fn begin() -> Self {
         let now = Instant::now();
-        Self { since: now, reason: None, attempts: 0, retry_at: now }
+        Self {
+            since: now,
+            reason: None,
+            attempts: 0,
+            retry_at: now,
+            taken_away: 0,
+            works_since: None,
+        }
+    }
+
+    /// Windows takes them all away.
+    fn is_endless(&self) -> bool {
+        self.taken_away > REPLACED_AT_ONCE
+    }
+
+    /// The duplication is gone. Returns whether to replace it on the spot; not when it never
+    /// gave an answer, or that would be done over and over.
+    fn lose(&mut self) -> bool {
+        self.taken_away += 1;
+        let has_worked = self.works_since.take().is_some();
+        if self.is_endless() {
+            self.reason = Some(NoPicture::ExclusiveAccess);
+        }
+        self.taken_away == 1 || (has_worked && !self.is_endless())
+    }
+
+    /// The duplication has answered. Returns whether the outage is over.
+    fn answer(&mut self, now: Instant) -> bool {
+        now.duration_since(*self.works_since.get_or_insert(now)) >= WORKS_AFTER
+    }
+
+    /// Whether pictures can be shown already. After a switch to another mode they go on with
+    /// the first answer, but nothing is made of one now and then.
+    fn has_pictures(&self) -> bool {
+        self.works_since.is_some() && !self.is_endless()
     }
 }
 
@@ -117,7 +164,7 @@ pub struct DxgiOutputCapturer {
     height: u32,
     using_legacy_dupl: bool,
     /// From the loss of the duplication (locked PC, UAC prompt, monitor unplugged) until a
-    /// new one has worked.
+    /// new one has worked for a while.
     outage: Option<Outage>,
     last_color_poll: Instant,
     /// Present while "Capture Mouse Cursor" is on. Desktop duplication leaves the pointer
@@ -170,6 +217,32 @@ fn duplication_formats(is_hdr: bool) -> &'static [DXGI_FORMAT] {
     } else {
         &[DXGI_FORMAT_B8G8R8A8_UNORM]
     }
+}
+
+/// Whether at least half of the desktop image is new in a frame that is held: a game that
+/// fills the screen draws all of it, a notification or a small video beside it does not.
+unsafe fn most_is_new(
+    dupl: &IDXGIOutputDuplication,
+    frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+    width: u32,
+    height: u32,
+) -> bool {
+    let size_of_one = std::mem::size_of::<RECT>();
+    let mut parts =
+        vec![RECT::default(); frame_info.TotalMetadataBufferSize as usize / size_of_one];
+    let mut bytes = 0;
+    let size = (parts.len() * size_of_one) as u32;
+    if parts.is_empty() || dupl.GetFrameDirtyRects(size, parts.as_mut_ptr(), &mut bytes).is_err() {
+        // Windows does not say which part.
+        return true;
+    }
+    parts.truncate(bytes as usize / size_of_one);
+    covers_half(&parts, width, height)
+}
+
+fn covers_half(parts: &[RECT], width: u32, height: u32) -> bool {
+    let area = |part: &RECT| i64::from(part.right - part.left) * i64::from(part.bottom - part.top);
+    parts.iter().map(area).sum::<i64>() * 2 >= i64::from(width) * i64::from(height)
 }
 
 impl DxgiOutputCapturer {
@@ -241,7 +314,8 @@ impl DxgiOutputCapturer {
     /// For how long the monitor could not be recorded, so that no picture came. `None` while
     /// it can, also when nothing moves on it.
     pub fn no_picture_for(&self) -> Option<Duration> {
-        self.outage.as_ref().map(|outage| outage.since.elapsed())
+        let outage = self.outage.as_ref().filter(|outage| !outage.has_pictures());
+        outage.map(|outage| outage.since.elapsed())
     }
 
     /// The reason for that, when Windows tells it.
@@ -281,9 +355,12 @@ impl DxgiOutputCapturer {
     pub fn recreate_duplication(&mut self) -> Result<()> {
         let result = self.duplicate_monitor().map_err(|e| with_reason(e, &self.monitors));
         let reason = result.as_ref().err().and_then(|e| e.downcast_ref::<NoPicture>());
-        // It ends with the first answer of the new duplication, not here: Windows can grant
-        // one and take it away again at once.
-        self.outage.get_or_insert_with(Outage::begin).reason = reason.cloned();
+        // It does not end here: Windows can grant one and take it away again at once.
+        let outage = self.outage.get_or_insert_with(Outage::begin);
+        outage.works_since = None;
+        if reason.is_some() || !outage.is_endless() {
+            outage.reason = reason.cloned();
+        }
         result
     }
 
@@ -429,9 +506,10 @@ impl DxgiOutputCapturer {
         Ok(self.dupl.clone())
     }
 
-    /// The duplication has answered: whatever was wrong is over.
-    fn end_outage(&mut self) {
-        if let Some(outage) = self.outage.take().filter(|outage| outage.attempts > 1) {
+    /// The duplication has answered: what was wrong is over when it goes on doing so.
+    fn answered(&mut self) {
+        let is_over = |outage: &mut Outage| outage.answer(Instant::now());
+        if let Some(outage) = self.outage.take_if(is_over).filter(|outage| outage.attempts > 1) {
             tracing::info!(
                 "DXGI desktop duplication re-acquired after {} attempts",
                 outage.attempts
@@ -439,8 +517,8 @@ impl DxgiOutputCapturer {
         }
     }
 
-    /// The duplication failed. Tries once to replace it on the spot, which is all a mode
-    /// switch takes; after that [`Self::duplication`] goes on trying.
+    /// The duplication failed. Replaces it on the spot, which is all a mode switch takes;
+    /// when that does not help [`Self::duplication`] goes on trying.
     fn duplication_lost(
         &mut self,
         dupl: IDXGIOutputDuplication,
@@ -450,14 +528,16 @@ impl DxgiOutputCapturer {
         // gets another, neither this capturer nor the one that replaces it.
         drop(dupl);
         self.dupl = None;
-        // A new duplication that fails at once is not replaced on the spot again and again.
-        let first = self.outage.is_none();
-        self.outage.get_or_insert_with(Outage::begin);
+        let outage = self.outage.get_or_insert_with(Outage::begin);
+        let is_replaced_at_once = outage.lose();
+        if outage.taken_away == REPLACED_AT_ONCE + 1 {
+            tracing::warn!("Windows takes the screen away again and again: a game has it to itself");
+        }
         let e = anyhow::Error::from(e);
         if self.gpu.is_lost_by(&e) {
             return Err(e);
         }
-        if first {
+        if is_replaced_at_once {
             tracing::info!("DXGI mode-switch / access-lost ({e:#}) — rebuilding duplication");
             let _ = self.recreate_duplication();
         }
@@ -484,7 +564,7 @@ impl DxgiOutputCapturer {
             let mut resource = None;
             match dupl.AcquireNextFrame(0, &mut frame_info, &mut resource) {
                 Ok(()) => {
-                    self.end_outage();
+                    self.answered();
                     let should_copy = !(frame_info.LastPresentTime == 0
                         && frame_info.AccumulatedFrames == 0
                         && self.last_texture.is_some());
@@ -505,14 +585,43 @@ impl DxgiOutputCapturer {
                     // Always release the DXGI frame on every Ok(()) path before propagating errors
                     let _ = dupl.ReleaseFrame();
                     update_res?;
-                    Ok(self.hand_out(new_image))
+                    Ok(self.hand_out(new_image).filter(|_| self.no_picture_for().is_none()))
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     // Screen didn't change since last tick; reuse latest cached VRAM frame (CFR smooth!)
-                    self.end_outage();
-                    Ok(self.hand_out(false))
+                    self.answered();
+                    Ok(self.hand_out(false).filter(|_| self.no_picture_for().is_none()))
                 }
                 Err(e) => self.duplication_lost(dupl, e).map(|()| None),
+            }
+        }
+    }
+
+    /// Whether most of the monitor shows something new since the last call. For whoever wants
+    /// to know no more than that: no picture is copied, and
+    /// [`Self::acquire_latest_texture`] does not get to see the ones that were counted here.
+    pub fn has_changed(&mut self) -> Result<bool> {
+        let Some(dupl) = self.duplication()? else {
+            return Ok(false);
+        };
+        unsafe {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            match dupl.AcquireNextFrame(0, &mut frame_info, &mut resource) {
+                Ok(()) => {
+                    self.answered();
+                    // Without that time only the mouse pointer has moved.
+                    let has_changed = frame_info.LastPresentTime != 0
+                        && most_is_new(&dupl, &frame_info, self.width, self.height);
+                    drop(resource);
+                    let _ = dupl.ReleaseFrame();
+                    Ok(has_changed)
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    self.answered();
+                    Ok(false)
+                }
+                Err(e) => self.duplication_lost(dupl, e).map(|()| false),
             }
         }
     }
@@ -788,13 +897,13 @@ mod tests {
         }
     }
 
-    /// Asks for pictures for up to a second, until one satisfies `enough`.
+    /// Asks for pictures for up to three seconds, until one satisfies `enough`.
     fn poll_until(
         cap: &mut DxgiOutputCapturer,
         mut enough: impl FnMut(&DxgiOutputCapturer, Option<ID3D11Texture2D>) -> bool,
     ) -> bool {
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(1) {
+        while started.elapsed() < Duration::from_secs(3) {
             let frame = cap.acquire_latest_texture().expect("acquire");
             if enough(cap, frame) {
                 return true;
@@ -814,7 +923,7 @@ mod tests {
         let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
         assert!(poll_until(&mut cap, |_, frame| frame.is_some()), "no picture");
         assert_eq!(cap.no_picture_for(), None);
-        for _ in 0..5 {
+        for _ in 0..REPLACED_AT_ONCE {
             // Windows refuses a second duplication of the same monitor: this only works when
             // the old one is really gone.
             lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
@@ -828,11 +937,97 @@ mod tests {
             assert!(hdr || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, "{:?}", desc.Format);
             assert!(poll_until(&mut cap, |cap, _| cap.no_picture_for().is_none()));
         }
+        // One that has worked for a second begins again from the start.
+        assert!(poll_until(&mut cap, |cap, _| cap.outage.is_none()));
         // One that fails again before it has shown anything is not replaced over and over.
         lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
         lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
         assert!(cap.dupl.is_none() && cap.no_picture_for().is_some());
         assert!(poll_until(&mut cap, |cap, _| cap.no_picture_for().is_none()));
+    }
+
+    /// What a game in exclusive full screen can do to every duplication: it is granted, it
+    /// answers once, and it is taken away.
+    #[test]
+    fn a_screen_that_is_taken_away_again_and_again_gives_no_picture_and_says_why() {
+        let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
+        assert!(poll_until(&mut cap, |cap, _| cap.outage.is_none()));
+        let (started, mut pictures, mut granted) = (Instant::now(), 0, 0);
+        while started.elapsed() < Duration::from_millis(700) {
+            pictures += u32::from(cap.acquire_latest_texture().expect("acquire").is_some());
+            if cap.dupl.is_some() {
+                granted += 1;
+                lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        assert!(pictures <= 1 + REPLACED_AT_ONCE, "{pictures} pictures");
+        assert!(granted <= 4 + REPLACED_AT_ONCE, "asked for the screen {granted} times");
+        assert!(cap.no_picture_for().unwrap() >= Duration::from_millis(500));
+        assert_eq!(cap.no_picture_reason(), Some(&NoPicture::ExclusiveAccess));
+        // The game lets go of the screen. One picture does not mean much.
+        let (mut answered_at, mut first_at) = (None, None);
+        assert!(poll_until(&mut cap, |cap, frame| {
+            let works = cap.outage.as_ref().map_or(true, |outage| outage.works_since.is_some());
+            answered_at = answered_at.or(works.then(Instant::now));
+            first_at = frame.map(|_| Instant::now());
+            first_at.is_some()
+        }));
+        let waited = first_at.unwrap() - answered_at.unwrap();
+        assert!(waited >= WORKS_AFTER - Duration::from_millis(50), "{waited:?}");
+        assert_eq!((cap.no_picture_for(), cap.no_picture_reason()), (None, None));
+    }
+
+    #[test]
+    fn an_outage_is_over_when_the_screen_is_not_taken_away_again_within_a_second() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // A switch to another mode takes it away twice, and pictures go on.
+        let mut outage = Outage::begin();
+        for ms in [0, 300] {
+            assert!(outage.lose() && !outage.has_pictures());
+            assert!(!outage.answer(at(ms)) && outage.has_pictures());
+        }
+        assert!(!outage.answer(at(1_299)) && outage.answer(at(1_300)));
+
+        // Each one is taken away before its second is over.
+        let mut outage = Outage::begin();
+        for ms in [0, 900, 1_800] {
+            assert!(outage.lose() && !outage.answer(at(ms)) && outage.reason.is_none());
+        }
+        for ms in [2_700, 3_600, 4_500] {
+            assert!(!outage.lose(), "not replaced on the spot any more");
+            assert_eq!(outage.reason, Some(NoPicture::ExclusiveAccess));
+            assert!(!outage.answer(at(ms)) && !outage.has_pictures());
+        }
+        assert!(outage.answer(at(5_500)), "it has worked for a second");
+    }
+
+    #[test]
+    fn a_small_video_beside_the_game_is_not_the_game() {
+        let part = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let is_new = |parts: &[RECT]| covers_half(parts, 2560, 1440);
+        assert!(is_new(&[part(0, 0, 2560, 1440)]));
+        assert!(is_new(&[part(0, 0, 1280, 1440)]));
+        // Windows can tell it in strips.
+        assert!(is_new(&[part(0, 0, 2560, 400), part(0, 400, 2560, 800)]));
+        assert!(!is_new(&[part(1900, 1000, 2540, 1360), part(2200, 0, 2560, 200)]));
+        assert!(!is_new(&[]));
+    }
+
+    /// Runs only where the recorder itself can run (NVIDIA adapter, a desktop to duplicate).
+    #[test]
+    fn whether_the_monitor_shows_something_new_can_be_asked_without_a_picture() {
+        let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
+        let mut times = 0;
+        for _ in 0..10 {
+            times += u32::from(cap.has_changed().expect("asked"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The first picture of a duplication is new as a whole.
+        assert!(times >= 1);
+        assert!(cap.last_texture.is_none(), "a picture was copied");
+        eprintln!("most of the screen was new in {times} of 10 looks");
     }
 
     #[test]
@@ -940,7 +1135,10 @@ mod tests {
         for (code, words) in [
             (DXGI_ERROR_NOT_FOUND, "DELL AW3423DW is switched off or not connected."),
             (E_ACCESSDENIED, "The lock screen or a Windows security question is in front."),
-            (DXGI_ERROR_UNSUPPORTED, "Another program has the screen to itself."),
+            (
+                DXGI_ERROR_UNSUPPORTED,
+                "LumaClip gets no picture of this game. Choose borderless or windowed in the game's settings.",
+            ),
         ] {
             assert_eq!(say(code).as_deref(), Some(words));
         }

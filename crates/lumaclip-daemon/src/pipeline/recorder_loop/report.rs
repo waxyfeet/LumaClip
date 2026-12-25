@@ -13,6 +13,18 @@ pub(super) struct Counted {
     card_memory_mb: f32,
 }
 
+impl EndedByItself {
+    pub(super) fn told(&self) -> HealthProblem {
+        let part = match self.outcome.get() {
+            None => "The part until then is being saved.",
+            Some(Outcome::Saved) => "The part until then is saved.",
+            Some(Outcome::NotYet) => "The part until then is not saved yet.",
+            Some(Outcome::Nothing) => "Nothing of it was recorded.",
+        };
+        problem("recording_ended", "", format!("{} {part}", self.why), None)
+    }
+}
+
 impl Recorder {
     /// Once a second: what went to the drives, what the graphics card holds for LumaClip,
     /// which pictures are missing, and what the sound tracks do.
@@ -59,7 +71,11 @@ impl Recorder {
                 Some(Obstacle::Private(app)) => Some(app.clone()),
                 _ => None,
             },
-            locked: self.is_locked,
+            // What the screen said last. It is not asked while something else is in the way.
+            locked: match &self.obstacle {
+                None => self.is_locked,
+                Some(obstacle) => *obstacle == Obstacle::Locked,
+            },
             in_background: self.obstacle == Some(Obstacle::InBackground),
             in_a_window: self.obstacle == Some(Obstacle::InAWindow),
             recording_since: self.reel.store.recording().map(|recording| recording.since),
@@ -75,9 +91,10 @@ impl Recorder {
             let blind = self.camera.as_ref().filter(|camera| {
                 self.is_blind && camera.saw_at.elapsed() >= NO_FRAME_IS_WRONG_AFTER
             });
-            let why_blind = blind.and_then(Camera::why_blind);
+            let shut_out = self.second_look.is_shut_out().then_some(NoPicture::ExclusiveAccess);
+            let no_picture = blind.and_then(Camera::why_blind).cloned().or(shut_out);
             failures.extend(self.retry.trouble().cloned());
-            failures.extend(why_blind.map(|why| why_not_recording(&anyhow::Error::msg(why.clone()))));
+            failures.extend(no_picture.map(|why| why_not_recording(&anyhow::Error::msg(why))));
         }
         failures.truncate(1);
         failures.extend(self.folders.clips_away.as_ref().map(|away| {
@@ -88,7 +105,7 @@ impl Recorder {
 
     /// What is not in the recording, or not as it should be. The worst first.
     fn missing(&self) -> Vec<HealthProblem> {
-        let mut missing: Vec<_> = self.recording_ended.iter().cloned().collect();
+        let mut missing: Vec<_> = self.recording_ended.iter().map(EndedByItself::told).collect();
         if self.camera.is_none() {
             return missing;
         }

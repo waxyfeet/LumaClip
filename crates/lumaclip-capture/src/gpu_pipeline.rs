@@ -944,6 +944,29 @@ mod tests {
         }
     }
 
+    /// A window that has another size for a moment is recorded in the size from before. Runs
+    /// where the recorder itself can run (an NVIDIA adapter).
+    #[test]
+    fn a_picture_of_any_size_is_scaled_into_the_recording_without_a_new_pool() {
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            eprintln!("skipped: no NVIDIA adapter");
+            return;
+        };
+        let mut pipe = ColorConvertPipeline::new(gpu.clone(), 128, 72, true).expect("pipeline");
+        let pool = pipe.pool_textures();
+        for (width, height) in [(128, 72), (160, 90), (640, 200), (130, 400), (64, 36), (2560, 1440)] {
+            // White on the left and black on the right.
+            let picture = bgra_texture(&gpu, width, height, |x, _| if x < width / 2 { 255 } else { 0 });
+            let out = pipe.convert(&picture, ColorSpaceEpoch::SdrRec709, false).expect("convert");
+            assert!(pool.contains(&out.texture), "{width} x {height}");
+            let (luma, _) = read_p010_staging(&gpu, &out.texture, 128, 72);
+            for row in [0, 36, 71] {
+                let at = |x: usize| luma[row * 128 + x] >> 6;
+                assert_eq!([at(0), at(56), at(72), at(127)], [940, 940, 64, 64], "{width} x {height}");
+            }
+        }
+    }
+
     /// Runs where the recorder itself can run (an NVIDIA adapter).
     #[test]
     fn views_of_textures_no_longer_captured_are_let_go() {

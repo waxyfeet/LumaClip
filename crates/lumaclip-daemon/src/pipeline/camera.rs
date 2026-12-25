@@ -162,6 +162,22 @@ pub(super) fn monitor_of(hwnd_raw: isize) -> Option<RECT> {
     }
 }
 
+/// The monitor that this window is on, to be asked whether the game goes on there.
+pub(super) fn monitor_beside(card: &Card, hwnd_raw: isize, video: &VideoConfig) -> Result<Monitor> {
+    let number = Source::MonitorOf(hwnd_raw).monitor(card, video)?;
+    let mut monitor = DxgiOutputCapturer::new(card.gpu.clone(), number, false)?;
+    Ok(Box::new(move || {
+        let has_changed = monitor.has_changed().unwrap_or(false);
+        if monitor.no_picture_reason() == Some(&NoPicture::ExclusiveAccess) {
+            Beside::Taken
+        } else if has_changed {
+            Beside::SomethingNew
+        } else {
+            Beside::Nothing
+        }
+    }))
+}
+
 pub(super) enum Capture {
     Window(WgcWindowCapturer),
     Monitor(DxgiOutputCapturer),
@@ -239,6 +255,45 @@ struct Format {
     is_10_bit: bool,
 }
 
+/// So long the pictures have to have another size before an encoder is made for it. A game
+/// that goes from full screen to a window and back has another one for a moment, and one
+/// whose window is dragged larger has a hundred of them. No clip can hold two sizes: each new
+/// encoder ends the clip and most of the replay.
+const SIZE_COUNTS_AFTER: Duration = Duration::from_millis(500);
+
+/// Whether the pictures still are what the encoder was made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fit {
+    Fits,
+    /// They have another size, maybe only for a moment. They are scaled into the one that is
+    /// recorded.
+    Scaled,
+    /// They need another encoder.
+    No,
+}
+
+/// Another size than the one that is recorded, and since when the pictures have it.
+#[derive(Default)]
+struct NewSize(Option<(Format, Instant)>);
+
+impl NewSize {
+    /// `made_for`: what the encoder takes. `comes`: what the pictures are at `now`.
+    fn fit(&mut self, made_for: Format, comes: Format, now: Instant) -> Fit {
+        let Format { width, height, .. } = made_for;
+        if comes == made_for {
+            self.0 = None;
+            return Fit::Fits;
+        }
+        // Other colours cannot be put into this recording at all.
+        if (Format { width, height, ..comes }) != made_for {
+            return Fit::No;
+        }
+        let since = self.0.filter(|(size, _)| *size == comes).map_or(now, |(_, since)| since);
+        self.0 = Some((comes, since));
+        if now.duration_since(since) < SIZE_COUNTS_AFTER { Fit::Scaled } else { Fit::No }
+    }
+}
+
 pub(super) struct Camera {
     // They are let go of in this order: the encoder holds textures of the conversion.
     encoder: Option<NvencEncoder>,
@@ -247,6 +302,7 @@ pub(super) struct Camera {
     pub(super) source: Source,
     pub(super) pacer: CfrFramePacer,
     format: Format,
+    new_size: NewSize,
     fps: u32,
     codec: VideoCodec,
     stream_header: Vec<u8>,
@@ -260,6 +316,9 @@ pub(super) struct Camera {
     /// When there was a picture last, or when the capture began.
     pub(super) saw_at: Instant,
     pub(super) has_seen: bool,
+    /// The number of the newest picture, and since when it is the newest.
+    newest: u64,
+    pub(super) same_since: Instant,
     pub(super) repeated: u64,
     pub(super) skipped: u64,
     pub(super) convert_ms: f32,
@@ -279,6 +338,7 @@ impl Camera {
             source,
             pacer: CfrFramePacer::new(video.fps)?,
             format,
+            new_size: NewSize::default(),
             fps: video.fps,
             codec: video.codec,
             stream_header: Vec::new(),
@@ -287,6 +347,8 @@ impl Camera {
             skipped_in_a_row: 0,
             saw_at: Instant::now(),
             has_seen: false,
+            newest: 0,
+            same_since: Instant::now(),
             repeated: 0,
             skipped: 0,
             convert_ms: 0.0,
@@ -316,12 +378,12 @@ impl Camera {
         Ok(())
     }
 
-    /// The picture has another size or other colours than the encoder was made for. The open
-    /// piece has to be finished before [`Self::change_encoder`].
-    pub(super) fn needs_another_encoder(&self, video: &VideoConfig) -> bool {
-        self.capture.format(video) != self.format
+    /// Whether the picture that [`Self::look`] has just handed out can be recorded as it is.
+    pub(super) fn fit(&mut self, video: &VideoConfig, now: Instant) -> Fit {
+        self.new_size.fit(self.format, self.capture.format(video), now)
     }
 
+    /// For pictures that are no [`Fit`] any more. The open piece has to be finished before.
     pub(super) fn change_encoder(&mut self, card: &Card, video: &VideoConfig) -> Result<()> {
         let format = self.capture.format(video);
         tracing::info!("The picture changes from {:?} to {format:?}", self.format);
@@ -340,6 +402,10 @@ impl Camera {
         let picture = self.capture.newest_picture()?;
         if picture.is_some() {
             (self.saw_at, self.has_seen) = (Instant::now(), true);
+            let number = self.capture.picture_number();
+            if std::mem::replace(&mut self.newest, number) != number {
+                self.same_since = self.saw_at;
+            }
         }
         Ok(picture)
     }
@@ -446,6 +512,7 @@ impl Camera {
         self.pacer.reset();
         self.conversion.clear_histogram();
         (self.converted, self.owes_light) = (None, false);
+        self.same_since = Instant::now();
     }
 
     /// Shows the mouse pointer from now on, or not any more, as the settings say.
@@ -508,4 +575,54 @@ pub(super) fn slot_to_encode_again(
         return None;
     }
     last_converted_slot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORMAT: Format = Format { width: 2560, height: 1440, is_hdr: true, is_10_bit: true };
+
+    fn sized(width: u32, height: u32) -> Format {
+        Format { width, height, ..FORMAT }
+    }
+
+    /// What is done about pictures that come in these formats, at these times in milliseconds.
+    fn fits(comes: &[(u64, Format)]) -> Vec<Fit> {
+        let (mut new_size, start) = (NewSize::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        comes.iter().map(|&(ms, format)| new_size.fit(FORMAT, format, at(ms))).collect()
+    }
+
+    #[test]
+    fn another_size_counts_when_it_has_stood_for_half_a_second() {
+        let window = sized(1920, 1080);
+        assert_eq!(
+            fits(&[(0, FORMAT), (16, window), (33, window), (515, window), (516, window)]),
+            [Fit::Fits, Fit::Scaled, Fit::Scaled, Fit::Scaled, Fit::No]
+        );
+        // Back in time: nothing has happened, and the next time begins from the start.
+        assert_eq!(
+            fits(&[(0, window), (400, window), (416, FORMAT), (433, window), (900, window), (933, window)]),
+            [Fit::Scaled, Fit::Scaled, Fit::Fits, Fit::Scaled, Fit::Scaled, Fit::No]
+        );
+    }
+
+    #[test]
+    fn a_window_that_is_dragged_larger_gets_one_new_encoder_and_not_a_hundred() {
+        let dragged: Vec<_> = (0..200).map(|n| (n * 16, sized(1280 + n as u32 * 2, 720))).collect();
+        assert!(fits(&dragged).iter().all(|fit| *fit == Fit::Scaled));
+        let last = dragged[199].1;
+        let and_let_go = [&dragged[..], &[(3_600, last), (3_700, last)]].concat();
+        assert_eq!(fits(&and_let_go)[200..], [Fit::Scaled, Fit::No]);
+    }
+
+    /// The pictures of an SDR window cannot be put into an HDR recording, for no time at all.
+    #[test]
+    fn other_colours_count_at_once() {
+        let sdr = Format { is_hdr: false, is_10_bit: false, ..FORMAT };
+        assert_eq!(fits(&[(0, sdr)]), [Fit::No]);
+        assert_eq!(fits(&[(0, Format { width: 1920, ..sdr })]), [Fit::No]);
+        assert_eq!(fits(&[(0, Format { is_10_bit: false, ..FORMAT })]), [Fit::No]);
+    }
 }

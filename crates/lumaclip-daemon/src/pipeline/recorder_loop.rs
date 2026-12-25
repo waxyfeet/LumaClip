@@ -99,6 +99,8 @@ pub(super) fn run_pipeline_thread(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Obstacle {
     Paused,
+    /// Windows is locked: nobody plays, and the microphone hears whoever is in the room.
+    Locked,
     /// This private window can be seen.
     Private(String),
     InBackground,
@@ -110,6 +112,7 @@ impl Obstacle {
     fn reason(&self) -> String {
         match self {
             Self::Paused => "Paused".into(),
+            Self::Locked => "Windows was locked".into(),
             Self::Private(app) => format!("{app} was on screen"),
             Self::InBackground => "The game was in the background".into(),
             Self::InAWindow => "The game did not fill the screen".into(),
@@ -120,6 +123,9 @@ impl Obstacle {
 fn obstacle(source: Source, look: &Look, is_paused: bool) -> Option<Obstacle> {
     if is_paused {
         return Some(Obstacle::Paused);
+    }
+    if look.is_locked {
+        return Some(Obstacle::Locked);
     }
     if let Some(app) = &look.private_window {
         return Some(Obstacle::Private(app.clone()));
@@ -140,7 +146,7 @@ struct NoWindow {
     hwnd_raw: isize,
     since: Instant,
     tried_at: Instant,
-    /// It could be asked for, but nothing ever came.
+    /// It could be asked for, but nothing ever came, or nothing more.
     is_blank: bool,
 }
 
@@ -148,6 +154,13 @@ impl NoWindow {
     fn is_given_up(&self) -> bool {
         self.is_blank || self.since.elapsed() >= WINDOW_ANSWERS_WITHIN
     }
+}
+
+/// A recording that did not end because somebody wanted it to.
+struct EndedByItself {
+    /// "The recording stopped at 1:20, because drive D: is almost full."
+    why: String,
+    outcome: Arc<OnceLock<Outcome>>,
 }
 
 /// The last session whose footage is in the replay, after it is over.
@@ -200,6 +213,7 @@ struct Recorder {
     begin_at_us: i64,
     slept_us: i64,
     no_window: Option<NoWindow>,
+    second_look: SecondLook,
     retry: Retry,
 
     sound: Sound,
@@ -210,8 +224,7 @@ struct Recorder {
     is_ending: bool,
     /// Its game has closed.
     recording_ends_at: Option<Instant>,
-    /// Why it ended by itself.
-    recording_ended: Option<HealthProblem>,
+    recording_ended: Option<EndedByItself>,
     /// With the time each was asked for, oldest first.
     waiting: VecDeque<(Instant, Waiting)>,
     /// When the key was pressed last, for how much, and which save that became.
@@ -267,6 +280,7 @@ impl Recorder {
             begin_at_us: 0,
             slept_us: 0,
             no_window: None,
+            second_look: SecondLook::default(),
             retry: Retry::default(),
             sound: Sound::new(&cfg.audio),
             reel: Reel::new(Store::new(Arc::clone(&shared.vitals), before)),
@@ -408,7 +422,8 @@ impl Recorder {
         }
         // Its own window shows a game as it was. Everything else that was recorded since the
         // last good look can show what it must not.
-        let has_to_go = |why: &Obstacle| self.reel.is_watched || matches!(why, Obstacle::Private(_));
+        let is_never_kept = |why: &Obstacle| matches!(why, Obstacle::Private(_) | Obstacle::Locked);
+        let has_to_go = |why: &Obstacle| self.reel.is_watched || is_never_kept(why);
         if let Some(why) = in_the_way.filter(has_to_go) {
             self.note_break(&why.reason());
             let light = self.light();
@@ -547,6 +562,7 @@ impl Recorder {
                 self.listen();
             }
             Ok(None) => {
+                self.is_locked = false;
                 self.be_quiet();
                 self.patience = LOOK_AGAIN_EVERY;
             }
@@ -618,8 +634,8 @@ impl Recorder {
             self.card = None;
         }
         let now = Instant::now();
-        if no_picture == Some(&NoPicture::LockScreen) {
-            self.is_locked = true;
+        self.is_locked = no_picture == Some(&NoPicture::LockScreen);
+        if self.is_locked {
             self.retry.not_yet(DEAF_AFTER, now);
         } else {
             let mut why = why_not_recording(error);
@@ -669,6 +685,7 @@ impl Recorder {
 
     /// There are no more pictures for a while, because of `why`.
     fn break_off(&mut self, why: &str) {
+        self.second_look.end();
         self.note_break(why);
         self.end_piece(Next::Nothing);
     }
@@ -804,7 +821,31 @@ impl Recorder {
         }
         self.photograph(&picture, at_us);
         self.make_room_for(at_us)?;
-        self.record(&picture, at_us)
+        self.record(&picture, at_us)?;
+        self.doubt_the_window();
+        Ok(())
+    }
+
+    /// A window that shows nothing new can be a game that is paused, or one whose pictures
+    /// Windows does not hand out any more. Then the monitor is recorded in its place, as it is
+    /// for a window that has never shown anything.
+    fn doubt_the_window(&mut self) {
+        let (Some(camera), Some(card)) = (&self.camera, &self.card) else { return };
+        let Source::Window(hwnd_raw) = camera.source else { return };
+        // Only then the monitor shows what the window should.
+        let is_alone = self.look.game_is_in_front && self.look.game_fills_its_screen;
+        let same_for = if is_alone { camera.same_since.elapsed() } else { Duration::ZERO };
+        let (now, video) = (Instant::now(), &self.cfg.video);
+        if self.second_look.finds_it_stuck(same_for, now, || monitor_beside(card, hwnd_raw, video)) {
+            self.window_is_stuck(hwnd_raw);
+        }
+    }
+
+    fn window_is_stuck(&mut self, hwnd_raw: isize) {
+        tracing::warn!("The game goes on, but Windows hands out no more pictures of its window");
+        let now = Instant::now();
+        self.no_window = Some(NoWindow { hwnd_raw, since: now, tried_at: now, is_blank: true });
+        self.has_news = true;
     }
 
     /// Ends the piece when it is full, or when what comes now does not fit to it.
@@ -814,15 +855,19 @@ impl Recorder {
             let has_slept = slept - std::mem::replace(&mut self.slept_us, slept) > 1_000_000;
             self.break_off(if has_slept { "The PC was asleep" } else { "The recorder had stopped" });
         }
-        let Some(camera) = &self.camera else { return Ok(()) };
+        let Some(camera) = &mut self.camera else { return Ok(()) };
         let is_full = self.reel.pictures() >= camera.pictures_in_a_piece();
-        let is_another = camera.needs_another_encoder(&self.cfg.video);
-        if is_full || is_another {
+        let fit = camera.fit(&self.cfg.video, Instant::now());
+        if fit != Fit::Fits {
+            // The monitor has another size. From the first such picture on it has to be known
+            // what else can be seen there.
+            let area = camera.area();
+            self.watch(area.or(self.area));
+        }
+        if is_full || fit == Fit::No {
             self.end_piece(Next::PictureAt(at_us));
         }
-        if is_another {
-            let area = self.camera.as_ref().and_then(Camera::area);
-            self.watch(area.or(self.area));
+        if fit == Fit::No {
             if let (Some(camera), Some(card)) = (&mut self.camera, &self.card) {
                 camera.change_encoder(card, &self.cfg.video)?;
             }

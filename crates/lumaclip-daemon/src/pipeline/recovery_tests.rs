@@ -18,9 +18,13 @@ pub(super) fn record(path: &Path, pieces: impl IntoIterator<Item = GopChunk>) ->
     finished.file.parts().to_vec()
 }
 
+pub(super) fn look(spill: &Path) -> SpillContents {
+    look_into_spill(spill, &|| false).unwrap()
+}
+
 /// Spoils one byte in the middle of a piece.
 fn damage(path: &Path, piece: usize) {
-    let at = look_into_spill(path).unwrap().pieces[piece].offset as usize + 100;
+    let at = look(path).pieces[piece].offset as usize + 100;
     let mut bytes = std::fs::read(path).unwrap();
     bytes[at] ^= 0xFF;
     std::fs::write(path, bytes).unwrap();
@@ -47,8 +51,6 @@ fn problem(event: &DaemonUiEvent) -> &str {
 pub(super) fn all_clips(paths: &LumaClipPaths) -> Vec<ClipRecord> {
     ClipCatalog::open(&paths.db_file).unwrap().list_clips(&ClipQuery::default()).unwrap()
 }
-
-static OPEN: AtomicBool = AtomicBool::new(false);
 
 #[test]
 fn an_unsaveable_recording_is_set_aside_after_three_separate_failures() {
@@ -205,7 +207,7 @@ fn a_file_without_any_footage_is_cleaned_up_and_others_are_left_alone() {
     std::fs::write(root.join("ring.luma"), b"ring").unwrap();
     std::fs::write(root.join("manual_notes.txt"), b"x").unwrap();
     let (ui, heard) = listener();
-    save_waiting(&cfg, &paths, &ui, &OPEN);
+    save_waiting(&cfg, &paths, &ui);
     assert!(!garbage.exists());
     assert!(root.join("ring.luma").exists());
     assert!(root.join("manual_notes.txt").exists());
@@ -253,6 +255,39 @@ fn a_crash_while_recovering_one_recording_does_not_stop_the_others() {
 }
 
 // Windows byte-range locks are mandatory: a second handle's reads really fail.
+/// It was no failure, and the user is not told anything while LumaClip goes away.
+#[test]
+fn what_quitting_cuts_off_is_left_for_the_next_start_without_a_word() {
+    let (root, paths, cfg) = temp_paths("cut_off");
+    let _cleanup = RemoveFolder(root.clone());
+    let spills = ["manual_aaaa.luma", "manual_bbbb.luma"].map(|name| root.join(name));
+    for spill in &spills {
+        record(spill, (0..2).map(tiny_gop));
+    }
+    let (mut ui, heard) = listener();
+    ui.closing = Closing::since(Instant::now());
+    let mut asked = 0;
+    recover_spills(&spills, &cfg, &paths, &ui, |spill| {
+        asked += 1;
+        recover_one_spill(spill, &cfg, &paths, &ui, false)
+    });
+    save_waiting(&cfg, &paths, &ui);
+    assert_eq!(asked, 1, "the second one does not get a turn any more");
+    assert!(heard.try_recv().is_err());
+    assert!(spills.iter().all(|spill| spill.exists() && !spill_failures_path(spill).exists()));
+
+    // Also not a try of this version at the ones that were set aside.
+    let aside = set_spill_aside(&spills[1]).unwrap();
+    retry_unsaved_after_update(&cfg, &paths, &ui, APP_VERSION);
+    assert_eq!(unsaved_tried_by(&paths.cache_dir), None);
+
+    let (ui, _heard) = listener();
+    save_waiting(&cfg, &paths, &ui);
+    retry_unsaved_after_update(&cfg, &paths, &ui, APP_VERSION);
+    assert!(!spills[0].exists() && !aside.exists());
+    assert_eq!(all_clips(&paths).len(), 2);
+}
+
 #[test]
 fn a_left_over_recording_that_cannot_be_read_is_kept_and_reported() {
     let (root, paths, cfg) = temp_paths("spill_locked");
@@ -637,7 +672,7 @@ fn the_folder_was_changed_and_the_recording_still_gets_its_game_and_its_time() {
     cfg.buffer.ring_dir = Some(root.join("new folder"));
 
     let (ui, heard) = listener();
-    save_waiting(&cfg, &paths, &ui, &OPEN);
+    save_waiting(&cfg, &paths, &ui);
     let clips = all_clips(&paths);
     let [clip] = clips.as_slice() else {
         panic!("unexpected clips: {clips:?}");
@@ -684,13 +719,13 @@ fn everything_but_the_damaged_piece_is_saved_and_the_damaged_recording_kept() {
         damage(&spill, damaged);
         let bytes = std::fs::read(&spill).unwrap();
 
-        let contents = look_into_spill(&spill).unwrap();
+        let contents = look(&spill);
         assert_eq!(contents.pieces.len(), 4);
         assert!(contents.damaged);
         assert!((950..1_050).contains(&contents.lost_ms), "{}", contents.lost_ms);
 
         let (ui, heard) = listener();
-        save_waiting(&cfg, &paths, &ui, &OPEN);
+        save_waiting(&cfg, &paths, &ui);
         let clips = all_clips(&paths);
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].duration_ms, clip_ms);
@@ -707,7 +742,7 @@ fn everything_but_the_damaged_piece_is_saved_and_the_damaged_recording_kept() {
         assert_eq!(std::fs::read(aside.join("manual_aaaa.luma.damaged")).unwrap(), bytes);
         assert!(!spill.exists());
         assert_eq!(list_unsaved_recordings(&cfg, &paths).count, 0);
-        save_waiting(&cfg, &paths, &ui, &OPEN);
+        save_waiting(&cfg, &paths, &ui);
         assert_eq!(all_clips(&paths).len(), 1);
     }
 }
@@ -720,7 +755,7 @@ fn a_recording_that_ends_in_the_middle_of_a_piece_is_not_called_damaged() {
     record(&spill, (0..3).map(tiny_gop));
     let bytes = std::fs::read(&spill).unwrap();
     std::fs::write(&spill, &bytes[..bytes.len() - 50]).unwrap();
-    let contents = look_into_spill(&spill).unwrap();
+    let contents = look(&spill);
     assert_eq!((contents.pieces.len(), contents.damaged, contents.lost_ms), (2, false, 0));
     assert_eq!(contents.end_us, 1_000_000 + 60 * 16_667, "the end of its last picture");
     let _ = std::fs::remove_dir_all(&root);
@@ -733,10 +768,10 @@ fn what_is_saved_is_told_by_its_place_in_the_file() {
     let _cleanup = RemoveFolder(root.clone());
     let spill = root.join("manual_aaaa.luma");
     record(&spill, (0..5).map(tiny_gop));
-    let third = look_into_spill(&spill).unwrap().pieces[2].offset;
+    let third = look(&spill).pieces[2].offset;
     SpillProgress { pieces: 2, bytes: third }.write_beside(&spill);
     damage(&spill, 0);
-    let contents = look_into_spill(&spill).unwrap();
+    let contents = look(&spill);
     assert_eq!(SpillProgress::read_beside(&spill).among(&contents.pieces), 1);
     let (ui, _heard) = listener();
     recover_one_spill(&spill, &cfg, &paths, &ui, false);
@@ -783,13 +818,13 @@ fn a_spot_that_the_drive_cannot_read_costs_the_pieces_there_and_no_more() {
     };
     record(&spill, (0..4).map(large));
     let places: Vec<u64> =
-        look_into_spill(&spill).unwrap().pieces.iter().map(|piece| piece.offset).collect();
+        look(&spill).pieces.iter().map(|piece| piece.offset).collect();
     let bytes = std::fs::read(&spill).unwrap();
     let len = bytes.len() as u64;
 
     let middle = places[1] + 100..places[1] + 4_196;
     let mut drive = BadDrive { file: Cursor::new(bytes.clone()), bad: middle };
-    let contents = look_through(&mut drive, len);
+    let contents = look_through(&mut drive, len, &|| false);
     let found: Vec<u64> = contents.pieces.iter().map(|piece| piece.offset).collect();
     assert_eq!(found, [places[0], places[2], places[3]]);
     assert!(contents.damaged && contents.read_failure.is_none());
@@ -798,13 +833,13 @@ fn a_spot_that_the_drive_cannot_read_costs_the_pieces_there_and_no_more() {
     // The same spot in the last piece: nobody knows what is there. Nothing is given up yet.
     let last = places[3] + 100..places[3] + 4_196;
     let mut drive = BadDrive { file: Cursor::new(bytes.clone()), bad: last };
-    let contents = look_through(&mut drive, len);
+    let contents = look_through(&mut drive, len, &|| false);
     assert_eq!(contents.pieces.len(), 3);
     assert!(contents.read_failure.is_some());
 
     // Nothing more can be read from here on: that is the drive, not the recording.
     let mut drive = BadDrive { file: Cursor::new(bytes), bad: places[1] + 100..len };
-    let contents = look_through(&mut drive, len);
+    let contents = look_through(&mut drive, len, &|| false);
     assert_eq!(contents.pieces.len(), 1);
     assert!(contents.read_failure.is_some_and(|e| e.is::<SpillReadFailure>()));
     assert!(!contents.damaged);

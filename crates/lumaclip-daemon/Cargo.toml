@@ -17,5 +17,5 @@ parking_lot.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-windows = { workspace = true, features = ["Win32_Graphics_Dwm"] }
+windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_RemoteDesktop"] }
 windows-core.workspace = true

@@ -492,10 +492,15 @@ impl RecorderHandle {
         self.shared.vitals.facts(tel.replay_enabled, target, tel.buffered_secs)
     }
 
-    /// Ends the recorder, and waits for the saves that are under way.
+    /// Ends the recorder, and waits for the saves that are under way. A long recording that is
+    /// being saved from its file stays there instead, and the next start goes on with it.
     pub fn shutdown(&self) {
+        self.shared.ui.closing.begin();
         let _guard = self.lifecycle_lock.lock();
-        self.stop_pipeline_locked(self.config.read().replay_enabled);
+        // Not in the same line: the settings would stay locked until the recorder has ended,
+        // and it reads them once more itself.
+        let is_on = self.config.read().replay_enabled;
+        self.stop_pipeline_locked(is_on);
         for save in std::mem::take(&mut *self.shared.save_workers.lock()) {
             let _ = save.join();
         }

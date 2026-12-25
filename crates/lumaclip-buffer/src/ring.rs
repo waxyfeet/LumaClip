@@ -1,4 +1,4 @@
-use crate::replay::{newest_footage, whole_ms, PieceInfo, ReplayNotes, StreamFormat};
+use crate::replay::{clips_of_a_replay, whole_ms, PieceInfo, ReplayNotes, StreamFormat};
 use anyhow::{anyhow, Context, Result};
 use lumaclip_core::{
     ClipCatalog, ColorSpaceEpoch, HdrLightStats, HighlightMarker, RingStorageMode, VideoCodec,
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -446,14 +447,26 @@ impl RingIndex {
         surplus
     }
 
+    /// See [`clips_of_a_replay`].
+    fn clips(&self, replay_us: i64) -> Vec<(Range<usize>, ReplayNotes)> {
+        let pieces: Vec<PieceInfo> = self.pieces.iter().map(|p| p.info).collect();
+        clips_of_a_replay(&pieces, replay_us)
+    }
+
     fn replay(&self, replay_us: i64) -> ReplaySnapshot {
-        let (count, mut notes) = newest_footage(self.pieces.iter().map(|p| &p.info), replay_us);
-        notes.lost_at_end_ms = whole_ms(self.lost_us);
-        ReplaySnapshot {
+        let mut clips = self.clips(replay_us).into_iter().map(|(pieces, notes)| ReplaySnapshot {
             notes,
-            pieces: self.pieces.range(self.pieces.len() - count..).cloned().collect(),
+            before: Vec::new(),
+            pieces: self.pieces.range(pieces).cloned().collect(),
             file: self.file.clone(),
+        });
+        let mut replay = clips.next().unwrap_or_default();
+        replay.before = clips.collect();
+        if let Some(oldest) = replay.before.last() {
+            replay.notes.left_out = oldest.notes.left_out;
         }
+        replay.notes.lost_at_end_ms = whole_ms(self.lost_us);
+        replay
     }
 
     /// Hands their footage to the saves whose last piece is through, stored or lost. To
@@ -488,11 +501,8 @@ struct RingShared {
 impl RingShared {
     /// To be called after every change to the list of pieces.
     fn recount(&self, index: &RingIndex) {
-        let (count, notes) = newest_footage(index.pieces.iter().map(|p| &p.info), self.replay_us);
-        let secs = match count {
-            0 => 0,
-            _ => ((notes.footage_ms + 500) / 1000).max(1),
-        };
+        let footage_ms: u64 = index.clips(self.replay_us).iter().map(|(_, notes)| notes.footage_ms).sum();
+        let secs = if index.pieces.is_empty() { 0 } else { ((footage_ms + 500) / 1000).max(1) };
         self.saveable_secs.store(secs as u32, Ordering::Relaxed);
     }
 }
@@ -836,7 +846,8 @@ impl Drop for RingWriter {
 
 impl RingSnapshotter {
     /// Seconds of footage a save of the whole length would really hold right now: what
-    /// [`Self::snapshot`] would hand out, without the breaks in it. Never waits.
+    /// [`Self::snapshot`] would hand out in all its clips, without the breaks in them. Never
+    /// waits.
     pub fn saveable_secs(&self) -> u32 {
         self.shared.saveable_secs.load(Ordering::Relaxed)
     }
@@ -928,8 +939,13 @@ impl ReplayOrder {
 }
 
 /// The footage of one replay, as it was when the snapshot was taken.
+#[derive(Default)]
 pub struct ReplaySnapshot {
     pub notes: ReplayNotes,
+    /// What was recorded before that within the length asked for, in another picture size or
+    /// other colours. One file cannot hold both, so each of these is a clip of its own. The
+    /// newest first.
+    pub before: Vec<ReplaySnapshot>,
     pieces: Vec<StoredPiece>,
     file: Option<Arc<File>>,
 }
@@ -1387,7 +1403,7 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::replay::{ClipGap, LeftOut, LeftOutWhy};
+    use crate::replay::ClipGap;
     use lumaclip_core::{BufferConfig, MasteringDisplayMetadata};
     use std::sync::atomic::AtomicBool;
 
@@ -1564,21 +1580,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_change_of_format_starts_a_new_replay_and_says_so() {
+    fn a_change_of_format_makes_two_clips_of_a_replay() {
         in_both_modes("ring_format", 120, |mut writer, snapshotter| {
             for id in 0..3 {
                 writer.push_gop(make_gop(id, false)).unwrap();
             }
-            for id in 3..9 {
+            // As soon as there is anything new: the light must not promise what a save would
+            // leave out, and a save must not leave out what the light promises.
+            writer.push_gop(make_gop(3, true)).unwrap();
+            let snapshot = snapshotter.snapshot(120);
+            assert_eq!(ids(&snapshot), [3]);
+            assert_eq!(snapshot.before.iter().map(ids).collect::<Vec<_>>(), [[0, 1, 2]]);
+            assert_eq!(snapshotter.saveable_secs(), 4);
+
+            for id in 4..9 {
                 writer.push_gop(make_gop(id, true)).unwrap();
             }
             let snapshot = snapshotter.snapshot(120);
             assert_eq!(ids(&snapshot), [3, 4, 5, 6, 7, 8]);
-            assert_eq!(
-                snapshot.notes.left_out,
-                Some(LeftOut { footage_ms: 3_000, why: LeftOutWhy::OtherFormat })
-            );
-            assert_eq!(snapshotter.saveable_secs(), 6);
+            assert_eq!(snapshot.notes.left_out, None, "all of it is in a clip");
+            assert_eq!(snapshot.before.iter().map(ids).collect::<Vec<_>>(), [[0, 1, 2]]);
+            assert_eq!(snapshot.before[0].notes.end_pts_us, 3 * SEC);
+            assert_eq!(snapshotter.saveable_secs(), 9);
+            // Not more than what was asked for.
+            assert!(snapshotter.snapshot(6).before.is_empty());
 
             // The brightness slider: Windows' white is not part of the stream.
             for id in 9..20 {
@@ -1589,7 +1614,7 @@ pub(crate) mod tests {
             let snapshot = snapshotter.snapshot(120);
             assert_eq!(ids(&snapshot), (3..20).collect::<Vec<_>>());
             assert_eq!(snapshot.notes.sdr_white_nits, Some(320.0));
-            assert_eq!(snapshotter.saveable_secs(), 17);
+            assert_eq!(snapshotter.saveable_secs(), 20);
         });
     }
 
@@ -1651,11 +1676,13 @@ pub(crate) mod tests {
                 now_us += length_us;
 
                 let snapshot = snapshotter.snapshot(30);
-                let held_us: i64 = snapshot
-                    .read()
-                    .map(|gop| gop.unwrap().video_packets[0].duration_us)
-                    .sum();
-                assert_eq!(snapshot.notes.footage_ms, whole_ms(held_us));
+                let mut held_us = 0;
+                for clip in std::iter::once(&snapshot).chain(&snapshot.before) {
+                    let of_this: i64 =
+                        clip.read().map(|gop| gop.unwrap().video_packets[0].duration_us).sum();
+                    assert_eq!(clip.notes.footage_ms, whole_ms(of_this));
+                    held_us += of_this;
+                }
                 let ready = i64::from(snapshotter.saveable_secs());
                 assert!((ready * SEC - held_us).abs() <= SEC, "{ready} s for {held_us} us");
                 assert!(ready >= 1, "a little is more than nothing");

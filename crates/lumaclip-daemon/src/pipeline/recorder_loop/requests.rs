@@ -298,6 +298,9 @@ impl Recorder {
         let mut footage = session.map(|session| session.footage(silent)).unwrap_or_default();
         footage.gaps.retain(|gap| gap.to > recording.began);
         footage.began = Some(recording.began);
+        if let Some(ended) = &self.recording_ended {
+            footage.outcome = Arc::clone(&ended.outcome);
+        }
         let job = spawn_manual_save_job(
             recording.file,
             footage,
@@ -320,13 +323,13 @@ impl Recorder {
             None if self.folders.have_room_for(recording.bytes) => return,
             None => format!("{} is almost full", drive_name(&self.folders.recordings)),
         };
-        let text = format!(
-            "The recording stopped at {}, because {}. The part until then is saved.",
+        let told = format!(
+            "The recording stopped at {}, because {}.",
             clock(recording.since.elapsed().as_secs() as u32),
             in_a_sentence(&why)
         );
         tracing::error!("The recording has ended by itself: {why}");
-        self.recording_ended = Some(problem("recording_ended", "", text, None));
+        self.recording_ended = Some(EndedByItself { why: told, outcome: Arc::default() });
         self.stop_recording();
     }
 

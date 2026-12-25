@@ -15,10 +15,10 @@ const CLOSE_ENOUGH_MS: u64 = 2_000;
 /// "only just": getting the picture going takes a few seconds.
 const ONLY_JUST_MS: i64 = 10_000;
 
-/// Notes on a replay of `asked_secs`. What was recorded last is what the key was pressed
-/// for: when that is missing, nothing matters more.
+/// Notes on a replay of `asked_secs`, which became `clips`. What was recorded last is what
+/// the key was pressed for: when that is missing, nothing matters more.
 pub(super) fn on_a_replay(
-    clip: &SavedClip,
+    clips: &[SavedClip],
     asked_secs: u32,
     footage: &Footage,
     replay: &ReplayNotes,
@@ -27,11 +27,11 @@ pub(super) fn on_a_replay(
         1 => "without the last second".to_string(),
         _ => format!("without the last {}", in_words(replay.lost_at_end_ms)),
     });
-    let clips = std::slice::from_ref(clip);
     let notes = missing_end
         .into_iter()
-        .chain(unreadable(clip.unreadable_ms))
-        .chain(shorter_than_asked(clip, asked_secs, footage, replay))
+        .chain(unreadable(clips.iter().map(|clip| clip.unreadable_ms).sum()))
+        .chain(shorter_than_asked(clips, asked_secs, footage, replay))
+        .chain(more_clips(clips))
         .chain(without(&footage.silent))
         .chain(left_out(clips, &footage.gaps));
     notes.take(MOST_NOTES).collect()
@@ -83,18 +83,20 @@ fn unreadable(ms: u64) -> Option<String> {
     (ms > 0).then(|| format!("{} of it could not be read", in_words(ms)))
 }
 
+/// All of them together: what the clips do not have, nobody gets.
 fn shorter_than_asked(
-    clip: &SavedClip,
+    clips: &[SavedClip],
     asked_secs: u32,
     footage: &Footage,
     replay: &ReplayNotes,
 ) -> Option<String> {
-    if clip.duration_ms + CLOSE_ENOUGH_MS >= u64::from(asked_secs) * 1000 {
+    let saved_ms = clips.iter().map(|clip| clip.duration_ms).sum::<u64>();
+    if saved_ms + CLOSE_ENOUGH_MS >= u64::from(asked_secs) * 1000 {
         return None;
     }
-    let lengths = format!("{} of {}", clock(seconds(clip.duration_ms) as u32), clock(asked_secs));
-    let just_started =
-        |began: DateTime<Utc>| (clip.began_at() - began).num_milliseconds() < ONLY_JUST_MS;
+    let lengths = format!("{} of {}", clock(seconds(saved_ms) as u32), clock(asked_secs));
+    let begins = clips.iter().map(SavedClip::began_at).min()?;
+    let just_started = |began: DateTime<Utc>| (begins - began).num_milliseconds() < ONLY_JUST_MS;
     let why = match replay.left_out.map(|left_out| left_out.why) {
         Some(LeftOutWhy::OtherFormat) => "the picture settings changed just before",
         Some(LeftOutWhy::LongGap) => "nothing was recorded for a while before that",

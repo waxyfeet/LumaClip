@@ -112,6 +112,7 @@ impl Session {
             silent,
             began: self.began,
             trial: self.is_trial(),
+            outcome: Arc::default(),
         }
     }
 }

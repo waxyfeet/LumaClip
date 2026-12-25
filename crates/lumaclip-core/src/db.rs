@@ -1045,6 +1045,34 @@ impl ClipCatalog {
         self.surely_written(|| self.write_clip(clip))
     }
 
+    /// Adds a clip that was recorded just now, as far as the clock knows. When it stands in the
+    /// past (it begins years back after the battery on the mainboard has run out), the clip
+    /// gets the date of the newest one there is and a moment more: with its own it would be the
+    /// first to go as soon as the clips take up too much. Such a clock is known by every clip
+    /// recorded so far being from the future. When only some are, the clock was ahead once,
+    /// and they do not count.
+    pub fn insert_new_clip(&self, clip: &ClipRecord) -> Result<()> {
+        let recorded = |order: &str| -> Result<Option<DateTime<Utc>>> {
+            let one = format!(
+                "SELECT created_at FROM clips WHERE COALESCE(origin, 'replay') NOT IN ('edit', 'added') \
+                 ORDER BY created_at {order} LIMIT 1"
+            );
+            Ok(Self::optional_time(self.conn.query_row(&one, [], |r| r.get(0)).optional()?))
+        };
+        let is_behind = recorded("ASC")?.is_some_and(|first| clip.created_at < first);
+        let Some(newest) = recorded("DESC")?.filter(|_| is_behind) else {
+            return self.insert_clip(clip);
+        };
+        let ended_at = clip.recorded_at.unwrap_or(clip.created_at);
+        let behind = newest - ended_at + chrono::Duration::milliseconds(1);
+        tracing::warn!("The clock of this PC is at least {} hours behind", behind.num_hours());
+        self.insert_clip(&ClipRecord {
+            created_at: clip.created_at + behind,
+            recorded_at: Some(ended_at + behind),
+            ..clip.clone()
+        })
+    }
+
     fn write_clip(&self, clip: &ClipRecord) -> Result<()> {
         self.conn.execute(
             r#"
@@ -4289,6 +4317,52 @@ mod tests {
         assert_eq!(listed(&db), ["opened", "starred"]);
         assert!(dir.file("opened").exists() && dir.file("starred").exists());
         assert!(dir.picture("opened").exists());
+    }
+
+    #[test]
+    fn a_clip_recorded_with_a_clock_in_the_past_is_not_the_first_to_go() {
+        let dir = TestDir::new("rule_clock");
+        let db = dir.catalog();
+        // By the clock `days` ago; its footage ended two seconds before the save.
+        let save = |id: &str, days: i64| {
+            let clip = dir.clip(id, days, GB);
+            let ended_at = clip.created_at - ChronoDuration::seconds(2);
+            db.insert_new_clip(&ClipRecord { recorded_at: Some(ended_at), ..clip.clone() }).unwrap();
+            let saved = db.get_clip(id).unwrap().unwrap();
+            assert_eq!(saved.created_at - saved.recorded_at.unwrap(), ChronoDuration::seconds(2));
+            (saved, clip.created_at)
+        };
+        for (id, days) in [("c1", 90), ("c2", 60), ("c3", 30)] {
+            let (saved, by_the_clock) = save(id, days);
+            assert_eq!(saved.created_at, by_the_clock);
+        }
+        // A film from years ago that was put into the folder says nothing about the clock.
+        db.insert_clip(&ClipRecord { origin: ClipOrigin::Added, ..dir.clip("film", 9 * 365, GB) }).unwrap();
+
+        let newest = db.get_clip("c3").unwrap().unwrap().created_at;
+        let (first, _) = save("new1", 5 * 365);
+        assert!(first.recorded_at.unwrap() > newest, "above the newest in the Library too");
+        assert!(first.created_at < newest + ChronoDuration::seconds(3));
+        let (second, _) = save("new2", 5 * 365);
+        assert!(second.recorded_at.unwrap() > first.created_at);
+
+        let receipt =
+            db.tidy(&rules(&dir.clips(), 3, &|_| false), &mut |file| dir.recycle(file)).unwrap();
+        let went: Vec<&str> = receipt.removed.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(went, ["film", "c1", "c2"]);
+        assert_eq!(listed(&db), ["c3", "new1", "new2"]);
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_once_leaves_the_dates_of_new_clips_alone() {
+        let dir = TestDir::new("clock_ahead");
+        let db = dir.catalog();
+        for (id, days) in [("first of all", 3), ("ahead", -3650), ("now", 0)] {
+            let clip = dir.clip(id, days, GB);
+            db.insert_new_clip(&clip).unwrap();
+            let saved = db.get_clip(id).unwrap().unwrap();
+            assert_eq!((saved.created_at, saved.recorded_at), (clip.created_at, clip.recorded_at), "{id}");
+        }
     }
 
     #[test]

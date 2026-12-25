@@ -112,7 +112,8 @@ fn earlier(at: DateTime<Utc>, ms: u64) -> DateTime<Utc> {
 const WAIT_FOR_NEWEST: Duration = Duration::from_millis(1_500);
 
 /// Saves the footage that was ordered for a replay of `asked_secs` seconds. How that went is
-/// told with an event (`notify_event`) or to whoever waits for the `reply`.
+/// told with an event (`notify_event`) or to whoever waits for the `reply`. When it became
+/// more than one clip, they are told as one: the longest, with a note on the others.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_replay_save_job(
     order: ReplayOrder,
@@ -139,11 +140,12 @@ pub(super) fn spawn_replay_save_job(
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let replay = order.wait(WAIT_FOR_NEWEST);
                 waited = requested.elapsed();
-                let clip = save_replay(&replay, &footage, &cfg, &paths, &ui_notifier)?;
-                let notes = notes::on_a_replay(&clip, asked_secs, &footage, &replay.notes);
-                Ok((clip, notes))
+                let (clips, error) = save_replay(&replay, &footage, &cfg, &paths, &ui_notifier)?;
+                let notes = notes::on_a_replay(&clips, asked_secs, &footage, &replay.notes);
+                let clip = clips.iter().max_by_key(|clip| clip.duration_ms).cloned();
+                Ok((clip.context(NothingRecorded)?, clips, notes, error))
             }));
-            let (clip, notes) = match attempt.unwrap_or_else(|payload| Err(crashed(payload))) {
+            let (clip, clips, notes, error) = match attempt.unwrap_or_else(|payload| Err(crashed(payload))) {
                 Ok(saved) => saved,
                 Err(e) => {
                     drop(ticket);
@@ -164,13 +166,15 @@ pub(super) fn spawn_replay_save_job(
             };
             // The times before the arrow: the diagnostics export cuts such a line off at the
             // path (a clip's file name is a window title).
-            tracing::info!(
-                "Saved replay {} ({asked_secs} s asked for) in {} ms ({} ms of it until the newest frames were in the buffer) -> {}",
-                clip.id,
-                requested.elapsed().as_millis(),
-                waited.as_millis(),
-                clip.path.display()
-            );
+            for clip in &clips {
+                tracing::info!(
+                    "Saved replay {} ({asked_secs} s asked for) in {} ms ({} ms of it until the newest frames were in the buffer) -> {}",
+                    clip.id,
+                    requested.elapsed().as_millis(),
+                    waited.as_millis(),
+                    clip.path.display()
+                );
+            }
             // The "saving" sign comes down first, naming the clip that takes its place; then
             // the clip is announced.
             ticket.saved(&clip.id);
@@ -182,12 +186,17 @@ pub(super) fn spawn_replay_save_job(
             if let Some(tx) = reply {
                 let _ = tx.send(Ok((clip.id.clone(), clip.path.clone())));
             }
+            if let Some(e) = error {
+                tracing::error!("What was recorded before the picture changed is not saved: {e:#}");
+                let message = about_a_failed("part before the picture changed", &e, &cfg);
+                ui_notifier.notify(DaemonUiEvent::PipelineError { message });
+            }
             // What was in the way of an earlier recording may be gone.
             ui_notifier.waiting.look();
             // Last, with everyone told: this looks at every clip's file, and nobody should
             // have to wait for that to learn that their clip is saved.
             if !footage.trial {
-                make_room_after_save(&cfg, &paths, &[clip], &ui_notifier, &mut remove_by_the_rule);
+                make_room_after_save(&cfg, &paths, &clips, &ui_notifier, &mut remove_by_the_rule);
             }
         }) {
         Ok(h) => Some(h),
@@ -267,12 +276,15 @@ pub(super) fn spawn_manual_save_job(
     // Said here, on the thread that stopped the recording: its save is on the way.
     let ticket = ui_notifier.begin_save(SaveKind::Recording, &footage.game_name);
     let ui_on_spawn_err = ui_notifier.clone();
-    let spawned = thread::Builder::new()
-        .name("lumaclip-save-muxer".into())
-        .spawn(move || save_ended_recording(recording, &footage, &cfg, &paths, &ui_notifier, ticket));
+    let outcome = Arc::clone(&footage.outcome);
+    let spawned = thread::Builder::new().name("lumaclip-save-muxer".into()).spawn(move || {
+        let outcome = save_ended_recording(recording, &footage, &cfg, &paths, &ui_notifier, ticket);
+        let _ = footage.outcome.set(outcome);
+    });
     match spawned {
         Ok(h) => Some(h),
         Err(e) => {
+            let _ = outcome.set(Outcome::NotYet);
             // The ticket went with the thread that never ran. The recording is still in its
             // file, and whatever was not written yet is on its way there.
             tracing::error!("Could not start saving the manual recording: {e}");
@@ -294,12 +306,13 @@ fn save_ended_recording(
     paths: &LumaClipPaths,
     ui: &UiNotifier,
     ticket: SaveTicket,
-) {
+) -> Outcome {
     let spill_path = recording.path().to_path_buf();
     let nothing_recorded = |why: String| {
         ui.notify(DaemonUiEvent::PipelineError {
             message: format!("Nothing was recorded: {why}"),
-        })
+        });
+        Outcome::Nothing
     };
     let FinishedSpill { file, failure } = match recording.finish() {
         Ok(finished) => finished,
@@ -314,7 +327,8 @@ fn save_ended_recording(
             ui.notify(DaemonUiEvent::PipelineError {
                 message: format!("{e} LumaClip saves what there is of it."),
             });
-            return ui.waiting.look();
+            ui.waiting.look();
+            return Outcome::NotYet;
         }
     };
     let parts = file.parts().to_vec();
@@ -324,18 +338,20 @@ fn save_ended_recording(
     if parts.is_empty() {
         drop(ticket);
         remove_spill_and_notes(&spill_path);
-        return match failure {
-            Some(why) => nothing_recorded(why),
-            None => ui.notify(DaemonUiEvent::NothingToSave {
-                message: format!("Nothing was recorded: {}.", notes::why_empty(footage)),
-            }),
-        };
+        if let Some(why) = failure {
+            return nothing_recorded(why);
+        }
+        ui.notify(DaemonUiEvent::NothingToSave {
+            message: format!("Nothing was recorded: {}.", notes::why_empty(footage)),
+        });
+        return Outcome::Nothing;
     }
 
     let about = AboutFootage::now(&footage.game_name, &footage.game_exe);
     about.write_beside(&spill_path);
+    let is_over = || ui.closing.has_lasted(CLOSING_WAITS);
     let RecordingSave { clips, error } =
-        save_recording(&spill_path, &parts, &about, about.wall, cfg, paths, ui);
+        save_recording(&spill_path, &parts, &about, about.wall, cfg, paths, ui, &is_over);
     if error.is_none() {
         // Only now is all of the footage in clips: the file it was in can go.
         remove_spill_and_notes(&spill_path);
@@ -349,7 +365,12 @@ fn save_ended_recording(
         }
         None => drop(ticket),
     }
+    let outcome = if error.is_none() { Outcome::Saved } else { Outcome::NotYet };
     if let Some(e) = error {
+        if e.is::<LumaClipCloses>() {
+            tracing::info!("The recording {} is saved at the next start", spill_path.display());
+            return outcome;
+        }
         // The file is the only copy of the footage. It stays until a later try has saved it.
         tracing::error!(
             "Failed to save manual recording: {e:#} (footage kept at {})",
@@ -365,7 +386,12 @@ fn save_ended_recording(
     if !clips.is_empty() && !footage.trial {
         make_room_after_save(cfg, paths, &clips, ui, &mut remove_by_the_rule);
     }
+    outcome
 }
+
+/// So long after LumaClip was told to close, a recording that has just ended may still become
+/// a clip. A longer one stays in its file, and the next start saves it.
+pub(super) const CLOSING_WAITS: Duration = Duration::from_secs(10);
 
 const KEPT: &str = "The footage was kept, and LumaClip tries again by itself.";
 
@@ -553,7 +579,7 @@ impl<'a> NewClip<'a> {
         // Everybody waits for the library while it is written to, so not at the pace of a
         // thread that lets everything else go first.
         without_delay(|| {
-            add_clip_to_library(&paths.db_file, &record.id, |catalog| catalog.insert_clip(&record))
+            add_clip_to_library(&paths.db_file, &record.id, |catalog| catalog.insert_new_clip(&record))
         })?;
         // Where the time went: reading the footage back, writing the file, the drive confirming
         // it, the file getting its name (slow only when a scanner holds the new file), the
@@ -582,10 +608,30 @@ impl<'a> NewClip<'a> {
     }
 }
 
-/// Makes a clip of `replay`.
+/// Makes a clip of `replay`, and then one of each part that was recorded before it with
+/// another picture. The error is of such a part: what the key was pressed for is saved.
 pub(super) fn save_replay(
     replay: &ReplaySnapshot,
     footage: &Footage,
+    cfg: &AppConfig,
+    paths: &LumaClipPaths,
+    ui: &UiNotifier,
+) -> Result<(Vec<SavedClip>, Option<anyhow::Error>)> {
+    let about = AboutFootage::now(&footage.game_name, &footage.game_exe);
+    let mut clips = vec![save_footage(replay, &about, cfg, paths, ui)?];
+    for part in &replay.before {
+        let save = std::panic::AssertUnwindSafe(|| save_footage(part, &about, cfg, paths, ui));
+        match std::panic::catch_unwind(save).unwrap_or_else(|payload| Err(crashed(payload))) {
+            Ok(clip) => clips.push(clip),
+            Err(e) => return Ok((clips, Some(e))),
+        }
+    }
+    Ok((clips, None))
+}
+
+fn save_footage(
+    replay: &ReplaySnapshot,
+    about: &AboutFootage,
     cfg: &AppConfig,
     paths: &LumaClipPaths,
     ui: &UiNotifier,
@@ -594,8 +640,7 @@ pub(super) fn save_replay(
         return Err(anyhow::Error::msg(NothingRecorded));
     }
     check_room(replay.size_bytes(), cfg)?;
-    let about = AboutFootage::now(&footage.game_name, &footage.game_exe);
-    let new = NewClip::new(ClipOrigin::Replay, &about, about.wall, cfg)?;
+    let new = NewClip::new(ClipOrigin::Replay, about, about.wall, cfg)?;
     let path = new.path.clone();
     let mux = mux_replay_to_mp4(replay, cfg.audio.track_kbps(), &path)?;
     new.enter(mux, paths, ui).map_err(|e| {
@@ -633,6 +678,17 @@ impl std::fmt::Display for SpillSaveStage {
     }
 }
 
+/// Marks the error that stands for a save which was given up because LumaClip closes. What it
+/// was about is still in the file of its recording, and the next start goes on with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LumaClipCloses;
+
+impl std::fmt::Display for LumaClipCloses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LumaClip is closing")
+    }
+}
+
 /// What became of a recording: the clips it made, and what stopped that before its end.
 #[derive(Default)]
 pub(super) struct RecordingSave {
@@ -645,6 +701,8 @@ pub(super) struct RecordingSave {
 /// skipped, and after an error the next one goes on after the clips that were made here.
 ///
 /// `parts`: where its footage is in the file. `named_after`: the time in the names of the clips.
+/// `is_over`: asked before every piece, and when it says so the save ends ([`LumaClipCloses`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn save_recording(
     spill_path: &Path,
     parts: &[SpillPart],
@@ -653,6 +711,7 @@ pub(super) fn save_recording(
     cfg: &AppConfig,
     paths: &LumaClipPaths,
     ui: &UiNotifier,
+    is_over: &dyn Fn() -> bool,
 ) -> RecordingSave {
     let all = pieces_in(parts);
     let mut saved = SpillProgress::read_beside(spill_path).among(parts);
@@ -666,6 +725,8 @@ pub(super) fn save_recording(
             let path = new.path.clone();
             let mux = pieces_from(spill_path, parts, saved)
                 .and_then(|pieces| {
+                    let closes = || Err(anyhow::Error::msg(LumaClipCloses));
+                    let pieces = pieces.map(|piece| if is_over() { closes() } else { piece });
                     mux_gop_reader_to_mp4(all - saved, pieces, cfg.audio.track_kbps(), &path)
                 })
                 .context(SpillSaveStage::Mux)?;

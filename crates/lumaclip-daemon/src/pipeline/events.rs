@@ -99,6 +99,31 @@ pub(super) struct UiNotifier {
     pub(super) clips_in_use: ClipsInUse,
     pub(super) thumbnails: ThumbnailQueue,
     pub(super) waiting: WaitingRecordings,
+    pub(super) closing: Closing,
+}
+
+/// Since when LumaClip is closing. From then on nobody finishes what the next start can go on
+/// with. Shared by every copy.
+#[derive(Clone, Default)]
+pub(super) struct Closing(Arc<OnceLock<Instant>>);
+
+impl Closing {
+    pub(super) fn begin(&self) {
+        self.0.get_or_init(Instant::now);
+    }
+
+    pub(super) fn has_begun(&self) -> bool {
+        self.has_lasted(Duration::ZERO)
+    }
+
+    pub(super) fn has_lasted(&self, at_least: Duration) -> bool {
+        self.0.get().is_some_and(|since| since.elapsed() >= at_least)
+    }
+
+    #[cfg(test)]
+    pub(super) fn since(began: Instant) -> Self {
+        Self(Arc::new(OnceLock::from(began)))
+    }
 }
 
 impl UiNotifier {

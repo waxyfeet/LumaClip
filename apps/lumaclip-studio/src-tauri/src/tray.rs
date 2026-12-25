@@ -12,7 +12,7 @@ use crate::state::StudioState;
 use crate::tray_menu::{self, Choice, Line, NewestClip};
 use crate::{events, keys, main_window};
 use anyhow::{Context, Result};
-use lumaclip_core::{ClipQuery, DaemonTelemetry, Lamp};
+use lumaclip_core::{ClipQuery, DaemonTelemetry, Lamp, RecorderHealth};
 use lumaclip_daemon::hotkeys::{
     HK_DROP_MARKER, HK_MANUAL_REC, HK_SAVE_LAST_30, HK_SAVE_REPLAY, HK_TAKE_SCREENSHOT,
     HK_TOGGLE_REPLAY,
@@ -21,15 +21,20 @@ use lumaclip_daemon::{DaemonUiEvent, RecorderHandle};
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE,
@@ -37,14 +42,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer,
-    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, RemovePropW, SetForegroundWindow, SetPropW, SetTimer,
-    SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR,
-    MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    LoadImageW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, RemovePropW, SetForegroundWindow,
+    SetPropW, SetTimer, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, IDYES, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, QS_ALLINPUT, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NULL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 /// Something happened to the icon (mouse, keyboard).
@@ -69,9 +75,10 @@ pub const WAKE_STUDIO_MSG_NAME: PCWSTR = w!("LumaClipShowStudio");
 
 /// The installer and uninstaller find the tray window by its class, see from the
 /// property that this version understands the request, and post the registered message.
-/// LumaClip then quits as it does for "Quit" in the tray menu: capture stops, a
-/// recording in progress is written, running saves finish. (They used to end the process
-/// after 0.9 s.) The three names are repeated in the installer; a test compares them.
+/// LumaClip then quits as it does for "Quit" in the tray menu: capture stops, running saves
+/// finish, a recording in progress is written, or left for the next start when it is long.
+/// (They used to end the process after 0.9 s.) The three names are repeated in the
+/// installer; a test compares them.
 ///
 /// The window and its property stay until that is done, so an installer started while
 /// LumaClip is already quitting still finds it and waits.
@@ -139,6 +146,9 @@ struct TrayContext {
     stopped: RefCell<StoppedNotice>,
     playing: Cell<bool>,
     asking_to_quit: Cell<bool>,
+    /// LumaClip ends as soon as the last films are written: see [`finish`].
+    finishing: Cell<bool>,
+    told_so: Cell<Option<Instant>>,
 }
 
 pub fn spawn_tray_thread(
@@ -178,6 +188,8 @@ pub fn spawn_tray_thread(
                 stopped: RefCell::default(),
                 playing: Cell::new(false),
                 asking_to_quit: Cell::new(false),
+                finishing: Cell::new(false),
+                told_so: Cell::new(None),
             }));
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize);
@@ -203,13 +215,11 @@ pub fn spawn_tray_thread(
                     DispatchMessageW(&msg);
                 }
 
-                WINDOW.store(0, Ordering::Release);
                 let _ = KillTimer(hwnd, TIMER_LOOK);
                 keys::stop();
+                finish(&*ctx, hwnd);
+                WINDOW.store(0, Ordering::Release);
                 remove_icon(hwnd);
-                // Stops capture and waits for the recording and running saves to be
-                // written. The window is still there meanwhile: see `TRAY_WINDOW_CLASS`.
-                wind_down(&(*ctx).app);
                 show_unfinished_jobs(hwnd, 0);
                 let _ = RemovePropW(hwnd, ACCEPTS_QUIT_PROP);
                 let _ = DestroyWindow(hwnd);
@@ -227,6 +237,42 @@ pub fn spawn_tray_thread(
     ready_rx
         .recv()
         .context("Tray thread exited before signaling ready")?
+}
+
+/// Stops capture and waits until the recording and running saves are written. The icon says
+/// so meanwhile, and the window behind it goes on answering: see also `TRAY_WINDOW_CLASS`.
+fn finish(ctx: &TrayContext, hwnd: HWND) {
+    ctx.finishing.set(true);
+    look_at_status(ctx, hwnd, true);
+    let app = ctx.app.clone();
+    let work = std::thread::Builder::new()
+        .name("lumaclip-finish".into())
+        .spawn(move || wind_down(&app));
+    match work {
+        Ok(work) => drop(answer_while(work)),
+        Err(_) => wind_down(&ctx.app),
+    }
+}
+
+/// Answers the windows of this thread until `work` is done.
+fn answer_while<T>(work: JoinHandle<T>) -> std::thread::Result<T> {
+    let done = HANDLE(work.as_raw_handle());
+    let mut msg = MSG::default();
+    unsafe {
+        loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                // The thread is about to end anyway.
+                if msg.message != WM_QUIT {
+                    DispatchMessageW(&msg);
+                }
+            }
+            // Until there is a message, or until the work is done.
+            let woken = MsgWaitForMultipleObjects(Some(&[done]), false, INFINITE, QS_ALLINPUT);
+            if woken == WAIT_OBJECT_0 || woken == WAIT_FAILED {
+                return work.join();
+            }
+        }
+    }
 }
 
 /// Writes what must not be lost, the footage first. When Windows signs out, this thread and
@@ -286,6 +332,10 @@ unsafe extern "system" fn tray_wnd_proc(
     }
     let ctx = &*ctx_ptr;
 
+    if ctx.finishing.get() && wants_something(ctx.open_window, msg, lparam) {
+        say_that_it_finishes(ctx);
+        return LRESULT(0);
+    }
     match msg {
         WM_TIMER => {
             if wparam.0 == TIMER_LOOK_SOON {
@@ -362,6 +412,29 @@ unsafe extern "system" fn tray_wnd_proc(
     LRESULT(0)
 }
 
+/// The menu or LumaClip's window. A second start asks for the window as well, with the
+/// message `open_window`.
+fn wants_something(open_window: u32, msg: u32, lparam: LPARAM) -> bool {
+    use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+    const CLICKS: [u32; 5] =
+        [WM_RBUTTONUP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_LBUTTONDBLCLK, NIN_BALLOONUSERCLICK];
+    match msg {
+        WM_APP_ICON => CLICKS.contains(&(lparam.0 as u32)),
+        WM_COMMAND => true,
+        _ => msg != 0 && msg == open_window,
+    }
+}
+
+/// Once for a double click, and not for each of many.
+fn say_that_it_finishes(ctx: &TrayContext) {
+    let now = Instant::now();
+    if ctx.told_so.get().is_none_or(|told| now - told >= Duration::from_secs(5)) {
+        ctx.told_so.set(Some(now));
+        let (title, body) = tray_menu::STILL_FINISHING;
+        balloon(title, body);
+    }
+}
+
 unsafe fn quit(ctx: &TrayContext) {
     ctx.shutting_down.store(true, Ordering::Release);
     // An open menu would take the message that ends this thread for itself.
@@ -373,13 +446,15 @@ unsafe fn quit(ctx: &TrayContext) {
 /// `exact`: the tooltip is being read, so its clocks have to be right as well.
 fn look_at_status(ctx: &TrayContext, hwnd: HWND, exact: bool) {
     ctx.looked_at.set(Instant::now());
-    let status = ctx.recorder.telemetry_snapshot();
-
     if ctx.taskbar_checks.get() > 0 {
         ctx.taskbar_checks.set(ctx.taskbar_checks.get() - 1);
         ctx.taskbar.set(light::taskbar());
     }
-    show_light(ctx, hwnd, &status, exact);
+    if ctx.finishing.get() {
+        return show_light(ctx, hwnd, &tray_menu::finishing(), exact);
+    }
+    let status = ctx.recorder.telemetry_snapshot();
+    show_light(ctx, hwnd, &status.health, exact);
 
     ctx.playing.set(status.active_game.is_some());
     main_window::rest_behind_a_game(&ctx.app, ctx.playing.get());
@@ -402,9 +477,9 @@ fn show_unfinished_jobs(hwnd: HWND, jobs: usize) {
     }
 }
 
-fn show_light(ctx: &TrayContext, hwnd: HWND, status: &DaemonTelemetry, exact: bool) {
-    let (picture, taskbar) = (light::picture_for(&status.health), ctx.taskbar.get());
-    let tip = tray_menu::tooltip(&status.health);
+fn show_light(ctx: &TrayContext, hwnd: HWND, health: &RecorderHealth, exact: bool) {
+    let (picture, taskbar) = (light::picture_for(health), ctx.taskbar.get());
+    let tip = tray_menu::tooltip(health);
     let before = ctx.icon.get();
     let same_picture = before.is_some_and(|(p, t, _)| (p, t) == (picture, taskbar));
     let same_tip = {
@@ -731,6 +806,57 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// The light was gone at once after Quit while LumaClip still wrote for minutes, and a
+    /// second start did nothing without a word.
+    #[test]
+    fn the_icon_says_that_lumaclip_finishes_and_goes_on_answering() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PostThreadMessageW, SendMessageTimeoutW, SMTO_NORMAL, WM_GETTEXTLENGTH,
+        };
+        assert_eq!(tray_menu::tooltip(&tray_menu::finishing()), "LumaClip\nFinishing ...");
+        assert_eq!(
+            light::picture_for(&tray_menu::finishing()),
+            Picture::Ring { filled: 0, disc: light::Disc::None }
+        );
+        unsafe {
+            // A window of a kind Windows itself has; nobody sees it.
+            let window =
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("icon"), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, None, None)
+                    .unwrap();
+            let (address, thread) = (window.0 as isize, GetCurrentThreadId());
+            let work = std::thread::spawn(move || {
+                let answers = || {
+                    let mut length = 0;
+                    let (to, none) = (HWND(address as *mut _), (WPARAM(0), LPARAM(0)));
+                    SendMessageTimeoutW(to, WM_GETTEXTLENGTH, none.0, none.1, SMTO_NORMAL, 10_000, Some(&mut length));
+                    length == 4
+                };
+                let before = answers();
+                // The installer may ask LumaClip to quit as well.
+                PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)).unwrap();
+                (before, answers())
+            });
+            assert_eq!(answer_while(work).unwrap(), (true, true));
+            DestroyWindow(window).unwrap();
+        }
+    }
+
+    /// The window would be gone again at once, and it would bring the keys back.
+    #[test]
+    fn nothing_opens_the_window_while_lumaclip_finishes() {
+        use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+        const OPEN_WINDOW: u32 = 0xC123;
+        let is_answered = |msg, lparam: u32| wants_something(OPEN_WINDOW, msg, LPARAM(lparam as isize));
+        for click in [WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_CONTEXTMENU, NIN_BALLOONUSERCLICK] {
+            assert!(is_answered(WM_APP_ICON, click), "{click}");
+        }
+        assert!(is_answered(WM_COMMAND, 0) && is_answered(OPEN_WINDOW, 0));
+        // The tooltip, signing out and everything else go on as always.
+        assert!(!is_answered(WM_APP_ICON, WM_MOUSEMOVE) && !is_answered(WM_ENDSESSION, 0));
+        assert!(!wants_something(0, 0, LPARAM(0)), "a message that Windows did not register");
     }
 
     #[test]

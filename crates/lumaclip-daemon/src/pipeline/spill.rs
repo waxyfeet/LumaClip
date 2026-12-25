@@ -253,17 +253,21 @@ struct BadSpots {
 }
 
 /// Reads a recording from beginning to end and says what is in it. An error only when the
-/// file cannot be opened.
-pub(super) fn look_into_spill(spill_path: &Path) -> Result<SpillContents> {
+/// file cannot be opened. As soon as `is_over` it stops where it is.
+pub(super) fn look_into_spill(spill_path: &Path, is_over: &dyn Fn() -> bool) -> Result<SpillContents> {
     let mut file = File::open(spill_path)
         .with_context(|| format!("Could not open the recording {}", spill_path.display()))?;
     let len = file.metadata()?.len();
-    Ok(look_through(&mut file, len))
+    Ok(look_through(&mut file, len, is_over))
 }
 
 /// Goes from piece to piece, and past what is damaged: each one begins with a mark and its
 /// length and ends with a checksum, so the next intact one can be told from everything else.
-pub(super) fn look_through(file: &mut (impl Read + Seek), len: u64) -> SpillContents {
+pub(super) fn look_through(
+    file: &mut (impl Read + Seek),
+    len: u64,
+    is_over: &dyn Fn() -> bool,
+) -> SpillContents {
     let mut found = SpillContents::default();
     let (mut intact_bytes, mut intact_us, mut largest) = (0u64, 0i64, 0u64);
     // Damage that no time stamps around it say the length of.
@@ -272,7 +276,7 @@ pub(super) fn look_through(file: &mut (impl Read + Seek), len: u64) -> SpillCont
     let mut lost_us = 0;
     let mut bad = BadSpots::default();
     let mut at = 0;
-    while at < len {
+    while at < len && !is_over() {
         // Tried twice, because a drive can stumble.
         let here = read_piece(file, at, len).or_else(|_| read_piece(file, at, len));
         let here = here.unwrap_or_else(|e| {
@@ -303,7 +307,7 @@ pub(super) fn look_through(file: &mut (impl Read + Seek), len: u64) -> SpillCont
             continue;
         }
         damaged_from.get_or_insert(at);
-        match next_piece(file, at + 1, len, &mut bad) {
+        match next_piece(file, at + 1, len, &mut bad, is_over) {
             Some(next) => at = next,
             None => break,
         }
@@ -362,10 +366,16 @@ const PIECE_BEGINS_WITH: [u8; 4] = *b"LGOP";
 
 /// Where the next piece may begin, from `from` on. `None`: there is none, or the drive does
 /// not answer any more.
-fn next_piece(file: &mut (impl Read + Seek), from: u64, len: u64, bad: &mut BadSpots) -> Option<u64> {
+fn next_piece(
+    file: &mut (impl Read + Seek),
+    from: u64,
+    len: u64,
+    bad: &mut BadSpots,
+    is_over: &dyn Fn() -> bool,
+) -> Option<u64> {
     let mut step = vec![0u8; SEARCH_STEP];
     let mut at = from;
-    while len.saturating_sub(at) >= PIECE_BEGINS_WITH.len() as u64 {
+    while len.saturating_sub(at) >= PIECE_BEGINS_WITH.len() as u64 && !is_over() {
         let size = (len - at).min(SEARCH_STEP as u64) as usize;
         let read = file
             .seek(SeekFrom::Start(at))

@@ -49,19 +49,24 @@ impl Stage {
             self.recorder.begin_session(subject.clone(), Source::Window(1));
         }
         for _ in 0..secs {
-            let mut piece = tiny_gop(0);
-            for mut picture in std::mem::take(&mut piece.video_packets) {
-                picture.pts_us += self.clock_us;
-                let begins = GopChunk { start_pts_us: self.clock_us, audio_packets: Vec::new(), ..piece.clone() };
-                self.recorder.reel.add(picture, || begins);
-            }
-            self.clock_us += 1_000_000;
-            if let Some(session) = &mut self.recorder.session {
-                session.goes_on();
-            }
+            self.film_into_the_open_piece();
             self.recorder.end_piece(Next::Pictures);
         }
         self.wait_until_written();
+    }
+
+    /// One more second, of a piece that is not complete yet.
+    fn film_into_the_open_piece(&mut self) {
+        let mut piece = tiny_gop(0);
+        for mut picture in std::mem::take(&mut piece.video_packets) {
+            picture.pts_us += self.clock_us;
+            let begins = GopChunk { start_pts_us: self.clock_us, audio_packets: Vec::new(), ..piece.clone() };
+            self.recorder.reel.add(picture, || begins);
+        }
+        self.clock_us += 1_000_000;
+        if let Some(session) = &mut self.recorder.session {
+            session.goes_on();
+        }
     }
 
     fn wait_until_written(&mut self) {
@@ -91,9 +96,14 @@ impl Stage {
         }
     }
 
+    /// Waits for the save of a recording that was still going on as well: it would make the
+    /// folder again.
     fn end(self) {
-        self.wait_for_saves();
+        let workers = Arc::clone(&self.recorder.shared.save_workers);
         let _ = self.recorder.finish();
+        for save in std::mem::take(&mut *workers.lock()) {
+            save.join().unwrap();
+        }
         let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
@@ -311,12 +321,13 @@ fn a_recording_that_cannot_go_on_ends_with_a_word_and_the_replay_does_not() {
     stage.recorder.look_after_recording();
     assert!(!stage.recorder.is_recording());
     let drive = in_a_sentence(&drive_name(&stage.folder));
+    let why = format!("The recording stopped at 0:00, because {drive} is almost full.");
     let ended = stage.light().problems[0].clone();
-    let expected =
-        format!("The recording stopped at 0:00, because {drive} is almost full. The part until then is saved.");
-    assert_eq!((ended.code.as_str(), ended.text), ("recording_ended", expected));
+    assert_eq!(ended.code, "recording_ended");
+    assert!(ended.text.starts_with(&why), "{}", ended.text);
     assert!(stage.recorder.has_footage());
     stage.wait_for_saves();
+    assert_eq!(stage.light().problems[0].text, format!("{why} The part until then is saved."));
     let told: Vec<_> = stage.events.try_iter().collect();
     let count = |is_it: fn(&DaemonUiEvent) -> bool| told.iter().filter(|event| is_it(event)).count();
     assert_eq!(count(|e| matches!(e, DaemonUiEvent::ManualRecordToggled { recording: false })), 1);
@@ -335,7 +346,16 @@ fn a_recording_that_cannot_go_on_ends_with_a_word_and_the_replay_does_not() {
         stage.recorder.look_after_recording();
     }
     assert_eq!(recording(&stage), [false]);
-    assert_eq!(stage.light().problems[0].code, "recording_ended");
+    stage.wait_for_saves();
+    let ended = stage.light().problems[0].clone();
+    assert_eq!(ended.code, "recording_ended");
+    assert!(ended.text.ends_with(". Nothing of it was recorded."), "{}", ended.text);
+
+    // As long as nobody knows, nothing is promised.
+    let ended = EndedByItself { why: "It stopped.".into(), outcome: Arc::default() };
+    assert_eq!(ended.told().text, "It stopped. The part until then is being saved.");
+    ended.outcome.set(Outcome::NotYet).unwrap();
+    assert_eq!(ended.told().text, "It stopped. The part until then is not saved yet.");
     stage.end();
 }
 
@@ -360,6 +380,8 @@ fn a_recording_does_not_start_where_nothing_is_recorded() {
         refused(&mut stage),
         "The recording did not start: 1Password is on screen, so nothing is recorded."
     );
+    stage.see(Look { is_locked: true, ..playing(&nightline) });
+    assert_eq!(refused(&mut stage), "The recording did not start: Windows is locked.");
     stage.see(playing(&nightline));
     stage.recorder.obey(PipelineCommand::SetPaused(true));
     assert!(refused(&mut stage).starts_with("The recording did not start: recording is paused. Choose"));
@@ -386,6 +408,40 @@ fn a_recording_can_be_stopped_while_nothing_is_recorded() {
         assert_eq!(recording(&stage), [false]);
         stage.end();
     }
+}
+
+/// In exclusive full screen Windows can stop handing out a game's window, and take the monitor
+/// away from everyone who looks at it.
+#[test]
+fn a_game_that_nobody_gets_a_picture_of_is_told_with_what_helps() {
+    let mut stage = Stage::new(|_| {});
+    let minecraft = game(7, "Minecraft");
+    let look = Look { game_fills_its_screen: true, ..playing(&minecraft) };
+    let subject = Subject::Game(minecraft);
+    stage.see(look.clone());
+    stage.film(&subject, 9);
+    let start = Instant::now();
+    for step in 0..30 {
+        let now = start + Duration::from_millis(100) * step;
+        let ask = || Ok(Box::new(|| Beside::Taken) as Monitor);
+        assert!(!stage.recorder.second_look.finds_it_stuck(Duration::from_secs(9), now, ask));
+    }
+    let light = stage.light();
+    assert_eq!((light.lamp, light.title.as_str()), (Lamp::Stopped, "Not recording"));
+    assert_eq!(light.problems[0].code, "screen_taken");
+    assert!(light.line.ends_with("Choose borderless or windowed in the game's settings"), "{}", light.line);
+    // It may be a menu that stands still: its window is recorded as before.
+    assert_eq!(stage.recorder.source_of(&subject), Source::Window(1));
+
+    // Once the monitor has shown that the game goes on, it is recorded in the window's place.
+    stage.recorder.window_is_stuck(1);
+    assert_eq!(stage.recorder.source_of(&subject), Source::MonitorOf(1));
+    stage.see(look.clone());
+    assert_eq!(stage.recorder.obstacle, None);
+    // The whole screen shows more than the game.
+    stage.see(Look { game_is_in_front: false, ..look });
+    assert_eq!(stage.recorder.obstacle, Some(Obstacle::InBackground));
+    stage.end();
 }
 
 #[test]
@@ -515,6 +571,72 @@ fn what_a_private_window_shows_is_told_and_not_kept() {
     // A window that closes can be seen a moment longer.
     stage.see(seen(None, began_us + 3_000_000));
     assert_eq!(stage.recorder.patience, LOOK_AGAIN_EVERY);
+    stage.end();
+}
+
+/// A game goes on behind the lock screen, and so do its sound and the microphone.
+#[test]
+fn nothing_is_recorded_while_windows_is_locked() {
+    let hades = game(7, "Hades II");
+    let open = Look { game_fills_its_screen: true, ..playing(&hades) };
+    let locked = Look { is_locked: true, ..open.clone() };
+    for source in [Source::Window(1), Source::MonitorOf(1), Source::ChosenMonitor, Source::MainMonitor] {
+        assert_eq!(obstacle(source, &open, false), None);
+        assert_eq!(obstacle(source, &locked, false), Some(Obstacle::Locked));
+    }
+
+    let mut stage = Stage::new(|_| {});
+    let (subject, began_us) = (Subject::Game(hades), stage.clock_us);
+    let at = |look: &Look, secs: i64| Look { clean_at_us: began_us + secs * 1_000_000, ..look.clone() };
+    stage.recorder.source = Some(Source::Window(1));
+    stage.see(at(&open, 0));
+    stage.film(&subject, 4);
+    stage.recorder.retry = Retry::default();
+    stage.recorder.obey(PipelineCommand::ToggleManualRecord);
+    // Windows is locked after the first of two more seconds.
+    stage.film_into_the_open_piece();
+    stage.film_into_the_open_piece();
+    stage.see(at(&locked, 5));
+    stage.wait_until_written();
+    assert_eq!(stage.recorder.reel.store.ready_secs(), 5, "what came before it stays");
+    let light = stage.light();
+    assert_eq!((light.lamp, light.title.as_str()), (Lamp::Hidden, "Windows is locked"));
+    assert_eq!(light.line, "the last 0:05 can still be saved");
+    assert!(stage.recorder.is_recording(), "it goes on afterwards");
+
+    stage.see(at(&open, 9));
+    assert_eq!(stage.recorder.obstacle, None);
+    assert_ne!(stage.light().title, "Windows is locked");
+    stage.film(&subject, 1);
+    let gaps = stage.recorder.session.as_ref().unwrap().footage(Vec::new()).gaps;
+    assert_eq!(gaps.iter().map(|gap| gap.reason.as_str()).collect::<Vec<_>>(), ["Windows was locked"]);
+    stage.end();
+}
+
+/// It stayed in the light when something else was in the way after unlocking: a monitor that
+/// had been unplugged, for example. Then nobody was told that nothing is recorded.
+#[test]
+fn the_light_says_that_windows_is_locked_only_for_as_long_as_that_is_true() {
+    let mut stage = Stage::new(|_| {});
+    let nightline = game(1, "Nightline GT");
+    let title = |stage: &mut Stage| stage.light().title;
+    stage.recorder.source = Some(Source::Window(1));
+    stage.see(playing(&nightline));
+    stage.recorder.begin_session(Subject::Game(Arc::clone(&nightline)), Source::Window(1));
+    stage.recorder.failed(&anyhow::Error::msg(NoPicture::LockScreen));
+    assert_eq!(title(&mut stage), "Windows is locked");
+
+    stage.see(Look { game_is_minimised: true, ..playing(&nightline) });
+    assert_eq!(title(&mut stage), "Nightline GT is in the background");
+    stage.see(playing(&nightline));
+
+    let unplugged = anyhow::Error::msg(NoPicture::MonitorGone("The chosen monitor".into()));
+    for _ in 0..4 {
+        stage.recorder.failed(&unplugged);
+        assert_ne!(title(&mut stage), "Windows is locked");
+    }
+    let light = stage.light();
+    assert_eq!((light.lamp, light.title.as_str()), (Lamp::Stopped, "Not recording"));
     stage.end();
 }
 
