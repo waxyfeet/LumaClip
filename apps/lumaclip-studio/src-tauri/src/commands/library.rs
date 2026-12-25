@@ -6,7 +6,7 @@ use crate::*;
 use anyhow::Context;
 use chrono::Utc;
 use lumaclip_core::{
-    on_same_drive, storage_outlook, ClipsInUse, DeletesFinished, KeptClip, StoredClip, CLIP_IS_IN_USE,
+    on_same_drive, storage_outlook, ClipsInUse, DeletesFinished, KeptClip, StoredClip, TidyReceipt, CLIP_IS_IN_USE,
     UNDO_SECS,
 };
 use lumaclip_daemon::recycle::{self, ForGood};
@@ -383,6 +383,19 @@ fn deleted_for_good(
         }
     }
     (gone, why)
+}
+
+/// What the storage rule has deleted and nobody has read about yet; `null`: nothing.
+#[tauri::command]
+pub(crate) async fn get_tidy_receipt(state: State<'_, StudioState>) -> Result<Option<TidyReceipt>, String> {
+    with_catalogue(&state, |db| db.unread_receipt()).await
+}
+
+/// The user has read that these clips are gone.
+#[tauri::command]
+pub(crate) async fn confirm_tidy_receipt(state: State<'_, StudioState>, clip_ids: Vec<String>) -> Result<(), String> {
+    validate_clip_ids(&clip_ids)?;
+    with_catalogue(&state, move |db| db.receipt_was_read(&clip_ids)).await
 }
 
 const DRIVES_ANSWER_WITHIN: Duration = Duration::from_secs(2);

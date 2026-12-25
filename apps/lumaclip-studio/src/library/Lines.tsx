@@ -114,7 +114,11 @@ function Unsaved({ text }: { text: string }) {
 /** What the storage rule deleted. It stays until somebody has read it. */
 function Receipt({ receipt }: { receipt: TidyReceipt }) {
   const [shown, setShown] = useState(false);
-  const { removed, over_bytes } = receipt;
+  const { removed } = receipt;
+  // What the rule could take is not meant: that goes at the next save.
+  const over = useLibrary(({ outlook }) =>
+    outlook && outlook.cap_bytes > 0 && outlook.over_count === 0 ? outlook.used_bytes - outlook.cap_bytes : 0
+  );
   const now = new Date();
   const forGood = removed.filter((c) => c.for_good).length;
   return (
@@ -122,16 +126,16 @@ function Receipt({ receipt }: { receipt: TidyReceipt }) {
       <button type="button" className="link" onClick={() => setShown(true)}>
         Which ones
       </button>
-      <button type="button" className="link" onClick={receiptRead}>
+      <button type="button" className="link" onClick={() => void receiptRead()}>
         Got it
       </button>
       {shown && (
         <Dialog title="Deleted to make room" onClose={() => setShown(false)} className="lib-next">
           <p className="soft">
-            {forGood < removed.length && "You can get them back from the Recycle Bin of Windows. "}
+            {forGood < removed.length && "They are in the Recycle Bin of Windows until it is emptied. "}
             {forGood > 0 &&
               `${forGood < removed.length ? "Not those deleted for good: their" : "Their"} drive was nearly full, or has no Recycle Bin. `}
-            {over_bytes > 0 && `${sizeText(over_bytes)} is still over the limit: those clips are too new to go, or in use.`}
+            {over > 0 && `The clips are still ${sizeText(over)} over the limit, but they are too new to go.`}
           </p>
           <ul>
             {removed.map((clip) => {

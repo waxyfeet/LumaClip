@@ -138,18 +138,3 @@ export function keptText(kept: readonly NotDeleted[]): string {
 /** "1 recording is waiting to be saved (2.1 GB)" */
 export const unsavedText = ({ count: n, total_bytes }: UnsavedRecordingsInfo): string =>
   `${count(n, "recording")} ${n === 1 ? "is" : "are"} waiting to be saved (${sizeText(total_bytes)})`;
-
-/** What the storage rule did since somebody read it last. Null: nothing was deleted. */
-export function withReceipt(unread: TidyReceipt | null, next: TidyReceipt): TidyReceipt | null {
-  // Entries whose file was gone already, and ones that came back, are no news about the rule.
-  if (next.removed.length === 0) return unread;
-  if (!unread) return next;
-  return {
-    removed: [...unread.removed, ...next.removed],
-    freed_bytes: unread.freed_bytes + next.freed_bytes,
-    to_recycle_bin: unread.to_recycle_bin && next.to_recycle_bin,
-    missing: unread.missing + next.missing,
-    over_bytes: next.over_bytes,
-    came_back: [...unread.came_back, ...next.came_back],
-  };
-}

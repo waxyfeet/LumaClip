@@ -273,7 +273,7 @@ test("the figures are about the drive that new clips go to, and say so when ther
 
 const tidied = (id, game, when, title = `${game} — made up`) => ({ id, title, game_name: game, recorded_at: at(when).toISOString(), file_size_bytes: 1000 });
 
-test("what the storage rule removed is told until it was read, and never told wrong", () => {
+test("what the storage rule removed is never told wrong", () => {
   const receipt = (removed, forGood = false) => ({
     removed: removed.map((c) => ({ ...c, for_good: forGood })),
     freed_bytes: 1000 * removed.length,
@@ -288,12 +288,8 @@ test("what the storage rule removed is told until it was read, and never told wr
   eq(words.receiptText(receipt([boss, hopper, hopper]), NOW), "3 clips went to the Recycle Bin to make room: No hits, 3 October 2025, and 2 more");
   eq(words.receiptText(receipt([hopper], true), NOW), "1 clip was deleted for good to make room: Cloud Hopper, 2 October");
 
-  const one = words.withReceipt(null, receipt([hopper]));
-  const both = words.withReceipt(one, receipt([boss, boss], true));
-  same(both.removed.map((c) => c.id), ["t1", "t2", "t2"], "not read yet: told together");
+  const both = { ...receipt([]), removed: [...receipt([hopper]).removed, ...receipt([boss, boss], true).removed] };
   eq(words.receiptText(both, NOW), "3 clips were deleted to make room, 2 of them for good: Cloud Hopper, 2 October, and 2 more");
-  eq(both.to_recycle_bin, false, "not all of them are in the Recycle Bin");
-  eq(words.withReceipt(null, receipt([])), null, "entries without a file are no news");
 });
 
 test("recordings that wait are counted with their size", () => {

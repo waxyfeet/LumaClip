@@ -1,4 +1,5 @@
-// Tests of the notices at the bottom of the window, above all of the one with Undo.
+// Tests of what the window tells about clips that go: the notices at the bottom, above all
+// the one with Undo, and what the storage rule took.
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
 import { loadTs } from "./load-ts.mjs";
@@ -9,7 +10,7 @@ globalThis.window = globalThis;
 window.__TAURI_INTERNALS__ = { invoke: async (command, args) => answers[command]?.(args) };
 
 const { dismissToast, toast, toasts } = await loadTs("src/state/toasts.ts");
-const { library, removeClips } = await loadTs("src/state/library.ts");
+const { library, receiptRead, refreshLibrary, removeClips } = await loadTs("src/state/library.ts");
 const { goingText, keptText } = await loadTs("src/library/words.ts");
 const same = (actual, expected, label) => assert.deepStrictEqual(actual, expected, label);
 
@@ -111,4 +112,43 @@ test("Undo is true for all clips that it names", async () => {
   await settled();
   same(undone, ["c"]);
   same(shown(), ["3 clips back in the Library."]);
+});
+
+test("what the storage rule took is told until somebody has read it", async () => {
+  const receipt = (...ids) => ({ removed: ids.map((id) => ({ id })) });
+  const told = () => library.get().receipt?.removed.map((c) => c.id) ?? null;
+  const read = [];
+  let unread = receipt("while no window was open");
+  answers.get_tidy_receipt = () => unread;
+  answers.confirm_tidy_receipt = ({ clipIds }) => {
+    read.push(...clipIds);
+    unread = receipt("since then");
+  };
+  await refreshLibrary();
+  await settled();
+  same(told(), ["while no window was open"]);
+  await receiptRead();
+  await settled();
+  same(read, ["while no window was open"], "only what was on screen");
+  same(told(), ["since then"]);
+
+  const asked = [];
+  answers.get_tidy_receipt = () => new Promise((answer) => asked.push(answer));
+  await refreshLibrary();
+  await settled();
+  await receiptRead();
+  asked[0](receipt("since then"));
+  await settled();
+  same([asked.length, told()], [2, null], "an answer from before the click does not bring it back");
+  asked[1](null);
+
+  answers.get_tidy_receipt = () => receipt("a");
+  answers.confirm_tidy_receipt = () => {
+    throw "The list of clips is busy.";
+  };
+  await refreshLibrary();
+  await settled();
+  await receiptRead();
+  same(told(), ["a"], "it is not taken for read");
+  same(shown(), ["LumaClip will tell you this again: The list of clips is busy."]);
 });

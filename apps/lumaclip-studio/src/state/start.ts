@@ -28,7 +28,6 @@ import {
   refreshOnReturn,
   sayKept,
   seen,
-  showReceipt,
 } from "./library";
 import { readTelemetry } from "./recorder";
 import { toast } from "./toasts";
@@ -76,7 +75,7 @@ function hear(event: RecorderUiEvent) {
       toast(event.message, { bad: true, key: "save" });
       break;
     case "library_tidied":
-      showReceipt(event.receipt);
+      // Asks for the receipt as well, together with what nobody has read before.
       void refreshLibrary();
       break;
     case "clips_kept":

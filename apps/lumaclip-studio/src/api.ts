@@ -32,6 +32,7 @@ import type {
   SoundKind,
   StorageOutlook,
   StripPicture,
+  TidyReceipt,
   ToneMapParams,
   UnsavedRecordingsInfo,
   UnsavedRetryInfo,
@@ -103,6 +104,10 @@ export const undoDelete = (token: string) => invoke<number>("undo_delete", { tok
 /** A limit and a clips folder that are only being tried; null: the ones in the settings. */
 export const getStorageOutlook = (capGb: number | null = null, clipsDir: string | null = null) =>
   invoke<StorageOutlook>("get_storage_outlook", { capGb, clipsDir });
+/** What the storage rule has deleted since it was last read about; null: nothing. */
+export const getTidyReceipt = () => invoke<TidyReceipt | null>("get_tidy_receipt");
+export const confirmTidyReceipt = (clipIds: string[]) =>
+  invoke<void>("confirm_tidy_receipt", { clipIds });
 export const listPlaySessions = (days: number) =>
   invoke<PlaySession[]>("list_play_sessions", { days });
 /** Call while the mouse button is down; answers when the files were dropped or not. */

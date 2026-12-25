@@ -347,6 +347,8 @@ fn main() {
             commands::library::delete_clips,
             commands::library::undo_delete,
             commands::library::get_storage_outlook,
+            commands::library::get_tidy_receipt,
+            commands::library::confirm_tidy_receipt,
             commands::extras::list_play_sessions,
             commands::extras::start_drag_out,
             commands::extras::copy_clip_files,
