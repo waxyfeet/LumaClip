@@ -150,7 +150,7 @@ export const ROWS = [
     id: "music",
     part: "sound",
     name: "Record music and browser",
-    note: "Everything else the computer plays, on a track of its own",
+    note: "Everything except the game, on a track of its own: your friends' voices and LumaClip's own sounds too",
     words: "audio spotify youtube other desktop system",
     fields: ["audio.capture_other_desktop_track"],
     normal: "off",

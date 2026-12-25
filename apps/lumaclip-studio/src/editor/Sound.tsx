@@ -6,7 +6,7 @@ import { Icon } from "../kit/icons";
 import { Popover } from "../kit/Popover";
 import { useStore } from "../state/store";
 import type { ClipEdit, TrackMixSetting } from "../types";
-import { laneName } from "../utils/sound";
+import { laneName, laneNote, laneTitle } from "../utils/sound";
 import { useOpen } from "./open";
 
 const LOUDEST = 2;
@@ -17,11 +17,13 @@ export function Sound({ failed }: { failed: boolean }) {
   if (clip.tracks.length === 0) {
     return <div className="ed-sound soft">This clip has no sound.</div>;
   }
+  const storedName = (track: TrackMixSetting) => clip.tracks.find((t) => t.index === track.track_index)?.name ?? "";
+  const sent = tracks.filter((t) => !t.muted).map(storedName);
   return (
     <div className="ed-sound" role="group" aria-label="Your friends hear">
       <span className="ed-wide">Your friends hear</span>
       {tracks.map((track) => (
-        <Track key={track.track_index} track={track} heardHere={!failed} />
+        <Track key={track.track_index} track={track} stored={storedName(track)} sent={sent} heardHere={!failed} />
       ))}
       <MoreSound />
       {failed && (
@@ -31,12 +33,21 @@ export function Sound({ failed }: { failed: boolean }) {
   );
 }
 
-function Track({ track, heardHere }: { track: TrackMixSetting; heardHere: boolean }) {
-  const { clip, session } = useOpen();
+interface TrackProps {
+  track: TrackMixSetting;
+  /** Its name as the clip has it. */
+  stored: string;
+  /** The names of all tracks that are on. */
+  sent: readonly string[];
+  heardHere: boolean;
+}
+
+function Track({ track, stored, sent, heardHere }: TrackProps) {
+  const { session } = useOpen();
   const beside = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
-  const stored = clip.tracks.find((t) => t.index === track.track_index)?.name ?? "";
   const name = laneName(stored);
+  const note = laneNote(stored);
   const isVoice = /^mic/i.test(stored.trim());
   const change = (part: Partial<TrackMixSetting>, kind = "") =>
     session.change(
@@ -50,7 +61,7 @@ function Track({ track, heardHere }: { track: TrackMixSetting; heardHere: boolea
   const unusual = [percent !== 100 && `${percent} %`, track.noise_reduction && "cleaned up"].filter(Boolean).join(", ");
   return (
     <div className="ed-track">
-      <button type="button" aria-pressed={!track.muted} title={track.muted ? "Off: it is not sent" : "On"} onClick={() => change({ muted: !track.muted })}>
+      <button type="button" aria-pressed={!track.muted} title={laneTitle(stored, !track.muted, sent)} onClick={() => change({ muted: !track.muted })}>
         <i />
         <span className="cut">{name}</span>
         {unusual && !track.muted && <small>{unusual}</small>}
@@ -95,6 +106,7 @@ function Track({ track, heardHere }: { track: TrackMixSetting; heardHere: boolea
               <Switch label="Clean up noise" on={track.noise_reduction} onChange={(noise_reduction) => change({ noise_reduction })} />
             </div>
           )}
+          {note && <p className="small soft">{note}.</p>}
           {!heardHere && <p className="small soft">The volume cannot be tried here. The copy has it.</p>}
         </Popover>
       )}

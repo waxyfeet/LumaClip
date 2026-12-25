@@ -175,6 +175,16 @@ test("sound tracks have the names the user knows", () => {
   eq(m.laneName("Commentary"), "Commentary", "a name from elsewhere");
 });
 
+test("the track with all other sound says whose voices are in it", () => {
+  for (const stored of ["Other", "Desktop Audio"]) assert.match(m.laneNote(stored), /friends' voices/, stored);
+  for (const stored of ["Game", "Voice", "Microphone", "Commentary", ""]) eq(m.laneNote(stored), null, stored);
+  assert.match(m.laneTitle("Other", true, ["Other"]), /^On\. .*friends' voices/);
+  eq(m.laneTitle("Voice", false, ["Game", "Other"]), "Off, but your friends' voices are also in Music and browser");
+  eq(m.laneTitle("Voice", false, ["Game"]), "Off: it is not sent", "nor in the other track");
+  eq(m.laneTitle("Game", false, ["Other"]), "Off: it is not sent");
+  eq(m.laneTitle("Voice", true, ["Voice", "Other"]), "On");
+});
+
 test("several saves of one moment lie on one pile", () => {
   const at = (minute, second) => new Date(2026, 11, 25, 22, minute, second).toISOString();
   const replay = (id, when, secs = 120, more = {}) => ({

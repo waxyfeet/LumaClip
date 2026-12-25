@@ -47,7 +47,13 @@ export function SoundPart() {
       </Row>
       <Row
         id="voice-chat"
-        note={voice ? `${namesOf(programs) || "No program"}, on a track of its own` : "Off: your friends are not in the clips"}
+        note={
+          voice
+            ? `${namesOf(programs) || "No program"}, on a track of its own`
+            : music
+              ? "Off, but your friends' voices are in the track with music and browser"
+              : "Off: your friends are not in the clips"
+        }
         warning={voice && programs.length === 0 ? "No program is on the list, so nobody is heard" : voiceProblem}
         below={
           isListOpen && (
