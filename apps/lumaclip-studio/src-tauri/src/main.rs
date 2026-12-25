@@ -161,7 +161,7 @@ fn main() {
         commands::shell::COMMIT.unwrap_or("not known")
     );
 
-    let config = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
+    let (mut config, is_new) = match AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone())
     {
         Ok(loaded) => {
             for note in &loaded.notes {
@@ -172,7 +172,7 @@ fn main() {
             if loaded.config_was_reset {
                 show_warning(&loaded.notes.join("\n\n"));
             }
-            loaded.config
+            (loaded.config, loaded.is_new)
         }
         Err(e) => {
             show_fatal_error(&format!(
@@ -183,7 +183,7 @@ fn main() {
         }
     };
 
-    let db = match catalogue_copy::open_or_recover(&paths) {
+    let db = match catalogue_copy::open_or_recover(&paths, is_new.then_some(&mut config)) {
         Ok((catalog, notes)) => {
             for note in &notes {
                 tracing::warn!("Clip catalogue: {note}");

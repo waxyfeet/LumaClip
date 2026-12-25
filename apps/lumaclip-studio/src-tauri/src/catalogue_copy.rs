@@ -3,6 +3,7 @@
 use crate::*;
 use chrono::NaiveDateTime;
 use lumaclip_core::copies::{copies_in, is_damaged, put_aside, remove_old_copies};
+use lumaclip_core::USUAL_STORAGE_LIMIT_GB;
 use std::time::Duration;
 
 /// How often the thread looks whether there is a new day and no game: that is a question
@@ -51,8 +52,30 @@ fn copy_once_a_day(db_file: &Path, dir: &Path, now: NaiveDateTime) -> anyhow::Re
 
 /// Opens the catalogue. A damaged one is put aside and replaced by the newest copy that
 /// can be read, or by an empty one; the notes say what happened, for the user.
-pub(crate) fn open_or_recover(paths: &LumaClipPaths) -> anyhow::Result<(ClipCatalog, Vec<String>)> {
-    recover_at(paths, chrono::Local::now().naive_local())
+///
+/// `new_settings`: the settings, when nobody has chosen them yet (see `ConfigLoad::is_new`).
+/// They get their storage limit here, where it is known whether there are clips.
+pub(crate) fn open_or_recover(
+    paths: &LumaClipPaths,
+    new_settings: Option<&mut AppConfig>,
+) -> anyhow::Result<(ClipCatalog, Vec<String>)> {
+    let (cat, mut notes) = recover_at(paths, chrono::Local::now().naive_local())?;
+    if let Some(config) = new_settings {
+        // A catalogue that was damaged or gone had clips, even if none came back.
+        if notes.is_empty() && matches!(cat.clip_count(), Ok(0)) {
+            config.buffer.max_unstarred_storage_gb = USUAL_STORAGE_LIMIT_GB;
+            if let Err(e) = config.save(&paths.config_file) {
+                tracing::warn!("Could not write the storage limit of new settings: {e:#}");
+            }
+        } else {
+            notes.push(
+                "LumaClip starts with new settings, and they have no storage limit: no old clip is deleted to make \
+                 room. To set a limit, open Settings and choose \"Use at most\"."
+                    .into(),
+            );
+        }
+    }
+    Ok((cat, notes))
 }
 
 fn recover_at(paths: &LumaClipPaths, now: NaiveDateTime) -> anyhow::Result<(ClipCatalog, Vec<String>)> {
@@ -230,10 +253,50 @@ mod tests {
     fn the_first_start_and_every_other_say_nothing() {
         let place = Place::new("first");
         for _ in 0..2 {
-            let (cat, notes) = open_or_recover(&place.0).unwrap();
+            let (cat, notes) = open_or_recover(&place.0, None).unwrap();
             assert_eq!((cat.clip_count().unwrap(), notes.len()), (0, 0));
         }
         assert_eq!(place.damaged_files(), 0);
+    }
+
+    /// The storage limit after a start of the program, and what the user is told.
+    fn limit_after_a_start(paths: &LumaClipPaths) -> (u32, Vec<String>) {
+        let load = || AppConfig::load_or_recover(&paths.config_file, paths.default_clips_dir.clone()).unwrap();
+        let mut loaded = load();
+        let new_settings = loaded.is_new.then_some(&mut loaded.config);
+        let (_, notes) = open_or_recover(paths, new_settings).unwrap();
+        let limit = loaded.config.buffer.max_unstarred_storage_gb;
+        assert_eq!(load().config.buffer.max_unstarred_storage_gb, limit, "also in the file");
+        (limit, notes)
+    }
+
+    #[test]
+    fn a_limit_that_nobody_chose_deletes_none_of_the_clips_that_are_there() {
+        let told = |notes: &[String]| notes.last().is_some_and(|note| note.contains("no storage limit"));
+        let place = Place::with_copies("limit", &[(3, "2026-03-13 14:30")]);
+        // Without a settings file, and with a damaged one.
+        let (limit, notes) = limit_after_a_start(&place.0);
+        assert!(limit == 0 && told(&notes), "{limit}, {notes:?}");
+        std::fs::write(&place.0.config_file, "replay_enabled = tru").unwrap();
+        let (limit, notes) = limit_after_a_start(&place.0);
+        assert!(limit == 0 && told(&notes), "{limit}, {notes:?}");
+        // Told once.
+        assert_eq!(limit_after_a_start(&place.0), (0, Vec::new()));
+
+        // The list of clips is lost as well: there were clips, and they may come back.
+        let place = Place::new("both");
+        std::fs::write(&place.0.db_file, "no catalogue at all").unwrap();
+        let (limit, notes) = limit_after_a_start(&place.0);
+        assert!(limit == 0 && notes.len() == 2 && told(&notes), "{limit}, {notes:?}");
+    }
+
+    #[test]
+    fn a_computer_without_clips_starts_with_the_usual_limit() {
+        let place = Place::new("usual");
+        assert_eq!(limit_after_a_start(&place.0), (USUAL_STORAGE_LIMIT_GB, Vec::new()));
+        // From then on it is the user's, whatever the Library holds.
+        ClipCatalog::open(&place.0.db_file).unwrap().insert_clip(&ClipRecord::default()).unwrap();
+        assert_eq!(limit_after_a_start(&place.0), (USUAL_STORAGE_LIMIT_GB, Vec::new()));
     }
 
     #[test]
