@@ -142,7 +142,7 @@ pub(crate) async fn reconcile_library(
         }
         let swept = sweep_orphan_previews(&paths.previews_dir, &catalog);
         if swept > 0 {
-            tracing::info!("Removed {swept} orphaned editor cache folder(s)");
+            tracing::info!("Removed what the editor had made of {swept} clip(s) that are gone or have changed");
         }
         Ok(done.missing)
     })

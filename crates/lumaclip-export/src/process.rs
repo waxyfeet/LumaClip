@@ -1,10 +1,12 @@
 //! Starting FFmpeg so that it gives way to a running game and never outlives LumaClip.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -44,6 +46,41 @@ pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
     spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?.wait_with_output()
 }
 
+/// The same for what can take long. `stop` ends the program, and then there is an error.
+pub(crate) fn output_unless(stop: &AtomicBool, command: &mut Command) -> io::Result<Output> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut child = spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    std::thread::scope(|s| {
+        // Both are emptied all the time: a program whose words nobody takes stands still.
+        let stdout = s.spawn(|| everything(out));
+        let stderr = s.spawn(|| everything(err));
+        let status = loop {
+            if stop.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                child.wait()?;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match child.try_wait()? {
+                Some(status) => break status,
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let [stdout, stderr] = [stdout, stderr].map(|words| words.join().unwrap_or_default());
+        Ok(Output { status, stdout, stderr })
+    })
+}
+
+fn everything(from: Option<impl Read>) -> Vec<u8> {
+    let mut all = Vec::new();
+    if let Some(mut from) = from {
+        let _ = from.read_to_end(&mut all);
+    }
+    all
+}
+
 /// Programs in a job end when the last handle to it is closed. LumaClip holds the only one
 /// and never closes it, so Windows does, whichever way LumaClip ends.
 struct Job(HANDLE);
@@ -76,7 +113,7 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// Something harmless that runs for ten seconds.
     fn ten_seconds() -> Command {
@@ -111,9 +148,31 @@ mod tests {
 
     #[test]
     fn what_a_program_prints_is_collected() {
-        let out = output(Command::new("cmd").args(["/c", "echo hello& echo oops>&2& exit 3"])).unwrap();
-        assert_eq!(out.status.code(), Some(3));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
-        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "oops");
+        let talker = || {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/c", "echo hello& echo oops>&2& exit 3"]);
+            cmd
+        };
+        for out in [output(&mut talker()), output_unless(&AtomicBool::new(false), &mut talker())] {
+            let out = out.unwrap();
+            assert_eq!(out.status.code(), Some(3));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+            assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "oops");
+        }
+    }
+
+    #[test]
+    fn a_program_that_nobody_waits_for_is_ended() {
+        let stop = AtomicBool::new(false);
+        let since = Instant::now();
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| output_unless(&stop, &mut ten_seconds()));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished());
+            stop.store(true, Ordering::Relaxed);
+            assert!(waiting.join().unwrap().is_err());
+        });
+        assert!(since.elapsed() < Duration::from_secs(5));
+        assert!(output_unless(&stop, &mut Command::new("not there")).is_err(), "it is not even begun");
     }
 }

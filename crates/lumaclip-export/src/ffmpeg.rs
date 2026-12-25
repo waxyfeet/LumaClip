@@ -478,7 +478,13 @@ pub fn generate_preview_proxy(
     made
 }
 
-fn demux_single_audio_track(ffmpeg: &Path, mp4_path: &Path, m4a_path: &Path, idx: usize) -> bool {
+fn demux_single_audio_track(
+    ffmpeg: &Path,
+    mp4_path: &Path,
+    m4a_path: &Path,
+    idx: usize,
+    stop: &AtomicBool,
+) -> bool {
     if is_nonempty_file(m4a_path) {
         return true;
     }
@@ -489,7 +495,7 @@ fn demux_single_audio_track(ffmpeg: &Path, mp4_path: &Path, m4a_path: &Path, idx
         .arg(mp4_path)
         .args(["-map", &format!("0:a:{idx}"), "-vn", "-c:a", "copy", "-movflags", "+faststart"])
         .arg(&tmp_path);
-    let ok = process::output(&mut command).is_ok_and(|out| out.status.success());
+    let ok = process::output_unless(stop, &mut command).is_ok_and(|out| out.status.success());
     if !ok || finalize_tmp_file(&tmp_path, m4a_path).is_err() {
         drive::remove(&tmp_path);
         return false;
@@ -497,13 +503,13 @@ fn demux_single_audio_track(ffmpeg: &Path, mp4_path: &Path, m4a_path: &Path, idx
     true
 }
 
-fn compute_peaks_for_m4a(ffmpeg: &Path, m4a_path: &Path) -> Result<Vec<f32>> {
+fn compute_peaks_for_m4a(ffmpeg: &Path, m4a_path: &Path, stop: &AtomicBool) -> Result<Vec<f32>> {
     let mut command = Command::new(ffmpeg);
     command
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(m4a_path)
         .args(["-ac", "1", "-ar", "2000", "-f", "s16le", "pipe:1"]);
-    let pcm_out = process::output(&mut command)?;
+    let pcm_out = process::output_unless(stop, &mut command)?;
 
     let samples: Vec<f32> = pcm_out
         .stdout
@@ -554,7 +560,8 @@ pub fn try_load_cached_audio_tracks_and_peaks(
 /// Demuxes audio tracks in a single multi-output FFmpeg pass (with parallel fallback) and computes
 /// 200 normalized RMS waveform buckets across all tracks in parallel, caching `peaks.json`.
 ///
-/// The whole recording is read for that. `stop` ends the reading.
+/// The whole recording is read for that, and then all of its sound. `stop` ends either, with an
+/// error: whatever is there by then belongs to `mp4_path` all the same.
 pub fn extract_audio_tracks_and_peaks(
     mp4_path: &Path,
     cache_dir: &Path,
@@ -624,7 +631,7 @@ pub fn extract_audio_tracks_and_peaks(
                     let ff = &ffmpeg;
                     s.spawn(move || {
                         let final_path = cache_dir.join(format!("track_{idx}.m4a"));
-                        demux_single_audio_track(ff, mp4_path, &final_path, idx);
+                        demux_single_audio_track(ff, mp4_path, &final_path, idx, stop);
                     });
                 }
             });
@@ -645,7 +652,7 @@ pub fn extract_audio_tracks_and_peaks(
             .map(|(idx, m4a_path)| {
                 let ff = &ffmpeg;
                 s.spawn(move || {
-                    let peaks = compute_peaks_for_m4a(ff, &m4a_path)?;
+                    let peaks = compute_peaks_for_m4a(ff, &m4a_path, stop)?;
                     Ok(AudioTrackPreview {
                         track_index: idx as u8,
                         audio_path: m4a_path,
@@ -760,6 +767,30 @@ mod tests {
         stopped_at("track_1.tmp.m4a", &|stop| {
             extract_audio_tracks_and_peaks(clip, &dir, 2, Some(&ffmpeg), stop).map(drop)
         });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_curves_of_the_sound_are_stopped_as_well_and_no_half_ones_stay() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_curves_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The tracks are there already: what is left to do is reading them, and there is no end
+        // to that either.
+        let ffmpeg = dir.join("ffmpeg.cmd");
+        std::fs::write(&ffmpeg, "@echo off\r\necho some of it\r\n:on\r\ngoto on\r\n").unwrap();
+        std::fs::write(dir.join("track_0.m4a"), "sound").unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let clip = Path::new("clip.mp4");
+            let making = s.spawn(|| extract_audio_tracks_and_peaks(clip, &dir, 1, Some(&ffmpeg), &stop));
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!making.is_finished());
+            let since = std::time::Instant::now();
+            stop.store(true, Ordering::Relaxed);
+            assert!(making.join().unwrap().is_err());
+            assert!(since.elapsed() < Duration::from_secs(3), "{:?}", since.elapsed());
+        });
+        assert!(!dir.join("peaks.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

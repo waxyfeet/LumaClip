@@ -3,17 +3,37 @@
 use super::exports::cached_supports_av1_hw;
 use crate::*;
 use lumaclip_export::{generate_filmstrip_part, render_sdr_still};
+use std::sync::{Condvar, MutexGuard};
+use std::time::{Duration, Instant};
 
 fn clip_by_id(state: &StudioState, clip_id: &str) -> Result<ClipRecord, String> {
     validate_safe_id(clip_id, "clip_id")?;
-    let db = state.db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
+    clip_in(&state.db, clip_id)
+}
+
+fn clip_in(db: &Mutex<ClipCatalog>, clip_id: &str) -> Result<ClipRecord, String> {
+    let db = db.lock().map_err(|_| "Catalog lock poisoned".to_string())?;
     db.get_clip(clip_id)
         .map_err(|e| format!("{e:#}"))?
         .ok_or_else(|| "This clip is no longer in the Library.".to_string())
 }
 
-/// What is made for a clip only when the window asks for it. For a long recording either
-/// takes minutes, and takes from the game that runs meanwhile.
+/// Names the very file that a clip has now. What is prepared of it for the editor lies in a
+/// folder of this name, and is asked for by it: what was made of a recording that has been
+/// replaced since can never be taken for the new one.
+pub(crate) fn version_of(clip: &ClipRecord) -> String {
+    // The file itself is asked: somebody can have put another one there.
+    let bytes = std::fs::metadata(&clip.file_path).map_or(clip.file_size_bytes, |file| file.len());
+    format!("{bytes}-{}", clip.duration_ms)
+}
+
+/// Where that lies which is prepared of this version of a clip.
+pub(crate) fn prepared_in(paths: &LumaClipPaths, clip_id: &str, version: &str) -> PathBuf {
+    paths.previews_dir.join(clip_id).join(version)
+}
+
+/// What is made of a clip only when the window asks for it. For a long recording the film and
+/// the sound take minutes, and take from the game that runs meanwhile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Slow {
@@ -21,31 +41,122 @@ pub(crate) enum Slow {
     Film,
     /// The sound tracks one by one.
     Sound,
+    /// Those of the strip. They take seconds, and the window does not stop them.
+    #[serde(skip)]
+    Pictures,
 }
 
-type BeingMade = Vec<(Slow, String, Arc<AtomicBool>)>;
-
-/// All that is being made of these: for which clip, and the switch that stops it.
-fn being_made() -> std::sync::MutexGuard<'static, BeingMade> {
-    static BEING_MADE: Mutex<BeingMade> = Mutex::new(Vec::new());
-    BEING_MADE.lock().unwrap_or_else(|e| e.into_inner())
+/// Somebody who makes one of these, or waits until he may.
+struct Maker {
+    what: Slow,
+    clip_id: String,
+    is_at_work: AtomicBool,
+    /// Ends the work.
+    stop: AtomicBool,
+    /// Nobody in the window waits for it any more.
+    is_given_up: AtomicBool,
 }
 
-/// Calls `make` with a switch that [`stop_making`] finds.
-fn stoppable<T>(what: Slow, clip_id: &str, make: impl FnOnce(&AtomicBool) -> T) -> T {
-    let stop = Arc::new(AtomicBool::new(false));
-    being_made().push((what, clip_id.into(), Arc::clone(&stop)));
-    let made = make(&stop);
-    being_made().retain(|(_, _, other)| !Arc::ptr_eq(other, &stop));
-    made
+struct Makers {
+    all: Vec<Arc<Maker>>,
+    /// The clips that are [`LeftAlone`].
+    left_alone: Vec<String>,
+}
+
+static MAKERS_CHANGED: Condvar = Condvar::new();
+
+fn makers() -> MutexGuard<'static, Makers> {
+    static MAKERS: Mutex<Makers> = Mutex::new(Makers { all: Vec::new(), left_alone: Vec::new() });
+    MAKERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Makes something of a clip. `make` gets the clip as the Library has it by then, and a switch
+/// that ends the work. What had to end because the recording was about to be replaced is made
+/// anew when that is over, of the file that is there then.
+pub(crate) fn make_of<T>(
+    what: Slow,
+    clip_id: &str,
+    clip: impl Fn() -> Result<ClipRecord, String>,
+    make: impl Fn(&ClipRecord, &AtomicBool) -> Result<T, String>,
+) -> Result<T, String> {
+    /// Off the list also after a crash: nobody shall wait for it then.
+    struct Listed(Arc<Maker>);
+    impl Drop for Listed {
+        fn drop(&mut self) {
+            makers().all.retain(|other| !Arc::ptr_eq(other, &self.0));
+            MAKERS_CHANGED.notify_all();
+        }
+    }
+    let listed = Listed(Arc::new(Maker {
+        what,
+        clip_id: clip_id.into(),
+        is_at_work: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+        is_given_up: AtomicBool::new(false),
+    }));
+    let me = &listed.0;
+    makers().all.push(Arc::clone(me));
+    loop {
+        let mut now = makers();
+        while now.left_alone.iter().any(|id| id == clip_id) && !me.is_given_up.load(Ordering::Relaxed) {
+            now = MAKERS_CHANGED.wait(now).unwrap_or_else(|e| e.into_inner());
+        }
+        if me.is_given_up.load(Ordering::Relaxed) {
+            return Err("Nobody waits for this any more.".into());
+        }
+        me.stop.store(false, Ordering::Relaxed);
+        me.is_at_work.store(true, Ordering::Relaxed);
+        drop(now);
+        let made = clip().and_then(|clip| make(&clip, &me.stop));
+        let _now = makers();
+        me.is_at_work.store(false, Ordering::Relaxed);
+        MAKERS_CHANGED.notify_all();
+        if !me.stop.load(Ordering::Relaxed) || me.is_given_up.load(Ordering::Relaxed) {
+            return made;
+        }
+    }
+}
+
+/// For as long as this is there, nothing is made of the clip.
+pub(crate) struct LeftAlone(String);
+
+/// An FFmpeg that is told to end is gone within a tenth of a second.
+const ENDS_WITHIN: Duration = Duration::from_secs(10);
+
+/// Ends what is being made of a clip and waits until it has ended. Windows does not let a file
+/// be replaced that somebody reads, and what is made while it is replaced belongs to neither.
+pub(crate) fn leave_alone(clip_id: &str, cancel: &AtomicBool) -> LeftAlone {
+    let mut now = makers();
+    now.left_alone.push(clip_id.into());
+    let left_alone = LeftAlone(clip_id.into());
+    let until = Instant::now() + ENDS_WITHIN;
+    loop {
+        let at_work = |maker: &&Arc<Maker>| maker.clip_id == clip_id && maker.is_at_work.load(Ordering::Relaxed);
+        let left = now.all.iter().filter(at_work).inspect(|maker| maker.stop.store(true, Ordering::Relaxed)).count();
+        if left == 0 || cancel.load(Ordering::Relaxed) || Instant::now() > until {
+            return left_alone;
+        }
+        let waited = MAKERS_CHANGED.wait_timeout(now, Duration::from_millis(50));
+        now = waited.unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+impl Drop for LeftAlone {
+    fn drop(&mut self) {
+        let mut now = makers();
+        if let Some(at) = now.left_alone.iter().position(|id| *id == self.0) {
+            now.left_alone.swap_remove(at);
+        }
+        MAKERS_CHANGED.notify_all();
+    }
 }
 
 fn stop_where(is_meant: impl Fn(Slow, &str) -> bool) {
-    for (what, clip_id, stop) in being_made().iter() {
-        if is_meant(*what, clip_id) {
-            stop.store(true, Ordering::Relaxed);
-        }
+    for maker in makers().all.iter().filter(|maker| is_meant(maker.what, &maker.clip_id)) {
+        maker.is_given_up.store(true, Ordering::Relaxed);
+        maker.stop.store(true, Ordering::Relaxed);
     }
+    MAKERS_CHANGED.notify_all();
 }
 
 /// Nobody in the window waits for it any more.
@@ -100,6 +211,7 @@ pub(crate) fn editor_track_count(
 pub(crate) fn build_audio_lanes_from_previews(
     clip: &ClipRecord,
     media_base: &str,
+    version: &str,
     extracted: Vec<AudioTrackPreview>,
 ) -> Vec<PreparedAudioLane> {
     extracted
@@ -113,10 +225,7 @@ pub(crate) fn build_audio_lanes_from_previews(
             PreparedAudioLane {
                 track_index: t.track_index,
                 name,
-                audio_url: format!(
-                    "{media_base}/audio/{}/{}?v={}",
-                    clip.id, t.track_index, clip.file_size_bytes
-                ),
+                audio_url: format!("{media_base}/audio/{}/{}?v={version}", clip.id, t.track_index),
                 peaks: t.peaks,
             }
         })
@@ -158,14 +267,10 @@ pub(crate) async fn prepare_clip_editor(
             });
         }
 
-        let cache_dir = paths.previews_dir.join(&clip.id);
-        let proxy_path = cache_dir.join("proxy.mp4");
-        let proxy_url = proxy_path.is_file().then(|| {
-            format!(
-                "{media_base}/proxy/{}?v={}",
-                clip.id, clip.file_size_bytes
-            )
-        });
+        let version = version_of(&clip);
+        let cache_dir = prepared_in(&paths, &clip.id, &version);
+        let has_film = cache_dir.join("proxy.mp4").is_file();
+        let proxy_url = has_film.then(|| format!("{media_base}/proxy/{}?v={version}", clip.id));
         let video_url = format!(
             "{media_base}/video/{}?v={}",
             clip.id, clip.file_size_bytes
@@ -181,7 +286,7 @@ pub(crate) async fn prepare_clip_editor(
             } else if let Some(cached) =
                 try_load_cached_audio_tracks_and_peaks(&cache_dir, track_count)
             {
-                (build_audio_lanes_from_previews(&clip, &media_base, cached), true)
+                (build_audio_lanes_from_previews(&clip, &media_base, &version, cached), true)
             } else {
                 let stubs = if clip.tracks.is_empty() {
                     (0..track_count)
@@ -210,12 +315,7 @@ pub(crate) async fn prepare_clip_editor(
         let filmstrip_urls = try_load_cached_filmstrip_frames(&cache_dir, 12)
             .map(|frames| {
                 (0..frames.len())
-                    .map(|idx| {
-                        format!(
-                            "{media_base}/filmstrip/{}/{}?v={}",
-                            clip.id, idx, clip.file_size_bytes
-                        )
-                    })
+                    .map(|idx| format!("{media_base}/filmstrip/{}/{idx}?v={version}", clip.id))
                     .collect()
             })
             .unwrap_or_default();
@@ -238,23 +338,29 @@ pub(crate) async fn prepare_editor_audio(
     state: State<'_, StudioState>,
     clip_id: String,
 ) -> Result<Vec<PreparedAudioLane>, String> {
-    let clip = clip_by_id(&state, &clip_id)?;
+    validate_safe_id(&clip_id, "clip_id")?;
+    let db = Arc::clone(&state.db);
     let paths = state.paths.clone();
     let media_base = state.media_base.clone();
     let cfg = load_config_for(&paths)?;
 
     tokio::task::spawn_blocking(move || -> Result<Vec<PreparedAudioLane>, String> {
-        let cache_dir = paths.previews_dir.join(&clip.id);
-        let track_count = editor_track_count(&clip, || cfg.ffmpeg_path.clone());
-        if track_count == 0 {
-            return Ok(Vec::new());
-        }
-        let ffmpeg = cfg.ffmpeg_path.as_deref();
-        let extracted = stoppable(Slow::Sound, &clip.id, |stop| {
-            extract_audio_tracks_and_peaks(&clip.file_path, &cache_dir, track_count, ffmpeg, stop)
+        make_of(Slow::Sound, &clip_id, || clip_in(&db, &clip_id), |clip, stop| {
+            let track_count = editor_track_count(clip, || cfg.ffmpeg_path.clone());
+            if track_count == 0 {
+                return Ok(Vec::new());
+            }
+            let version = version_of(clip);
+            let extracted = extract_audio_tracks_and_peaks(
+                &clip.file_path,
+                &prepared_in(&paths, &clip.id, &version),
+                track_count,
+                cfg.ffmpeg_path.as_deref(),
+                stop,
+            )
+            .map_err(|e| format!("Audio demux failed: {e:#}"))?;
+            Ok(build_audio_lanes_from_previews(clip, &media_base, &version, extracted))
         })
-        .map_err(|e| format!("Audio demux failed: {e:#}"))?;
-        Ok(build_audio_lanes_from_previews(&clip, &media_base, extracted))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -265,32 +371,29 @@ pub(crate) async fn prepare_editor_filmstrip(
     state: State<'_, StudioState>,
     clip_id: String,
 ) -> Result<Vec<String>, String> {
-    let clip = clip_by_id(&state, &clip_id)?;
+    validate_safe_id(&clip_id, "clip_id")?;
+    let db = Arc::clone(&state.db);
     let paths = state.paths.clone();
     let media_base = state.media_base.clone();
     let cfg = load_config_for(&paths)?;
 
     tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
-        let cache_dir = paths.previews_dir.join(&clip.id);
-        let numbers = generate_filmstrip_frames(
-            &clip.file_path,
-            &cache_dir,
-            clip.duration_ms,
-            clip.is_hdr,
-            clip.hdr_stats.max_cll,
-            12,
-            cfg.ffmpeg_path.as_deref(),
-        )
-        .map_err(|e| format!("Filmstrip generation failed: {e:#}"))?;
-        Ok(numbers
-            .into_iter()
-            .map(|number| {
-                format!(
-                    "{media_base}/filmstrip/{}/{}?v={}",
-                    clip.id, number, clip.file_size_bytes
-                )
-            })
-            .collect())
+        make_of(Slow::Pictures, &clip_id, || clip_in(&db, &clip_id), |clip, stop| {
+            let version = version_of(clip);
+            let numbers = generate_filmstrip_frames(
+                &clip.file_path,
+                &prepared_in(&paths, &clip.id, &version),
+                clip.duration_ms,
+                clip.is_hdr,
+                clip.hdr_stats.max_cll,
+                12,
+                cfg.ffmpeg_path.as_deref(),
+                stop,
+            )
+            .map_err(|e| format!("Filmstrip generation failed: {e:#}"))?;
+            let url = |number: u64| format!("{media_base}/filmstrip/{}/{number}?v={version}", clip.id);
+            Ok(numbers.into_iter().map(url).collect())
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -314,31 +417,33 @@ pub(crate) async fn prepare_filmstrip_part(
     from_ms: u64,
     to_ms: u64,
 ) -> Result<Vec<StripPicture>, String> {
-    let clip = clip_by_id(&state, &clip_id)?;
+    validate_safe_id(&clip_id, "clip_id")?;
+    let db = Arc::clone(&state.db);
     let paths = state.paths.clone();
     let media_base = state.media_base.clone();
     let ffmpeg = state.recorder.config.read().ffmpeg_path.clone();
     tokio::task::spawn_blocking(move || -> Result<Vec<StripPicture>, String> {
-        let frames = generate_filmstrip_part(
-            &clip.file_path,
-            &paths.previews_dir.join(&clip.id),
-            from_ms,
-            to_ms,
-            clip.is_hdr,
-            clip.hdr_stats.max_cll,
-            ffmpeg.as_deref(),
-        )
-        .map_err(|e| format!("The pictures for the strip could not be made: {e:#}"))?;
-        Ok(frames
-            .into_iter()
-            .map(|frame| StripPicture {
-                at_ms: frame.at_ms,
-                url: format!(
-                    "{media_base}/filmstrip/{}/{}?v={}",
-                    clip.id, frame.number, clip.file_size_bytes
-                ),
-            })
-            .collect())
+        make_of(Slow::Pictures, &clip_id, || clip_in(&db, &clip_id), |clip, stop| {
+            let version = version_of(clip);
+            let frames = generate_filmstrip_part(
+                &clip.file_path,
+                &prepared_in(&paths, &clip.id, &version),
+                from_ms,
+                to_ms,
+                clip.is_hdr,
+                clip.hdr_stats.max_cll,
+                ffmpeg.as_deref(),
+                stop,
+            )
+            .map_err(|e| format!("The pictures for the strip could not be made: {e:#}"))?;
+            Ok(frames
+                .into_iter()
+                .map(|frame| StripPicture {
+                    at_ms: frame.at_ms,
+                    url: format!("{media_base}/filmstrip/{}/{}?v={version}", clip.id, frame.number),
+                })
+                .collect())
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -349,22 +454,21 @@ pub(crate) async fn generate_hdr_preview_proxy(
     state: State<'_, StudioState>,
     clip_id: String,
 ) -> Result<String, String> {
-    let clip = clip_by_id(&state, &clip_id)?;
+    validate_safe_id(&clip_id, "clip_id")?;
+    let db = Arc::clone(&state.db);
     let paths = state.paths.clone();
     let media_base = state.media_base.clone();
     let cfg = load_config_for(&paths)?;
 
     tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let proxy_path = paths.previews_dir.join(&clip.id).join("proxy.mp4");
-        let (file, peak, ffmpeg) = (&clip.file_path, clip.hdr_stats.max_cll, cfg.ffmpeg_path.as_deref());
-        stoppable(Slow::Film, &clip.id, |stop| {
-            generate_preview_proxy(file, &proxy_path, clip.is_hdr, peak, ffmpeg, stop)
+        make_of(Slow::Film, &clip_id, || clip_in(&db, &clip_id), |clip, stop| {
+            let version = version_of(clip);
+            let film = prepared_in(&paths, &clip.id, &version).join("proxy.mp4");
+            let (peak, ffmpeg) = (clip.hdr_stats.max_cll, cfg.ffmpeg_path.as_deref());
+            generate_preview_proxy(&clip.file_path, &film, clip.is_hdr, peak, ffmpeg, stop)
+                .map_err(|e| format!("Preview proxy failed: {e:#}"))?;
+            Ok(format!("{media_base}/proxy/{}?v={version}", clip.id))
         })
-        .map_err(|e| format!("Preview proxy failed: {e:#}"))?;
-        Ok(format!(
-            "{media_base}/proxy/{}?v={}",
-            clip.id, clip.file_size_bytes
-        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -565,40 +669,112 @@ pub(crate) async fn render_friend_still(
 mod tests {
     use super::*;
 
+    fn a_moment() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    fn makers_at_work(clip_id: &str) -> usize {
+        let at_work = |maker: &&Arc<Maker>| maker.clip_id == clip_id && maker.is_at_work.load(Ordering::Relaxed);
+        makers().all.iter().filter(at_work).count()
+    }
+
     #[test]
     fn only_what_nobody_waits_for_is_stopped() {
-        /// Goes on until it is stopped; false when nobody does.
-        fn begin(what: Slow, clip_id: &'static str) -> std::thread::JoinHandle<bool> {
-            let moment = || std::thread::sleep(std::time::Duration::from_millis(2));
-            let before = being_made().len();
+        /// Goes on until it is stopped; an error when nobody does.
+        fn begin(what: Slow, clip_id: &'static str) -> std::thread::JoinHandle<Result<(), String>> {
+            let before = makers_at_work(clip_id);
             let making = std::thread::spawn(move || {
-                stoppable(what, clip_id, |stop| {
-                    (0..5000).any(|_| {
-                        moment();
+                make_of(what, clip_id, || Ok(ClipRecord::default()), |_, stop| {
+                    let stopped = (0..5000).any(|_| {
+                        a_moment();
                         stop.load(Ordering::Relaxed)
-                    })
+                    });
+                    stopped.then_some(()).ok_or_else(|| "nobody stopped it".to_string())
                 })
             });
-            while being_made().len() == before {
-                moment();
+            while makers_at_work(clip_id) == before {
+                a_moment();
             }
             making
         }
         let film = begin(Slow::Film, "a");
         let others = [begin(Slow::Sound, "a"), begin(Slow::Film, "b")];
         stop_making(Slow::Film, "a".into());
-        assert!(film.join().unwrap());
+        film.join().unwrap().unwrap();
         // Asked for again, it is a new film.
         let again = begin(Slow::Film, "a");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
         assert!(!again.is_finished() && !others.iter().any(|other| other.is_finished()));
 
-        stop_making_anything();
-        assert!(again.join().unwrap());
+        // Not all there are: other tests have some, too.
+        stop_where(|_, clip_id| ["a", "b"].contains(&clip_id));
+        again.join().unwrap().unwrap();
         for other in others {
-            assert!(other.join().unwrap());
+            other.join().unwrap().unwrap();
         }
-        assert!(being_made().is_empty());
+        assert_eq!(makers_at_work("a") + makers_at_work("b"), 0);
+    }
+
+    #[test]
+    fn nothing_is_made_of_a_recording_that_is_being_replaced_and_then_of_the_new_one() {
+        let never = AtomicBool::new(false);
+        // The size that the Library has for the clip.
+        let size = AtomicU64::new(100);
+        let made_of = Mutex::new(Vec::new());
+        let clip = || Ok(ClipRecord { file_size_bytes: size.load(Ordering::Relaxed), ..Default::default() });
+        // Of the first recording it goes on until it is stopped.
+        let make = |clip: &ClipRecord, stop: &AtomicBool| {
+            made_of.lock().unwrap().push(clip.file_size_bytes);
+            while clip.file_size_bytes == 100 && !stop.load(Ordering::Relaxed) {
+                a_moment();
+            }
+            Ok(clip.file_size_bytes)
+        };
+        std::thread::scope(|s| {
+            let sound = s.spawn(|| make_of(Slow::Sound, "replaced", clip, make));
+            while makers_at_work("replaced") == 0 {
+                a_moment();
+            }
+            let left_alone = leave_alone("replaced", &never);
+            assert_eq!(makers_at_work("replaced"), 0, "it has ended by now");
+            // Neither the one that was at work nor another begins, and one that nobody waits
+            // for any more is not begun afterwards.
+            let strip = s.spawn(|| make_of(Slow::Pictures, "replaced", clip, make));
+            let film = s.spawn(|| make_of(Slow::Film, "replaced", clip, make));
+            while makers().all.iter().filter(|maker| maker.clip_id == "replaced").count() < 3 {
+                a_moment();
+            }
+            stop_making(Slow::Film, "replaced".into());
+            assert!(film.join().unwrap().is_err());
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(*made_of.lock().unwrap(), [100]);
+            // Other clips have nothing to do with it.
+            assert_eq!(make_of(Slow::Sound, "other", clip, |_, _| Ok(7)), Ok(7));
+
+            size.store(60, Ordering::Relaxed);
+            drop(left_alone);
+            assert_eq!((sound.join().unwrap(), strip.join().unwrap()), (Ok(60), Ok(60)));
+        });
+        assert_eq!(*made_of.lock().unwrap(), [100, 60, 60]);
+    }
+
+    #[test]
+    fn what_is_prepared_belongs_to_one_file_of_the_clip() {
+        let dir = std::env::temp_dir().join(format!("lumaclip_version_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = ClipRecord {
+            file_path: dir.join("clip.mp4"),
+            file_size_bytes: 5,
+            duration_ms: 60_000,
+            ..Default::default()
+        };
+        // On a drive that is away the Library knows the size.
+        assert_eq!(version_of(&clip), "5-60000");
+        std::fs::write(&clip.file_path, "a file that was put there by hand").unwrap();
+        assert_eq!(version_of(&clip), "33-60000");
+        assert_ne!(version_of(&ClipRecord { duration_ms: 10_000, ..clip.clone() }), version_of(&clip));
+        assert!(is_safe_id(&version_of(&clip)), "the media server takes nothing else");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// "720p30", "720p30 soft", "too long": what a copy of this length looks like.

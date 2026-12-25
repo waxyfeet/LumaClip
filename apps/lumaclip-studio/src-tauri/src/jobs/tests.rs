@@ -4,6 +4,7 @@
 
 use super::desk::Outside;
 use super::*;
+use crate::commands::editor::{make_of, Slow};
 use chrono::Utc;
 use lumaclip_core::{ClipsInUse, MarkerKind};
 use lumaclip_export::shrink::{ShrinkRequest, ShrinkResult};
@@ -11,6 +12,7 @@ use lumaclip_export::{run_export_cancellable, CutRangeMs, ExportMode, ExportRequ
 use lumaclip_upload::{DiscordError, Posted, Sending};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::os::windows::fs::OpenOptionsExt;
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -740,6 +742,27 @@ fn a_smaller_recording_keeps_the_edit_and_the_jobs_that_wait() {
         bench.world.copies_made.lock().unwrap().iter().map(|r| (r.start_ms, r.end_ms)).collect();
     assert_eq!(made, [(2_000, 9_000)], "the same part, so the same copy");
     assert_eq!(names(&bench.clips_dir()), ["escape.mp4"]);
+}
+
+#[test]
+fn the_editor_lets_go_of_a_recording_that_is_replaced_and_goes_on_with_the_new_one() {
+    let bench = Bench::new();
+    let before = bench.clip("read-by-the-editor").file_size_bytes;
+    let db = Arc::clone(&bench.db);
+    let clip = move || Ok(db.lock().unwrap().get_clip("read-by-the-editor").unwrap().unwrap());
+    // As FFmpeg has it open for minutes: nobody can move it meanwhile.
+    let make = move |clip: &ClipRecord, stop: &AtomicBool| {
+        let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(&clip.file_path).unwrap();
+        while clip.file_size_bytes == before && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(file.metadata().unwrap().len())
+    };
+    let making = std::thread::spawn(move || make_of(Slow::Sound, "read-by-the-editor", clip, make));
+    let start = Instant::now();
+    bench.done(shrink(&["read-by-the-editor"]));
+    assert!(start.elapsed() < Duration::from_secs(4), "nobody had to wait for the editor");
+    assert_eq!(making.join().unwrap(), Ok(before / 2));
 }
 
 #[test]
