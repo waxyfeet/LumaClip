@@ -502,7 +502,10 @@ export interface LengthPlan {
   fits: boolean;
   /** It fits, with too few bits to look sharp. */
   soft: boolean;
-  /** The longest length that still gets the next better picture; null: this is the best. */
+  /**
+   * The longest length that is better: it fits at all, or it is no longer soft, or it gets
+   * more frames or a larger picture. null: this is the best.
+   */
   better: { secs: number; height: number; fps: number } | null;
 }
 

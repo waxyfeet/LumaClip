@@ -52,10 +52,10 @@ function Ladder({ rungs, secs }: { rungs: Rung[]; secs: number }) {
     .join(", ");
   return (
     <div className="ed-ladder num" role="img" aria-label={`How long it may be: ${said}`}>
-      <u style={{ left: `${placeAt(rungs, secs) * 100}%` }} />
       <ol>
         {rungs.map((r, i) => (
           <li key={i} className={i === at ? "on" : undefined}>
+            {i === at && <u style={{ left: `${placeAt(rungs, secs) * 100}%` }} />}
             {rungName(r.plan)}
             {r.upTo !== null && <span>{r.upTo < 90 ? `${Math.floor(r.upTo)} s` : clock(r.upTo * 1000)}</span>}
           </li>

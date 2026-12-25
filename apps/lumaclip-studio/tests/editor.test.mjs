@@ -48,33 +48,34 @@ test("undo and redo go through everything", () => {
   eq(h.past.length, 100, "at most a hundred");
 });
 
-/** Made-up rules: up to 10 s in 1440p, 18 s in 1080p, 39 s in 720p, 90 s at 30 fps. */
+/** What the program says about a clip in 1440p at 60 fps and 20 MB (its test has more). */
 const RULES = [
-  [10, 2560, 1440, 60, false],
-  [18, 1920, 1080, 60, false],
-  [39, 1280, 720, 60, false],
-  [90, 1280, 720, 30, false],
-  [Infinity, 1280, 720, 30, true],
+  [10.1, 2560, 1440, 60, true, false],
+  [17.81, 1920, 1080, 60, true, false],
+  [39.49, 1280, 720, 60, true, false],
+  [77.69, 1280, 720, 30, true, false],
+  [489.17, 1280, 720, 30, true, true],
+  [Infinity, 1280, 720, 30, false, true],
 ];
 const plan = (secs) => {
   const i = RULES.findIndex(([upTo]) => secs <= upTo);
-  const [, width, height, fps, soft] = RULES[i];
+  const [, width, height, fps, fits, soft] = RULES[i];
   const up = RULES[i - 1];
-  return { secs, width, height, fps, soft, fits: true, estimated_size_bytes: 1, better: up ? { secs: up[0], height: up[2], fps: up[3] } : null };
+  return { secs, width, height, fps, soft, fits, estimated_size_bytes: 1, better: up ? { secs: up[0], height: up[2], fps: up[3] } : null };
 };
 
 test("the ladder is found by asking", async () => {
   const asked = [];
-  const rungs = await m.climb(async (secs) => (asked.push(secs), plan(secs)), 60);
-  same(asked, [60, 39, 18, 10], "from the longest copy up");
-  same(rungs.map((r) => r.upTo), [10, 18, 39, null], "where each step ends");
-  same(rungs.map((r) => m.rungName(r.plan)), ["1440p", "1080p", "720p", "720p 30"], "names");
+  const rungs = await m.climb(async (secs) => (asked.push(secs), plan(secs)), 600);
+  same(asked, [600, 489.17, 77.69, 39.49, 17.81, 10.1], "from the longest copy up");
+  same(rungs.map((r) => r.upTo), [10.1, 17.81, 39.49, 77.69, 489.17, null], "where each step ends");
+  same(rungs.map((r) => m.rungName(r.plan)), ["1440p", "1080p", "720p", "720p 30", "soft", "too long"], "names");
   eq(m.rungAt(rungs, 14.2), 1, "where a length is");
-  eq(m.rungAt(rungs, 10), 0, "the end of a step belongs to it");
-  near(m.placeAt(rungs, 5), 0.125, "in the middle of the first");
-  near(m.placeAt(rungs, 14), 0.375, "in the middle of the second");
-  near(m.placeAt(rungs, 60), 1, "at the end of the clip");
-  near(m.placeAt(rungs, 600), 1, "never outside");
+  eq(m.rungAt(rungs, 10.1), 0, "the end of a step belongs to it");
+  near(m.placeAt(rungs, 5.05), 0.5, "in the middle of the first");
+  near(m.placeAt(rungs, 13.955), 0.5, "in the middle of the second");
+  near(m.placeAt(rungs, 600), 1, "at the end of the clip");
+  near(m.placeAt(rungs, 6000), 1, "never outside");
   same((await m.climb(async (s) => plan(s), 8)).map((r) => r.upTo), [null], "a short clip is always the best");
   same(
     (await m.climb(async (s) => ({ ...plan(20), better: { secs: s, height: 1, fps: 1 } }), 20)).length,
@@ -84,13 +85,20 @@ test("the ladder is found by asking", async () => {
 });
 
 test("what a shorter copy gains is said in words", () => {
-  eq(m.betterBy(plan(14), plan(9)), "in 1440p", "a larger picture");
-  eq(m.betterBy(plan(60), plan(30)), "at 60 fps", "more pictures");
-  eq(m.betterBy(plan(200), plan(60)), "sharper", "more for each of them");
+  /** Each step against the one that a shorter copy gets. */
+  const gain = (secs) => m.betterBy(plan(secs), plan(plan(secs).better.secs));
+  eq(gain(14), "in 1440p", "a larger picture");
+  eq(gain(60), "at 60 fps", "more pictures");
+  eq(gain(200), "sharper", "more for each of them");
+  for (const secs of [10.11, 14.2, 39.5, 80, 490]) {
+    const longest = plan(secs).better.secs;
+    const left = secs - Number(m.secsOff(secs - longest));
+    assert.ok(left <= longest && left > longest - 0.11, `${secs} s: ${left} s are left, ${longest} are enough`);
+  }
   eq(m.betterBy({ ...plan(20), width: 720, height: 1280 }, { ...plan(14), width: 1080, height: 1920 }), "in 1080 x 1920", "upright");
   eq(m.rungName({ ...plan(9), width: 1080, height: 1920 }), "1080p", "upright, by the short side");
   eq(m.rungName(plan(200)), "soft", "soft");
-  eq(m.rungName({ ...plan(200), fits: false }), "too long", "too long");
+  eq(m.rungName(plan(500)), "too long", "too long");
   eq(m.secsOff(4.01), "4.1", "rounded up");
   eq(m.secsOff(4.1), "4.1", "but not further");
 });

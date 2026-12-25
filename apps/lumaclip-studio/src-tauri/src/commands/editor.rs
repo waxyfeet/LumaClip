@@ -374,8 +374,8 @@ pub(crate) struct LengthPlan {
     pub(crate) estimated_size_bytes: u64,
     pub(crate) fits: bool,
     pub(crate) soft: bool,
-    /// The longest length that would still get the next better picture; `None` when this
-    /// is the best there is.
+    /// The longest length that is better: it fits at all, or it is no longer soft, or it gets
+    /// more frames or a larger picture. `None` when this is the best there is.
     pub(crate) better: Option<BetterLength>,
 }
 
@@ -387,26 +387,42 @@ pub(crate) struct BetterLength {
     pub(crate) fps: u32,
 }
 
+/// How good a copy looks, the best one the largest: whether it fits at all, whether it is
+/// sharp, its frame rate, its size. In this order they get worse as a copy gets longer.
+fn look(plan: &DiscordFitPlan) -> (bool, bool, u32, u32) {
+    let side = plan.out_width.min(plan.out_height);
+    (plan.fits_limit, !plan.below_sharpness_floor, plan.out_fps, side)
+}
+
 /// `plan` gives the plan for a length in seconds.
 fn length_plan(secs: f64, plan: impl Fn(f64) -> DiscordFitPlan) -> LengthPlan {
-    let picture = |plan: &DiscordFitPlan| (plan.out_width.min(plan.out_height), plan.out_fps);
     let now = plan(secs);
-    let changes_at = |secs: f64| picture(&plan(secs)) != picture(&now);
-    // The shorter, the better: so the longest one with another picture is found by halving.
-    let (mut better, mut same) = (1.0, secs);
-    let better = changes_at(better).then(|| {
-        while same - better > 0.005 {
-            let middle = (better + same) / 2.0;
-            if changes_at(middle) {
+    // In hundredths of a second, which is what the window can show and set.
+    let look_at = |length: u32| look(&plan(f64::from(length) / 100.0));
+    let is_better = |length: u32| look_at(length) > look(&now);
+    // Down in small steps, for a shorter copy is not always the better one: where the sound
+    // is given more, the picture gets a little less.
+    let mut same = (secs * 100.0).ceil() as u32;
+    let mut better = None;
+    while better.is_none() && same > 100 {
+        let shorter = (same - same / 200 - 1).max(100);
+        if is_better(shorter) {
+            better = Some(shorter);
+        } else {
+            same = shorter;
+        }
+    }
+    let better = better.map(|mut better| {
+        while same - better > 1 {
+            let middle = (better + same) / 2;
+            if is_better(middle) {
                 better = middle;
             } else {
                 same = middle;
             }
         }
-        // Down to what the window can show, so that a clip of that length really gets it.
-        let secs = ((better * 100.0).floor() / 100.0).max(1.0);
-        let (height, fps) = picture(&plan(secs));
-        BetterLength { secs, height, fps }
+        let (.., fps, height) = look_at(better);
+        BetterLength { secs: f64::from(better) / 100.0, height, fps }
     });
     LengthPlan {
         secs,
@@ -506,33 +522,67 @@ pub(crate) async fn render_friend_still(
 mod tests {
     use super::*;
 
+    /// "720p30", "720p30 soft", "too long": what a copy of this length looks like.
+    fn seen(plan: &DiscordFitPlan) -> String {
+        let side = plan.out_width.min(plan.out_height);
+        match (plan.fits_limit, plan.below_sharpness_floor) {
+            (false, _) => "too long".into(),
+            (true, soft) => format!("{side}p{}{}", plan.out_fps, if soft { " soft" } else { "" }),
+        }
+    }
+
+    /// For real clips: at every length the better one is the longest that is better, and
+    /// the way up from the longest copy goes over these steps.
     #[test]
     fn the_better_length_is_the_longest_that_gets_a_better_picture() {
-        for (limit_mb, width, height) in
-            [(10, 2560, 1440), (10, 810, 1440), (25, 3840, 2160), (10, 1080, 1080), (50, 1920, 1200)]
-        {
+        let steps_of = [
+            // Ten minutes in 1440p.
+            (10, 2560, 1440, 600.0, "too long, 244.58 720p30 soft, 38.84 720p30, 19.74 720p60, 8.90 1080p60, 5.05 1440p60"),
+            (20, 2560, 1440, 600.0, "too long, 489.17 720p30 soft, 77.69 720p30, 39.49 720p60, 17.81 1080p60, 10.10 1440p60"),
+            (25, 2560, 1440, 600.0, "720p30 soft, 97.11 720p30, 49.37 720p60, 22.27 1080p60, 12.63 1440p60"),
+            (50, 2560, 1440, 600.0, "720p30 soft, 194.23 720p30, 98.74 720p60, 44.54 1080p60, 25.26 1440p60"),
+            (100, 2560, 1440, 600.0, "720p30 soft, 388.46 720p30, 197.48 720p60, 89.08 1080p60, 50.52 1440p60"),
+            // In 4K, and an upright cut from 1440p.
+            (100, 3840, 2160, 600.0, "720p30 soft, 388.46 720p30, 197.48 720p60, 89.08 1080p60, 50.52 1440p60"),
+            (10, 810, 1440, 600.0, "too long, 244.58 720p30 soft, 38.84 720p30, 30.62 810p30, 19.74 720p60, 15.71 810p60"),
+            // As good as it gets.
+            (50, 1920, 1080, 30.0, "1080p60"),
+            // So long that only a small part of it fits.
+            (10, 2560, 1440, 10_800.0, "too long, 244.58 720p30 soft, 38.84 720p30, 19.74 720p60, 8.90 1080p60, 5.05 1440p60"),
+        ];
+        for (limit_mb, width, height, longest, steps) in steps_of {
             let plan = |secs: f64| compute_discord_fit_plan(limit_mb, secs, width, height, 60, false);
-            let picture = |secs: f64| {
-                let plan = plan(secs);
-                (plan.out_width.min(plan.out_height), plan.out_fps)
-            };
-            let mut found = 0;
-            for tenths in 5..3_000 {
-                let secs = tenths as f64 / 10.0;
-                let this = length_plan(secs, plan);
-                assert_eq!((this.width.min(this.height), this.fps), picture(secs));
-                let Some(better) = this.better else {
-                    // Nothing shorter gets more than this.
-                    assert_eq!(picture(secs), picture(1.0), "{secs} s of {width}x{height}");
-                    continue;
-                };
-                found += 1;
-                assert!(better.secs < secs);
-                assert_eq!((better.height, better.fps), picture(better.secs));
-                assert_ne!(picture(better.secs), picture(secs), "{secs} s: {better:?}");
-                assert_eq!(picture(better.secs + 0.02), picture(secs), "{secs} s: {better:?}");
+            let name = format!("{longest} s of {width}x{height} at {limit_mb} MB");
+            let mut way = vec![seen(&plan(longest))];
+            let mut next = length_plan(longest, plan).better;
+            while let Some(better) = next {
+                way.push(format!("{:.2} {}", better.secs, seen(&plan(better.secs))));
+                next = length_plan(better.secs, plan).better;
             }
-            assert!(found > 1_000, "{width}x{height}: only {found} lengths have a better one");
+            assert_eq!(way.join(", "), steps, "{name}");
+
+            // Every hundredth of a second, put together where a copy looks the same.
+            let tried = longest.min(300.0);
+            let mut runs: Vec<(f64, (bool, bool, u32, u32))> = Vec::new();
+            for hundredths in 100..=(tried * 100.0) as u32 {
+                let secs = f64::from(hundredths) / 100.0;
+                let look = look(&plan(secs));
+                match runs.last_mut().filter(|(_, last)| *last == look) {
+                    Some((end, _)) => *end = secs,
+                    None => runs.push((secs, look)),
+                }
+            }
+            for tenths in (12..=(tried * 10.0) as u32).step_by(7) {
+                let secs = f64::from(tenths) / 10.0;
+                let now = look(&plan(secs));
+                let longest = runs.iter().rev().find(|(end, look)| *end < secs && *look > now);
+                let better = length_plan(secs, plan).better;
+                assert_eq!(better.map(|b| b.secs), longest.map(|(end, _)| *end), "{secs} s, {name}");
+                if let Some(better) = better {
+                    let at = plan(better.secs);
+                    assert_eq!((better.height, better.fps), (at.out_width.min(at.out_height), at.out_fps));
+                }
+            }
         }
     }
 }

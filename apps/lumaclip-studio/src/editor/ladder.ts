@@ -40,13 +40,13 @@ export const rungAt = (rungs: readonly Rung[], secs: number): number => {
   return at < 0 ? rungs.length - 1 : at;
 };
 
-/** Where on the ladder a length is, 0 to 1, when every step is drawn equally wide. */
+/** Where in its step a length is, 0 to 1. */
 export function placeAt(rungs: readonly Rung[], secs: number): number {
   const at = rungAt(rungs, secs);
   const from = rungs[at - 1]?.upTo ?? 0;
   // The last step ends where the clip does.
   const to = rungs[at].upTo ?? Math.max(rungs[at].plan.secs, from + 0.1);
-  return (at + Math.min(1, Math.max(0, (secs - from) / (to - from)))) / rungs.length;
+  return Math.min(1, Math.max(0, (secs - from) / (to - from)));
 }
 
 /** "1440p", "720p 30", "soft", "too long": short enough for a step. */
