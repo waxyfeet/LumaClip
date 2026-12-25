@@ -274,9 +274,14 @@ pub(crate) async fn pause_until_next_game(state: State<'_, StudioState>) -> Resu
 #[tauri::command]
 pub(crate) async fn restart_recorder(state: State<'_, StudioState>) -> Result<(), String> {
     let rec = Arc::clone(&state.recorder);
-    tokio::task::spawn_blocking(move || rec.restart().map_err(|e| format!("{e:#}")))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        let restarted = rec.restart();
+        // A recording that was running has ended with it.
+        keys::set_recording(false);
+        restarted.map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

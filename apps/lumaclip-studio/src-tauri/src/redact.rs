@@ -8,6 +8,7 @@ use std::ops::Range;
 
 const HIDDEN: &str = "[hidden]";
 const HIDDEN_PATH: &str = "[path]";
+const LISTED: &str = "[listed program]";
 const PROFILE: &str = "%USERPROFILE%";
 
 /// Names of folders and files that are the same on every computer.
@@ -30,24 +31,39 @@ const OTHER_FILES: [&str; 14] = [
     "exe", "dll", "sys", "db", "luma", "toml", "json", "txt", "log", "ini", "zip", "lnk", "bin", "rs",
 ];
 
-/// What messages put between quotes that is no name: technical words, and what the keys do.
-const HARMLESS: [&str; 22] = [
+/// What messages put between quotes that is no name of the user's: technical words, what
+/// the keys do, and the voice programs that are on everybody's list.
+const HARMLESS: [&str; 26] = [
     "av1_10_bit", "hevc_10_bit", "av1_nvenc", "hevc_nvenc", "h264_nvenc", "libplacebo", "zscale",
     "tonemap", "aac", "yuv420p", "yuv420p10le", "p010le", "tv", "main", "<unnamed>",
     "tokio-runtime-worker", "Save clip", "Save the last 30 seconds", "Mark this moment",
-    "Take a picture", "Record until I stop", "Instant Replay on or off",
+    "Take a picture", "Record until I stop", "Instant Replay on or off", "Discord", "Discord PTB",
+    "Discord Canary", "TeamSpeak",
+];
+
+/// Words the log itself is written with. A program on a list can have one as its name
+/// ("game.exe"): only "game.exe" is hidden then, or the log could not be read any more.
+const OWN_WORDS: [&str; 62] = [
+    "app", "audio", "buffer", "capture", "client", "clip", "clips", "codec", "config", "core",
+    "daemon", "desktop", "device", "discord", "display", "driver", "editor", "encoder", "engine",
+    "error", "events", "export", "ffmpeg", "ffprobe", "file", "frame", "game", "games", "image",
+    "info", "library", "lumaclip", "main", "manager", "media", "monitor", "nvidia", "open",
+    "pipeline", "play", "preview", "process", "program", "record", "recorder", "recording",
+    "replay", "run", "screen", "server", "session", "settings", "sound", "start", "status",
+    "stream", "track", "update", "video", "voice", "window", "windows",
 ];
 
 pub(crate) struct Redactor {
     profile: Option<String>,
-    /// The programs on the user's own lists, among them those that must never be recorded.
-    listed_programs: Vec<String>,
+    /// What is on the user's own lists, and what stands there instead: the programs, among
+    /// them those that must never be recorded, and the words that make a window private.
+    listed: Vec<(String, &'static str)>,
 }
 
 impl Redactor {
     pub(crate) fn new(cfg: &AppConfig, profile: Option<String>) -> Self {
         let everybody_has = AppConfig::default_with_clips_dir(Default::default()).audio.voice_app_executables;
-        let mut listed_programs: Vec<String> = [
+        let programs: Vec<String> = [
             &cfg.privacy.blocked_executables,
             &cfg.video.ignored_game_executables,
             &cfg.video.forced_game_executables,
@@ -61,12 +77,21 @@ impl Redactor {
         .map(|name| if name.ends_with(".exe") { name } else { name + ".exe" })
         .filter(|name| !everybody_has.iter().any(|known| known.eq_ignore_ascii_case(name)))
         .collect();
+        // Sentences call a program "myvoice", and a private window by the words in its title.
+        let bare = programs.iter().map(|name| (name.trim_end_matches(".exe"), LISTED));
+        let words = cfg.privacy.blocked_title_substrings.iter().map(|words| (words.as_str(), HIDDEN));
+        let mut listed: Vec<(String, &str)> = bare
+            .chain(words)
+            .map(|(name, instead)| (name.trim().to_ascii_lowercase(), instead))
+            .filter(|(name, _)| name.chars().count() > 1 && !OWN_WORDS.contains(&name.as_str()))
+            .chain(programs.iter().map(|name| (name.clone(), LISTED)))
+            .collect();
         // "my game.exe" before "game.exe".
-        listed_programs.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        listed.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
         let profile = profile
             .map(|folder| folder.trim().trim_end_matches(['\\', '/']).to_string())
             .filter(|folder| folder.len() > 3);
-        Self { profile, listed_programs }
+        Self { profile, listed }
     }
 
     /// Replaces the texts in a record, except those that are `known` ("video.codec", or
@@ -81,7 +106,7 @@ impl Redactor {
         let is_word = |name: &String| name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
         match value {
             Value::String(text) if text.is_empty() => {}
-            Value::String(text) if is_known => *text = self.without_listed_programs(text),
+            Value::String(text) if is_known => *text = self.without_listed(text),
             Value::String(text) if paths.contains(&at) => *text = self.path(text),
             Value::String(text) => *text = HIDDEN.into(),
             Value::Array(items) if !is_known && items.iter().any(Value::is_string) => {
@@ -126,7 +151,7 @@ impl Redactor {
             open = still_open;
             clean.push(start + &shown);
         }
-        self.without_listed_programs(&clean.join("\n"))
+        self.without_listed(&clean.join("\n"))
     }
 
     /// The line as it is shown, and the quote that does not end on it.
@@ -259,10 +284,10 @@ impl Redactor {
         out
     }
 
-    fn without_listed_programs(&self, text: &str) -> String {
-        self.listed_programs
+    fn without_listed(&self, text: &str) -> String {
+        self.listed
             .iter()
-            .fold(text.to_string(), |text, name| replace_names(&text, name, "[listed program]"))
+            .fold(text.to_string(), |text, (name, instead)| replace_names(&text, name, instead))
     }
 }
 

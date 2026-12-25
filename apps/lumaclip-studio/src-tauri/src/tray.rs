@@ -23,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use windows::core::{w, PCWSTR};
@@ -78,6 +78,9 @@ pub const WAKE_STUDIO_MSG_NAME: PCWSTR = w!("LumaClipShowStudio");
 pub const TRAY_WINDOW_CLASS: PCWSTR = w!("LumaClipUnifiedTrayWindow");
 pub const QUIT_MSG_NAME: PCWSTR = w!("LumaClipQuit");
 pub const ACCEPTS_QUIT_PROP: PCWSTR = w!("LumaClipAcceptsQuit");
+/// How many jobs are waiting or running, as a property of the same window; it has none
+/// when all are done. The installer asks the user before it ends them.
+pub const UNFINISHED_JOBS_PROP: PCWSTR = w!("LumaClip.UnfinishedJobs");
 
 /// The window behind the icon, for the program's other threads; 0 until there is one.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -206,7 +209,8 @@ pub fn spawn_tray_thread(
                 remove_icon(hwnd);
                 // Stops capture and waits for the recording and running saves to be
                 // written. The window is still there meanwhile: see `TRAY_WINDOW_CLASS`.
-                wind_down(&*ctx);
+                wind_down(&(*ctx).app);
+                show_unfinished_jobs(hwnd, 0);
                 let _ = RemovePropW(hwnd, ACCEPTS_QUIT_PROP);
                 let _ = DestroyWindow(hwnd);
                 let ctx = Box::from_raw(ctx);
@@ -225,13 +229,19 @@ pub fn spawn_tray_thread(
         .context("Tray thread exited before signaling ready")?
 }
 
-/// Writes what must not be lost, the footage first. Safe to call twice.
-fn wind_down(ctx: &TrayContext) {
-    ctx.recorder.shutdown();
-    crate::sessions::finish();
-    let state = ctx.app.state::<StudioState>();
-    main_window::remember(&state.paths.config_dir);
-    state.jobs.stop_all();
+/// Writes what must not be lost, the footage first. When Windows signs out, this thread and
+/// the window's both come here, in either order, and the window's then ends the program:
+/// whoever is second waits until the first is done.
+pub(crate) fn wind_down(app: &AppHandle) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    let state = app.state::<StudioState>();
+    // Each time: a setting that was changed meanwhile may have started it again.
+    state.recorder.shutdown();
+    DONE.get_or_init(|| {
+        crate::sessions::finish();
+        main_window::remember(&state.paths.config_dir);
+        state.jobs.stop_all();
+    });
 }
 
 fn create_hidden_tray_window() -> Result<HWND> {
@@ -322,7 +332,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 ctx.shutting_down.store(true, Ordering::Release);
                 // Stops capture and waits for the recording to be written and for running
                 // saves to finish. Safe to call again from the normal exit path.
-                wind_down(ctx);
+                wind_down(&ctx.app);
                 // Normally Windows ends the process next. When it does not (an installer's
                 // Restart Manager asks apps to close this way), leave through the normal
                 // exit path instead of staying in the tray with the recorder stopped.
@@ -372,10 +382,22 @@ fn look_at_status(ctx: &TrayContext, hwnd: HWND, exact: bool) {
 
     ctx.playing.set(status.active_game.is_some());
     main_window::rest_behind_a_game(&ctx.app, ctx.playing.get());
+    show_unfinished_jobs(hwnd, ctx.app.state::<StudioState>().jobs.unfinished().len());
 
     let notice = ctx.stopped.borrow_mut().due(&status, Instant::now());
     if let Some((title, body)) = notice {
         balloon(&title, &body);
+    }
+}
+
+/// For the installer: see [`UNFINISHED_JOBS_PROP`].
+fn show_unfinished_jobs(hwnd: HWND, jobs: usize) {
+    unsafe {
+        if jobs > 0 {
+            let _ = SetPropW(hwnd, UNFINISHED_JOBS_PROP, HANDLE(jobs as *mut _));
+        } else {
+            let _ = RemovePropW(hwnd, UNFINISHED_JOBS_PROP);
+        }
     }
 }
 
@@ -475,7 +497,7 @@ unsafe fn show_menu(ctx: &TrayContext, hwnd: HWND) {
     let status = ctx.recorder.telemetry_snapshot();
     let keys = ctx.recorder.config.read().hotkeys.clone();
     let newest = newest_clip(&ctx.app.state::<StudioState>());
-    let lines = tray_menu::lines(&status, &keys, newest.as_ref(), keys::recording());
+    let lines = tray_menu::lines(&status, &keys, newest.as_ref(), keys::recording(&status));
 
     let Ok(menu) = CreatePopupMenu() else {
         return;
@@ -653,7 +675,9 @@ mod tests {
     use super::*;
     use lumaclip_core::{HealthProblem, RecorderHealth};
     use windows::Win32::Graphics::Gdi::{DeleteObject, GetBitmapBits, HGDIOBJ};
-    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetIconInfo, GetPropW, HWND_MESSAGE, ICONINFO, WINDOW_STYLE,
+    };
 
     /// Blue, green, red, opacity of every pixel of an icon, row by row from the top.
     fn pixels(icon: HICON, size: usize) -> Vec<[u8; 4]> {
@@ -705,6 +729,21 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_installer_can_see_how_many_jobs_are_unfinished() {
+        unsafe {
+            // A window of a kind Windows itself has; nobody sees it.
+            let window =
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, None, None)
+                    .unwrap();
+            for (jobs, seen) in [(0, 0), (2, 2), (1, 1), (0, 0)] {
+                show_unfinished_jobs(window, jobs);
+                assert_eq!(GetPropW(window, w!("LumaClip.UnfinishedJobs")).0 as usize, seen);
+            }
+            DestroyWindow(window).unwrap();
         }
     }
 

@@ -1,6 +1,11 @@
 //! What happens before there is a window: one instance only, the log, the crash record, the messages that need no window.
 
 use crate::*;
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{MB_SETFOREGROUND, MB_TOPMOST};
 
 pub(crate) struct OwnedMutexHandle(HANDLE);
 
@@ -14,14 +19,49 @@ impl Drop for OwnedMutexHandle {
     }
 }
 
-pub(crate) fn show_warning(msg: &str) {
+/// Tells the user what happened to the settings or to the list of clips. Recording does not
+/// wait until somebody has read it. The box comes in front of every other window, so while
+/// a game is played a balloon says it, and the box follows when the game is over.
+pub(crate) fn show_notes(notes: Vec<String>, recorder: Arc<RecorderHandle>, shutting_down: Arc<AtomicBool>) {
+    if notes.is_empty() {
+        return;
+    }
+    let work = move || {
+        let text = notes.join("\n\n");
+        let has_to_wait = || {
+            let playing = recorder.telemetry_snapshot().active_game.is_some();
+            would_disturb(playing, unsafe { SHQueryUserNotificationState() }.unwrap_or_default())
+        };
+        if has_to_wait() {
+            tray::balloon("LumaClip", &text);
+        }
+        while has_to_wait() {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if shutting_down.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        show_warning(&text);
+    };
+    if let Err(e) = std::thread::Builder::new().name("lumaclip-notes".into()).spawn(work) {
+        tracing::warn!("The notes could not be shown: {e}");
+    }
+}
+
+/// Whether a box would push itself in front of a game, or of whatever else has the whole
+/// screen.
+fn would_disturb(playing: bool, screen: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    playing || matches!(screen, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+}
+
+fn show_warning(msg: &str) {
     let wide_msg: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         MessageBoxW(
             None,
             PCWSTR(wide_msg.as_ptr()),
             w!("LumaClip"),
-            MB_OK | MB_ICONWARNING,
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
         );
     }
 }
@@ -199,4 +239,22 @@ pub(crate) fn spawn_ui_stall_watchdog(
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME};
+
+    #[test]
+    fn a_note_does_not_push_itself_in_front_of_a_game() {
+        assert!(would_disturb(true, QUNS_ACCEPTS_NOTIFICATIONS), "a game in a window");
+        for whole_screen in [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE] {
+            assert!(would_disturb(false, whole_screen), "a game the recorder has not found yet");
+        }
+        // The last one: Windows gave no answer.
+        for free in [QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME, Default::default()] {
+            assert!(!would_disturb(false, free));
+        }
+    }
 }

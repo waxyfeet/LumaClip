@@ -4,7 +4,7 @@
 
 use crate::{sounds, tray};
 use anyhow::{Context, Result};
-use lumaclip_core::{HotkeyConfig, RecorderState};
+use lumaclip_core::{DaemonTelemetry, HotkeyConfig, RecorderState};
 use lumaclip_daemon::hotkeys::{
     self, HK_DROP_MARKER, HK_MANUAL_REC, HK_SAVE_LAST_30, HK_SAVE_REPLAY, HK_TAKE_SCREENSHOT,
     HK_TOGGLE_REPLAY,
@@ -28,8 +28,11 @@ const TRY_AGAIN_EVERY_MS: u32 = 30_000;
 
 /// The thread that has the keys; 0 until it listens.
 static THREAD: AtomicU32 = AtomicU32::new(0);
-/// A recording that runs until it is stopped is under way.
+/// What the recorder reported last: that a recording which runs until it is stopped has
+/// begun, or that it has ended.
 static RECORDING: AtomicBool = AtomicBool::new(false);
+/// Settings listens for a new key, so none of them does anything.
+static ALL_LET_GO: AtomicBool = AtomicBool::new(false);
 
 fn tell(message: u32) {
     let thread = THREAD.load(Ordering::Acquire);
@@ -42,12 +45,18 @@ fn tell(message: u32) {
 
 /// The keys in the settings have changed, or Settings has stopped listening for one.
 pub(crate) fn reload() {
+    ALL_LET_GO.store(false, Ordering::Release);
     tell(RELOAD);
 }
 
 /// Lets go of every key while Settings listens for a new one.
 pub(crate) fn let_go() {
+    ALL_LET_GO.store(true, Ordering::Release);
     tell(LET_GO);
+}
+
+pub(crate) fn are_let_go() -> bool {
+    ALL_LET_GO.load(Ordering::Acquire)
 }
 
 /// Tries once more to get the keys another program had.
@@ -64,8 +73,21 @@ pub(crate) fn set_recording(recording: bool) {
     RECORDING.store(recording, Ordering::Release);
 }
 
-pub(crate) fn recording() -> bool {
-    RECORDING.load(Ordering::Acquire)
+/// Whether a recording is under way that runs until it is stopped.
+pub(crate) fn recording(status: &DaemonTelemetry) -> bool {
+    is_recording(status, RECORDING.load(Ordering::Acquire))
+}
+
+/// The status comes before what was `reported`: a recording can also end without a report,
+/// for example with a restart of the recorder.
+fn is_recording(status: &DaemonTelemetry, reported: bool) -> bool {
+    status.health.recording_secs.is_some()
+        || match status.state {
+            RecorderState::ManualRecording => true,
+            // The recording goes on after these, and they hide it in the status.
+            RecorderState::Paused | RecorderState::PrivacyBlanked => reported,
+            RecorderState::Off | RecorderState::Idle | RecorderState::Buffering => false,
+        }
 }
 
 pub(crate) fn spawn(recorder: Arc<RecorderHandle>, notices: Sender<DaemonUiEvent>) -> Result<()> {
@@ -159,8 +181,8 @@ pub(crate) fn act(action: i32, recorder: &Arc<RecorderHandle>, notices: &Sender<
         HK_SAVE_LAST_30 => recorder.send_save_replay(Some(crate::tray_menu::SHORT_SECS)),
         HK_TAKE_SCREENSHOT => recorder.send_take_screenshot(),
         HK_DROP_MARKER | HK_MANUAL_REC => {
-            let state = recorder.telemetry_snapshot().state;
-            if let Some(message) = refusal(action, state, recording()) {
+            let status = recorder.telemetry_snapshot();
+            if let Some(message) = refusal(action, status.state, recording(&status)) {
                 return refuse(message);
             }
             let sent = match action {
@@ -250,6 +272,27 @@ mod tests {
             assert!(mark(state).unwrap().starts_with("Nothing to mark: "));
         }
         assert_eq!(record(RecorderState::Idle), None, "the recorder says itself that no game runs");
+    }
+
+    #[test]
+    fn the_sign_of_a_recording_is_right_however_the_recording_ended() {
+        use RecorderState::*;
+        let sign = |state, recording_secs, reported| {
+            let mut status = DaemonTelemetry { state, ..Default::default() };
+            status.health.recording_secs = recording_secs;
+            is_recording(&status, reported)
+        };
+        for state in [Off, Idle, Buffering] {
+            assert!(!sign(state, None, true), "{state:?}: it ended without a report");
+        }
+        for state in [Buffering, ManualRecording, Paused, PrivacyBlanked] {
+            assert!(sign(state, Some(760), false), "{state:?}: its clock runs");
+        }
+        assert!(sign(ManualRecording, None, false));
+        for state in [Paused, PrivacyBlanked] {
+            assert!(sign(state, None, true), "{state:?}: it goes on afterwards");
+            assert!(!sign(state, None, false));
+        }
     }
 
     #[test]
