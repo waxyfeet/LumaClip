@@ -15,14 +15,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A copy that is ready.
+struct Ready {
+    copy: Copy,
+    /// Where it lies. Another clips folder can be chosen in Settings while the job runs.
+    folder: Copies,
+    /// It was there before this job.
+    was_there: bool,
+}
+
+impl Ready {
+    fn path(&self) -> PathBuf {
+        self.folder.path(&self.copy)
+    }
+}
+
 /// The copies of a job. They stay when it fails, so that a second try does not make them
 /// again.
 struct Made {
     desk: Arc<Desk>,
     clips: Vec<Asked>,
     limit_mb: u32,
-    /// One for each clip whose copy is ready, and whether it was there before this job.
-    copies: Vec<Option<(Copy, bool)>>,
+    /// One for each clip whose copy is ready.
+    copies: Vec<Option<Ready>>,
 }
 
 impl Made {
@@ -31,14 +46,9 @@ impl Made {
         Self { desk, clips, limit_mb, copies }
     }
 
-    fn folder(&self) -> Copies {
-        Copies::within(&resolve_storage_layout(&self.desk.outside.config().buffer.clips_dir).exports_dir)
-    }
-
     /// Makes the copy of clip `n`, unless it is there. `share`: see [`Desk::export`].
     fn make(&mut self, n: usize, on: &Running, share: impl Fn(f32) -> f32) -> Result<(), Failure> {
-        let folder = self.folder();
-        if self.copies[n].as_ref().is_some_and(|(copy, _)| folder.is_there(copy)) {
+        if self.copies[n].as_ref().is_some_and(|ready| ready.folder.is_there(&ready.copy)) {
             return Ok(());
         }
         self.copies[n] = None;
@@ -55,8 +65,10 @@ impl Made {
         let part = ClipEdit { stamp: None, v: 0, ..part };
         let file = (clip.file_size_bytes, clip.duration_ms);
         let made_of = json!([env!("CARGO_PKG_VERSION"), clip.id, name, file, part, self.limit_mb, use_av1]).to_string();
+        let clips_dir = self.desk.outside.config().buffer.clips_dir;
+        let folder = Copies::within(&resolve_storage_layout(&clips_dir).exports_dir);
         if let Some(copy) = folder.find(&made_of) {
-            self.copies[n] = Some((copy, true));
+            self.copies[n] = Some(Ready { copy, folder, was_there: true });
             return Ok(());
         }
 
@@ -80,18 +92,17 @@ impl Made {
         };
         let copy = folder.keep(file, &name, &made_of, facts).map_err(no_place)?;
         self.desk.mark_as_made(&folder.path(&copy));
-        self.copies[n] = Some((copy, false));
+        self.copies[n] = Some(Ready { copy, folder, was_there: false });
         Ok(())
     }
 
     fn paths(&self) -> Vec<PathBuf> {
-        let folder = self.folder();
-        self.copies.iter().flatten().map(|(copy, _)| folder.path(copy)).collect()
+        self.copies.iter().flatten().map(Ready::path).collect()
     }
 
     /// What has come out: the size of all of them, and the picture of the first.
     fn result(&self) -> JobResult {
-        let copies: Vec<&Copy> = self.copies.iter().flatten().map(|(copy, _)| copy).collect();
+        let copies: Vec<&Copy> = self.copies.iter().flatten().map(|ready| &ready.copy).collect();
         let first = copies.first();
         let mut notes: Vec<String> = Vec::new();
         for note in copies.iter().flat_map(|copy| &copy.notes) {
@@ -112,10 +123,9 @@ impl Made {
 
     /// Removes what this job has made. What was there before stays.
     fn throw_away(&mut self) {
-        let folder = self.folder();
-        for (copy, was_there) in self.copies.iter_mut().filter_map(Option::take) {
-            if !was_there {
-                folder.remove(&copy);
+        for ready in self.copies.iter_mut().filter_map(Option::take) {
+            if !ready.was_there {
+                ready.folder.remove(&ready.copy);
             }
         }
     }
@@ -152,6 +162,9 @@ impl CopyForDiscord {
 
     fn put_on_clipboard(&self, on: &Running) -> Result<bool, Failure> {
         let paths = self.0.paths();
+        if !paths.iter().all(|path| path.is_file()) {
+            return Err(Failure::try_again("A finished copy is not in its folder any more. Try again."));
+        }
         let files: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
         // Whoever looks at everything new on the clipboard has it open for a moment.
         for _ in 0..10 {
@@ -258,7 +271,7 @@ impl PostToChannel {
 
     fn send(&mut self, n: usize, address: &str, on: &Running) -> Result<(), Failure> {
         let desk = Arc::clone(&self.made.desk);
-        let file = self.made.copies[n].as_ref().map(|(copy, _)| self.made.folder().path(copy)).unwrap_or_default();
+        let file = self.made.copies[n].as_ref().map(Ready::path).unwrap_or_default();
         let caption = if n == 0 { self.caption.as_str() } else { "" };
         on.step("Sending");
         let posted = desk.outside.post(address, &file, caption, on.cancel(), &mut |sending| match sending {

@@ -118,6 +118,7 @@ impl Outside for Arc<World> {
     }
 
     fn put_on_clipboard(&self, files: &[&Path]) -> anyhow::Result<()> {
+        anyhow::ensure!(files.iter().all(|file| file.is_file()), "a file is not there");
         anyhow::ensure!(!self.clipboard_is_taken.load(Ordering::Relaxed), "OpenClipboard failed");
         *self.clipboard.lock().unwrap() = files.iter().map(|file| file.to_path_buf()).collect();
         Ok(())
@@ -455,6 +456,46 @@ fn a_clipboard_that_is_taken_does_not_lose_the_copy() {
     bench.world.clipboard_is_taken.store(false, Ordering::Relaxed);
     assert!(bench.done(copy(&["escape"])).copied);
     assert_eq!(bench.world.copies_made.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_copy_stays_where_it_was_made_when_another_clips_folder_is_chosen_meanwhile() {
+    let bench = Bench::new();
+    bench.clip("a");
+    bench.clip("b");
+    let elsewhere = bench.paths.data_dir.join("elsewhere");
+    let choose_elsewhere = {
+        let (world, clips_dir) = (Arc::clone(&bench.world), elsewhere.clone());
+        move || world.config.lock().unwrap().buffer.clips_dir = clips_dir
+    };
+    bench.world.meanwhile.lock().unwrap().replace(Box::new(choose_elsewhere));
+    let done = bench.done(copy(&["a", "b"]));
+    let new_folder = resolve_storage_layout(&elsewhere).exports_dir;
+    let files = [&bench.exports_dir(), &new_folder].map(|exports| exports.join("For Discord"));
+    let files = [files[0].join("The a.mp4"), files[1].join("The b.mp4")];
+    assert!(done.copied && files.iter().all(|file| file.is_file()));
+    assert_eq!(*bench.world.clipboard.lock().unwrap(), files);
+    assert_eq!(done.paths, files.map(|file| file.to_string_lossy().into_owned()));
+}
+
+#[test]
+fn a_copy_that_is_gone_again_is_not_called_copied() {
+    let bench = Bench::new();
+    bench.clip("a");
+    bench.clip("b");
+    bench.done(copy(&["a"]));
+    let first = bench.exports_dir().join("For Discord").join("The a.mp4");
+    let take_away = {
+        let first = first.clone();
+        move || std::fs::remove_file(first).unwrap()
+    };
+    bench.world.meanwhile.lock().unwrap().replace(Box::new(take_away));
+    let job = bench.failed(copy(&["a", "b"]));
+    assert_eq!(job.error.as_deref(), Some("A finished copy is not in its folder any more. Try again."));
+    bench.queue.retry(&job.id).unwrap();
+    assert!(bench.end(&job.id).result.unwrap().copied && first.is_file());
+    // The one that was there is not made again.
+    assert_eq!(bench.world.copies_made.lock().unwrap().len(), 3);
 }
 
 #[test]

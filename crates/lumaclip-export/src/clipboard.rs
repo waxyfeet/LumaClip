@@ -68,21 +68,29 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
     copy_files_to_clipboard(&[path])
 }
 
-/// [`copy_file_to_clipboard`] for several files at once: one paste sends them all.
-pub fn copy_files_to_clipboard(paths: &[&Path]) -> Result<()> {
+/// UTF-16 paths, each ended by a zero and the list by one more, as DROPFILES wants them. A
+/// file that is not there is refused: pasting it would do nothing, without a word.
+fn drop_list(paths: &[&Path]) -> Result<Vec<u16>> {
     if paths.is_empty() {
         return Err(anyhow!("There is no file to copy"));
     }
-    // UTF-16 paths, each ended by a zero and the list by one more, as DROPFILES wants them
     let mut wide: Vec<u16> = Vec::new();
     for path in paths {
+        if !path.is_file() {
+            return Err(anyhow!("'{}' is not there any more", path.display()));
+        }
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         // Strip `\\?\` verbatim prefix which some apps (including Electron/Discord) dislike in CF_HDROP
         wide.extend(strip_verbatim_prefix(&canonical.to_string_lossy()).encode_utf16());
         wide.push(0);
     }
     wide.push(0);
+    Ok(wide)
+}
 
+/// [`copy_file_to_clipboard`] for several files at once: one paste sends them all.
+pub fn copy_files_to_clipboard(paths: &[&Path]) -> Result<()> {
+    let wide = drop_list(paths)?;
     let header_size = std::mem::size_of::<DROPFILES>();
     let total_bytes = header_size + wide.len() * 2;
 
@@ -218,5 +226,18 @@ mod tests {
             r"\\nas\share\a.mp4"
         );
         assert_eq!(strip_verbatim_prefix(r"D:\a.mp4"), r"D:\a.mp4");
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_refused_before_the_clipboard_is_opened() {
+        let there = std::env::temp_dir().join(format!("lumaclip_drop_list_{}.mp4", std::process::id()));
+        std::fs::write(&there, "a clip").unwrap();
+        let list = String::from_utf16(&drop_list(&[&there, &there]).unwrap()).unwrap();
+        let names: Vec<&str> = list.split('\0').collect();
+        assert!(matches!(names[..], [first, second, "", ""] if first == second && Path::new(first).is_file()), "{list:?}");
+
+        assert!(drop_list(&[&there, &there.with_extension("gone")]).is_err());
+        assert!(drop_list(&[]).is_err());
+        std::fs::remove_file(&there).unwrap();
     }
 }
