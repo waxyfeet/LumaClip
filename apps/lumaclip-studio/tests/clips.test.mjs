@@ -162,6 +162,14 @@ test("evenings last until six in the morning and are called what people call the
   eq(m.whenPlayed(list[1], now), "tonight 22:00");
   eq(m.whenPlayed(list[2], now), "Wednesday 19:00");
   eq(m.whenPlayed(clip("d", new Date(2026, 9, 18, 22, 14)), now), "18 October 22:14");
+  const when = (played, seen = now) => m.whenPlayed(clip("e", played), seen);
+  eq(when(at(25, 10, 12)), "today 10:12", "seen in the evening");
+  eq(when(at(25, 17)), "tonight 17:00");
+  eq(when(at(25, 22), at(26, 1)), "tonight 22:00", "after midnight");
+  eq(when(at(24, 14)), "yesterday 14:00");
+  eq(when(at(24, 21, 48)), "last night 21:48");
+  eq(when(at(25, 1), at(25, 14)), "last night 01:00");
+  eq(when(at(27, 8)), "27 December 08:00", "the clock was wrong");
 });
 
 test("sound tracks have the names the user knows", () => {
