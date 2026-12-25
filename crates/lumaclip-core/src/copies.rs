@@ -20,7 +20,7 @@ const COPY_NAME: &str = "clips-%Y-%m-%d_%H-%M-%S.db";
 const DAMAGED_NAME: &str = "clips.damaged-%Y-%m-%d_%H-%M-%S.db";
 
 /// The files of a catalogue: two that SQLite keeps next to it, and the catalogue itself.
-const PARTS: [&str; 3] = ["-wal", "-shm", ""];
+pub(crate) const PARTS: [&str; 3] = ["-wal", "-shm", ""];
 
 /// What Windows says about a place on the disk that cannot be read any more:
 /// ERROR_CRC and ERROR_FILE_CORRUPT.
@@ -256,7 +256,7 @@ impl ClipCatalog {
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();
     path.push(suffix);
     path.into()
@@ -273,7 +273,7 @@ fn count_clips(conn: &Connection) -> rusqlite::Result<u32> {
 }
 
 /// Whether every page of the file is what it should be.
-fn check(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn check(conn: &Connection) -> rusqlite::Result<()> {
     let answer: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     // Damage to the file comes first and has this heading. The other answers are about values
     // that do not belong in their column: those keep nobody from reading the rest.
@@ -293,13 +293,13 @@ fn read_ahead(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ClipRecord, TidyRules};
     use std::io::{Seek, SeekFrom, Write};
 
     /// A folder of its own with a catalogue and copies.
-    struct Place(PathBuf);
+    pub(crate) struct Place(pub(crate) PathBuf);
 
     impl Drop for Place {
         fn drop(&mut self) {
@@ -308,13 +308,13 @@ mod tests {
     }
 
     impl Place {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("lumaclip_copies_{label}_{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
 
-        fn db_file(&self) -> PathBuf {
+        pub(crate) fn db_file(&self) -> PathBuf {
             self.0.join("clips.db")
         }
 
@@ -323,7 +323,7 @@ mod tests {
         }
 
         /// The names of all files next to the catalogue, or in the folder of the copies.
-        fn files(&self, dir: &Path) -> Vec<String> {
+        pub(crate) fn files(&self, dir: &Path) -> Vec<String> {
             let mut names: Vec<String> = std::fs::read_dir(dir)
                 .unwrap()
                 .flatten()
@@ -339,7 +339,7 @@ mod tests {
         NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()
     }
 
-    fn add_clips(cat: &ClipCatalog, ids: std::ops::Range<u32>) {
+    pub(crate) fn add_clips(cat: &ClipCatalog, ids: std::ops::Range<u32>) {
         for id in ids {
             let clip = ClipRecord {
                 id: format!("clip-{id}"),

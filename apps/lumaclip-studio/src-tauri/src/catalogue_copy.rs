@@ -3,6 +3,7 @@
 use crate::*;
 use chrono::NaiveDateTime;
 use lumaclip_core::copies::{copies_in, is_damaged, put_aside, remove_old_copies};
+use lumaclip_core::rescue::Rescued;
 use lumaclip_core::USUAL_STORAGE_LIMIT_GB;
 use std::time::Duration;
 
@@ -50,8 +51,9 @@ fn copy_once_a_day(db_file: &Path, dir: &Path, now: NaiveDateTime) -> anyhow::Re
     Ok(())
 }
 
-/// Opens the catalogue. A damaged one is put aside and replaced by the newest copy that
-/// can be read, or by an empty one; the notes say what happened, for the user.
+/// Opens the catalogue. A damaged one is put aside and replaced by what can still be read of
+/// it, by the newest copy that can be read, or by an empty one; the notes say what happened,
+/// for the user.
 ///
 /// `new_settings`: the settings, when nobody has chosen them yet (see `ConfigLoad::is_new`).
 /// They get their storage limit here, where it is known whether there are clips.
@@ -95,8 +97,6 @@ fn recover_at(paths: &LumaClipPaths, now: NaiveDateTime) -> anyhow::Result<(Clip
             opened => return opened.map(|cat| (cat, notes)),
         }
     };
-    let aside = put_aside(&paths.db_file, now)?;
-    tracing::warn!("What was left of the catalogue is kept as {}", aside.display());
     let newest = copies.iter().find(|copy| match copy.check() {
         Ok(()) => true,
         Err(e) => {
@@ -104,6 +104,26 @@ fn recover_at(paths: &LumaClipPaths, now: NaiveDateTime) -> anyhow::Result<(Clip
             false
         }
     });
+    let mut rescued = None;
+    if what == "damaged" {
+        match Rescued::read_from(&paths.db_file) {
+            Ok(read) => {
+                let in_copy = newest.and_then(|copy| copy.clips().ok());
+                tracing::warn!("{} clips can be read, {:?} cannot; {in_copy:?} in the copy", read.clips, read.lost_clips);
+                rescued = Some(read).filter(|read| is_better(read.clips, read.lost_clips, in_copy));
+            }
+            Err(e) => tracing::warn!("Nothing can be read of the damaged catalogue: {e:#}"),
+        }
+    }
+    let aside = put_aside(&paths.db_file, now)?;
+    tracing::warn!("What was left of the catalogue is kept as {}", aside.display());
+    if let Some(rescued) = rescued {
+        let note = what_was_read(rescued.clips, rescued.lost_clips, rescued.lost_screenshots);
+        match rescued.put_in_place(&paths.db_file) {
+            Ok(cat) => return Ok((cat, vec![note])),
+            Err(e) => tracing::warn!("Could not use what was read of the damaged catalogue: {e:#}"),
+        }
+    }
     let cat = match newest {
         Some(copy) => copy.put_in_place(&paths.db_file)?,
         None => ClipCatalog::open(&paths.db_file)?,
@@ -111,12 +131,43 @@ fn recover_at(paths: &LumaClipPaths, now: NaiveDateTime) -> anyhow::Result<(Clip
     Ok((cat, vec![note(what, newest.map(|copy| copy.made_at), now)]))
 }
 
+/// Whether the clips that could be read of a damaged catalogue are worth more than its
+/// newest copy. `lost`: those that could not be read, as far as that is known.
+fn is_better(clips: u32, lost: Option<u32>, in_copy: Option<u32>) -> bool {
+    // The copy knows nothing of what happened since: names, stars, deleted clips.
+    let nearly_all = lost.is_some_and(|lost| lost <= clips / 20);
+    nearly_all || clips >= in_copy.unwrap_or(0)
+}
+
+/// What the user is told when the catalogue was made anew from what could be read of it.
+fn what_was_read(clips: u32, lost_clips: Option<u32>, lost_screenshots: Option<u32>) -> String {
+    let count = |n: u32, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let lost = [(lost_clips, "clip"), (lost_screenshots, "screenshot")];
+    let lost: Vec<String> =
+        lost.iter().filter_map(|&(n, what)| n.filter(|&n| n > 0).map(|n| count(n, what))).collect();
+    let rest = match lost_clips {
+        None => format!(
+            "It has {}. No video was touched. If clips are missing, open Settings and choose \"Look for lost clips\".",
+            count(clips, "clip")
+        ),
+        Some(_) if lost.is_empty() => "All your clips are in it.".to_string(),
+        Some(0) => format!("All your clips are in it, but {} could not be read. No file was touched.", lost[0]),
+        Some(_) => format!(
+            "{} could not be read. No file was touched. To bring clips back, open Settings and choose \"Look for \
+             lost clips\".",
+            lost.join(" and ")
+        ),
+    };
+    format!("The list of your clips was damaged, so LumaClip made a new one from it. {rest}")
+}
+
 /// What the user is told. `copy`: when the copy was made that is used now.
 fn note(what: &str, copy: Option<NaiveDateTime>, now: NaiveDateTime) -> String {
     match copy {
         Some(made_at) => format!(
             "The list of your clips was {what}, so LumaClip went back to the copy it made {}. No video was \
-             touched. To bring back the clips from after that, open Settings and choose \"Look for lost clips\".",
+             touched, but names and stars from after that are gone. To bring back the clips from after that, open \
+             Settings and choose \"Look for lost clips\".",
             how_long_ago(made_at, now)
         ),
         None => format!(
@@ -209,14 +260,81 @@ mod tests {
         assert_eq!(
             notes,
             ["The list of your clips was damaged, so LumaClip went back to the copy it made yesterday at 14:30. No \
-              video was touched. To bring back the clips from after that, open Settings and choose \"Look for lost \
-              clips\"."]
+              video was touched, but names and stars from after that are gone. To bring back the clips from after \
+              that, open Settings and choose \"Look for lost clips\"."]
         );
         assert_eq!(place.damaged_files(), 1);
         // From then on it is a catalogue like any other.
         drop(cat);
         let (cat, notes) = recover_at(&place.0, at("2026-03-15 08:00")).unwrap();
         assert_eq!((cat.clip_count().unwrap(), notes.len()), (5, 0));
+    }
+
+    #[test]
+    fn a_damaged_catalogue_that_can_still_be_read_is_not_given_up() {
+        // With a copy, and on the first day.
+        for copies in [&[(5u32, "2026-03-13 14:30")][..], &[]] {
+            let place = Place::with_copies("rescue", copies);
+            let cat = ClipCatalog::open(&place.0.db_file).unwrap();
+            cat.insert_clip(&ClipRecord { id: "today".into(), ..Default::default() }).unwrap();
+            cat.set_starred(&["today".into()], true).unwrap();
+            let clips = cat.clip_count().unwrap();
+            drop(cat);
+            // The first page of an index begins like this.
+            let mut file = std::fs::read(&place.0.db_file).unwrap();
+            let index = file.chunks(4096).position(|page| page[0] == 0x0A).unwrap();
+            file[index * 4096..][..4096].fill(0xAB);
+            std::fs::write(&place.0.db_file, file).unwrap();
+
+            let (cat, notes) = recover_at(&place.0, at("2026-03-14 20:11")).unwrap();
+            assert_eq!(cat.clip_count().unwrap(), clips);
+            assert!(cat.get_clip("today").unwrap().unwrap().starred, "that was not in the copy");
+            assert_eq!(
+                notes,
+                ["The list of your clips was damaged, so LumaClip made a new one from it. All your clips are in it."]
+            );
+            assert_eq!(place.damaged_files(), 1);
+            drop(cat);
+            let (cat, notes) = recover_at(&place.0, at("2026-03-15 08:00")).unwrap();
+            assert_eq!((cat.clip_count().unwrap(), notes.len()), (clips, 0));
+        }
+    }
+
+    #[test]
+    fn what_can_be_read_goes_before_a_copy_when_it_is_nearly_everything_or_more() {
+        // Everything, or nearly: clips that are only in the copy were deleted since.
+        assert!(is_better(300, Some(0), Some(500)));
+        assert!(is_better(285, Some(14), Some(500)));
+        assert!(!is_better(270, Some(30), Some(290)));
+        // An old copy, and none.
+        assert!(is_better(270, Some(30), Some(12)));
+        assert!(is_better(1, Some(299), None));
+        // Nobody knows what is missing.
+        assert!(!is_better(270, None, Some(290)));
+        assert!(is_better(270, None, Some(270)));
+    }
+
+    #[test]
+    fn the_note_says_what_could_not_be_read() {
+        let note = |lost_clips, lost_screenshots| {
+            let note = what_was_read(290, lost_clips, lost_screenshots);
+            note.strip_prefix("The list of your clips was damaged, so LumaClip made a new one from it. ").unwrap().to_string()
+        };
+        let look = "To bring clips back, open Settings and choose \"Look for lost clips\".";
+        assert_eq!(note(Some(1), Some(0)), format!("1 clip could not be read. No file was touched. {look}"));
+        assert_eq!(
+            note(Some(10), Some(2)),
+            format!("10 clips and 2 screenshots could not be read. No file was touched. {look}")
+        );
+        assert_eq!(
+            note(Some(0), Some(2)),
+            "All your clips are in it, but 2 screenshots could not be read. No file was touched."
+        );
+        assert_eq!(
+            note(None, None),
+            "It has 290 clips. No video was touched. If clips are missing, open Settings and choose \"Look for lost \
+             clips\"."
+        );
     }
 
     #[test]
