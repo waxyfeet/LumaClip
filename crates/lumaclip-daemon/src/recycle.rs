@@ -146,7 +146,7 @@ pub fn has_recycle_bin(path: &Path) -> bool {
 /// The Recycle Bins, asked about files that are deleted together. Windows makes room in a
 /// full bin by throwing out what went in first, and that would be the first of these files.
 /// So one that does not fit in with those before it is deleted for good, and they stay.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Bins {
     /// By drive: how much of its bin the files take that were let in.
     taken: HashMap<String, u64>,
@@ -532,21 +532,38 @@ pub fn remove_as_told(path: &Path, for_good: bool) -> Result<bool> {
     remove(path, use_bin, for_good, &mut to_recycle_bin, &mut delete_for_good)
 }
 
-/// Removes the file of a clip for the storage rule and says whether it is in the Recycle
-/// Bin: for good only when there is no bin for it or the drive is nearly full.
-pub fn remove_by_the_rule(path: &Path) -> Result<bool> {
-    let free = path.parent().and_then(free_space_bytes);
-    let use_bin = rule_deletes_for_good(free, has_recycle_bin(path)).is_none();
-    remove(path, use_bin, true, &mut to_recycle_bin, &mut delete_for_good)
+/// Removes the files of the clips that the storage rule takes in one go, and says of each
+/// whether it is in the Recycle Bin: for good only when the bin does not take it together
+/// with those before it, or when the drive is nearly full.
+pub fn remover_by_the_rule() -> impl FnMut(&Path) -> Result<bool> {
+    let mut bins = Bins::default();
+    move |path| {
+        let free = path.parent().and_then(free_space_bytes);
+        remove_by_the_rule(path, free, &mut bins, &mut to_recycle_bin, &mut delete_for_good)
+    }
 }
 
-/// Whether the storage rule deletes a file for good, and why. `None`: it goes to the
-/// Recycle Bin. `free`: what is free on its drive then; `None` when that cannot be told,
-/// which is no reason to delete anything for good.
-pub fn rule_deletes_for_good(free: Option<u64>, has_bin: bool) -> Option<ForGood> {
-    if !has_bin {
-        return Some(ForGood::NoBin);
+fn remove_by_the_rule(
+    path: &Path,
+    free: Option<u64>,
+    bins: &mut Bins,
+    to_recycle_bin: &mut dyn FnMut(&Path) -> Result<Removal>,
+    delete_for_good: &mut dyn FnMut(&Path) -> Result<Removal>,
+) -> Result<bool> {
+    let mut with_this_one = bins.clone();
+    let for_good = nearly_full(free).or_else(|| with_this_one.turns_away(path));
+    let is_in_the_bin = remove(path, for_good.is_none(), true, to_recycle_bin, delete_for_good)?;
+    // One that did not get there takes no room from the next.
+    if is_in_the_bin {
+        *bins = with_this_one;
     }
+    Ok(is_in_the_bin)
+}
+
+/// Why the storage rule deletes a file for good although there is a bin for it. `free`: what
+/// is free on its drive then; `None` when that cannot be told, which is no reason to delete
+/// anything for good.
+pub fn nearly_full(free: Option<u64>) -> Option<ForGood> {
     free.is_some_and(|free| free < NEARLY_FULL).then_some(ForGood::NearlyFull)
 }
 
@@ -719,16 +736,27 @@ mod tests {
         assert_ne!(for_the_shell(Path::new(r"\\?\UNC\s\a.mp4")), for_the_shell(Path::new(r"UNC\s\a.mp4")));
     }
 
+    /// The real Recycle Bin has no part in it: only how large it is.
     #[test]
-    fn the_storage_rule_uses_the_bin_unless_there_is_none_or_no_room() {
-        for (free, has_bin, for_good) in [
-            (Some(NEARLY_FULL), true, None),
-            (Some(NEARLY_FULL - 1), true, Some(ForGood::NearlyFull)),
-            (Some(NEARLY_FULL), false, Some(ForGood::NoBin)),
-            (None, true, None),
-        ] {
-            assert_eq!(rule_deletes_for_good(free, has_bin), for_good, "{free:?}, {has_bin}");
-        }
+    fn the_storage_rule_uses_the_bin_as_long_as_there_is_room() {
+        let dir = TestDir::new();
+        let (drive, facts) = facts_about(&dir.file("clip.mp4")).unwrap();
+        // For two of these files.
+        let mut bins = Bins::default();
+        bins.taken.insert(drive, facts.bin_bytes - 2 * facts.file_bytes);
+        let mut take = |free, bin: Result<Removal, NotRemoved>| {
+            let file = dir.file("clip.mp4");
+            remove_by_the_rule(&file, free, &mut bins, &mut |_| Ok(bin?), &mut |_| Ok(Removal::Deleted))
+        };
+        let enough = Some(NEARLY_FULL);
+        assert!(take(enough, Ok(Removal::Recycled)).unwrap());
+        // Three that do not get there: open, refused by Windows, and on a drive that is full.
+        assert_eq!(reason(take(enough, Err(NotRemoved::NotAllowed))), NotRemoved::NotAllowed);
+        assert!(!take(enough, Err(NotRemoved::NoRecycleBin)).unwrap());
+        assert!(!take(Some(NEARLY_FULL - 1), Ok(Removal::Recycled)).unwrap());
+        // So there is room for one more. Nobody can say how much is free on the drive.
+        assert!(take(None, Ok(Removal::Recycled)).unwrap());
+        assert!(!take(enough, Ok(Removal::Recycled)).unwrap(), "the first one would go for it");
     }
 
     #[test]

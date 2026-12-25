@@ -388,7 +388,7 @@ fn deleted_for_good(
 ) -> (u32, Option<ForGood>) {
     let (mut gone, mut why) = (0, None);
     for (file, bytes) in going {
-        if let Some(reason) = recycle::rule_deletes_for_good(free, true).or_else(|| turned_away(file)) {
+        if let Some(reason) = recycle::nearly_full(free).or_else(|| turned_away(file)) {
             gone += 1;
             why = why.or(Some(reason));
             // In the Recycle Bin it would take as much room as before.

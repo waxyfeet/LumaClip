@@ -1,7 +1,7 @@
 //! Turns footage into a clip in the Library: replays, manual recordings, and what follows a save.
 
 use super::*;
-use crate::recycle::remove_by_the_rule;
+use crate::recycle::remover_by_the_rule;
 use crate::thumbnails::picture_time;
 use lumaclip_buffer::{ClipGap, MuxResult, SpillPart};
 use lumaclip_core::{automatic_title, ClipOrigin, TidyRules};
@@ -196,7 +196,7 @@ pub(super) fn spawn_replay_save_job(
             // Last, with everyone told: this looks at every clip's file, and nobody should
             // have to wait for that to learn that their clip is saved.
             if !footage.trial {
-                make_room_after_save(&cfg, &paths, &clips, &ui_notifier, &mut remove_by_the_rule);
+                make_room_after_save(&cfg, &paths, &clips, &ui_notifier, &mut remover_by_the_rule());
             }
         }) {
         Ok(h) => Some(h),
@@ -384,7 +384,7 @@ fn save_ended_recording(
     drop(claim);
     ui.waiting.look();
     if !clips.is_empty() && !footage.trial {
-        make_room_after_save(cfg, paths, &clips, ui, &mut remove_by_the_rule);
+        make_room_after_save(cfg, paths, &clips, ui, &mut remover_by_the_rule());
     }
     outcome
 }
@@ -807,7 +807,7 @@ pub(super) fn add_clip_to_library(
 
 /// Applies the storage rule ([`ClipCatalog::tidy`]) after `saved` were saved and told. They
 /// stay whatever happens, and so do the clips that something is working with. `remove`: how a
-/// file goes ([`remove_by_the_rule`] outside tests).
+/// file goes ([`remover_by_the_rule`] outside tests).
 ///
 /// A courtesy to the clips that were saved: an error or a crash in it must not turn them into
 /// a failed save.
