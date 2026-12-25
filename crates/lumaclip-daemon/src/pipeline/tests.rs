@@ -563,6 +563,33 @@ fn a_recorder_that_died_has_stopped_and_is_not_switched_off() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The settings stayed locked until the recorder had ended, which reads them itself. With
+/// somebody about to change one, neither got any further.
+#[test]
+fn a_setting_that_is_changed_while_lumaclip_quits_does_not_hold_it_up() {
+    let (root, paths, mut cfg) = temp_paths("quit_and_set");
+    let _cleanup = RemoveFolder(root);
+    cfg.replay_enabled = false;
+    let rec = Arc::new(RecorderHandle::start(paths, cfg, None).unwrap());
+    let (cmd_tx, _cmd_rx) = bounded(1);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (stop, config) = (Arc::clone(&stop_flag), Arc::clone(&rec.config));
+    let worker = thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            thread::yield_now();
+        }
+        config.write().show_save_toast = false;
+    });
+    *rec.runtime.lock() = Some(PipelineRuntime { cmd_tx, stop_flag, worker });
+    let (quitting, (over, is_over)) = (Arc::clone(&rec), std::sync::mpsc::channel());
+    thread::spawn(move || {
+        quitting.shutdown();
+        let _ = over.send(());
+    });
+    is_over.recv_timeout(Duration::from_secs(5)).expect("LumaClip does not come to an end");
+    assert!(!rec.config.read().show_save_toast);
+}
+
 /// Regression: the spill file is the only copy of a manual recording and used to be deleted
 /// before the mux result was even looked at.
 #[test]
