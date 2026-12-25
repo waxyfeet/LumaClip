@@ -75,6 +75,22 @@ fn a_recording_whose_picture_changes_becomes_two_clips() {
     assert!(!spill.exists() && !spill_progress_path(&spill).exists());
 }
 
+/// A clock in the past: to it, the clips that are there are all from the future.
+#[test]
+fn a_clip_saved_with_a_clock_in_the_past_is_dated_like_the_newest_one() {
+    let (root, paths, cfg) = temp_paths("clock");
+    let _cleanup = RemoveFolder(root.clone());
+    stop_and_save(&root.join("manual_before.luma"), [tiny_gop(0)], &cfg, &paths);
+    let before = all_clips(&paths).remove(0);
+    let newest = Utc::now() + chrono::Duration::days(1_800);
+    let catalog = ClipCatalog::open(&paths.db_file).unwrap();
+    catalog.insert_clip(&ClipRecord { created_at: newest, ..before.clone() }).unwrap();
+
+    stop_and_save(&root.join("manual_after.luma"), [tiny_gop(0)], &cfg, &paths);
+    let saved = all_clips(&paths).into_iter().find(|clip| clip.id != before.id).unwrap();
+    assert!(saved.recorded_at.unwrap() > newest && saved.created_at >= saved.recorded_at.unwrap());
+}
+
 #[test]
 fn when_a_later_part_fails_the_clips_before_it_stay_and_are_named() {
     let (root, paths, cfg) = temp_paths("second_part");

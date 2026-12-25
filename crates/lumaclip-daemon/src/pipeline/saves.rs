@@ -562,7 +562,7 @@ impl<'a> NewClip<'a> {
         // Everybody waits for the library while it is written to, so not at the pace of a
         // thread that lets everything else go first.
         without_delay(|| {
-            add_clip_to_library(&paths.db_file, &record.id, |catalog| catalog.insert_clip(&record))
+            add_clip_to_library(&paths.db_file, &record.id, |catalog| catalog.insert_new_clip(&record))
         })?;
         // Where the time went: reading the footage back, writing the file, the drive confirming
         // it, the file getting its name (slow only when a scanner holds the new file), the
