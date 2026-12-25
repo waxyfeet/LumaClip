@@ -17,7 +17,7 @@
 
 use crate::ffmpeg;
 use crate::mp4_index::{Frame, Mp4Index};
-use crate::{flush_to_drive, Route, GOP_SECS, PART_UNREADABLE};
+use crate::{drive, Route, GOP_SECS, PART_UNREADABLE};
 use anyhow::{anyhow, Context, Result};
 use lumaclip_core::ClipCodec;
 use serde::{Deserialize, Serialize};
@@ -344,7 +344,7 @@ where
     let result = shrink(req, cancel, on_progress, &mut temp_files);
     // The file that was kept has been moved to its place by now; everything else goes.
     for temp in &temp_files {
-        let _ = std::fs::remove_file(temp);
+        drive::remove(temp);
     }
     result
 }
@@ -516,7 +516,7 @@ where
         let best = best_attempt(&attempts, target_video_bytes).unwrap_or(index);
         for (other, (path, _)) in files.iter().enumerate() {
             if other != best {
-                let _ = std::fs::remove_file(path);
+                drive::remove(path);
             }
         }
         next = next_attempt(&attempts, target_video_bytes, duration_secs);
@@ -585,7 +585,7 @@ where
             ));
         }
     }
-    flush_to_drive(best_file)?;
+    drive::flush(best_file)?;
     // The checks above take a moment, and the caller is about to replace the recording: a
     // cancel that arrived since the last encode still counts.
     if cancel.load(Ordering::Relaxed) {
@@ -594,8 +594,7 @@ where
     if req.output_path.exists() {
         return Err(anyhow!("{} is in the way", req.output_path.display()));
     }
-    std::fs::rename(best_file, &req.output_path)
-        .with_context(|| format!("Could not move the shrunk copy to {}", req.output_path.display()))?;
+    drive::rename(best_file, &req.output_path).map_err(drive::not_finished)?;
     on_progress(1.0);
 
     let off_by = file_size_bytes as f64 / asked_for.max(1) as f64;

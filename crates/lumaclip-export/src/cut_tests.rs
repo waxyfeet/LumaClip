@@ -457,6 +457,58 @@ fn a_recording_that_ends_too_soon_is_an_error_and_leaves_nothing_behind() {
     }
 }
 
+/// An export while another program opens the new file as soon as FFmpeg is through with it,
+/// and keeps it for a moment or until the export has ended. `share` is what others may do
+/// with the file meanwhile: 1 read it, 2 write to it, 4 delete it.
+fn run_looked_at(req: &ExportRequest, share: u32, for_a_moment: bool) -> Result<ExportResult> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let file = temp_mp4_path(&req.output_path);
+    let mut kept = None;
+    let mut looked_at = false;
+    // The export waits while it reports, so the other program always comes first.
+    let result = run_export(req, |_| {
+        let since = Instant::now();
+        while !looked_at {
+            // Refused for as long as FFmpeg writes to it, unless others may write to it too.
+            match std::fs::OpenOptions::new().read(true).share_mode(share).open(&file) {
+                Ok(held) if for_a_moment => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        drop(held);
+                    });
+                    looked_at = true;
+                }
+                Ok(held) => {
+                    kept = Some(held);
+                    looked_at = true;
+                }
+                Err(e) => assert!(since.elapsed().as_secs() < 30, "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    assert!(looked_at);
+    drop(kept);
+    result
+}
+
+#[test]
+fn a_new_file_that_another_program_looks_at_is_kept_all_the_same() {
+    let Some(bench) = Bench::new("looked_at") else { return };
+    let clip = bench.clip("clip.mp4", 14, 1, "");
+    let req = bench.request(&clip, "cut.mp4", (1_000, 9_000), 1);
+    for share in [1, 1 | 2] {
+        assert_eq!(run_looked_at(&req, share, true).unwrap().duration_ms, 8_000, "{share}");
+        bench.holds_only(&["clip.mp4", "cut.mp4"]);
+        std::fs::remove_file(&req.output_path).unwrap();
+    }
+    // One that does not let go of it: the reason in plain words, and no unfinished file.
+    let err = run_looked_at(&req, 1 | 4, false).unwrap_err();
+    assert!(err.to_string().starts_with("Another program has the new file open"), "{err:#}");
+    bench.holds_only(&["clip.mp4"]);
+}
+
 #[test]
 fn a_part_that_cannot_be_read_from_the_drive_is_an_error() {
     use std::os::windows::io::AsRawHandle;

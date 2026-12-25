@@ -5,6 +5,7 @@ pub mod ffmpeg;
 mod cut_tests;
 #[cfg(test)]
 mod picture_tests;
+mod drive;
 mod mp4_index;
 mod pictures;
 mod process;
@@ -423,7 +424,7 @@ where
     let tmp_output = temp_mp4_path(&req.output_path);
     let result = export_through(req, &tmp_output, cancel, &mut on_progress);
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_output);
+        drive::remove(&tmp_output);
     }
     result
 }
@@ -541,6 +542,8 @@ where
 
     // Runs FFmpeg once and returns the command line that wrote the file.
     let mut encode = |route: Route, discord_kbps: Option<u32>| -> Result<Vec<String>> {
+        // From the try before this one, which another program may be looking at by now.
+        drive::remove(tmp_output);
         let mut args = route.options();
         args.extend(build_export_args_for_segments(
             req,
@@ -630,7 +633,7 @@ where
             return Err(anyhow!(PART_UNREADABLE));
         }
     }
-    flush_to_drive(tmp_output)?;
+    drive::flush(tmp_output)?;
 
     // Checking and flushing take a moment, and the caller may be about to replace the
     // recording: a cancel that arrived since the last encode still counts.
@@ -722,7 +725,7 @@ impl Route {
         let encoder_says =
             |text: &str| said.lines().any(|line| line.contains("nvenc") && line.contains(text));
         if has("No space left on device") || has("not enough space on the disk") {
-            Some("The drive is full. Free some space and try again. The clip is as it was.")
+            Some(drive::FULL)
         } else if has("Error during demuxing")
             || has("corrupt input packet")
             // The card's decoder can refuse what the processor's reads.
@@ -732,7 +735,7 @@ impl Route {
         } else if has("Permission denied") {
             Some("Windows did not let LumaClip open a file it needs. Close other programs that use this clip, and check that the folder for the new file is not read-only.")
         } else if has("No such file or directory") {
-            Some("The clip, or the folder for the new file, is no longer there.")
+            Some(drive::GONE)
         } else if ["No capable devices found", "unsupported device", "incompatible client key", "Cannot load", "driver", "Driver"]
             .iter()
             .any(|text| encoder_says(text))
@@ -903,16 +906,6 @@ fn file_len(path: &Path) -> Result<u64> {
         return Err(anyhow!("The new file came out empty, so it was not kept."));
     }
     Ok(len)
-}
-
-/// Waits until a file is on the drive and not only in Windows' memory: a power cut would
-/// otherwise leave neither it nor what it replaced.
-fn flush_to_drive(path: &Path) -> Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("Could not finish writing {}", path.display()))
 }
 
 fn temp_mp4_path(dest: &Path) -> PathBuf {
@@ -1788,10 +1781,10 @@ fn copied_sound_filter(secs: f64) -> String {
 
 /// Replaces `dest` with `replacement` without ever leaving `dest` missing.
 ///
-/// A plain rename-over is tried first (atomic on NTFS). If that is refused, the original is
-/// parked next to itself, the replacement is moved in, and the parked original is restored
-/// should that second step fail. On any error `dest` still holds its original content and
-/// `replacement` is left in place for the caller to clean up.
+/// A plain rename-over is tried first (atomic on NTFS), for up to a second. If that is
+/// refused, the original is parked next to itself, the replacement is moved in, and the parked
+/// original is restored should that second step fail. On any error `dest` still holds its
+/// original content and `replacement` is left in place for the caller to clean up.
 pub fn replace_file_with_rollback(replacement: &Path, dest: &Path) -> Result<()> {
     if !replacement.is_file() {
         return Err(anyhow!(
@@ -1799,46 +1792,45 @@ pub fn replace_file_with_rollback(replacement: &Path, dest: &Path) -> Result<()>
             replacement.display()
         ));
     }
-    flush_to_drive(replacement)?;
-    if !dest.exists() {
-        return std::fs::rename(replacement, dest)
-            .with_context(|| format!("Failed to move file into place: {}", dest.display()));
-    }
-    let direct_err = match std::fs::rename(replacement, dest) {
+    drive::flush(replacement)?;
+    let direct_err = match drive::rename(replacement, dest) {
         Ok(()) => return Ok(()),
+        Err(e) if !dest.exists() => return Err(drive::not_finished(e)),
         Err(e) => e,
     };
 
     let mut parked = dest.as_os_str().to_owned();
     parked.push(".lumaclip-old");
     let parked = PathBuf::from(parked);
-    let _ = std::fs::remove_file(&parked);
-    std::fs::rename(dest, &parked).with_context(|| {
-        format!(
-            "Failed to replace {} (is it open in another program?): {direct_err}",
-            dest.display()
-        )
+    drive::remove(&parked);
+    drive::rename(dest, &parked).map_err(|e| {
+        tracing::warn!("'{}' was not replaced: {direct_err}", dest.display());
+        match drive::is_in_use(&e) {
+            true => anyhow::Error::new(e).context("Another program has this clip open, so it was not replaced. Close that program and try again. The clip is as it was."),
+            false => drive::not_finished(e),
+        }
     })?;
+    // Tried once: it had its second above, and until this is done there is no clip here.
     if let Err(e) = std::fs::rename(replacement, dest) {
         // Put the original back so the clip is never lost.
-        let restore = std::fs::rename(&parked, dest);
-        return Err(match restore {
-            Ok(()) => anyhow!("Failed to move the new file into place ({e}); the original was restored"),
+        return Err(match drive::rename(&parked, dest) {
+            Ok(()) => drive::not_finished(e),
             Err(restore_err) => anyhow!(
-                "Failed to move the new file into place ({e}) and could not restore the original ({restore_err}); it is preserved at {}",
+                "The new file could not be moved into place ({e}), and the clip could not be put back ({restore_err}). Nothing is lost: the clip is now called {}",
                 parked.display()
             ),
         });
     }
-    let _ = std::fs::remove_file(&parked);
+    drive::remove(&parked);
     Ok(())
 }
 
 pub fn delete_original_after_trim(original: &Path) -> Result<()> {
-    if original.exists() {
-        std::fs::remove_file(original)?;
+    match drive::patiently(|| std::fs::remove_file(original)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::Error::new(e)
+            .context("The new clip is saved, but the old one could not be deleted. Another program may have it open.")),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2819,6 +2811,24 @@ mod tests {
         let fresh_dest = dir.join("new.mp4");
         replace_file_with_rollback(&tmp, &fresh_dest).unwrap();
         assert_eq!(std::fs::read(&fresh_dest).unwrap(), b"fresh");
+
+        // A clip that a player has open stays as it is.
+        std::fs::write(&tmp, b"newer").unwrap();
+        let player = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(&dest).unwrap()
+        };
+        let err = replace_file_with_rollback(&tmp, &dest).unwrap_err();
+        assert!(err.to_string().starts_with("Another program has this clip open"), "{err:#}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"trimmed");
+        assert!(!dir.join("clip.mp4.lumaclip-old").exists());
+        assert!(delete_original_after_trim(&dest).unwrap_err().to_string().contains("could not be deleted"));
+        drop(player);
+        replace_file_with_rollback(&tmp, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
+        delete_original_after_trim(&dest).unwrap();
+        delete_original_after_trim(&dest).unwrap();
+        assert!(!dest.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

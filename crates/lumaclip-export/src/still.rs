@@ -17,6 +17,7 @@
 //!
 //! Both files are written by the imaging component that ships with Windows (WIC).
 
+use crate::drive;
 use crate::tonemap::{contrast_curve, ToneMapAlgorithm, ToneMapParams};
 use anyhow::{anyhow, bail, Context, Result};
 use lumaclip_core::{RawFrame, RawPixelFormat};
@@ -672,11 +673,11 @@ fn write_image(path: &Path, spec: &ImageSpec<'_>) -> Result<u64> {
     let tmp = temp_sibling(path);
     let encoded = encode_to(&tmp, spec, stride);
     if let Err(e) = encoded {
-        let _ = std::fs::remove_file(&tmp);
+        drive::remove(&tmp);
         return Err(e.context(format!("could not write '{}'", path.display())));
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = drive::rename(&tmp, path) {
+        drive::remove(&tmp);
         return Err(anyhow!(e).context(format!("could not write '{}'", path.display())));
     }
     Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))

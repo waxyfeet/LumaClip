@@ -8,7 +8,7 @@ use crate::ffmpeg::{
 };
 use crate::mp4_index::{Frame, Mp4Index, Track};
 use crate::tonemap::{ToneMapParams, LOOK_NATURAL};
-use crate::Route;
+use crate::{drive, Route};
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,7 +91,7 @@ fn write_webp(input: &[&str], steps: &str, dest: &Path, ffmpeg_override: Option<
     })
     .and_then(|()| finalize_tmp_file(&tmp, dest));
     if made.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        drive::remove(&tmp);
     }
     made.context("The picture for the Library could not be made")
 }
@@ -296,7 +296,7 @@ fn make_together(
     for (n, file) in files.iter().enumerate() {
         let tmp = tmp(&(n + 1).to_string());
         if !all_there || finalize_tmp_file(&tmp, file).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            drive::remove(&tmp);
         }
     }
     made?;
@@ -319,7 +319,7 @@ fn make_one_by_one(ffmpeg: &Path, clip: &Path, shots: &[StripShot], steps: &str)
             args
         });
         if made.and_then(|()| finalize_tmp_file(&tmp, &shot.file)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            drive::remove(&tmp);
         }
     };
     std::thread::scope(|s| {
@@ -366,7 +366,7 @@ pub fn render_sdr_still(
     })
     .and_then(|()| finalize_tmp_file(&tmp, jpeg));
     if made.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        drive::remove(&tmp);
     }
     made
 }
@@ -398,8 +398,8 @@ pub fn grab_still_frame_to_clipboard(
         let bmp_bytes = std::fs::read(&bmp).context("The picture is missing")?;
         copy_png_and_dib_to_clipboard(&png_bytes, &bmp_bytes)
     });
-    let _ = std::fs::remove_file(&png);
-    let _ = std::fs::remove_file(&bmp);
+    drive::remove(&png);
+    drive::remove(&bmp);
     copied
 }
 
