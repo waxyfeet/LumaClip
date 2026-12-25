@@ -332,7 +332,7 @@ unsafe extern "system" fn tray_wnd_proc(
     }
     let ctx = &*ctx_ptr;
 
-    if ctx.finishing.get() && wants_something(ctx, msg, lparam) {
+    if ctx.finishing.get() && wants_something(ctx.open_window, msg, lparam) {
         say_that_it_finishes(ctx);
         return LRESULT(0);
     }
@@ -411,13 +411,16 @@ unsafe extern "system" fn tray_wnd_proc(
     LRESULT(0)
 }
 
-/// The menu or LumaClip's window. A second start asks for the window as well.
-fn wants_something(ctx: &TrayContext, msg: u32, lparam: LPARAM) -> bool {
-    const CLICKS: [u32; 4] = [WM_RBUTTONUP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_LBUTTONDBLCLK];
+/// The menu or LumaClip's window. A second start asks for the window as well, with the
+/// message `open_window`.
+fn wants_something(open_window: u32, msg: u32, lparam: LPARAM) -> bool {
+    use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+    const CLICKS: [u32; 5] =
+        [WM_RBUTTONUP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_LBUTTONDBLCLK, NIN_BALLOONUSERCLICK];
     match msg {
         WM_APP_ICON => CLICKS.contains(&(lparam.0 as u32)),
         WM_COMMAND => true,
-        _ => msg != 0 && msg == ctx.open_window,
+        _ => msg != 0 && msg == open_window,
     }
 }
 
@@ -838,6 +841,21 @@ mod tests {
             assert_eq!(answer_while(work).unwrap(), (true, true));
             DestroyWindow(window).unwrap();
         }
+    }
+
+    /// The window would be gone again at once, and it would bring the keys back.
+    #[test]
+    fn nothing_opens_the_window_while_lumaclip_finishes() {
+        use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+        const OPEN_WINDOW: u32 = 0xC123;
+        let is_answered = |msg, lparam: u32| wants_something(OPEN_WINDOW, msg, LPARAM(lparam as isize));
+        for click in [WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_CONTEXTMENU, NIN_BALLOONUSERCLICK] {
+            assert!(is_answered(WM_APP_ICON, click), "{click}");
+        }
+        assert!(is_answered(WM_COMMAND, 0) && is_answered(OPEN_WINDOW, 0));
+        // The tooltip, signing out and everything else go on as always.
+        assert!(!is_answered(WM_APP_ICON, WM_MOUSEMOVE) && !is_answered(WM_ENDSESSION, 0));
+        assert!(!wants_something(0, 0, LPARAM(0)), "a message that Windows did not register");
     }
 
     #[test]
