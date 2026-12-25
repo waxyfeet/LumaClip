@@ -112,6 +112,20 @@ fn replace_files(
     make_way(computer, &folders, !cfg.portable_test, front, closed)?;
 
     front.progress(80, "Putting the new files in place...");
+    front.swapping(true);
+    let swapped = swap_files(cfg, paths, &new, size, computer);
+    front.swapping(false);
+    swapped
+}
+
+/// Every failure in here puts the old files back.
+fn swap_files(
+    cfg: &InstallConfig,
+    paths: &InstallPaths,
+    new: &NewFiles,
+    size: u64,
+    computer: &dyn Computer,
+) -> Result<()> {
     mend_interrupted_setup(&paths.install_dir)?;
     let mut old = own_files(&paths.install_dir);
     for name in new.names() {
@@ -121,7 +135,7 @@ fn replace_files(
         }
     }
     let mut aside = SetAside::new(&paths.install_dir, &old)?;
-    aside.bring_in(&new)?;
+    aside.bring_in(new)?;
     // Part of this step: without the entry in Settings > Apps nobody could remove LumaClip.
     if !cfg.portable_test {
         computer.register(&build_uninstall_entry(paths, size))?;

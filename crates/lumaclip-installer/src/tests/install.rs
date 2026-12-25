@@ -487,6 +487,20 @@ fn a_setup_that_was_cut_off_is_mended_by_the_next_one() {
     assert!(!names_in(&dir).iter().any(|name| name.starts_with(".setup")));
 }
 
+/// The window does not let Windows end setup in between.
+#[test]
+fn setup_says_from_when_to_when_it_must_not_be_cut_off() {
+    for (fails, after) in [(false, "new"), (true, "old")] {
+        let mut world = World::new("swap");
+        let dir = world.dir.join("LumaClip");
+        world.put_old_lumaclip_in(&dir);
+        world.front.watched = dir.join(APP_EXE_NAME);
+        world.computer.registering_fails.set(fails);
+        assert_eq!(world.install(&dir).is_err(), fails);
+        assert_eq!(world.front.swaps, [(true, program("old")), (false, program(after))]);
+    }
+}
+
 /// The old files are only deleted after the new ones are in place. Being cut off there must
 /// not bring them back.
 #[test]

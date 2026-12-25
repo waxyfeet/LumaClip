@@ -142,6 +142,28 @@ fn an_answer_counts_only_for_the_question_it_was_given_to() {
     assert_eq!(front.busy(Busy::Saving, second), Answer::Cancel);
 }
 
+/// Windows ends setup as soon as the window has answered that the user may sign out.
+#[test]
+fn a_sign_out_waits_for_the_files_and_then_no_swap_begins() {
+    let window = hidden_window(install_task());
+    let front = || WindowFront { hwnd: 0, shared: window.shared.clone() };
+    let mut worker = front();
+    worker.swapping(true);
+    let swap = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        worker.swapping(false);
+    });
+    let answered = window.after_swapping();
+    assert!(!answered.swapping);
+
+    let mut late = front();
+    let late = std::thread::spawn(move || late.swapping(true));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(swap.join().is_ok() && !late.is_finished());
+    drop(answered);
+    late.join().unwrap();
+}
+
 /// Windows shows the icon and the details in Explorer. The manifest keeps it from asking for
 /// more rights and from blurring the window.
 #[test]

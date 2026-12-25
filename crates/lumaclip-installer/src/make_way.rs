@@ -31,6 +31,9 @@ pub(crate) trait Front {
     fn progress(&mut self, percent: u32, text: &str);
     /// Asked ten times a second for as long as it goes on.
     fn busy(&mut self, what: Busy, waited: Duration) -> Answer;
+    /// Says when the old files begin to go out, and when the new ones are in or the old ones are
+    /// back. Setup must not be cut off between the two.
+    fn swapping(&mut self, _now: bool) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

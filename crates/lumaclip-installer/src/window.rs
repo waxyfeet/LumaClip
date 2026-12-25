@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW};
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::{
     CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYPOSTPAINT, NMCUSTOMDRAW, NMHDR,
     NM_CUSTOMDRAW,
@@ -44,8 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDOK, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
     SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_ACTIVATE, WM_APP, WM_CHANGEUISTATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
-    WM_SETICON, WM_USER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_NOTIFY, WM_PAINT,
+    WM_QUERYENDSESSION, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_USER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -173,6 +174,8 @@ struct Shared {
     in_the_way: Option<Busy>,
     /// The user's answer, with the question it was given to.
     answer: Option<(Busy, Answer)>,
+    /// The old files are out and the new ones not all in.
+    swapping: bool,
     result: Option<Result<Vec<String>>>,
 }
 
@@ -218,6 +221,10 @@ impl Front for WindowFront {
             self.post(WM_APP_PROGRESS);
         }
         Answer::Wait
+    }
+
+    fn swapping(&mut self, now: bool) {
+        lock(&self.shared).swapping = now;
     }
 }
 
@@ -610,6 +617,19 @@ impl Window {
             lock(&front.shared).result = Some(result);
             front.post(WM_APP_DONE);
         });
+    }
+
+    /// Waits for the second in which files are being swapped. None are swapped after that for as
+    /// long as the answer is kept.
+    fn after_swapping(&self) -> MutexGuard<'_, Shared> {
+        loop {
+            let shared = lock(&self.shared);
+            if !shared.swapping {
+                return shared;
+            }
+            drop(shared);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn on_progress(&self) {
@@ -1023,6 +1043,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CLOSE => {
             window.cancel_pressed();
+            LRESULT(0)
+        }
+        // The user signs out or shuts the PC down. Windows ends setup right after the second
+        // message, and in the middle of swapping the files that would leave no LumaClip that
+        // starts. So the answer to it waits until they are swapped.
+        WM_QUERYENDSESSION => {
+            // Windows shows this if it takes more than a few seconds, and goes on waiting.
+            let _ = ShutdownBlockReasonCreate(hwnd, w!("Putting LumaClip's files in place"));
+            LRESULT(1)
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            let _nothing_begins = window.after_swapping();
+            std::process::exit(0)
+        }
+        WM_ENDSESSION => {
+            let _ = ShutdownBlockReasonDestroy(hwnd); // the user stays after all
             LRESULT(0)
         }
         WM_DESTROY => {

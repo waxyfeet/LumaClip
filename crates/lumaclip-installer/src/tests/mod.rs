@@ -356,6 +356,9 @@ impl Computer for StandIn {
 struct User {
     answers: Option<(Duration, Answer)>,
     was_asked: Vec<Busy>,
+    /// A program file, and what was in it when files began to be swapped and when that was done.
+    watched: PathBuf,
+    swaps: Vec<(bool, Vec<u8>)>,
 }
 
 impl Front for User {
@@ -372,6 +375,10 @@ impl Front for User {
             Some((after, answer)) if waited >= after => answer,
             _ => Answer::Wait,
         }
+    }
+
+    fn swapping(&mut self, now: bool) {
+        self.swaps.push((now, fs::read(&self.watched).unwrap_or_default()));
     }
 }
 
@@ -404,7 +411,8 @@ impl World {
             local: Some(dir.join("Local")),
         };
         write_setup(&dir.join("LumaClipSetup.exe"), &PAYLOAD.map(|name| (name, program("new"))));
-        let front = User { answers: None, was_asked: Vec::new() };
+        let front =
+            User { answers: None, was_asked: Vec::new(), watched: PathBuf::new(), swaps: Vec::new() };
         Self { dir, computer: StandIn::default(), folders, front }
     }
 
