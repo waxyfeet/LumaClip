@@ -44,10 +44,6 @@ pub enum RecorderEventPayload {
         game_name: String,
         is_hdr: bool,
     },
-    ScreenshotThumbnailReady {
-        screenshot_id: String,
-        thumbnail_path: String,
-    },
     MarkerDropped {
         label: String,
     },
@@ -147,9 +143,6 @@ fn tell_window(app: &AppHandle, event: DaemonUiEvent) {
         DaemonUiEvent::SaveEnded { save_id, clip_id } => Out::SaveEnded { save_id, clip_id },
         DaemonUiEvent::ScreenshotSaved { screenshot_id, file_path, game_name, is_hdr } => {
             Out::ScreenshotSaved { screenshot_id, file_path, game_name, is_hdr }
-        }
-        DaemonUiEvent::ScreenshotThumbnailReady { screenshot_id, thumbnail_path } => {
-            Out::ScreenshotThumbnailReady { screenshot_id, thumbnail_path }
         }
         DaemonUiEvent::ThumbnailReady { clip_id, thumbnail_path } => Out::ThumbnailReady { clip_id, thumbnail_path },
         DaemonUiEvent::MarkerDropped { label } => Out::MarkerDropped { label },

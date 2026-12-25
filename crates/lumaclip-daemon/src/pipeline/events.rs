@@ -50,10 +50,6 @@ pub enum DaemonUiEvent {
         game_name: String,
         is_hdr: bool,
     },
-    ScreenshotThumbnailReady {
-        screenshot_id: String,
-        thumbnail_path: String,
-    },
     MarkerDropped {
         label: String,
     },

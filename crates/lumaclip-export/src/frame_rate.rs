@@ -136,10 +136,13 @@ pub(crate) fn to_state(video: &Track, kept: &[(f64, f64)], recorded_fps: u32) ->
 /// For an encode of the whole track in which every picture has to keep its time, so that no
 /// other rate can be stated: what a ceiling is multiplied by to mean the same nevertheless.
 /// That does nothing for a guess of 90,000, where there is no telling what an encoder does.
-pub(crate) fn ceiling_factor(video: &Track, recorded_fps: u32) -> f64 {
+/// `recorded_fps` may be left out: then only what is in the file counts.
+pub(crate) fn ceiling_factor(video: &Track, recorded_fps: Option<u32>) -> f64 {
     let whole = [(f64::NEG_INFINITY, f64::INFINITY)];
-    let factor = match (&video.beginning.guesses()[..], video.usual_fps(&whole)) {
-        (&[guess], Some(usual)) if !is_right(video, &whole, recorded_fps, 1.0) => guess / usual,
+    let Some(usual) = video.usual_fps(&whole) else { return 1.0 };
+    let recorded_fps = recorded_fps.unwrap_or(usual.round() as u32);
+    let factor = match video.beginning.guesses()[..] {
+        [guess] if !is_right(video, &whole, recorded_fps, 1.0) => guess / usual,
         _ => 1.0,
     };
     if factor < 5.0 { factor } else { 1.0 }

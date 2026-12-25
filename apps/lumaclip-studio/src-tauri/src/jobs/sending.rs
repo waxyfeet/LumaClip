@@ -66,8 +66,6 @@ impl Made {
             limit_mb: self.limit_mb,
             use_av1,
             tonemap: part.tone,
-            // Not before all of them are there, and under its real name.
-            copy_to_clipboard: false,
         };
         let done = self.desk.export(&self.desk.request(&clip, &part, file.path(), mode), on, share)?;
         let size = self.desk.facts(file.path()).map(|facts| (facts.width, facts.height));

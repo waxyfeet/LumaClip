@@ -360,7 +360,6 @@ export type RecorderUiEvent =
       game_name: string;
       is_hdr: boolean;
     }
-  | { kind: "screenshot_thumbnail_ready"; screenshot_id: string; thumbnail_path: string }
   | { kind: "marker_dropped"; label: string }
   | { kind: "manual_record_toggled"; recording: boolean }
   | { kind: "replay_toggled"; enabled: boolean }

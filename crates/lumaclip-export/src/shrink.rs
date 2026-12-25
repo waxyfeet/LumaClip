@@ -438,7 +438,7 @@ where
         .round()
         .max(300.0) as u32;
 
-    let ceiling_factor = frame_rate::ceiling_factor(&source.video, req.src_fps);
+    let ceiling_factor = frame_rate::ceiling_factor(&source.video, Some(req.src_fps));
 
     let unreadable_copy =
         || anyhow!("Could not read the shrunk copy back; the recording was not changed");

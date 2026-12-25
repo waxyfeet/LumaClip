@@ -74,7 +74,7 @@ fn every_version_file_names_the_same_version() {
 fn a_library_clip_made_by_an_export_gets_the_codec_of_the_encoder_that_wrote_it() {
     let export = |encoder: Option<&str>| {
         let mut exp: ExportResult = serde_json::from_str(
-            r#"{"output_path":"a.mp4","file_size_bytes":1,"copied_to_clipboard":false}"#,
+            r#"{"output_path":"a.mp4","file_size_bytes":1}"#,
         )
         .unwrap();
         exp.video_encoder = encoder.map(str::to_string);

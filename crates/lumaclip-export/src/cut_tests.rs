@@ -405,7 +405,6 @@ fn a_trim_that_is_encoded_again_has_the_same_pictures_at_the_same_times() {
         limit_mb: 10,
         use_av1: false,
         tonemap: ToneMapParams::default(),
-        copy_to_clipboard: false,
     };
     for (name, mode) in [("sdr", sdr(false)), ("av1", sdr(true)), ("discord", discord)] {
         for (first, last) in [(181, 260), (199, 300), (250, 400), (437, 560)] {
@@ -542,8 +541,10 @@ fn what_ffmpeg_takes_for_the_frame_rate_is_known_beforehand() {
         assert!(guesses.iter().any(|guess| (guess / fps - 1.0).abs() < 0.001), "{times}: {guesses:?}");
         // A shrink keeps the times, so its ceiling makes up for a rate that is twice too high.
         let twice = guesses == [2.0 * set_to as f64];
-        let factor = frame_rate::ceiling_factor(&video, set_to);
-        assert!((factor - if twice { 2.0 } else { 1.0 }).abs() < 0.01, "{times}: {factor}");
+        for known in [Some(set_to), None] {
+            let factor = frame_rate::ceiling_factor(&video, known);
+            assert!((factor - if twice { 2.0 } else { 1.0 }).abs() < 0.01, "{times}: {factor}");
+        }
     }
 }
 
@@ -553,7 +554,7 @@ fn an_encoder_is_told_how_many_pictures_a_second_it_gets() {
     bench.encoder = NO_RATE;
     let tonemap = ToneMapParams::default();
     let sdr = ExportMode::GpuToneMapSdr { tonemap, use_av1: false };
-    let discord = ExportMode::DiscordAutoFit { limit_mb: 10, use_av1: false, tonemap, copy_to_clipboard: false };
+    let discord = ExportMode::DiscordAutoFit { limit_mb: 10, use_av1: false, tonemap };
     for &(times, fps, _) in TIMES {
         let clip = clip_with_times(&bench, times);
         let mut req = bench.request(&clip, "copy.mp4", (100, 1_400), 1);
@@ -621,7 +622,7 @@ fn a_copy_is_as_large_whatever_times_its_pictures_have() {
         [
             ExportMode::LosslessHdr,
             ExportMode::GpuToneMapSdr { tonemap, use_av1: false },
-            ExportMode::DiscordAutoFit { limit_mb: 5, use_av1: false, tonemap, copy_to_clipboard: false },
+            ExportMode::DiscordAutoFit { limit_mb: 5, use_av1: false, tonemap },
         ]
         .map(|mode| {
             let mut req = bench.request(&clip, "copy.mp4", (0, 3_900), 1);

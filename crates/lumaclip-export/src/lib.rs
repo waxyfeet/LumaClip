@@ -23,7 +23,7 @@ pub use ffmpeg::{
     AudioTrackPreview,
 };
 pub use pictures::{
-    generate_filmstrip_frames, generate_filmstrip_part, generate_image_thumbnail,
+    generate_filmstrip_frames, generate_filmstrip_part,
     generate_tonemapped_thumbnail, grab_still_frame_to_clipboard, render_sdr_still,
     try_load_cached_filmstrip_frames, StripFrame,
 };
@@ -200,12 +200,11 @@ pub enum ExportMode {
         tonemap: ToneMapParams,
         use_av1: bool,
     },
-    /// Smart BPP-aware size-fitter for any limit in MB + optional auto-clipboard `CF_HDROP`.
+    /// As good as fits into a limit in MB.
     DiscordAutoFit {
         limit_mb: u32,
         use_av1: bool,
         tonemap: ToneMapParams,
-        copy_to_clipboard: bool,
     },
 }
 
@@ -276,7 +275,6 @@ pub struct ExportRequest {
 pub struct ExportResult {
     pub output_path: PathBuf,
     pub file_size_bytes: u64,
-    pub copied_to_clipboard: bool,
     /// Real duration of the written file, read back from it.
     #[serde(default)]
     pub duration_ms: u64,
@@ -298,14 +296,10 @@ pub struct ExportResult {
     pub video_stream_copied: bool,
     /// `true` when an HDR clip was tone-mapped by the CPU (`zscale`) fallback because the
     /// first attempt, with the GPU tone-mapper (`libplacebo`), failed. The two do not use the
-    /// same curves, so the picture differs from a GPU export of the same clip; the user is
-    /// told (see [`Self::tonemap_fallback_notice`]).
+    /// same curves, so the picture differs from a GPU export of the same clip, and the user
+    /// is told.
     #[serde(default)]
     pub tonemap_cpu_fallback: bool,
-    /// Why the first attempt failed, as far as FFmpeg's output tells. `None` without a
-    /// fallback.
-    #[serde(default)]
-    pub tonemap_fallback_cause: Option<TonemapFallbackCause>,
     /// The FFmpeg video encoder that wrote the file (`h264_nvenc`, `hevc_nvenc`,
     /// `av1_nvenc`), or `copy` when the video stream was copied.
     #[serde(default)]
@@ -318,44 +312,6 @@ fn video_encoder_of(args: &[String]) -> Option<String> {
     args.get(flag + 1).cloned()
 }
 
-/// Why an HDR -> SDR export ended up on the CPU tone-mapper. Only what FFmpeg's output
-/// says for certain is told apart: whether a failure will repeat cannot be read from it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TonemapFallbackCause {
-    /// FFmpeg reported that it has no `libplacebo` filter: this FFmpeg build cannot
-    /// tone-map on the GPU at all.
-    FilterMissing,
-    /// The attempt with the GPU tone-mapper failed in some other way: the graphics driver,
-    /// video memory in use by a game, the encoder, or anything else.
-    AttemptFailed,
-}
-
-/// Shown when the attempt with the GPU tone-mapper failed and the CPU one was used. Also
-/// the text for results saved before the cause was recorded.
-pub const TONEMAP_CPU_FALLBACK_NOTICE: &str = "The export with the GPU tone-mapper failed, so this clip was tone-mapped on the CPU instead. It uses a different tone curve, so brightness and colour can differ from a GPU export of the same clip. If this was a one-off (for example a game was using all the video memory), exporting again gives the normal result; if it happens every time, GPU tone-mapping does not work with this PC's graphics driver.";
-
-/// Shown when the FFmpeg in use has no GPU tone-mapper.
-pub const TONEMAP_FILTER_MISSING_NOTICE: &str = "The FFmpeg that LumaClip is using has no GPU tone-mapper (the libplacebo filter), so this clip was tone-mapped on the CPU instead. It uses a different tone curve, so brightness and colour can differ from an export made with an FFmpeg that has it.";
-
-/// Reads the cause of a failed GPU tone-map attempt out of FFmpeg's error output.
-fn classify_tonemap_failure(error_text: &str) -> TonemapFallbackCause {
-    // FFmpeg: "[AVFilterGraph @ 0x...] No such filter: 'libplacebo'". Both on one line,
-    // so that a file path which happens to contain the word decides nothing. An FFmpeg
-    // without Vulkan altogether says "Invalid device specification "vulkan=...": unknown
-    // device type".
-    let filter_missing = error_text.lines().any(|line| {
-        let line = line.to_ascii_lowercase();
-        line.contains("no such filter") && line.contains("libplacebo")
-            || line.contains("unknown device type") && line.contains("vulkan")
-    });
-    if filter_missing {
-        TonemapFallbackCause::FilterMissing
-    } else {
-        TonemapFallbackCause::AttemptFailed
-    }
-}
-
 /// Whether the finished export was tone-mapped by the CPU fallback: the source is HDR, the
 /// output is SDR, and the GPU tone-mapper is not what produced it.
 fn tonemap_fell_back_to_cpu(src_is_hdr: bool, mode: &ExportMode, used_libplacebo: bool) -> bool {
@@ -363,17 +319,6 @@ fn tonemap_fell_back_to_cpu(src_is_hdr: bool, mode: &ExportMode, used_libplacebo
 }
 
 impl ExportResult {
-    /// What to tell the user about a CPU tone-map fallback, if there was one.
-    pub fn tonemap_fallback_notice(&self) -> Option<&'static str> {
-        if !self.tonemap_cpu_fallback {
-            return None;
-        }
-        Some(match self.tonemap_fallback_cause {
-            Some(TonemapFallbackCause::FilterMissing) => TONEMAP_FILTER_MISSING_NOTICE,
-            Some(TonemapFallbackCause::AttemptFailed) | None => TONEMAP_CPU_FALLBACK_NOTICE,
-        })
-    }
-
     /// Maps a timestamp of the source clip to its position in the exported file, or `None`
     /// when that moment was trimmed or snipped out.
     pub fn map_source_ms(&self, source_ms: u64) -> Option<u64> {
@@ -515,13 +460,8 @@ where
     let effective_dur_secs = (total_kept_secs / speed as f64).max(0.1);
     let video_stream_copied = matches!(req.mode, ExportMode::LosslessHdr) && !needs_video_reencode;
 
-    let (copied_to_clipboard_requested, discord_fit_limit_mb, discord_plan) = match &req.mode {
-        ExportMode::DiscordAutoFit {
-            limit_mb,
-            use_av1,
-            copy_to_clipboard,
-            ..
-        } => {
+    let (discord_fit_limit_mb, discord_plan) = match &req.mode {
+        ExportMode::DiscordAutoFit { limit_mb, use_av1, .. } => {
             let plan = compute_discord_fit_plan(
                 *limit_mb,
                 effective_dur_secs,
@@ -537,9 +477,9 @@ where
                     format_secs_for_humans(plan.max_fit_duration_secs)
                 ));
             }
-            (*copy_to_clipboard, Some(*limit_mb), Some(plan))
+            (Some(*limit_mb), Some(plan))
         }
-        _ => (false, None, None),
+        _ => (None, None),
     };
 
     // Runs FFmpeg once. Returns the command line that wrote the file, and what was done to
@@ -566,7 +506,6 @@ where
         card_decodes: !video_stream_copied,
         card_tonemaps: req.src_is_hdr && !matches!(req.mode, ExportMode::LosslessHdr),
     };
-    let mut fallback_cause = None;
     let (mut written_by, mut evened) = loop {
         let err = match encode(route, discord_plan.map(|p| p.video_bitrate_kbps)) {
             Ok(done) => break done,
@@ -578,9 +517,6 @@ where
         let Some(next) = route.after(&said) else {
             return Err(route.known_failure(&said).map_or(err, |why| anyhow!(why)));
         };
-        if route.card_tonemaps && !next.card_tonemaps {
-            fallback_cause = Some(classify_tonemap_failure(&said));
-        }
         route = next;
     };
 
@@ -652,19 +588,10 @@ where
     }
     replace_file_with_rollback(tmp_output, &req.output_path)?;
 
-    let mut copied_to_clipboard = copied_to_clipboard_requested;
-    if copied_to_clipboard {
-        if let Err(e) = copy_file_to_clipboard(&req.output_path) {
-            tracing::warn!("Failed to copy exported file to clipboard: {e:#}");
-            copied_to_clipboard = false;
-        }
-    }
-
     on_progress(1.0);
     Ok(ExportResult {
         output_path: req.output_path.clone(),
         file_size_bytes,
-        copied_to_clipboard,
         duration_ms: ((written.ends_at() * 1000.0).round() as u64).max(1),
         kept_segments_ms: segments
             .iter()
@@ -674,7 +601,6 @@ where
         speed,
         video_stream_copied,
         tonemap_cpu_fallback: tonemap_fell_back_to_cpu(req.src_is_hdr, &req.mode, route.card_tonemaps),
-        tonemap_fallback_cause: fallback_cause,
         video_encoder: video_encoder_of(&written_by),
     })
 }
@@ -1848,14 +1774,6 @@ pub fn replace_file_with_rollback(replacement: &Path, dest: &Path) -> Result<()>
     Ok(())
 }
 
-pub fn delete_original_after_trim(original: &Path) -> Result<()> {
-    match drive::patiently(|| std::fs::remove_file(original)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::Error::new(e)
-            .context("The new clip is saved, but the old one could not be deleted. Another program may have it open.")),
-        _ => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1922,13 +1840,6 @@ mod tests {
         // Nothing was tone-mapped: an SDR source, or HDR kept as HDR.
         assert!(!tonemap_fell_back_to_cpu(false, &sdr, false));
         assert!(!tonemap_fell_back_to_cpu(true, &ExportMode::LosslessHdr, false));
-        // An older saved result without the field reads as "no fallback".
-        let old: ExportResult = serde_json::from_str(
-            r#"{"output_path":"a.mp4","file_size_bytes":1,"copied_to_clipboard":false}"#,
-        )
-        .unwrap();
-        assert!(!old.tonemap_cpu_fallback);
-        assert_eq!(old.tonemap_fallback_notice(), None);
     }
 
     #[test]
@@ -1956,55 +1867,6 @@ mod tests {
         assert_eq!(video_encoder_of(&args).as_deref(), Some("copy"));
 
         assert_eq!(video_encoder_of(&["-i".to_string(), "a.mp4".to_string()]), None);
-        // Results saved before the field existed read as "not known".
-        let old: ExportResult = serde_json::from_str(
-            r#"{"output_path":"a.mp4","file_size_bytes":1,"copied_to_clipboard":false}"#,
-        )
-        .unwrap();
-        assert_eq!(old.video_encoder, None);
-    }
-
-    #[test]
-    fn the_fallback_notice_says_the_filter_is_missing_only_when_ffmpeg_says_so() {
-        use TonemapFallbackCause::{AttemptFailed, FilterMissing};
-        assert_eq!(
-            classify_tonemap_failure(
-                "FFmpeg exited with exit code: 1: [AVFilterGraph @ 000001f4] No such filter: 'libplacebo'\nError initializing complex filters."
-            ),
-            FilterMissing
-        );
-        for text in [
-            // The filter exists and failed, a driver problem, the encoder, no output at all.
-            "[Parsed_libplacebo_2 @ 000001] Failed creating VkInstance",
-            "Error initializing filter 'libplacebo' with args 'tonemapping=bt.2390'",
-            "[h264_nvenc @ 0000] OpenEncodeSessionEx failed: out of memory (10): (no details)",
-            "FFmpeg exited with exit code: 0xc0000005: ",
-            // Another filter is missing; a path that contains the word decides nothing.
-            "No such filter: 'zscale'",
-            "D:\\Clips\\libplacebo test\\a.mp4: Permission denied\nNo such filter: 'zscale'",
-        ] {
-            assert_eq!(classify_tonemap_failure(text), AttemptFailed, "{text}");
-        }
-
-        let mut res: ExportResult = serde_json::from_str(
-            r#"{"output_path":"a.mp4","file_size_bytes":1,"copied_to_clipboard":false,"tonemap_cpu_fallback":true}"#,
-        )
-        .unwrap();
-        // A result saved before the cause was recorded gets the text that fits every cause.
-        assert_eq!(res.tonemap_fallback_notice(), Some(TONEMAP_CPU_FALLBACK_NOTICE));
-        res.tonemap_fallback_cause = Some(AttemptFailed);
-        assert_eq!(res.tonemap_fallback_notice(), Some(TONEMAP_CPU_FALLBACK_NOTICE));
-        res.tonemap_fallback_cause = Some(FilterMissing);
-        assert_eq!(res.tonemap_fallback_notice(), Some(TONEMAP_FILTER_MISSING_NOTICE));
-        assert_eq!(serde_json::to_value(FilterMissing).unwrap(), "filter_missing");
-        assert_eq!(serde_json::to_value(AttemptFailed).unwrap(), "attempt_failed");
-        // Neither text claims to know that the tone-mapper is broken on this PC.
-        for notice in [TONEMAP_CPU_FALLBACK_NOTICE, TONEMAP_FILTER_MISSING_NOTICE] {
-            assert!(!notice.contains("did not work on this PC"), "{notice}");
-            assert!(notice.contains("tone-mapped on the CPU"), "{notice}");
-        }
-        res.tonemap_cpu_fallback = false;
-        assert_eq!(res.tonemap_fallback_notice(), None);
     }
 
     #[test]
@@ -2036,7 +1898,6 @@ mod tests {
             limit_mb: 10,
             use_av1: false,
             tonemap: ToneMapParams::default(),
-            copy_to_clipboard: false,
         });
         let args = build_export_args(&req, &req.output_path, 1.0, 10.0, true, Some(5000));
         let joined = args.join(" ");
@@ -2222,7 +2083,6 @@ mod tests {
                 limit_mb: 10,
                 use_av1: false,
                 tonemap: ToneMapParams::default(),
-                copy_to_clipboard: false,
             },
         ];
         for mode in modes {
@@ -2299,7 +2159,6 @@ mod tests {
             limit_mb: 10,
             use_av1: false,
             tonemap: ToneMapParams::default(),
-            copy_to_clipboard: false,
         }));
     }
 
@@ -2849,13 +2708,9 @@ mod tests {
         assert!(err.to_string().starts_with("Another program has this clip open"), "{err:#}");
         assert_eq!(std::fs::read(&dest).unwrap(), b"trimmed");
         assert!(!dir.join("clip.mp4.lumaclip-old").exists());
-        assert!(delete_original_after_trim(&dest).unwrap_err().to_string().contains("could not be deleted"));
         drop(player);
         replace_file_with_rollback(&tmp, &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
-        delete_original_after_trim(&dest).unwrap();
-        delete_original_after_trim(&dest).unwrap();
-        assert!(!dest.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2909,7 +2764,6 @@ mod tests {
             limit_mb: 10,
             use_av1: false,
             tonemap: ToneMapParams::default(),
-            copy_to_clipboard: true,
         });
         req.start_ms = 0;
         req.end_ms = 900_000; // 15 minutes into 10 MB

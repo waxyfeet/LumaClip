@@ -62,34 +62,19 @@ pub fn generate_tonemapped_thumbnail(
 ) -> Result<()> {
     let seek = format!("{:.6}", seek_to(mp4_path, at_ms));
     let steps = format!("{},{AS_WEBP}", small(640, is_hdr, max_cll));
-    write_webp(&["-ss", &seek, "-i", &mp4_path.to_string_lossy()], &steps, thumb_path, ffmpeg_override)
-}
-
-/// Makes the Library thumbnail (640 wide WebP, like a clip's) of a picture that is already
-/// SDR, such as a screenshot's PNG.
-pub fn generate_image_thumbnail(
-    image_path: &Path,
-    thumb_path: &Path,
-    ffmpeg_override: Option<&Path>,
-) -> Result<()> {
-    let steps = small(640, false, 0);
-    write_webp(&["-i", &image_path.to_string_lossy()], &steps, thumb_path, ffmpeg_override)
-}
-
-fn write_webp(input: &[&str], steps: &str, dest: &Path, ffmpeg_override: Option<&Path>) -> Result<()> {
     let ffmpeg = resolve_ffmpeg_binary(ffmpeg_override)?;
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = thumb_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _turn = Turn::wait(dest);
-    let tmp = tmp_path_with_ext(dest, "webp");
+    let _turn = Turn::wait(thumb_path);
+    let tmp = tmp_path_with_ext(thumb_path, "webp");
     let made = run_by_route(&ffmpeg, Route::PROCESSOR, &NEVER, |_| {
-        let mut args: Vec<String> = input.iter().map(|&arg| arg.into()).collect();
-        args.extend(strings(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", steps]));
+        let mut args = strings(["-ss", &seek, "-i", &mp4_path.to_string_lossy()]).to_vec();
+        args.extend(strings(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", &steps]));
         args.extend(strings(["-c:v", "libwebp", "-quality", "82", &tmp.to_string_lossy()]));
         args
     })
-    .and_then(|()| finalize_tmp_file(&tmp, dest));
+    .and_then(|()| finalize_tmp_file(&tmp, thumb_path));
     if made.is_err() {
         drive::remove(&tmp);
     }

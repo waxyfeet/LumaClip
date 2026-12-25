@@ -1013,14 +1013,6 @@ impl ClipCatalog {
             .optional()?)
     }
 
-    pub fn update_screenshot_thumbnail(&self, id: &str, thumb_path: Option<&Path>) -> Result<()> {
-        self.conn.execute(
-            "UPDATE screenshots SET thumbnail_path = ?2 WHERE id = ?1",
-            params![id, thumb_path.map(|p| p.to_string_lossy().to_string())],
-        )?;
-        Ok(())
-    }
-
     /// Removes a screenshot from the library and, with `delete_files`, its PNG, its HDR
     /// original and its thumbnail from disk.
     pub fn delete_screenshot(&self, id: &str, delete_files: bool) -> Result<()> {
@@ -4679,12 +4671,6 @@ mod tests {
         assert!(db.get_screenshot("clip").unwrap().is_none());
         // Screenshots do not count towards the cap that deletes old unstarred clips.
         assert_eq!(db.stored_clips().unwrap().len(), 1);
-
-        db.update_screenshot_thumbnail("older", Some(&dir.join("older.webp"))).unwrap();
-        assert_eq!(
-            db.get_screenshot("older").unwrap().unwrap().thumbnail_path,
-            Some(dir.join("older.webp"))
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

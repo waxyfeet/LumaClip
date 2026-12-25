@@ -80,14 +80,12 @@ impl Outside for Arc<World> {
         Ok(ExportResult {
             output_path: request.output_path.clone(),
             file_size_bytes: copy.len() as u64,
-            copied_to_clipboard: false,
             duration_ms: request.end_ms - request.start_ms,
             kept_segments_ms: vec![(request.start_ms, request.end_ms)],
             hidden_lead_ms: 0,
             speed: 1.0,
             video_stream_copied: false,
             tonemap_cpu_fallback: false,
-            tonemap_fallback_cause: None,
             video_encoder: Some("h264_nvenc".into()),
         })
     }

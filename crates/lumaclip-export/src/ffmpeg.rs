@@ -1,6 +1,6 @@
 use crate::mp4_index::Mp4Index;
 use crate::tonemap::LOOK_NATURAL;
-use crate::{drive, process, Route};
+use crate::{drive, frame_rate, process, Route};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -437,6 +437,9 @@ pub fn generate_preview_proxy(
         std::fs::create_dir_all(parent)?;
     }
     let tmp_path = tmp_path_with_ext(proxy_path, "mp4");
+    let factor =
+        Mp4Index::read(mp4_path).map_or(1.0, |index| frame_rate::ceiling_factor(&index.video, None));
+    let ceiling = format!("{:.0}k", 25_000.0 * factor);
     let args = |route: Route| {
         let mut steps = Vec::new();
         if is_hdr {
@@ -451,7 +454,7 @@ pub fn generate_preview_proxy(
                 // Every picture at the time it has in the recording, as in an export.
                 "-fps_mode", "passthrough", "-enc_time_base", "1:90000",
                 "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "26", "-b:v", "0",
-                "-maxrate", "25M", "-bufsize", "25M", "-rc-lookahead", "0", "-spatial-aq", "0",
+                "-maxrate", &ceiling, "-bufsize", &ceiling, "-rc-lookahead", "0", "-spatial-aq", "0",
                 "-temporal-aq", "0", "-g", "30", "-color_primaries", "bt709", "-color_trc",
                 "bt709", "-colorspace", "bt709", "-color_range", "tv", "-movflags", "+faststart",
             ]
@@ -470,7 +473,7 @@ pub fn generate_preview_proxy(
         finalize_tmp_file(&tmp_path, proxy_path)
     });
     if made.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+        drive::remove(&tmp_path);
     }
     made
 }
