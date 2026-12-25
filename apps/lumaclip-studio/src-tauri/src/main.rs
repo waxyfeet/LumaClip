@@ -234,7 +234,7 @@ fn main() {
     catalogue_copy::spawn(&paths);
     commands::library::spawn_housekeeping(&paths);
     jobs::clear_up_in_background(&paths);
-    sessions::spawn(Arc::clone(&recorder), &paths, Arc::clone(&shutting_down));
+    sessions::spawn(Arc::clone(&recorder), &paths, ui_tx.clone(), Arc::clone(&shutting_down));
     let tray_recorder = Arc::clone(&recorder);
     let tray_shutting_down = Arc::clone(&shutting_down);
     let ui_channel = Mutex::new(Some((ui_tx, ui_rx)));

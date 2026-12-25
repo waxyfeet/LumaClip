@@ -9,6 +9,7 @@ import { useField, useForm } from "./form";
 import { ProgramList } from "./ProgramList";
 import { ListButton, namesOf } from "./RecordingPart";
 import { Part, Row } from "./Row";
+import { withoutVoiceChat } from "./words";
 
 /** How loud a moment has to be, as the recorder can really hear it. */
 const LOUD: readonly Option<number>[] = [
@@ -47,7 +48,7 @@ export function SoundPart() {
       </Row>
       <Row
         id="voice-chat"
-        note={voice ? `${namesOf(programs) || "No program"}, on a track of its own` : "Off: your friends are not in the clips"}
+        note={voice ? `${namesOf(programs) || "No program"}, on a track of its own` : withoutVoiceChat(draft)}
         warning={voice && programs.length === 0 ? "No program is on the list, so nobody is heard" : voiceProblem}
         below={
           isListOpen && (

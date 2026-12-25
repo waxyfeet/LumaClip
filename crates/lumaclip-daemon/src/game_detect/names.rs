@@ -450,6 +450,46 @@ fn is_version_or_size(word: &str) -> bool {
     version.contains('.') && version.split('.').all(is_number)
 }
 
+/// Whether all clips of the program `exe_name` can be called `game_name`: the files of a
+/// store say that its game is called so, and no other game is likely to have a program of
+/// that name. Reads files, so it is not for the thread that captures.
+pub fn is_name_for_every_clip(game_name: &str, exe_name: &str, full_path: &str) -> bool {
+    !is_shared_by_many_games(exe_name)
+        && !is_a_trial_version(game_name)
+        && store_name_for_path(full_path).as_deref() == Some(game_name)
+}
+
+/// Whether many different games have a program of this name, because it says nothing or
+/// belongs to what they are made with: an engine, an emulator, Java.
+fn is_shared_by_many_games(exe_name: &str) -> bool {
+    const SHARED: &[&str] = &[
+        "app", "application", "boot", "demo", "engine", "gameclient", "loader", "main", "play",
+        "player", "program", "project", "run", "runner", "start", "test", "unknown",
+        // The names that engines give, and the ones of their examples.
+        "hl", "mygame", "myproject", "shootergame", "unrealgame",
+        // What a game runs in.
+        "dosbox", "dotnet", "electron", "gzdoom", "java", "javaw", "love", "nw", "python",
+        "pythonw", "rpg_rt",
+    ];
+    let stem = Path::new(exe_name).file_stem().unwrap_or_default().to_string_lossy();
+    // `Client-Win64-Shipping`, `Game64`, `hl2`
+    let base = strip_build_suffixes(stem.to_ascii_lowercase());
+    let base = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    base.is_empty()
+        || is_generic_exe_base(base)
+        || SHARED.contains(&base)
+        || super::is_emulator(exe_name)
+}
+
+/// "PUBG: Test Server", "Rust - Staging Branch": it has the program of the game itself,
+/// whose clips are not to be named after it.
+fn is_a_trial_version(game_name: &str) -> bool {
+    const WORDS: &[&str] =
+        &["alpha", "beta", "demo", "experimental", "playtest", "staging", "test", "testing"];
+    let mut words = game_name.split(|c: char| !c.is_alphanumeric());
+    words.any(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
+}
+
 /// The game's name in the files its store keeps, for the stores that have such files.
 fn store_name_for_path(full_path: &str) -> Option<String> {
     let epic_manifests = std::env::var("ProgramData")
@@ -594,6 +634,7 @@ fn xml_text(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::UNKNOWN_EXE_NAME;
     use super::*;
     use std::path::PathBuf;
 
@@ -739,6 +780,37 @@ mod tests {
         let manifests = dir.0.join("Manifests");
         assert_eq!(epic_name(&epic, &manifests).as_deref(), Some("Alan Wake 2"));
         assert_eq!(epic_name(&gog, &manifests), None, "another folder");
+    }
+
+    #[test]
+    fn older_clips_take_a_name_over_only_from_a_store_and_a_program_of_the_games_own() {
+        let dir = TestFolder::new("every_clip");
+        let install = |id: u32, name: &str, folder: &str, exe: &str| {
+            dir.file(
+                &format!(r"steamapps\appmanifest_{id}.acf"),
+                format!("\"AppState\"\n{{\n\t\"name\"\t\"{name}\"\n\t\"installdir\"\t\"{folder}\"\n}}\n"),
+            );
+            dir.file(&format!(r"steamapps\common\{folder}\{exe}"), "")
+        };
+        let ring = install(1, "ELDEN RING", "ELDEN RING", "eldenring.exe");
+        assert!(is_name_for_every_clip("ELDEN RING", "eldenring.exe", &ring));
+        // The recorder calls the game by the title of its window.
+        assert!(!is_name_for_every_clip("ELDEN RING\u{2122}", "eldenring.exe", &ring));
+        let other = install(2, "To the Moon", "To the Moon", "Game.exe");
+        assert!(!is_name_for_every_clip("To the Moon", "Game.exe", &other));
+        let staging = install(3, "Rust - Staging Branch", "RustStaging", "RustClient.exe");
+        assert!(!is_name_for_every_clip("Rust - Staging Branch", "RustClient.exe", &staging));
+
+        for shared in [
+            "game.exe", "Launcher.exe", "javaw.exe", "Client-Win64-Shipping.exe", "Game64.exe",
+            "UnrealGame-Win64-Shipping.exe", "hl2.exe", "MyProject3.exe", "DOSBox.exe",
+            "Dolphin.exe", UNKNOWN_EXE_NAME, "",
+        ] {
+            assert!(is_shared_by_many_games(shared), "{shared}");
+        }
+        for own in ["cs2.exe", "b1-Win64-Shipping.exe", "Hades2.exe", "RustClient.exe", "Gamedec.exe"] {
+            assert!(!is_shared_by_many_games(own), "{own}");
+        }
     }
 
     #[test]

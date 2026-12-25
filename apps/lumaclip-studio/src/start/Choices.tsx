@@ -159,7 +159,10 @@ export function Choices({ part, screenHeight, microphones }: ChoicesProps) {
             on={audio.capture_other_desktop_track}
             onChange={(on) => change((d) => (d.audio.capture_other_desktop_track = on))}
           />
-          <p className="small soft">Each one can still be switched off later, clip by clip.</p>
+          <p className="small soft">
+            Each one can still be switched off later, clip by clip. All other sound is everything except the game: your
+            friends' voices and LumaClip's own sounds too.
+          </p>
         </>
       );
     case "microphone":

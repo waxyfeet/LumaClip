@@ -244,6 +244,20 @@ test("the sentence at the top is true for every combination", () => {
   );
 });
 
+test("with voice chat off it is said where the friends can still be heard", () => {
+  const said = (music, desktop, game = true) =>
+    words.withoutVoiceChat(
+      settings((c) => {
+        Object.assign(c.audio, { capture_voice_track: false, capture_other_desktop_track: music, capture_game_track: game });
+        c.video.allow_desktop_recording = desktop;
+      })
+    );
+  eq(said(false, false), "Off: your friends are not in the clips");
+  for (const desktop of [false, true]) assert.match(said(true, desktop), /^Off, but your friends' voices .* music and browser$/);
+  eq(said(false, true), "Off: your friends are only in clips of the desktop");
+  eq(said(false, true, false), "Off: your friends are not in the clips", "without the track that has the whole PC");
+});
+
 test("what waits for the next game is said before saving", () => {
   const ready = { ready_secs: 120, recording_secs: null };
   const said = (change, health = ready) => words.waitingText(settings(), settings(change), health);

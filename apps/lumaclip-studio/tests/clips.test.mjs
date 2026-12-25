@@ -183,6 +183,25 @@ test("sound tracks have the names the user knows", () => {
   eq(m.laneName("Commentary"), "Commentary", "a name from elsewhere");
 });
 
+test("the track with all other sound says whose voices are in it", () => {
+  const exe = "hades2.exe";
+  for (const stored of ["Other", "Desktop Audio"]) assert.match(m.laneNote(stored, exe), /friends' voices/, stored);
+  for (const stored of ["Game", "Voice", "Microphone", "Commentary", ""]) eq(m.laneNote(stored, exe), null, stored);
+  assert.match(m.laneTitle("Other", exe, true, ["Other"]), /^On\. .*friends' voices/);
+  eq(m.laneTitle("Voice", exe, false, ["Game", "Other"]), 'Off, but your friends\' voices are also in "Music and browser"');
+  eq(m.laneTitle("Voice", exe, false, ["Game"]), "Off: it is not sent", "nor in the other track");
+  eq(m.laneTitle("Game", exe, false, ["Other"]), "Off: it is not sent");
+  eq(m.laneTitle("Voice", exe, true, ["Voice", "Other"]), "On");
+});
+
+test("in a clip of the desktop the whole PC is in the track of the game", () => {
+  const exe = "explorer.exe";
+  assert.match(m.laneNote("Game", exe), /^The whole PC, .*friends' voices/);
+  eq(m.laneNote("Other", exe), null, "without the voice chat");
+  eq(m.laneTitle("Voice", exe, false, ["Game", "Other"]), 'Off, but your friends\' voices are also in "Game"');
+  eq(m.laneTitle("Voice", exe, false, ["Other"]), "Off: it is not sent");
+});
+
 test("several saves of one moment lie on one pile", () => {
   const at = (minute, second) => new Date(2026, 11, 25, 22, minute, second).toISOString();
   const replay = (id, when, secs = 120, more = {}) => ({

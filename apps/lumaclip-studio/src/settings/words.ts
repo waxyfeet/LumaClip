@@ -77,6 +77,14 @@ export function summary(config: AppConfig): Piece[] {
   ];
 }
 
+/** Said while voice chat is not recorded: another track can still have the friends in it. */
+export function withoutVoiceChat({ audio, video }: AppConfig): string {
+  if (audio.capture_other_desktop_track) return "Off, but your friends' voices are in the track with music and browser";
+  return video.allow_desktop_recording && audio.capture_game_track
+    ? "Off: your friends are only in clips of the desktop"
+    : "Off: your friends are not in the clips";
+}
+
 /** What the recorder only changes with the next game, as one calls it. */
 const LATER: readonly { paths: readonly string[]; name: string }[] = [
   { paths: ["buffer.replay_duration_secs"], name: "length" },

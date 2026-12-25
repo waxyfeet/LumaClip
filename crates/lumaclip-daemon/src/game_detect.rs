@@ -1,7 +1,9 @@
 mod names;
 mod private_windows;
 
-pub use names::{prettify_game_name, resolve_game_name, steam_title_for_path};
+pub use names::{
+    is_name_for_every_clip, prettify_game_name, resolve_game_name, steam_title_for_path,
+};
 pub use private_windows::{is_privacy_blocked_window, private_name, private_window_in};
 
 use lumaclip_core::PrivacyGuardConfig;
@@ -1106,7 +1108,7 @@ pub fn has_desktop_ui_framework(pid: u32, full_path: Option<&str>) -> bool {
 /// How a window sits on its monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// All of the monitor, without a title bar: a game, or a film.
+    /// All of the monitor, with no title bar to be seen: a game, or a film.
     FullScreen,
     /// The way any program fills the screen: with a title bar, through Windows' maximise
     /// button, or only as far as the taskbar.
@@ -1134,8 +1136,12 @@ pub fn placement_of(window: RECT, monitor: RECT, work_area: RECT, style: u32) ->
     let has = |bits: u32| style & bits == bits;
     // A game's window can carry a leftover "maximised" mark: some programs (Minecraft)
     // keep it when a maximised window goes full screen. They lose the frame, though.
-    let is_ordinary = has(WS_CAPTION.0) || has(WS_MAXIMIZE.0 | WS_THICKFRAME.0);
-    if is_ordinary || reaches_only_the_taskbar {
+    let has_a_frame = has(WS_CAPTION.0) || has(WS_MAXIMIZE.0 | WS_THICKFRAME.0);
+    // Older games can keep the frame: Direct3D 9 makes their window exactly as large as the
+    // monitor, draws over all of it and leaves its style alone. A desktop program with a
+    // window of that size has it maximised, and Windows marks it so.
+    let is_drawn_over = window == monitor && !has(WS_MAXIMIZE.0);
+    if (has_a_frame && !is_drawn_over) || reaches_only_the_taskbar {
         Placement::Maximised
     } else {
         Placement::FullScreen
@@ -1235,7 +1241,8 @@ impl GameQualifier {
     }
 }
 
-/// Accepts borderless, fullscreen, and windowed games `>= 800x600`.
+/// Accepts borderless, fullscreen, and windowed games `>= 800x600`. A program that the
+/// user lists as a game may be smaller, see [`classify_likely_game`].
 pub fn is_windowed_game_rect(width: i32, height: i32) -> bool {
     width >= 800 && height >= 600
 }
@@ -1327,9 +1334,14 @@ pub fn classify_likely_game(
         return Err(NotAGame::Ignored);
     }
     // The user's word beats everything below, which can be wrong about a game. Only its
-    // size still counts, so that the splash screen of such a program is not recorded.
+    // size still counts, so that the splash screen of such a program is not recorded. It
+    // may be as small as the window of an old game: 640 x 480.
     if is_user_forced_exe(exe_name, full_path, lists.forced) {
-        return if is_large_enough { Ok(Evidence::Strong) } else { Err(NotAGame::TooSmall) };
+        return if window.width >= 640 && window.height >= 480 {
+            Ok(Evidence::Strong)
+        } else {
+            Err(NotAGame::TooSmall)
+        };
     }
     if is_non_game_exe(exe_name) {
         return Err(NotAGame::KnownProgram);
@@ -1812,6 +1824,9 @@ mod tests {
         assert_eq!(decide(window, &ignored, &forced), Err(NotAGame::Ignored));
         let private = WindowFacts { is_private: true, ..window };
         assert_eq!(decide(private, &[], &forced), Err(NotAGame::Private));
+        // Many old games have a small window. A splash screen is smaller still.
+        let old_game = WindowFacts { width: 640, height: 480, ..window };
+        assert_eq!(decide(old_game, &[], &forced), Ok(Evidence::Strong));
         let splash = WindowFacts { width: 640, height: 360, ..window };
         assert_eq!(decide(splash, &[], &forced), Err(NotAGame::TooSmall));
         // The ignore list also beats a game library.
@@ -1844,7 +1859,11 @@ mod tests {
             ("maximised", maximised, with_taskbar, ordinary | WS_MAXIMIZE.0, Placement::Maximised),
             ("maximised, no taskbar", maximised_no_taskbar, no_taskbar, ordinary | WS_MAXIMIZE.0, Placement::Maximised),
             ("maximised, draws its own title bar", maximised_no_taskbar, no_taskbar, WS_THICKFRAME.0 | WS_MAXIMIZE.0, Placement::Maximised),
-            ("a title bar at full size", monitor, no_taskbar, ordinary, Placement::Maximised),
+            ("an old game that keeps its frame (Direct3D 9)", monitor, with_taskbar, ordinary, Placement::FullScreen),
+            ("the same, no taskbar", monitor, no_taskbar, ordinary, Placement::FullScreen),
+            ("maximised to exactly that size", monitor, no_taskbar, ordinary | WS_MAXIMIZE.0, Placement::Maximised),
+            ("a title bar that fills the screen", rect(0, 0, 2560, 1439), no_taskbar, ordinary, Placement::Maximised),
+            ("a window larger than the screen", rect(-8, -31, 2568, 1448), with_taskbar, ordinary, Placement::Maximised),
             ("no title bar, but the taskbar stays free", with_taskbar, with_taskbar, POPUP, Placement::Maximised),
             ("a window", rect(200, 200, 2000, 1300), with_taskbar, ordinary, Placement::InAWindow),
             ("half of the screen", rect(0, 0, 1280, 1392), with_taskbar, ordinary, Placement::InAWindow),

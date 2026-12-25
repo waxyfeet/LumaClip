@@ -120,14 +120,17 @@ pub struct WgcWindowCapturer {
     /// The newest frame, kept open until a newer one takes its place.
     held: Option<HeldFrame>,
     /// A copy of the newest frame, for the two cases in which a frame cannot be held: its
-    /// buffer was not made for a shader to read, or it is the last frame of a size that
-    /// has just changed (the pool is rebuilt right after it).
+    /// buffer was not made for a shader to read, or it was made for another size than the
+    /// window has now (the pool is rebuilt right after it).
     latched_copy: Option<ID3D11Texture2D>,
     /// See [`Self::frame_serial`].
     frame_serial: u64,
     /// Whether it has been logged how this capture's frames are read (in place or copied).
     logged_frame_path: bool,
+    /// The size of the picture handed out last.
     last_size: SizeInt32,
+    /// The size the pool's buffers were last made for.
+    pool_size: SizeInt32,
     color_epoch: ColorSpaceEpoch,
     pixel_format: DirectXPixelFormat,
     last_color_poll: Instant,
@@ -232,6 +235,7 @@ impl WgcWindowCapturer {
             frame_serial: 0,
             logged_frame_path: false,
             last_size: size,
+            pool_size: size,
             color_epoch,
             pixel_format,
             last_color_poll: Instant::now(),
@@ -314,7 +318,7 @@ impl WgcWindowCapturer {
                     &self.winrt_device,
                     new_pixel_format,
                     FRAME_POOL_BUFFERS,
-                    self.last_size,
+                    self.pool_size,
                 ) {
                     tracing::warn!("WGC Recreate failed during color-space transition: {e:#}");
                     return false;
@@ -411,8 +415,10 @@ impl WgcWindowCapturer {
                 Width: content_size.Width.min(buffer_size.Width).max(2),
                 Height: content_size.Height.min(buffer_size.Height).max(2),
             };
-            // A buffer of exactly the window's size needs no new pool, whatever came before.
-            let resized = content_size != self.last_size && content_size != buffer_size;
+            let shows_the_window_only = content_size == buffer_size;
+            // Compared with the pool and not with the picture before this one: a window that
+            // was larger for a single picture has its old size again, but its buffers have not.
+            let needs_other_buffers = content_size != self.pool_size;
             let readable_in_place =
                 src_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
 
@@ -428,7 +434,7 @@ impl WgcWindowCapturer {
                 }
             }
 
-            if readable_in_place && !resized {
+            if readable_in_place && shows_the_window_only {
                 // Keep this frame open and read its texture where it is. The frame held
                 // until now is closed by being replaced, which gives its buffer back to
                 // Windows; everything that read it was queued a whole frame time ago.
@@ -437,18 +443,20 @@ impl WgcWindowCapturer {
                     texture: tex,
                     _frame: guard,
                 });
+                self.last_size = visible_size;
                 self.frame_serial = crate::next_frame_serial();
             } else {
                 // Copy this one frame and close it, as every frame was up to 1.1.0.
                 self.held = None;
                 copy_visible(&self.gpu, &tex, &src_desc, visible_size, &mut self.latched_copy)?;
                 // The copy is the picture handed out from here on, whatever happens to
-                // the pool below, so it gets its number now. (If the rebuild fails, the
-                // size stays as it was and the next frame tries again.)
+                // the pool below, so it gets its size and its number now. (If the rebuild
+                // fails, the pool's size stays as it was and the next frame tries again.)
+                self.last_size = visible_size;
                 self.frame_serial = crate::next_frame_serial();
                 drop(tex);
                 drop(guard);
-                if resized {
+                if needs_other_buffers {
                     // The frame is closed before the pool's buffers are replaced.
                     if let Err(e) = self.frame_pool.Recreate(
                         &self.winrt_device,
@@ -465,9 +473,9 @@ impl WgcWindowCapturer {
                         );
                         return Ok(None);
                     }
+                    self.pool_size = content_size;
                 }
             }
-            self.last_size = visible_size;
         }
 
         Ok(self.current_texture())
@@ -932,6 +940,60 @@ mod tests {
             );
         }
         drop(cap);
+    }
+
+    /// A window that is larger for a single picture and then has its old size again: a game on
+    /// its way to full screen that turns back. The buffers made for the large picture have to
+    /// go as well. Read as a whole they show the window small in a corner, and they would for
+    /// as long as it keeps its size. Skipped like the test above.
+    #[test]
+    fn a_window_that_was_larger_for_one_picture_fills_the_picture_again() {
+        let _turn = test_window_turn();
+        let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
+            return eprintln!("skipped: no NVIDIA adapter");
+        };
+        let Some(window) = TestWindow::create((200, 40, 40)) else {
+            return eprintln!("skipped: could not create a window to capture");
+        };
+        let mut cap = match WgcWindowCapturer::attach(gpu, window.hwnd, false, 60) {
+            Ok(cap) => cap,
+            Err(e) => return eprintln!("skipped: the test window cannot be captured here ({e:#})"),
+        };
+        // Polls like the recorder, with a window that draws all the time as a game does, until
+        // there are so many new pictures. Each is as large as the recorder is told. `false`:
+        // Windows delivers none, which can be when the computer is busy.
+        let mut shade = 0;
+        let mut show = |cap: &mut WgcWindowCapturer, width, height, pictures| {
+            unsafe {
+                SetWindowPos(window.hwnd, HWND_BOTTOM, 48, 48, width, height, SWP_NOACTIVATE).unwrap();
+            }
+            (0..pictures).all(|_| {
+                let serial = cap.frame_serial();
+                (0..120).any(|_| {
+                    shade = (shade + 20) % 200;
+                    window.repaint((40, 40, shade));
+                    std::thread::sleep(Duration::from_millis(16));
+                    let picture = cap.acquire_latest_texture().expect("acquire");
+                    let Some(picture) = picture.filter(|_| cap.frame_serial() != serial) else {
+                        return false;
+                    };
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { picture.GetDesc(&mut desc) };
+                    assert_eq!((desc.Width, desc.Height), cap.dimensions(), "the picture's size");
+                    true
+                })
+            })
+        };
+        for _ in 0..3 {
+            let is_shown = show(&mut cap, 320, 240, 3);
+            let read_in_place = cap.held.is_some();
+            if !is_shown || !show(&mut cap, 640, 480, 1) || !show(&mut cap, 320, 240, 6) {
+                return eprintln!("not checked: Windows delivered no frame for the test window");
+            }
+            assert_eq!(cap.dimensions(), (320, 240));
+            // And it goes on without a copy of every frame.
+            assert_eq!(cap.held.is_some(), read_in_place);
+        }
     }
 
     /// A window that changes twice between two of the recorder's ticks and then stays
