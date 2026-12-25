@@ -9,7 +9,7 @@ import type { Mark } from "./round";
 const MARKS = {
   star: { icon: "star", text: "starred" },
   keep: { icon: "ok", text: "kept" },
-  bin: { icon: "bin", text: "for the bin" },
+  bin: { icon: "bin", text: "to be deleted" },
 } as const;
 
 interface ReelProps {

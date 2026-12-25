@@ -20,7 +20,7 @@ import "./night.css";
 const SAID: Record<Mark | "name", string> = {
   star: "Starred",
   keep: "Kept",
-  bin: "Goes to the bin",
+  bin: "To be deleted",
   name: "Named and kept",
 };
 

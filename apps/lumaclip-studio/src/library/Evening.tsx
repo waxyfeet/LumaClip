@@ -5,6 +5,7 @@ import { openNight } from "../state/view";
 import { timeOfDay } from "../utils/evenings";
 import { count } from "../utils/format";
 import type { PendingSave } from "../utils/pendingSaves";
+import { keepOnly } from "./actions";
 import { Card } from "./Card";
 import { EveningLine } from "./EveningLine";
 import { blocks, closePile, usePlace } from "./place";
@@ -118,7 +119,7 @@ function OpenPile({ pile, column }: { pile: ClipCell; column: number }) {
       </header>
       <ul aria-label={title}>
         {clips.map((clip) => (
-          <Card key={clip.id} clip={clip} below={NOTHING} part="inside" />
+          <Card key={clip.id} clip={clip} below={NOTHING} part="inside" onKeep={() => void keepOnly(clip, clips)} />
         ))}
       </ul>
     </li>

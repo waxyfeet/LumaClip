@@ -131,9 +131,13 @@ function jobsText(open: readonly JobInfo[]): string {
 /** Copies, posts and files that are being made, wherever they were started. */
 export function JobsButton() {
   const open = openJobs(useStore(jobs));
+  // A part of its own: with the last job its list is closed, too, and stays so for the next.
+  return open.length > 0 ? <OpenJobs open={open} /> : null;
+}
+
+function OpenJobs({ open }: { open: JobInfo[] }) {
   const button = useRef<HTMLButtonElement>(null);
   const [shown, setShown] = useState(false);
-  if (open.length === 0) return null;
   return (
     <>
       <button

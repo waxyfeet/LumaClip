@@ -1,6 +1,8 @@
 import { useKeys } from "../kit/keys";
-import { refreshByHand } from "../state/library";
+import { library, refreshByHand } from "../state/library";
+import { toast } from "../state/toasts";
 import type { ClipRecord } from "../types";
+import { awaySentence, unreachablePlaceOf } from "../utils/offline";
 import { clipsById, open, pickedClips, remove, toggleStar } from "./actions";
 import { BAR } from "./Bar";
 import { goToSearch } from "./Find";
@@ -48,9 +50,12 @@ const isAtCards = () => nothingHasKeyboard() || document.activeElement?.closest(
 
 /** The keys of the Library. What lies on top (menus, dialogs, fields) hears them first. */
 export function useLibraryKeys(showKeys: () => void) {
-  useKeys((key) => {
+  useKeys((key, e) => {
     const { picked, pile } = place.get();
     if (key in STEPS) return isAtCards() && (step(STEPS[key]), true);
+    // Held down, a key would go on with the clip that comes next. The browser may do its own
+    // with it (scroll, go on to the next button), but not with these two.
+    if (e.repeat) return key === "Space" || key === "Ctrl+A";
     switch (key) {
       case "Ctrl+F":
       case "/":
@@ -81,7 +86,10 @@ export function useLibraryKeys(showKeys: () => void) {
     if (key === "Ctrl+C") {
       // Text that somebody marked is copied as text.
       if (clips.length === 0 || window.getSelection()?.toString()) return false;
-      move({ menu: { key: picked.size > 0 ? BAR : card!.key, what: "copy" } });
+      const away = picked.size > 0 ? null : unreachablePlaceOf(library.get().offline.clips, clips[0].id);
+      // Its card has no button to copy, so the menu would have no place.
+      if (away) toast(awaySentence(away), { bad: true, key: "away" });
+      else move({ menu: { key: picked.size > 0 ? BAR : card!.key, what: "copy" } });
       return true;
     }
     if (key === "Delete" && clips.length > 0) return void remove(clips), true;

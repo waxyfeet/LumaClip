@@ -6,6 +6,7 @@ import { playedAt } from "./clips";
 const STARTS_AT_HOUR = 6;
 /** From this hour on it is "Tonight", before it "Today". */
 const TONIGHT_FROM_HOUR = 17;
+const isLate = (when: Date) => when.getHours() >= TONIGHT_FROM_HOUR || when.getHours() < STARTS_AT_HOUR;
 
 export const DAYS = "Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday".split("|");
 export const MONTHS =
@@ -47,10 +48,7 @@ export function dateOf(evening: string, now: Date): string {
 export function eveningName(evening: string, now: Date): string {
   const ago = daysBetween(evening, eveningOf(now));
   const day = DAYS[noonOf(evening).getDay()];
-  if (ago === 0) {
-    const hour = now.getHours();
-    return hour >= TONIGHT_FROM_HOUR || hour < STARTS_AT_HOUR ? "Tonight" : "Today";
-  }
+  if (ago === 0) return isLate(now) ? "Tonight" : "Today";
   if (ago === 1) return "Last night";
   return ago > 1 && ago < 7 ? day : `${day} ${dateOf(evening, now)}`;
 }
@@ -81,12 +79,12 @@ export function byEvening(clips: readonly ClipRecord[]): Evening[] {
   return [...found].map(([key, list]) => ({ key, clips: list })).sort((a, b) => (a.key < b.key ? 1 : -1));
 }
 
-/** "tonight 21:48", "Wednesday 21:08", "18 October 22:14": when, inside a sentence. */
+/** "tonight 21:48", "yesterday 14:00", "Wednesday 21:08", "18 October 22:14": when, inside a sentence. */
 export function whenPlayed(clip: Pick<ClipRecord, "recorded_at" | "created_at">, now: Date): string {
   const at = playedAt(clip);
   const evening = eveningOf(at);
   const ago = daysBetween(evening, eveningOf(now));
-  const name =
-    ago <= 1 ? eveningName(evening, now).toLowerCase() : ago < 7 ? eveningName(evening, now) : dateOf(evening, now);
+  const near = [["today", "tonight"], ["yesterday", "last night"]][ago]?.[isLate(at) ? 1 : 0];
+  const name = near ?? (ago > 1 && ago < 7 ? eveningName(evening, now) : dateOf(evening, now));
   return `${name} ${timeOfDay(at)}`;
 }

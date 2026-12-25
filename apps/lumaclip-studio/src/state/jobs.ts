@@ -42,11 +42,17 @@ export async function cancel(id: string) {
   }
 }
 
-export async function tryAgain(id: string) {
+/** Does a failed job once more, as it was. Null when that was refused, which has been said then. */
+export async function tryAgain(id: string): Promise<JobInfo | null> {
+  const failed = jobs.get().find((j) => j.id === id);
   try {
-    await retryJob(id);
+    const job = await retryJob(id);
+    // What an event said about it in the meantime is newer than this answer.
+    jobs.set((now) => now.map((j) => (j === failed ? job : j)));
+    return job;
   } catch (e) {
     toastError("That did not start", e);
+    return null;
   }
 }
 

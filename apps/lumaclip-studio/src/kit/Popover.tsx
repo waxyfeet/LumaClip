@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Icon, type IconName } from "./icons";
-import { useKeys } from "./keys";
+import { keyCap, useKeys } from "./keys";
 
 const GAP = 6;
 const EDGE = 10;
@@ -85,12 +85,16 @@ export function Popover({
     };
   }, [anchor]);
 
-  useKeys((key) => {
-    if (key !== "Escape") return false;
-    onClose();
-    anchor.current?.focus();
-    return true;
-  });
+  useKeys(
+    (key) => {
+      if (key !== "Escape") return false;
+      onClose();
+      anchor.current?.focus();
+      return true;
+    },
+    // The list below a menu would do something with its own cards for a key.
+    { modal: role === "menu" }
+  );
 
   return createPortal(
     <div
@@ -112,7 +116,7 @@ export interface MenuItem {
   /** A second line or a result: "720p, 60 fps, good". */
   note?: string;
   icon?: IconName;
-  /** "Alt F9" */
+  /** "Ctrl C", "Del": the key that does the same. It works while the menu is open, too. */
   keys?: string;
   checked?: boolean;
   disabled?: boolean;
@@ -144,7 +148,16 @@ export function Menu({ anchor, at, onClose, align, label, items, foot }: MenuPro
     (chosen ?? choices()[0])?.focus({ preventScroll: true });
   });
 
-  useKeys((key) => {
+  const choose = (item: MenuItem) => {
+    onClose();
+    anchor.current?.focus();
+    item.run();
+  };
+  useKeys((key, e) => {
+    const cap = keyCap(key).replace("Delete", "Del");
+    const shown = items.find((item) => item?.keys === cap && !item.disabled);
+    // Held down since before the menu was there, it was not meant for it.
+    if (shown && !e.repeat) return choose(shown), true;
     const all = choices();
     const at = all.indexOf(document.activeElement as HTMLButtonElement);
     const to =
@@ -177,11 +190,7 @@ export function Menu({ anchor, at, onClose, align, label, items, foot }: MenuPro
               role={item.checked === undefined ? "menuitem" : "menuitemradio"}
               aria-checked={item.checked}
               disabled={item.disabled}
-              onClick={() => {
-                onClose();
-                anchor.current?.focus();
-                item.run();
-              }}
+              onClick={() => choose(item)}
             >
               {item.icon ? <Icon name={item.icon} /> : item.checked ? <Icon name="ok" /> : withIcons && <i />}
               <span>

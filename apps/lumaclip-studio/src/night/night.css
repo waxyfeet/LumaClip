@@ -375,6 +375,9 @@
 .night-buttons {
   margin-top: 28px;
 }
+.night-after {
+  margin-top: 12px;
+}
 
 /* The smallest window: the film still comes first. */
 @media (max-width: 1180px), (max-height: 720px) {

@@ -24,14 +24,16 @@ export function open(clip: ClipRecord) {
 export const toggleStar = (clips: readonly ClipRecord[]) =>
   void star(idsOf(clips), clips.some((c) => !c.starred));
 
+/** Copies those that can be reached, and says how many could not. */
 export async function copyRecordings(clips: readonly ClipRecord[]) {
   try {
     const n = await copyClipFiles(idsOf(clips));
-    toast(
-      n === 1
+    const away = clips.length - n;
+    const text =
+      clips.length === 1
         ? "The recording is on the clipboard, as a file."
-        : `${count(n, "recording")} on the clipboard, as files.`
-    );
+        : `${count(n, "recording")} on the clipboard, as ${n === 1 ? "a file" : "files"}.`;
+    toast(away > 0 ? `${text} ${away} could not be reached.` : text, { bad: away > 0 });
   } catch (e) {
     toastError("Not copied", e);
   }
@@ -98,6 +100,5 @@ export const clipsById = (ids: ReadonlySet<string>): ClipRecord[] =>
   ids.size === 0 ? [] : library.get().clips.filter((c) => ids.has(c.id));
 export const pickedClips = () => clipsById(place.get().picked);
 
-/** Keeps one save of a moment; the others are deleted, with Undo. */
-export const keepOnly = (clip: ClipRecord) =>
-  remove(clipsById(new Set(place.get().pile?.filter((id) => id !== clip.id))));
+/** Keeps one save of a moment; the others on the pile are deleted, with Undo. */
+export const keepOnly = (clip: ClipRecord, pile: readonly ClipRecord[]) => remove(pile.filter((c) => c.id !== clip.id));

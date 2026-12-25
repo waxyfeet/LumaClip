@@ -1,0 +1,293 @@
+// Tests of what buttons and keys of the window do.
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+import { loadWindow, openPage } from "./window.mjs";
+
+const page = openPage();
+const m = await loadWindow(`
+  export { JobButton } from "./kit/controls";
+  export { startKeys } from "./kit/keys";
+  export { JobsButton } from "./kit/TopBar";
+  export { copyRecordings } from "./library/actions";
+  export { Evening } from "./library/Evening";
+  export { blocks, goTo, memory, move, openPile, pick, place, settle } from "./library/place";
+  export { rowsOf, shelvesOf } from "./library/shelf";
+  export { useLibraryKeys } from "./library/useLibraryKeys";
+  export { jobChanged, jobs } from "./state/jobs";
+  export { library, removeClips } from "./state/library";
+  export { dismissToast, toasts } from "./state/toasts";
+`);
+m.startKeys();
+const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
+const same = (actual, expected, label) => assert.deepStrictEqual(actual, expected, label);
+
+const clip = (id, minute, second = 0, more = {}) => {
+  const when = new Date(2026, 11, 25, 21, minute, second).toISOString();
+  return {
+    id, title: "Hades II", game_name: "Hades II", game_exe: "hades2.exe", starred: false, origin: "replay",
+    created_at: when, recorded_at: when, reviewed_at: null, duration_ms: 60_000, width: 2560, height: 1440, fps: 60,
+    codec: "av1", is_hdr: false, file_size_bytes: 1000, file_path: `D:\\Clips\\${id}.mp4`, markers: [], edit: null,
+    moment_ms: null, thumbnail_path: null, ...more,
+  };
+};
+
+const COLUMNS = 4;
+/** What is looked for. */
+let filter = () => true;
+/** The cards stand anew, as after every change in Library.tsx. */
+function stand() {
+  const shelves = m.shelvesOf(m.library.get().clips.filter(filter), []);
+  page.stand(m.rowsOf(shelves, COLUMNS, m.place.get().pile).flatMap((row) => row.keys));
+  m.settle(shelves, COLUMNS);
+  m.blocks.set(new Set(m.memory.blocks.values()));
+  return shelves;
+}
+m.library.subscribe(stand);
+
+/** The cards and the keys of the Library. */
+function Cards() {
+  m.useLibraryKeys(() => {});
+  return stand().map((shelf) => ({
+    type: m.Evening,
+    props: { shelf, name: "", beside: "", first: false, whole: false, columns: COLUMNS, open: m.place.get().pile },
+  }));
+}
+let cards = null;
+/** Opens the Library with these clips, newest first, and nothing else going on. */
+function openLibrary(...clips) {
+  cards?.leave();
+  filter = () => true;
+  m.move({ picked: new Set(), pile: null, current: null, menu: null, naming: null });
+  m.library.set((l) => ({ ...l, clips, loaded: true, offline: { clips: {} } }));
+  for (const { id } of m.toasts.get()) m.dismissToast(id);
+  cards = m.draw(Cards);
+}
+/** The program has answered, and the change is on the page. */
+async function settled() {
+  await new Promise((go) => setTimeout(go, 5));
+  cards.again();
+}
+const said = () => m.toasts.get().map((t) => t.text);
+const told = (command) => page.asked.filter(([c]) => c === command).map(([, args]) => args);
+
+beforeEach(() => {
+  page.asked.length = 0;
+  page.answers = {
+    list_clips: () => m.library.get().clips,
+    get_offline_state: () => m.library.get().offline,
+    delete_clips: ({ clipIds }) => ({ token: "t", clip_ids: clipIds, undo_secs: 10, to_recycle_bin: true, kept: [] }),
+    plan_discord_lengths: ({ seconds }) =>
+      seconds.map((secs) => ({ secs, width: 1280, height: 720, fps: 60, estimated_size_bytes: 1000, fits: true, soft: false })),
+  };
+});
+
+test("\"Keep only this one\" deletes the others of the pile as it is shown", async () => {
+  /** Presses the button on this clip of the open pile. */
+  const keep = async (id) => {
+    cards.again();
+    const card = cards.find("li").find((li) => li.props["data-card"] === id);
+    cards.find("button", "Keep only this one", card)[0].props.onClick();
+    await settled();
+  };
+  const star = { starred: true };
+  openLibrary(clip("c", 0, 16), clip("b", 0, 8, star), clip("a", 0, 0, star));
+  m.openPile(stand()[0].cells[0]);
+  filter = (c) => c.starred;
+  await keep("a");
+  same(told("delete_clips"), [{ clipIds: ["b"] }], "c has no star and is not shown");
+
+  openLibrary(clip("c", 0, 50), clip("b", 0, 25), clip("a", 0, 0));
+  const [shelf] = stand();
+  same(shelf.cells.map((cell) => cell.key), ["c", "a"], "too long ago for one moment");
+  m.openPile(shelf.cells[0]);
+  await m.removeClips(["c"]);
+  await keep("b");
+  same(told("delete_clips").at(-1), { clipIds: ["a"] }, "a has come to the pile since it was opened");
+});
+
+test("a key that a menu shows works for what the menu belongs to, and no key goes past it", async () => {
+  const three = [clip("a", 50), clip("b", 40), clip("c", 30)];
+  /** The right mouse button on c. The menu has the keyboard then. */
+  const openMenu = async () => {
+    m.move({ current: "c", menu: { key: "c", what: "more", at: { x: 1, y: 1 } } });
+    await settled();
+    new HTMLElement().focus();
+  };
+  openLibrary(...three);
+  m.pick(["a", "b"]);
+  await openMenu();
+  page.press("a", { ctrlKey: true });
+  page.press("x");
+  same([...m.place.get().picked], ["a", "b"], "keys of the list below");
+  page.press("Delete", { repeat: true });
+  await settled();
+  same(told("delete_clips"), [], "a key that was held down before the menu was there");
+  page.press("s");
+  await settled();
+  same(told("set_clips_starred"), [{ clipIds: ["c"], starred: true }], "not the clips that are selected");
+  eq(m.place.get().menu, null, "chosen");
+  await openMenu();
+  page.press("Delete");
+  await settled();
+  same(told("delete_clips"), [{ clipIds: ["c"] }]);
+
+  openLibrary(...three);
+  await openMenu();
+  page.press("Delete");
+  await settled();
+  same(told("delete_clips").at(-1), { clipIds: ["c"] }, "with nothing selected, too");
+
+  openLibrary(...three);
+  await openMenu();
+  eq(page.press("Tab"), false, "Tab still leads on");
+  eq(m.place.get().menu, null, "and closes the menu");
+  await openMenu();
+  page.press("Escape");
+  eq(m.place.get().menu, null);
+});
+
+test("a key that is held down does its work once; only the arrows and what scrolls go on", async () => {
+  openLibrary(clip("a", 50), clip("b", 40), clip("c", 30), clip("d", 20));
+  const hold = async (key) => {
+    page.press(key);
+    for (let i = 0; i < 4; i++) {
+      await settled();
+      page.press(key, { repeat: true });
+    }
+    await settled();
+  };
+  const at = () => document.activeElement.dataset.card;
+  m.goTo("a");
+  await hold("Delete");
+  same(told("delete_clips"), [{ clipIds: ["a"] }], "not the clips that come after it");
+  eq(at(), "b", "the keyboard has moved on");
+  await hold("s");
+  same(told("set_clips_starred"), [{ clipIds: ["b"], starred: true }]);
+  await hold("ArrowRight");
+  eq(at(), "d");
+  eq(page.press(" ", { repeat: true }), true, "Space does not scroll the page");
+  eq(page.press("a", { ctrlKey: true, repeat: true }), true, "nor does Ctrl+A mark its text");
+  same([...m.place.get().picked], []);
+  for (const key of ["PageDown", "Tab"]) eq(page.press(key, { repeat: true }), false, `${key} is the browser's`);
+  // A button hears Enter by itself, and again for as long as it is held.
+  const button = Object.assign(new HTMLElement(), { closest: () => button });
+  eq(page.press("Enter", { target: button }), false, "presses the button");
+  eq(page.press("Enter", { target: button, repeat: true }), true, "does not press it again");
+});
+
+test("a clip that cannot be reached is not copied, and that is said", async () => {
+  const [there, away, moved] = [clip("there", 50), clip("away", 40), clip("moved", 30)];
+  openLibrary(there, away, moved);
+  const clips = { away: { place: "F:\\", is_drive: true }, moved: { place: "D:\\Old", is_drive: false } };
+  m.library.set((l) => ({ ...l, offline: { clips } }));
+  /** Ctrl+C on a card: the menu it opens and what is said. */
+  const copy = (id) => {
+    m.goTo(id);
+    page.press("c", { ctrlKey: true });
+    return [m.place.get().menu, said().at(-1)];
+  };
+  same(copy("away"), [null, "This clip is on F:, which is not connected."], "its card has no button for the menu to stand at");
+  same(copy("moved"), [null, "The folder of this clip was not found: D:\\Old"]);
+  same(copy("there")[0], { key: "there", what: "copy" });
+
+  const copyFiles = async (n, ...of) => {
+    page.answers.copy_clip_files = () => n;
+    await m.copyRecordings(of);
+    return said().at(-1);
+  };
+  eq(await copyFiles(1, there), "The recording is on the clipboard, as a file.");
+  eq(await copyFiles(3, there, away, moved), "3 recordings on the clipboard, as files.");
+  eq(await copyFiles(2, there, away, moved), "2 recordings on the clipboard, as files. 1 could not be reached.");
+  eq(await copyFiles(1, there, away, moved), "1 recording on the clipboard, as a file. 2 could not be reached.");
+});
+
+test("a name that is being typed is still there when a new clip moves its card on", async () => {
+  // As many as are put on the page together: with one more the last card moves to the next block.
+  const all = Array.from({ length: COLUMNS * 4 }, (_, i) => clip(`c${i}`, 50 - i));
+  const { id } = all.at(-1);
+  openLibrary(...all);
+  const field = () => {
+    m.move({ naming: id });
+    cards.again();
+    return cards.find("input")[0].props;
+  };
+  const press = async (key) => {
+    page.press(key, { target: new HTMLInputElement() });
+    await settled();
+  };
+  eq(field().defaultValue, "");
+  field().onChange({ target: { value: "Boss fi" } });
+  m.library.set((l) => ({ ...l, clips: [clip("new", 55), ...l.clips] }));
+  eq(field().defaultValue, "Boss fi");
+  await press("Enter");
+  same(told("rename_clip"), [{ clipId: id, title: "Boss fi" }]);
+  field().onChange({ target: { value: "Something else" } });
+  await press("Escape");
+  eq(field().defaultValue, "Boss fi", "what was given up does not come back");
+  eq(told("rename_clip").length, 1);
+});
+
+const job = (id, state, more = {}) => ({
+  id, kind: "copy_for_discord", clip_ids: ["a"], title: "A copy", state, stage: "Waiting", progress: null, result: null,
+  error: null, can_retry: false, created_ms: Number(id), ...more,
+});
+
+test("\"Try again\" does the failed job once more and leaves no failed one behind", async () => {
+  openLibrary();
+  let nr = 0;
+  Object.assign(page.answers, {
+    start_job: () => job(`${++nr}`, "waiting"),
+    retry_job: ({ jobId }) => job(jobId, "waiting"),
+  });
+  const list = () => m.jobs.get().map((j) => `${j.id} ${j.state}`);
+  let secs = 15;
+  const button = m.draw(m.JobButton, {
+    request: () => ({ kind: "copy_for_discord", clip_ids: ["a"], last_secs: secs }),
+    icon: "copy", done: "Copied", children: "Copy",
+  });
+  const press = async (words) => {
+    button.again();
+    button.find("button", words)[0].props.onClick();
+    await settled();
+    button.again();
+  };
+  /** The program says that the job did not work. */
+  const fail = (id, can_retry) => m.jobChanged(job(id, "failed", { error: "The drive is full.", can_retry }));
+
+  await press("Copy");
+  fail("1", true);
+  await press("Did not work. Try again");
+  same(told("retry_job"), [{ jobId: "1" }]);
+  same(list(), ["1 waiting"], "no second one beside it");
+  fail("1", true);
+  secs = 30;
+  await press("Did not work. Try again");
+  eq(told("start_job").at(-1).request.last_secs, 30, "never what was wanted before");
+  same(list(), ["2 waiting"], "in the place of the failed one");
+  fail("2", false);
+  await press("Did not work. Try again");
+  same(list(), ["3 waiting"], "this one could not be done again");
+  same([told("start_job").length, told("retry_job").length], [3, 1]);
+  same(told("dismiss_job"), [{ jobId: "1" }, { jobId: "2" }], "what they left on the disk goes, too");
+  m.jobChanged(job("3", "done"));
+  button.again();
+  eq(button.find("button", "Copied").length, 1);
+  button.leave();
+});
+
+test("the list of jobs that was open does not open by itself for the next job", () => {
+  const bar = m.draw(m.JobsButton);
+  /** Whether the list is open while these jobs are under way; null: there is no button for it. */
+  const isOpen = (...jobs) => {
+    m.jobs.set(jobs);
+    bar.again();
+    return bar.find("button").find((b) => b.props.className.includes("jobsbtn"))?.props["aria-expanded"] ?? null;
+  };
+  eq(isOpen(job("1", "running")), false);
+  bar.find("button", "Waiting")[0].props.onClick();
+  eq(isOpen(job("1", "running")), true);
+  eq(isOpen(job("2", "waiting")), true, "it stays open while there is something in it");
+  eq(isOpen(), null);
+  eq(isOpen(job("3", "waiting")), false);
+  bar.leave();
+});
