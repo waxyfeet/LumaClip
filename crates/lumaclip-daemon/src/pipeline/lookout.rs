@@ -9,7 +9,12 @@ use crate::game_detect::{
 };
 use lumaclip_core::PrivacyGuardConfig;
 use parking_lot::Condvar;
+use windows::core::PWSTR;
 use windows::Win32::Foundation::RECT;
+use windows::Win32::System::RemoteDesktop::{
+    WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
 };
@@ -161,6 +166,9 @@ pub(super) struct Look {
     pub(super) private_window: Option<String>,
     /// One is in front, also when it cannot be seen in the recording. It may be heard.
     pub(super) private_window_is_in_front: bool,
+    /// Windows is locked. The game goes on behind the lock screen, and its own window can be
+    /// recorded there too.
+    pub(super) is_locked: bool,
     /// The part of the desktop this is about: see [`Wishes::area`].
     pub(super) area: Option<RECT>,
     /// When the last look that found nothing in the way began, on the clock of the pictures.
@@ -171,7 +179,7 @@ pub(super) struct Look {
 pub(super) fn look_for_games(cfg: &AppConfig) -> Result<Lookout> {
     let mut finder = Finder::default();
     Watch::start("lumaclip-lookout", LOOK_FOR_GAMES_EVERY, Wishes::of(cfg), move |wishes| {
-        finder.look(wishes)
+        finder.look(wishes, session_flags() == Some(WTS_SESSIONSTATE_LOCK))
     })
 }
 
@@ -204,7 +212,7 @@ impl Current {
 impl Finder {
     /// `None` when there is nothing new. While a monitor is recorded every look is told: it
     /// says how far the recording may be kept.
-    fn look(&mut self, wishes: &Wishes) -> Option<Look> {
+    fn look(&mut self, wishes: &Wishes, is_locked: bool) -> Option<Look> {
         let began_us = qpc_now_us();
         self.find_game(wishes);
         let game = self.current.as_ref().map(|current| Arc::clone(&current.game));
@@ -218,7 +226,8 @@ impl Finder {
         let game_is_in_front = game.as_ref().is_some_and(|game| game.pid == in_front);
         let game_fills_its_screen = shows.is_some_and(fills_its_screen);
         let only_the_game = game_is_in_front && game_fills_its_screen;
-        if private_window.is_none() && (only_the_game || !wishes.only_the_game) {
+        let may_be_kept = only_the_game || !wishes.only_the_game;
+        if private_window.is_none() && !is_locked && may_be_kept {
             self.clean_at_us = began_us;
         }
         let seen = Look {
@@ -228,6 +237,7 @@ impl Finder {
             game,
             private_window,
             private_window_is_in_front: a_private_window_is_in_front(&wishes.privacy),
+            is_locked,
             area: wishes.area,
             clean_at_us: 0,
         };
@@ -311,6 +321,27 @@ fn process_of(hwnd: HWND) -> u32 {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
+}
+
+/// Whether the session is locked, as Windows puts it. `None`: it does not answer. Takes a
+/// tenth of a millisecond.
+fn session_flags() -> Option<u32> {
+    let (mut told, mut bytes) = (PWSTR::null(), 0);
+    unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut told,
+            &mut bytes,
+        )
+        .ok()?;
+        let is_whole = bytes as usize >= std::mem::size_of::<WTSINFOEXW>();
+        let session = is_whole.then(|| told.0.cast::<WTSINFOEXW>().read_unaligned());
+        WTSFreeMemory(told.0.cast());
+        let session = session.filter(|session| session.Level == 1)?;
+        Some(session.Data.WTSInfoExLevel1.SessionFlags as u32)
+    }
 }
 
 pub(super) type FolderWatch = Watch<FolderWishes, Folders>;
@@ -411,6 +442,27 @@ mod tests {
 
         drop(watch);
         assert!(told.recv_timeout(Duration::from_secs(20)).is_err(), "the thread ends");
+    }
+
+    /// What the windows of this PC are like does not matter here.
+    #[test]
+    fn nothing_that_was_seen_while_windows_is_locked_may_be_kept() {
+        let (mut finder, wishes) = (Finder::default(), Wishes::of(&AppConfig::default()));
+        let locked = finder.look(&wishes, true).unwrap();
+        assert!(locked.is_locked && locked.clean_at_us == 0);
+        let open = finder.look(&wishes, false).unwrap();
+        assert!(!open.is_locked && open.clean_at_us > 0);
+        let locked = finder.look(&wishes, true).unwrap();
+        assert_eq!((locked.is_locked, locked.clean_at_us), (true, open.clean_at_us));
+    }
+
+    #[test]
+    fn windows_says_whether_it_is_locked() {
+        let started = Instant::now();
+        let flags = session_flags().expect("an answer");
+        eprintln!("the session: {flags}, asked for {:?}", started.elapsed());
+        // Locked, open, or not known. The PC that runs this can be either.
+        assert!([0, 1, u32::MAX].contains(&flags));
     }
 
     #[test]

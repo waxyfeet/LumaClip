@@ -49,19 +49,24 @@ impl Stage {
             self.recorder.begin_session(subject.clone(), Source::Window(1));
         }
         for _ in 0..secs {
-            let mut piece = tiny_gop(0);
-            for mut picture in std::mem::take(&mut piece.video_packets) {
-                picture.pts_us += self.clock_us;
-                let begins = GopChunk { start_pts_us: self.clock_us, audio_packets: Vec::new(), ..piece.clone() };
-                self.recorder.reel.add(picture, || begins);
-            }
-            self.clock_us += 1_000_000;
-            if let Some(session) = &mut self.recorder.session {
-                session.goes_on();
-            }
+            self.film_into_the_open_piece();
             self.recorder.end_piece(Next::Pictures);
         }
         self.wait_until_written();
+    }
+
+    /// One more second, of a piece that is not complete yet.
+    fn film_into_the_open_piece(&mut self) {
+        let mut piece = tiny_gop(0);
+        for mut picture in std::mem::take(&mut piece.video_packets) {
+            picture.pts_us += self.clock_us;
+            let begins = GopChunk { start_pts_us: self.clock_us, audio_packets: Vec::new(), ..piece.clone() };
+            self.recorder.reel.add(picture, || begins);
+        }
+        self.clock_us += 1_000_000;
+        if let Some(session) = &mut self.recorder.session {
+            session.goes_on();
+        }
     }
 
     fn wait_until_written(&mut self) {
@@ -360,6 +365,8 @@ fn a_recording_does_not_start_where_nothing_is_recorded() {
         refused(&mut stage),
         "The recording did not start: 1Password is on screen, so nothing is recorded."
     );
+    stage.see(Look { is_locked: true, ..playing(&nightline) });
+    assert_eq!(refused(&mut stage), "The recording did not start: Windows is locked.");
     stage.see(playing(&nightline));
     stage.recorder.obey(PipelineCommand::SetPaused(true));
     assert!(refused(&mut stage).starts_with("The recording did not start: recording is paused. Choose"));
@@ -549,6 +556,45 @@ fn what_a_private_window_shows_is_told_and_not_kept() {
     // A window that closes can be seen a moment longer.
     stage.see(seen(None, began_us + 3_000_000));
     assert_eq!(stage.recorder.patience, LOOK_AGAIN_EVERY);
+    stage.end();
+}
+
+/// A game goes on behind the lock screen, and so do its sound and the microphone.
+#[test]
+fn nothing_is_recorded_while_windows_is_locked() {
+    let hades = game(7, "Hades II");
+    let open = Look { game_fills_its_screen: true, ..playing(&hades) };
+    let locked = Look { is_locked: true, ..open.clone() };
+    for source in [Source::Window(1), Source::MonitorOf(1), Source::ChosenMonitor, Source::MainMonitor] {
+        assert_eq!(obstacle(source, &open, false), None);
+        assert_eq!(obstacle(source, &locked, false), Some(Obstacle::Locked));
+    }
+
+    let mut stage = Stage::new(|_| {});
+    let (subject, began_us) = (Subject::Game(hades), stage.clock_us);
+    let at = |look: &Look, secs: i64| Look { clean_at_us: began_us + secs * 1_000_000, ..look.clone() };
+    stage.recorder.source = Some(Source::Window(1));
+    stage.see(at(&open, 0));
+    stage.film(&subject, 4);
+    stage.recorder.retry = Retry::default();
+    stage.recorder.obey(PipelineCommand::ToggleManualRecord);
+    // Windows is locked after the first of two more seconds.
+    stage.film_into_the_open_piece();
+    stage.film_into_the_open_piece();
+    stage.see(at(&locked, 5));
+    stage.wait_until_written();
+    assert_eq!(stage.recorder.reel.store.ready_secs(), 5, "what came before it stays");
+    let light = stage.light();
+    assert_eq!((light.lamp, light.title.as_str()), (Lamp::Hidden, "Windows is locked"));
+    assert_eq!(light.line, "the last 0:05 can still be saved");
+    assert!(stage.recorder.is_recording(), "it goes on afterwards");
+
+    stage.see(at(&open, 9));
+    assert_eq!(stage.recorder.obstacle, None);
+    assert_ne!(stage.light().title, "Windows is locked");
+    stage.film(&subject, 1);
+    let gaps = stage.recorder.session.as_ref().unwrap().footage(Vec::new()).gaps;
+    assert_eq!(gaps.iter().map(|gap| gap.reason.as_str()).collect::<Vec<_>>(), ["Windows was locked"]);
     stage.end();
 }
 

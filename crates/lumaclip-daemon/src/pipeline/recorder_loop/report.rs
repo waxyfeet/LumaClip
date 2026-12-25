@@ -59,7 +59,7 @@ impl Recorder {
                 Some(Obstacle::Private(app)) => Some(app.clone()),
                 _ => None,
             },
-            locked: self.is_locked,
+            locked: self.is_locked || self.obstacle == Some(Obstacle::Locked),
             in_background: self.obstacle == Some(Obstacle::InBackground),
             in_a_window: self.obstacle == Some(Obstacle::InAWindow),
             recording_since: self.reel.store.recording().map(|recording| recording.since),

@@ -99,6 +99,8 @@ pub(super) fn run_pipeline_thread(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Obstacle {
     Paused,
+    /// Windows is locked: nobody plays, and the microphone hears whoever is in the room.
+    Locked,
     /// This private window can be seen.
     Private(String),
     InBackground,
@@ -110,6 +112,7 @@ impl Obstacle {
     fn reason(&self) -> String {
         match self {
             Self::Paused => "Paused".into(),
+            Self::Locked => "Windows was locked".into(),
             Self::Private(app) => format!("{app} was on screen"),
             Self::InBackground => "The game was in the background".into(),
             Self::InAWindow => "The game did not fill the screen".into(),
@@ -120,6 +123,9 @@ impl Obstacle {
 fn obstacle(source: Source, look: &Look, is_paused: bool) -> Option<Obstacle> {
     if is_paused {
         return Some(Obstacle::Paused);
+    }
+    if look.is_locked {
+        return Some(Obstacle::Locked);
     }
     if let Some(app) = &look.private_window {
         return Some(Obstacle::Private(app.clone()));
@@ -410,7 +416,8 @@ impl Recorder {
         }
         // Its own window shows a game as it was. Everything else that was recorded since the
         // last good look can show what it must not.
-        let has_to_go = |why: &Obstacle| self.reel.is_watched || matches!(why, Obstacle::Private(_));
+        let is_never_kept = |why: &Obstacle| matches!(why, Obstacle::Private(_) | Obstacle::Locked);
+        let has_to_go = |why: &Obstacle| self.reel.is_watched || is_never_kept(why);
         if let Some(why) = in_the_way.filter(has_to_go) {
             self.note_break(&why.reason());
             let light = self.light();
