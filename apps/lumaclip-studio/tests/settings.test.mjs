@@ -145,7 +145,7 @@ test("the normal values are the recorder's own", () => {
     eq(/"([^"]+)"/.exec(field(keys, name))?.[1] ?? null, key, name);
   }
   eq(Number(/replay_duration_secs: (\d+)/.exec(rust)[1]), normal.NORMAL.buffer.replay_duration_secs, "length");
-  eq(Number(/max_unstarred_storage_gb: (\d+)/.exec(rust)[1]), normal.NORMAL.buffer.max_unstarred_storage_gb, "limit");
+  eq(Number(/USUAL_STORAGE_LIMIT_GB: u32 = (\d+)/.exec(rust)[1]), normal.NORMAL.buffer.max_unstarred_storage_gb, "limit");
 });
 
 test("a row knows when it is not normal, and the way back", () => {
