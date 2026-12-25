@@ -81,7 +81,7 @@ fn validate_clip_ids(clip_ids: &[String]) -> Result<(), String> {
 }
 
 /// Removes what the editor has prepared for a clip that is gone.
-pub(super) fn drop_editor_cache(paths: &LumaClipPaths, clip_id: &str) {
+pub(crate) fn drop_editor_cache(paths: &LumaClipPaths, clip_id: &str) {
     if is_safe_id(clip_id) {
         let _ = std::fs::remove_dir_all(paths.previews_dir.join(clip_id));
     }

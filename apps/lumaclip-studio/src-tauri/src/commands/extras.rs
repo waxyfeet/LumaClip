@@ -102,7 +102,7 @@ async fn files_of(
     .map_err(|e| e.to_string())?
 }
 
-fn why_away(clip: &ClipRecord) -> String {
+pub(crate) fn why_away(clip: &ClipRecord) -> String {
     let name = if clip.title.trim().is_empty() { &clip.game_name } else { &clip.title };
     match ClipCatalog::unreachable_location(&clip.file_path) {
         Some(UnreachablePlace { place, is_drive: true }) => {
@@ -198,7 +198,6 @@ fn add_videos(cat: &ClipCatalog, ffmpeg: &Path, mut videos: Vec<UnlistedVideo>) 
 fn is_making_clips(state: &StudioState) -> bool {
     !state.recorder.telemetry_snapshot().saves_in_progress.is_empty()
         || !state.jobs.unfinished().is_empty()
-        || state.active_export_cancel.lock().is_ok_and(|active| active.is_some())
 }
 
 /// With a connection of its own: looking through a large folder on a slow drive must not
@@ -244,11 +243,11 @@ fn is_being_written(file: &Path) -> bool {
 
 /// What a clip needs to know about its file.
 #[derive(Debug, Clone, PartialEq)]
-struct VideoFacts {
+pub(crate) struct VideoFacts {
     duration_ms: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: u32,
     codec: ClipCodec,
     is_hdr: bool,
     /// Brightest pixel and brightest average, in nits.
@@ -259,7 +258,7 @@ struct VideoFacts {
 
 impl VideoFacts {
     /// Asks ffprobe, at below-normal priority. `None`: this is no video that LumaClip can open.
-    fn read(ffmpeg: &Path, file: &Path) -> Result<Option<Self>, String> {
+    pub(crate) fn read(ffmpeg: &Path, file: &Path) -> Result<Option<Self>, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
