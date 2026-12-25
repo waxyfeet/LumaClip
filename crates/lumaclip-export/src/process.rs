@@ -1,19 +1,26 @@
 //! Starting FFmpeg so that it gives way to a running game and never outlives LumaClip.
 
 use std::io::{self, Read};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
-use windows::Win32::Foundation::HANDLE;
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
+};
+use windows::Win32::Foundation::{
+    HANDLE, STATUS_INVALID_PARAMETER, STATUS_PROCESS_IS_TERMINATING, WAIT_TIMEOUT,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::{
+    WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+};
 
 /// How many processor threads one FFmpeg may use for a step that runs on the processor:
 /// half of them, and never so many that a game notices, or so few that a copy takes ages.
@@ -22,12 +29,16 @@ pub(crate) fn threads() -> usize {
     (all / 2).clamp(2, 6)
 }
 
-/// Starts `command` without a window and below a game's priority.
+/// Starts `command` without a window and below a game's priority, on the processor and on the
+/// graphics card.
 pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
     let child = command
         .creation_flags((CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS).0)
         .stdin(Stdio::null())
         .spawn()?;
+    if let Err(err) = give_way_on_the_card(&child) {
+        tracing::warn!("FFmpeg does not give way to a game on the graphics card: {err}");
+    }
     static JOB: OnceLock<Option<Job>> = OnceLock::new();
     let joined = match JOB.get_or_init(|| Job::new().ok()) {
         Some(job) => job.add(&child).is_ok(),
@@ -39,6 +50,32 @@ pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
         tracing::warn!("FFmpeg could not be tied to LumaClip's own lifetime");
     }
     Ok(child)
+}
+
+/// The graphics card has priorities of its own, and Windows refuses to set them until the
+/// program has loaded what it draws with. FFmpeg has that some milliseconds after it was
+/// started, before it does anything with the card.
+fn give_way_on_the_card(child: &Child) -> io::Result<()> {
+    let program = child.as_handle().try_clone_to_owned()?;
+    let ask = move || {
+        let program = HANDLE(program.as_raw_handle());
+        let mut pause_ms = 2;
+        loop {
+            let below_normal = D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL;
+            let answer = unsafe { D3DKMTSetProcessSchedulingPriorityClass(program, below_normal) };
+            if answer != STATUS_INVALID_PARAMETER {
+                if answer.is_err() && answer != STATUS_PROCESS_IS_TERMINATING {
+                    tracing::warn!("Windows does not let FFmpeg give way on the graphics card: {:#x}", answer.0);
+                }
+                return;
+            }
+            if unsafe { WaitForSingleObject(program, pause_ms) } != WAIT_TIMEOUT {
+                return; // It has ended.
+            }
+            pause_ms = (pause_ms * 2).min(100);
+        }
+    };
+    std::thread::Builder::new().name("ffmpeg-priority".into()).spawn(ask).map(|_| ())
 }
 
 /// Runs `command` to its end and collects what it prints.
@@ -144,6 +181,40 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(priority, BELOW_NORMAL_PRIORITY_CLASS.0);
+    }
+
+    #[test]
+    fn ffmpeg_gives_way_to_a_game_on_the_graphics_card() {
+        use windows::Wdk::Graphics::Direct3D::*;
+        let ffmpeg = || {
+            let mut command = Command::new(crate::resolve_ffmpeg_binary(None).unwrap());
+            command.args(["-v", "quiet", "-re", "-f", "lavfi", "-i", "anullsrc", "-t", "10", "-f", "null", "-"]);
+            command
+        };
+        // As it is for a program that is started without more ado.
+        let Ok(mut plain) = ffmpeg().stdin(Stdio::null()).spawn() else { return };
+        let mut child = spawn(&mut ffmpeg()).unwrap();
+        let class_of = |child: &Child| {
+            let mut class = D3DKMT_SCHEDULINGPRIORITYCLASS::default();
+            let program = HANDLE(child.as_raw_handle());
+            let answer = unsafe { D3DKMTGetProcessSchedulingPriorityClass(program, &mut class) };
+            answer.is_ok().then_some(class)
+        };
+        let expected = [
+            Some(D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL),
+            Some(D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL),
+        ];
+        let since = Instant::now();
+        let mut classes = [None; 2];
+        while classes != expected && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+            classes = [&plain, &child].map(class_of);
+        }
+        for child in [&mut plain, &mut child] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(classes, expected);
     }
 
     #[test]
