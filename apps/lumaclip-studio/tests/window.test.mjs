@@ -14,7 +14,7 @@ const m = await loadWindow(`
   export { blocks, goTo, memory, move, openPile, pick, place, settle } from "./library/place";
   export { rowsOf, shelvesOf } from "./library/shelf";
   export { useLibraryKeys } from "./library/useLibraryKeys";
-  export { begin, jobChanged, jobs } from "./state/jobs";
+  export { begin, jobChanged, jobs, readJobs } from "./state/jobs";
   export { library, removeClips } from "./state/library";
   export { dismissToast, toasts } from "./state/toasts";
 `);
@@ -401,6 +401,125 @@ test("no menu asks what to copy of clips whose copy is under way", async () => {
   m.move({ menu: null, picked: new Set() });
   bar.leave();
   m.jobs.set([]);
+});
+
+/** What came out of a copy of these clips. */
+const made = (id, paths, more = {}) =>
+  job(id, "done", {
+    result: { paths, file_size_bytes: 1000, width: 1920, height: 1080, fps: 60, copied: true, link: null, clip: null, notes: [], ...more },
+  });
+const COPY = { kind: "copy_for_discord", clip_ids: ["a"] };
+const COPIED = "Copied. Press Ctrl+V in Discord";
+/** The list at the top: what its button says, and the buttons of each row. */
+const list = (bar) => {
+  bar.again();
+  const shown = bar.find("button").find((b) => b.props.className.includes("jobsbtn"));
+  if (shown && !shown.props["aria-expanded"]) shown.props.onClick();
+  bar.again();
+  const words = (el) => [el.props.children].flat().filter((c) => typeof c === "string").join("");
+  return [shown?.props.children[1].props.children ?? null, ...bar.find("button").filter((b) => b.props.className === "link").map(words)];
+};
+
+test("a copy that is not on the clipboard is offered by its button, by the notice and in the list", async () => {
+  openLibrary();
+  m.jobs.set([]);
+  let nr = 0;
+  let wanted = { ...COPY, edit: 1 };
+  page.answers.start_job = () => job(`${++nr}`, "waiting");
+  const button = m.draw(m.JobButton, { request: () => wanted, icon: "copy", done: COPIED, children: "Copy" });
+  const bar = m.draw(m.JobsButton);
+  const says = () => (button.again(), button.find("button")[0].props.children[1]);
+  const press = async () => {
+    click(button.find("button")[0]);
+    await settled();
+    button.again();
+    button.again();
+  };
+  const files = ["C:\\Clips\\Exports\\For Discord\\A.mp4"];
+  const elsewhere = { copied: false, notes: ["You copied something else meanwhile."] };
+  const text = "The copy is ready. You copied something else meanwhile.";
+  await press();
+  m.jobChanged(made("1", files, elsewhere));
+  eq(says(), "Copy it now");
+  same(m.toasts.get().map((t) => [t.text, t.action?.label]), [[text, "Copy it now"]], "the button cannot say why");
+  same(list(bar), ["A copy is ready", "Copy it now", "Remove"]);
+  eq(bar.find("small", text).length, 1);
+
+  await press();
+  same(told("copy_exported_file_to_clipboard"), [{ filePaths: files }]);
+  eq(told("start_job").length, 1, "nothing is made again");
+  eq(says(), COPIED);
+  same([said(), list(bar)], [[], [null]], "it is not offered any more");
+  same(told("dismiss_job"), [{ jobId: "1" }], "nor in a window that is opened later");
+
+  // Something else is wanted by now: that is made, and takes its place.
+  await press();
+  m.jobChanged(made("2", files, elsewhere));
+  says();
+  wanted = { ...COPY, edit: 2 };
+  await press();
+  eq(told("start_job").length, 3);
+  eq(told("copy_exported_file_to_clipboard").length, 1);
+  same(m.jobs.get().map((j) => `${j.id} ${j.state}`), ["1 done", "3 waiting"]);
+
+  // It cannot be copied now either, or is gone. The next press asks for it anew.
+  m.jobChanged(made("3", files, elsewhere));
+  says();
+  page.answers.copy_exported_file_to_clipboard = () => Promise.reject("Another program is using the clipboard. Try again.");
+  await press();
+  eq(said().at(-1), "Not copied: Another program is using the clipboard. Try again.");
+  eq(says(), "Copy");
+  same(list(bar), ["A copy is ready", "Copy it now", "Remove"], "it is still there");
+  await press();
+  eq(told("start_job").length, 4);
+  same(list(bar), ["1 waiting", "Stop"]);
+  button.leave();
+  bar.leave();
+});
+
+test("a copy that was finished while the window was closed can still be copied", async () => {
+  openLibrary();
+  const files = ["C:\\A.mp4", "C:\\B.mp4"];
+  page.answers.list_jobs = () => [made("1", files, { copied: false, notes: ["Another program is using the clipboard."] })];
+  m.jobs.set([]);
+  await m.readJobs();
+  const bar = m.draw(m.JobsButton);
+  same(list(bar), ["A copy is ready", "Copy them now", "Remove"]);
+  bar.find("button", "Copy them now")[0].props.onClick();
+  await settled();
+  same(told("copy_exported_file_to_clipboard"), [{ filePaths: files }]);
+  same([said(), list(bar)], [["2 clips copied. One Ctrl+V in Discord sends them all."], [null]]);
+  bar.leave();
+});
+
+test("that some clips could not be copied is said, also when a button follows the copy", async () => {
+  openLibrary(clip("a", 50), clip("b", 40), clip("c", 30));
+  m.jobs.set([]);
+  m.pick(["a", "b", "c"]);
+  const bar = m.draw(m.Bar);
+  const says = () => {
+    bar.again();
+    bar.again();
+    return bar.find("button").find((b) => b.props.className.includes("job")).props.children[1];
+  };
+  page.answers.start_job = ({ request }) => job("1", "waiting", { clip_ids: request.clip_ids });
+  m.move({ menu: { key: "bar", what: "copy" } });
+  bar.again();
+  bar.find("button", "All of each")[0].props.onClick();
+  await settled();
+  eq(says(), "Waiting");
+  const note = "1 of 3 could not be made: The video of \"B\" is not there any more.";
+  m.jobChanged({ ...made("1", ["C:\\A.mp4", "C:\\C.mp4"], { notes: [note] }), clip_ids: ["a", "b", "c"] });
+  eq(says(), "2 of 3 copied. Press Ctrl+V in Discord");
+  same(said(), [`2 clips copied. One Ctrl+V in Discord sends them all. ${note}`]);
+
+  // All is well: the button says it, and nothing else does.
+  for (const { id } of m.toasts.get()) m.dismissToast(id);
+  m.jobChanged({ ...made("1", ["C:\\A.mp4", "C:\\B.mp4", "C:\\C.mp4"]), clip_ids: ["a", "b", "c"], state: "running" });
+  m.jobChanged({ ...made("1", ["C:\\A.mp4", "C:\\B.mp4", "C:\\C.mp4"]), clip_ids: ["a", "b", "c"] });
+  same([says(), said()], [COPIED, []]);
+  m.pick([]);
+  bar.leave();
 });
 
 test("a post that may have arrived is only sent again by a click on Post", async () => {

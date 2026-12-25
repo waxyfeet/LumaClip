@@ -1,7 +1,7 @@
 // The one white button of the screen, and what stands below it once a file is finished.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { copyExportedFile, showInFolder } from "../../api";
-import { jobStage, type useJobButton } from "../../kit/controls";
+import { copyExportedFiles, showInFolder } from "../../api";
+import { jobIcon, jobText, type useJobButton } from "../../kit/controls";
 import { Icon, type IconName } from "../../kit/icons";
 import { toast, toastError } from "../../state/toasts";
 import type { JobResult } from "../../types";
@@ -20,8 +20,7 @@ interface MainButtonProps {
 }
 
 export function MainButton({ job: { phase, job, run }, icon, done, keys, disabled, children }: MainButtonProps) {
-  const text =
-    phase === "working" ? jobStage(job) : phase === "done" ? done : phase === "failed" ? "Did not work. Try again" : null;
+  const text = jobText({ phase, job }, done);
   return (
     <>
       <button
@@ -32,7 +31,7 @@ export function MainButton({ job: { phase, job, run }, icon, done, keys, disable
         style={{ "--fill": `${(phase === "working" ? (job?.progress ?? 0) : 0) * 100}%` } as React.CSSProperties}
         onClick={() => void run()}
       >
-        <Icon name={phase === "done" ? "ok" : phase === "failed" ? "warning" : icon} />
+        <Icon name={jobIcon({ phase, job }, icon)} />
         {text ?? children}
         {keys && text === null && <kbd>{keys}</kbd>}
       </button>
@@ -80,7 +79,7 @@ export function FinishedFile({ file, children }: { file: JobResult; children?: R
           type="button"
           className="btn"
           onClick={() =>
-            void copyExportedFile(path).then(
+            void copyExportedFiles([path]).then(
               () => toast("The file is copied. Press Ctrl+V where you want it."),
               (e) => toastError("Not copied", e)
             )

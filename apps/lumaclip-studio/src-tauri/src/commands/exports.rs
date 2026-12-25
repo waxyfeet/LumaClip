@@ -111,14 +111,20 @@ impl KnownFiles {
     }
 }
 
+/// Finished files on the clipboard: one paste sends them all.
 #[tauri::command]
 pub(crate) async fn copy_exported_file_to_clipboard(
     state: State<'_, StudioState>,
-    file_path: String,
+    file_paths: Vec<String>,
 ) -> Result<(), String> {
     let known = KnownFiles::of(&state);
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        copy_file_to_clipboard(&known.check(&file_path)?).map_err(|e| format!("{e:#}"))
+        let files: Vec<PathBuf> = file_paths.iter().map(|file| known.check(file)).collect::<Result<_, _>>()?;
+        let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        lumaclip_export::copy_files_to_clipboard(&files).map_err(|e| {
+            tracing::warn!("Files did not get onto the clipboard: {e:#}");
+            "Another program is using the clipboard. Try again.".to_string()
+        })
     })
     .await
     .map_err(|e| e.to_string())?

@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { jobStage } from "../kit/controls";
+import { jobIcon, jobReason, jobText } from "../kit/controls";
 import { Icon } from "../kit/icons";
 import type { ClipRecord, UnreachablePlace } from "../types";
 import { askWhatToCopy, toggleStar } from "./actions";
@@ -73,23 +73,18 @@ export function CardButtons({ clip, below, card, copy, away, menu, picked, shown
               aria-haspopup="menu"
               aria-expanded={menu?.what === "copy"}
               aria-busy={phase === "working"}
-              title={phase === "failed" ? (job?.error ?? undefined) : undefined}
+              title={jobReason(copy)}
               tabIndex={tab}
-              onClick={() => (phase === "failed" ? copy.again() : phase === "working" ? undefined : toggleCopy())}
+              onClick={() => {
+                if (phase === "failed" || phase === "ready") copy.again();
+                else if (phase !== "working") toggleCopy();
+              }}
             >
-              <Icon name={phase === "done" ? "ok" : phase === "failed" ? "warning" : "copy"} size={16} />
-              <span>
-                {phase === "working"
-                  ? jobStage(job)
-                  : phase === "done"
-                    ? "Copied. Press Ctrl+V in Discord"
-                    : phase === "failed"
-                      ? "Did not work. Try again"
-                      : "Copy for Discord"}
-              </span>
+              <Icon name={jobIcon(copy, "copy")} size={16} />
+              <span>{jobText(copy, "Copied. Press Ctrl+V in Discord") ?? "Copy for Discord"}</span>
             </button>
           )}
-          {(!busy || menu?.what === "more") && (
+          {(!busy || phase === "ready" || menu?.what === "more") && (
             <button
               ref={moreButton}
               type="button"

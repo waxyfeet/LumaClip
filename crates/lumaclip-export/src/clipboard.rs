@@ -4,7 +4,8 @@ use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
@@ -62,12 +63,6 @@ fn strip_verbatim_prefix(path: &str) -> String {
     }
 }
 
-/// Copies a local file path directly to the Windows clipboard as `CF_HDROP`
-/// so the user can literally press `Ctrl+V` into Discord to upload the clip immediately!
-pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
-    copy_files_to_clipboard(&[path])
-}
-
 /// UTF-16 paths, each ended by a zero and the list by one more, as DROPFILES wants them. A
 /// file that is not there is refused: pasting it would do nothing, without a word.
 fn drop_list(paths: &[&Path]) -> Result<Vec<u16>> {
@@ -88,13 +83,26 @@ fn drop_list(paths: &[&Path]) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
-/// [`copy_file_to_clipboard`] for several files at once: one paste sends them all.
+/// What is on the clipboard gets another number with every change, whoever makes it. 0: Windows
+/// does not say.
+pub fn clipboard_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Puts files on the Windows clipboard as `CF_HDROP`, so that `Ctrl+V` in Discord uploads
+/// them: one paste sends them all.
 pub fn copy_files_to_clipboard(paths: &[&Path]) -> Result<()> {
+    copy_files_to_clipboard_if(paths, |_| true).map(|_| ())
+}
+
+/// The same if `may` agrees. It hears the [`clipboard_number`] of what is there, at a time when
+/// nobody else can change that. Gives the number before and after, `None` when it did not agree.
+pub fn copy_files_to_clipboard_if(paths: &[&Path], may: impl FnOnce(u32) -> bool) -> Result<Option<(u32, u32)>> {
     let wide = drop_list(paths)?;
     let header_size = std::mem::size_of::<DROPFILES>();
     let total_bytes = header_size + wide.len() * 2;
 
-    unsafe {
+    let before = unsafe {
         let mut opened = false;
         let mut last_err = None;
         for attempt in 0..3 {
@@ -115,6 +123,10 @@ pub fn copy_files_to_clipboard(paths: &[&Path]) -> Result<()> {
             return Err(last_err.unwrap()).context("OpenClipboard failed");
         }
         let _clipboard_guard = ClipboardGuard;
+        let before = clipboard_number();
+        if !may(before) {
+            return Ok(None);
+        }
 
         EmptyClipboard().context("EmptyClipboard failed")?;
         let raw_hglobal = GlobalAlloc(GHND, total_bytes).context("GlobalAlloc for CF_HDROP failed")?;
@@ -147,8 +159,10 @@ pub fn copy_files_to_clipboard(paths: &[&Path]) -> Result<()> {
             .context("SetClipboardData(CF_HDROP) failed")?;
         // Ownership transferred to the Windows clipboard; prevent GlobalFree on drop.
         hglobal_guard.disarm();
-        Ok(())
-    }
+        before
+    };
+    // Closed by now: that can count as a change of its own.
+    Ok(Some((before, clipboard_number())))
 }
 
 fn write_clipboard_bytes(format_id: u32, data: &[u8], label: &str) -> Result<()> {

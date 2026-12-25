@@ -11,8 +11,8 @@ use lumaclip_core::{is_safe_id, AppConfig, AudioTrackMeta, ClipCatalog, ClipReco
 use lumaclip_daemon::RecorderHandle;
 use lumaclip_export::shrink::{run_shrink_cancellable, ShrinkRequest, ShrinkResult};
 use lumaclip_export::{
-    copy_files_to_clipboard, resolve_ffmpeg_binary, run_export_cancellable, ExportMode, ExportRequest,
-    ExportResult,
+    clipboard_number, copy_files_to_clipboard_if, resolve_ffmpeg_binary, run_export_cancellable, ExportMode,
+    ExportRequest, ExportResult,
 };
 use lumaclip_upload::{discord, load_secret, DiscordError, Posted, Sending};
 use std::collections::HashSet;
@@ -39,7 +39,11 @@ pub(crate) trait Outside: Send + Sync {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(f32),
     ) -> anyhow::Result<ShrinkResult>;
-    fn put_on_clipboard(&self, files: &[&Path]) -> anyhow::Result<()>;
+    /// What is on the clipboard has another one after every change. 0: Windows does not say.
+    fn clipboard_number(&self) -> u32;
+    /// Puts files there if `may` agrees, which hears the number of what is there now. Gives the
+    /// number before and after, `None` when it did not agree.
+    fn put_on_clipboard(&self, files: &[&Path], may: &dyn Fn(u32) -> bool) -> anyhow::Result<Option<(u32, u32)>>;
     /// The secret address of a channel; `None` when Windows has none for it.
     fn address_of(&self, channel_id: &str) -> anyhow::Result<Option<String>>;
     fn server_of(&self, address: &str, cancel: &AtomicBool) -> Result<Option<String>, DiscordError>;
@@ -90,8 +94,12 @@ impl Outside for Program {
         run_shrink_cancellable(request, cancel, progress)
     }
 
-    fn put_on_clipboard(&self, files: &[&Path]) -> anyhow::Result<()> {
-        copy_files_to_clipboard(files)
+    fn clipboard_number(&self) -> u32 {
+        clipboard_number()
+    }
+
+    fn put_on_clipboard(&self, files: &[&Path], may: &dyn Fn(u32) -> bool) -> anyhow::Result<Option<(u32, u32)>> {
+        copy_files_to_clipboard_if(files, may)
     }
 
     fn address_of(&self, channel_id: &str) -> anyhow::Result<Option<String>> {
@@ -140,6 +148,8 @@ pub(crate) struct Desk {
     shrunk: Mutex<Vec<(String, EditStamp, EditStamp)>>,
     /// Files that jobs have made since then.
     made: Mutex<HashSet<PathBuf>>,
+    /// The number of the clipboard before and after each copy that a job has put there.
+    copied: Mutex<Vec<(u32, u32)>>,
 }
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -148,7 +158,7 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Desk {
     pub(crate) fn new(paths: LumaClipPaths, db: Arc<Mutex<ClipCatalog>>, outside: Box<dyn Outside>) -> Self {
-        Self { paths, db, outside, shrunk: Mutex::default(), made: Mutex::default() }
+        Self { paths, db, outside, shrunk: Mutex::default(), made: Mutex::default(), copied: Mutex::default() }
     }
 
     /// Something short with the catalogue. A crash in the middle of it ends the job, but
@@ -161,6 +171,23 @@ impl Desk {
             tracing::warn!("A job could not use the catalogue: {e:#}");
             "The Library did not answer. Try again.".into()
         })
+    }
+
+    /// The number of what is on the clipboard, and not one from the middle of a job's copy.
+    pub(crate) fn clipboard_number(&self) -> u32 {
+        let _copied = lock(&self.copied);
+        self.outside.clipboard_number()
+    }
+
+    /// Puts files on the clipboard. `false`: somebody has copied something else since it had
+    /// the number `since`, and that stays there. Copies that other jobs put there do not
+    /// count: they were asked for first.
+    pub(crate) fn put_on_clipboard(&self, files: &[&Path], since: u32) -> anyhow::Result<bool> {
+        let mut copied = lock(&self.copied);
+        let may = |now| is_as_jobs_left_it(since, now, &copied);
+        let done = self.outside.put_on_clipboard(files, &may)?;
+        copied.extend(done);
+        Ok(done.is_some())
     }
 
     pub(crate) fn mark_as_made(&self, file: &Path) {
@@ -280,6 +307,13 @@ impl Desk {
         let ffmpeg = resolve_ffmpeg_binary(self.outside.config().ffmpeg_path.as_deref()).ok()?;
         VideoFacts::read(&ffmpeg, file).ok()?
     }
+}
+
+/// Whether only `copied` leads from one number of the clipboard to the other. Without a number
+/// there is nothing to go by.
+fn is_as_jobs_left_it(since: u32, now: u32, copied: &[(u32, u32)]) -> bool {
+    let left = copied.iter().fold(since, |at, &(before, after)| if at == before { after } else { at });
+    since == 0 || now == 0 || now == left
 }
 
 const GONE: &str = "This clip is no longer in the Library.";

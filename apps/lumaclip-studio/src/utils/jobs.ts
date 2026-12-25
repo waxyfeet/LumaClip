@@ -37,6 +37,20 @@ export function describeResult(result: JobResult): string {
   return parts.join(", ");
 }
 
+/** A copy that is made and not on the clipboard. It waits for somebody to copy it by hand. */
+export const isToCopy = (job: JobInfo): boolean =>
+  job.kind === "copy_for_discord" && job.state === "done" && job.result?.copied === false;
+
+/** What the button for that says. */
+export const copyNowText = (job: JobInfo): string =>
+  (job.result?.paths.length ?? 0) > 1 ? "Copy them now" : "Copy it now";
+
+/** What a button says when some of several clips could not be copied; null: all are. */
+export function partCopied({ clip_ids, result }: JobInfo): string | null {
+  const made = result?.paths.length ?? 0;
+  return made > 0 && made < clip_ids.length ? `${made} of ${clip_ids.length} copied. Press Ctrl+V in Discord` : null;
+}
+
 /** The notice for a job that worked. */
 export function doneMessage(job: JobInfo): string {
   const result = job.result;
@@ -45,7 +59,7 @@ export function doneMessage(job: JobInfo): string {
   const notes = result?.notes.length ? ` ${result.notes.join(" ")}` : "";
   switch (job.kind) {
     case "copy_for_discord":
-      if (result && !result.copied) return `The copy is ready, but not on the clipboard.${notes}`;
+      if (result && !result.copied) return `${files > 1 ? "The copies are" : "The copy is"} ready.${notes}`;
       return files > 1
         ? `${count(files, "clip")} copied. One Ctrl+V in Discord sends them all.${notes}`
         : `Copied: ${made}. Press Ctrl+V in Discord.${notes}`;

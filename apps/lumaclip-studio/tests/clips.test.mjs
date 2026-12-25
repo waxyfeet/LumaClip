@@ -131,7 +131,9 @@ test("what a finished or failed job says", () => {
   const result = { paths: ["a"], file_size_bytes: 18_200_000, width: 1920, height: 1080, fps: 60, copied: true, link: null, clip: null, notes: [] };
   const job = { kind: "copy_for_discord", result, error: null };
   assert.match(m.doneMessage(job), /^Copied: 1080p, 60 fps, .+\. Press Ctrl\+V in Discord\.$/);
-  assert.match(m.doneMessage({ ...job, result: { ...result, copied: false } }), /not on the clipboard/);
+  const notThere = { ...result, copied: false, notes: ["You copied something else meanwhile."] };
+  eq(m.doneMessage({ ...job, result: notThere }), "The copy is ready. You copied something else meanwhile.");
+  eq(m.doneMessage({ ...job, result: { ...notThere, paths: ["a", "b"] } }), "The copies are ready. You copied something else meanwhile.");
   assert.match(m.doneMessage({ ...job, result: { ...result, paths: ["a", "b", "c"] } }), /^3 clips copied\. One Ctrl\+V/);
   assert.match(m.doneMessage({ ...job, result: { ...result, notes: ["Without sound."] } }), / Without sound\.$/);
   eq(m.failedMessage({ ...job, error: "the disk is full" }), "No copy was made: the disk is full");

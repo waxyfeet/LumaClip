@@ -1,7 +1,8 @@
 // The small controls that every screen uses the same way.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { begin, dismiss, tryAgain, useJob, watchJob } from "../state/jobs";
+import { begin, copyNow, dismiss, tryAgain, useJob, watchJob } from "../state/jobs";
 import type { JobInfo, JobRequest } from "../types";
+import { copyNowText, doneMessage, isToCopy, partCopied } from "../utils/jobs";
 import { Icon, type IconName } from "./icons";
 
 interface SegmentedProps<T> {
@@ -64,10 +65,29 @@ export function Switch({ on, onChange, label, disabled }: SwitchProps) {
 const DONE_MS = 4500;
 
 /**
+ * How a button for a job looks. "ready": what it made is not on the clipboard, and a click
+ * puts it there. "unsure": it may have worked, and a click does not do it again.
+ */
+export type JobPhase = "idle" | "working" | "done" | "ready" | "failed" | "unsure";
+
+function phaseOf(job: JobInfo | null): JobPhase {
+  switch (job?.state) {
+    case "waiting":
+    case "running":
+      return "working";
+    case "done":
+      return isToCopy(job) ? "ready" : "done";
+    case "failed":
+      return job.unsure ? "unsure" : "failed";
+    default:
+      return "idle";
+  }
+}
+
+/**
  * Starts a job and follows it: `phase` for how a button looks, `job` for what it says.
  * The end is only told here while the component is on screen; after that it is a notice.
- * `known`: a job from before that it goes on with. It was started elsewhere, so its end is a
- * notice as well.
+ * `known`: a job from before that it goes on with.
  */
 export function useJobButton(request: () => JobRequest | null, known: string | null = null) {
   const [id, setId] = useState(known);
@@ -75,15 +95,15 @@ export function useJobButton(request: () => JobRequest | null, known: string | n
   /** What that job was asked to do. */
   const asked = useRef("");
   const job = useJob(id);
-  const working = starting || job?.state === "waiting" || job?.state === "running";
+  const phase = starting ? "working" : phaseOf(job);
 
-  useEffect(() => (id && id !== known ? watchJob(id) : undefined), [id]);
+  useEffect(() => (id ? watchJob(id) : undefined), [id]);
   useEffect(() => {
     if (job?.state === "cancelled") return setId(null);
-    if (job?.state !== "done") return;
+    if (phase !== "done") return;
     const timer = window.setTimeout(() => setId(null), DONE_MS);
     return () => window.clearTimeout(timer);
-  }, [job?.state]);
+  }, [job?.state, phase]);
 
   const run = async () => {
     if (job?.unsure) {
@@ -94,8 +114,14 @@ export function useJobButton(request: () => JobRequest | null, known: string | n
     const wanted = request();
     // While a copy is being made the program is asked all the same: it goes on with it when
     // this is the same once more, and makes the new one instead when something else is wanted.
+    const working = phase === "working";
     if (!wanted || (working && wanted.kind !== "copy_for_discord")) return;
     const text = JSON.stringify(wanted);
+    if (job && phase === "ready" && text === asked.current) {
+      // The files are there. If they cannot be copied, the next press asks for new ones.
+      if (!(await copyNow(job))) setId(null);
+      return;
+    }
     const failed = job?.state === "failed" ? job : null;
     setStarting(true);
     // The same once more is that job again. When something else is wanted by now, or it
@@ -109,16 +135,13 @@ export function useJobButton(request: () => JobRequest | null, known: string | n
     asked.current = text;
     setId(started?.id ?? null);
   };
-  const phase: "idle" | "working" | "done" | "failed" | "unsure" = working
-    ? "working"
-    : job?.state === "done"
-      ? "done"
-      : job?.state === "failed"
-        ? job.unsure
-          ? "unsure"
-          : "failed"
-        : "idle";
   return { phase, job, run };
+}
+
+/** What a button shows of its job. */
+export interface JobShown {
+  phase: JobPhase;
+  job: JobInfo | null;
 }
 
 /** What a button says while its job runs: "Making the copy, 42 %". */
@@ -126,6 +149,31 @@ export function jobStage(job: JobInfo | null): string {
   if (!job || job.state === "waiting") return job?.stage || "Starting";
   return job.progress === null ? job.stage : `${job.stage}, ${Math.round(job.progress * 100)} %`;
 }
+
+/** What a button says about its job; null: what it always says. `done`: "Copied. Press Ctrl+V in Discord". */
+export function jobText({ phase, job }: JobShown, done: string): string | null {
+  switch (phase) {
+    case "idle":
+      return null;
+    case "working":
+      return jobStage(job);
+    case "done":
+      return (job && partCopied(job)) ?? done;
+    case "ready":
+      return job && copyNowText(job);
+    case "failed":
+      return "Did not work. Try again";
+    case "unsure":
+      return "Not sure that it arrived";
+  }
+}
+
+export const jobIcon = ({ phase }: JobShown, icon: IconName): IconName =>
+  phase === "done" ? "ok" : phase === "failed" || phase === "unsure" ? "warning" : icon;
+
+/** Why, for a button that has no room for it. */
+export const jobReason = ({ phase, job }: JobShown): string | undefined =>
+  !job ? undefined : phase === "ready" ? doneMessage(job) : (job.error ?? undefined);
 
 interface JobButtonProps {
   request: () => JobRequest | null;
@@ -159,16 +207,8 @@ export function JobButton({ request, known, icon, children, done, className = "b
         // The second half of a double click was not meant for what the button says by then.
         onClick={(e) => e.detail < 2 && void run()}
       >
-        <Icon name={phase === "done" ? "ok" : wrong ? "warning" : icon} />
-        {phase === "working"
-          ? jobStage(job)
-          : phase === "done"
-            ? done
-            : phase === "failed"
-              ? "Did not work. Try again"
-              : phase === "unsure"
-                ? "Not sure that it arrived"
-                : children}
+        <Icon name={jobIcon({ phase, job }, icon)} />
+        {jobText({ phase, job }, done) ?? children}
       </button>
       {wrong && (
         <p className="bad small selectable" role="alert">

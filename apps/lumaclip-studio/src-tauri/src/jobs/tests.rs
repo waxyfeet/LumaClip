@@ -14,6 +14,7 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::os::windows::fs::OpenOptionsExt;
 use std::process::Command;
+use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ struct World {
     copies_made: Mutex<Vec<ExportRequest>>,
     clipboard: Mutex<Vec<PathBuf>>,
     clipboard_is_taken: AtomicBool,
+    clipboard_number: AtomicU32,
     channel_is_gone: AtomicBool,
     /// How the next posts end; those after them work.
     answers: Mutex<VecDeque<DiscordError>>,
@@ -50,6 +52,12 @@ impl World {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(())
+    }
+
+    /// Something that has nothing to do with LumaClip.
+    fn somebody_copies(&self) {
+        self.clipboard.lock().unwrap().clear();
+        self.clipboard_number.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -117,11 +125,23 @@ impl Outside for Arc<World> {
         })
     }
 
-    fn put_on_clipboard(&self, files: &[&Path]) -> anyhow::Result<()> {
+    fn clipboard_number(&self) -> u32 {
+        self.clipboard_number.load(Ordering::Relaxed)
+    }
+
+    fn put_on_clipboard(&self, files: &[&Path], may: &dyn Fn(u32) -> bool) -> anyhow::Result<Option<(u32, u32)>> {
         anyhow::ensure!(files.iter().all(|file| file.is_file()), "a file is not there");
         anyhow::ensure!(!self.clipboard_is_taken.load(Ordering::Relaxed), "OpenClipboard failed");
+        let before = self.clipboard_number();
+        if !may(before) {
+            return Ok(None);
+        }
         *self.clipboard.lock().unwrap() = files.iter().map(|file| file.to_path_buf()).collect();
-        Ok(())
+        if before != 0 {
+            // Emptying it counts as well.
+            self.clipboard_number.fetch_add(2, Ordering::Relaxed);
+        }
+        Ok(Some((before, self.clipboard_number())))
     }
 
     fn address_of(&self, channel_id: &str) -> anyhow::Result<Option<String>> {
@@ -216,7 +236,8 @@ impl Bench {
         let channel_in_settings = DiscordWebhookTarget { id: "clips".into(), name: "clips".into(), has_secret: true };
         config.upload.discord_webhooks.push(channel_in_settings);
         config.save(&paths.config_file).unwrap();
-        let world = Arc::new(World { config: Mutex::new(config), ..Default::default() });
+        let clipboard_number = AtomicU32::new(10);
+        let world = Arc::new(World { config: Mutex::new(config), clipboard_number, ..Default::default() });
         let db = Arc::new(Mutex::new(ClipCatalog::open(&paths.db_file).unwrap()));
         let desk = Arc::new(Desk::new(paths.clone(), Arc::clone(&db), Box::new(Arc::clone(&world))));
         let (tx, told) = channel();
@@ -453,9 +474,67 @@ fn a_clipboard_that_is_taken_does_not_lose_the_copy() {
     bench.world.clipboard_is_taken.store(true, Ordering::Relaxed);
     let done = bench.done(copy(&["escape"]));
     assert!(!done.copied && Path::new(&done.paths[0]).is_file());
+    assert_eq!(done.notes, ["Another program is using the clipboard."]);
     bench.world.clipboard_is_taken.store(false, Ordering::Relaxed);
     assert!(bench.done(copy(&["escape"])).copied);
     assert_eq!(bench.world.copies_made.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn what_somebody_copied_since_the_press_stays_on_the_clipboard() {
+    let bench = Bench::new();
+    bench.clip("escape");
+    let somebody_copies = || {
+        let world = Arc::clone(&bench.world);
+        Box::new(move || world.somebody_copies())
+    };
+    bench.world.meanwhile.lock().unwrap().replace(somebody_copies());
+    let done = bench.done(copy(&["escape"]));
+    assert_eq!((done.copied, done.notes), (false, vec!["You copied something else meanwhile.".to_string()]));
+    assert!(bench.world.clipboard.lock().unwrap().is_empty() && Path::new(&done.paths[0]).is_file());
+    // Asking for it once more is a new press.
+    assert!(bench.done(copy(&["escape"])).copied);
+    assert_eq!(bench.world.copies_made.lock().unwrap().len(), 1);
+
+    // Also while it is being made, and to try it again.
+    bench.clip("boss");
+    bench.world.is_slow.store(true, Ordering::Relaxed);
+    let id = bench.ask(copy(&["boss"])).unwrap();
+    bench.world.somebody_copies();
+    assert_eq!(bench.ask(copy(&["boss"])).unwrap(), id);
+    bench.world.is_slow.store(false, Ordering::Relaxed);
+    assert!(bench.end(&id).result.unwrap().copied);
+    let away = bench.read("escape").file_path;
+    std::fs::rename(&away, away.with_extension("away")).unwrap();
+    let last = JobRequest::CopyForDiscord {
+        clip_ids: vec!["escape".into()],
+        last_secs: Some(5),
+        edit: None,
+        limit_mb: None,
+    };
+    let id = bench.failed(last).id;
+    std::fs::rename(away.with_extension("away"), &away).unwrap();
+    bench.world.somebody_copies();
+    bench.queue.retry(&id).unwrap();
+    assert!(bench.end(&id).result.unwrap().copied);
+}
+
+#[test]
+fn copies_of_other_jobs_are_nothing_that_somebody_copied() {
+    let bench = Bench::new();
+    let files = ["a", "b"].map(|id| bench.clip(id).file_path);
+    let put = |n: usize, since| bench.desk.put_on_clipboard(&[&files[n]], since).unwrap();
+    let pressed = bench.desk.clipboard_number();
+    assert!(put(0, pressed) && put(1, pressed), "both were asked for before the first was there");
+    let later = bench.desk.clipboard_number();
+    bench.world.somebody_copies();
+    assert!(!put(0, pressed) && !put(0, later));
+    assert!(put(0, bench.desk.clipboard_number()));
+    assert!(!put(1, pressed), "it does not become ours by that");
+    // Windows does not say.
+    assert!(put(1, 0));
+    bench.world.clipboard_number.store(0, Ordering::Relaxed);
+    assert!(put(0, pressed));
 }
 
 #[test]
@@ -922,8 +1001,20 @@ fn a_balloon_says_how_a_job_ended() {
     let copy = job("copy_for_discord", JobState::Done, None, copied(true));
     let copied_text = "Copied. Press Ctrl+V in Discord | Copy for Discord: Hades II, the last 30 s";
     assert_eq!(says(&copy, false).unwrap(), copied_text);
-    let not_there = says(&job("copy_for_discord", JobState::Done, None, copied(false)), false).unwrap();
-    assert!(not_there.starts_with("The copy is ready, but not on the clipboard"));
+    let ready = |paths: &[&str], notes: &[&str]| JobResult {
+        paths: paths.iter().map(|path| path.to_string()).collect(),
+        notes: notes.iter().map(|note| note.to_string()).collect(),
+        ..Default::default()
+    };
+    let not_there = |result| says(&job("copy_for_discord", JobState::Done, None, Some(result)), false).unwrap();
+    assert_eq!(
+        not_there(ready(&["a"], &["You copied something else meanwhile.", "It looks soft."])),
+        "The copy is ready | You copied something else meanwhile. Open LumaClip to copy it. It looks soft.\n\
+         Copy for Discord: Hades II, the last 30 s"
+    );
+    let several = not_there(ready(&["a", "b"], &["Another program is using the clipboard."]));
+    let text = "The copies are ready | Another program is using the clipboard. Open LumaClip to copy them.\n";
+    assert!(several.starts_with(text), "{several}");
     let failed = job("copy_for_discord", JobState::Failed, Some("Too long for 20 MB."), None);
     let why = "The copy was not made | Too long for 20 MB.\nCopy for Discord: Hades II, the last 30 s";
     assert_eq!(says(&failed, false).unwrap(), why);

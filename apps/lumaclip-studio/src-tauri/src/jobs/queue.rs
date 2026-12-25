@@ -55,6 +55,12 @@ pub(crate) trait Work: Send {
     fn last_one_counts(&self) -> bool {
         false
     }
+
+    /// What to do with every press: when the job is asked for, once more while it is under way,
+    /// and to try it again. The job can be running at that time.
+    fn on_press(&self) -> Box<dyn Fn() + Send> {
+        Box::new(|| ())
+    }
 }
 
 /// What somebody asks for.
@@ -73,6 +79,7 @@ struct Job {
     request: String,
     /// See [`Work::last_one_counts`].
     last_one_counts: bool,
+    on_press: Box<dyn Fn() + Send>,
     cancel: Arc<AtomicBool>,
     /// `None` while it runs, and when there is nothing to try again.
     work: Option<Box<dyn Work>>,
@@ -146,8 +153,11 @@ impl Queue {
             false => list.jobs.iter().find(|j| !j.is_over() && j.request == new.request),
         };
         if let Some(same) = same {
+            (same.on_press)();
             return Ok(same.info.clone());
         }
+        let on_press = new.work.on_press();
+        on_press();
         // Something else is wanted of these clips now.
         let is_given_up = |job: &&Job| {
             let of_the_same = in_order(&job.info.clip_ids) == in_order(&new.clip_ids);
@@ -176,6 +186,7 @@ impl Queue {
             info,
             request: new.request,
             last_one_counts,
+            on_press,
             cancel: Arc::default(),
             work: Some(new.work),
             holds: Vec::new(),
@@ -198,6 +209,7 @@ impl Queue {
         if !job.info.can_retry || job.work.is_none() {
             return Err("This cannot be tried again.".into());
         }
+        (job.on_press)();
         self.line_up(&mut list, id)
     }
 

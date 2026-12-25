@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { jobStage } from "../kit/controls";
+import { jobIcon, jobReason, jobText } from "../kit/controls";
 import { Icon } from "../kit/icons";
 import { Menu } from "../kit/Popover";
 import { useLibrary } from "../state/library";
@@ -92,21 +92,15 @@ function CopySelected({ clips, skipped }: { clips: ClipRecord[]; skipped: number
         aria-haspopup="menu"
         aria-expanded={menu}
         aria-busy={phase === "working"}
-        title={phase === "failed" ? (job?.error ?? undefined) : undefined}
+        title={jobReason(copy)}
         onClick={() => {
-          if (phase === "failed") copy.again();
+          if (phase === "failed" || phase === "ready") copy.again();
           else if (menu) close();
           else if (phase !== "working") askWhatToCopy(clips, { key: BAR });
         }}
       >
-        <Icon name={phase === "done" ? "ok" : phase === "failed" ? "warning" : "copy"} />
-        {phase === "working"
-          ? jobStage(job)
-          : phase === "done"
-            ? "Copied. Press Ctrl+V in Discord"
-            : phase === "failed"
-              ? "Did not work. Try again"
-              : "Copy for Discord"}
+        <Icon name={jobIcon(copy, "copy")} />
+        {jobText(copy, "Copied. Press Ctrl+V in Discord") ?? "Copy for Discord"}
       </button>
       {menu && (
         <CopyMenu clips={clips} skipped={skipped} anchor={button} align="right" onClose={close} onChoose={copy.start} />

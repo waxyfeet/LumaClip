@@ -12,6 +12,7 @@ use lumaclip_export::ExportMode;
 use lumaclip_upload::{DiscordError, Sending};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,6 +69,8 @@ impl Made {
         let clips_dir = self.desk.outside.config().buffer.clips_dir;
         let folder = Copies::within(&resolve_storage_layout(&clips_dir).exports_dir);
         if let Some(copy) = folder.find(&made_of) {
+            // So that the window may have it copied later, too.
+            self.desk.mark_as_made(&folder.path(&copy));
             self.copies[n] = Some(Ready { copy, folder, was_there: true });
             return Ok(());
         }
@@ -153,15 +156,20 @@ pub(crate) fn some_failed(failures: &[Failure], clips: usize, what: &str) -> Opt
     }
 }
 
-pub(crate) struct CopyForDiscord(Made);
+pub(crate) struct CopyForDiscord {
+    made: Made,
+    /// The number of the clipboard at the last press.
+    since: Arc<AtomicU32>,
+}
 
 impl CopyForDiscord {
     pub(crate) fn new(desk: Arc<Desk>, clips: Vec<Asked>, limit_mb: u32) -> Self {
-        Self(Made::new(desk, clips, limit_mb))
+        Self { made: Made::new(desk, clips, limit_mb), since: Arc::default() }
     }
 
-    fn put_on_clipboard(&self, on: &Running) -> Result<bool, Failure> {
-        let paths = self.0.paths();
+    /// Says why they are not there when that did not work.
+    fn put_on_clipboard(&self, on: &Running) -> Result<Option<&'static str>, Failure> {
+        let paths = self.made.paths();
         if !paths.iter().all(|path| path.is_file()) {
             return Err(Failure::try_again("A finished copy is not in its folder any more. Try again."));
         }
@@ -169,22 +177,23 @@ impl CopyForDiscord {
         // Whoever looks at everything new on the clipboard has it open for a moment.
         for _ in 0..10 {
             on.go_on()?;
-            match self.0.desk.outside.put_on_clipboard(&files) {
-                Ok(()) => return Ok(true),
+            match self.made.desk.put_on_clipboard(&files, self.since.load(Ordering::Relaxed)) {
+                Ok(true) => return Ok(None),
+                Ok(false) => return Ok(Some("You copied something else meanwhile.")),
                 Err(e) => tracing::warn!("A copy did not get onto the clipboard: {e:#}"),
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        Ok(false)
+        Ok(Some("Another program is using the clipboard."))
     }
 }
 
 impl Work for CopyForDiscord {
     fn run(&mut self, on: &Running) -> Result<JobResult, Failure> {
-        let clips = self.0.clips.len();
+        let clips = self.made.clips.len();
         let mut failures = Vec::new();
         for n in 0..clips {
-            match self.0.make(n, on, |p| (n as f32 + p) / clips as f32) {
+            match self.made.make(n, on, |p| (n as f32 + p) / clips as f32) {
                 Ok(()) => {}
                 Err(Failure::Cancelled) => return Err(Failure::Cancelled),
                 Err(failure) => failures.push(failure),
@@ -193,22 +202,25 @@ impl Work for CopyForDiscord {
         if failures.len() == clips {
             return Err(none_worked(failures, clips));
         }
-        let copied = self.put_on_clipboard(on)?;
-        let mut result = JobResult { copied, ..self.0.result() };
-        result.notes.extend(some_failed(&failures, clips, "could not be made"));
-        if !copied {
-            result.notes.push("Another program is using it. Copy the clip again: that is quick now.".into());
-        }
-        Ok(result)
+        let why_not = self.put_on_clipboard(on)?;
+        let result = self.made.result();
+        // What there is to do about comes first.
+        let notes = why_not.map(String::from).into_iter().chain(some_failed(&failures, clips, "could not be made"));
+        Ok(JobResult { copied: why_not.is_none(), notes: notes.chain(result.notes).collect(), ..result })
     }
 
     fn throw_away(&mut self) {
-        self.0.throw_away();
+        self.made.throw_away();
     }
 
     /// There is only one clipboard.
     fn last_one_counts(&self) -> bool {
         true
+    }
+
+    fn on_press(&self) -> Box<dyn Fn() + Send> {
+        let (desk, since) = (Arc::clone(&self.made.desk), Arc::clone(&self.since));
+        Box::new(move || since.store(desk.clipboard_number(), Ordering::Relaxed))
     }
 }
 
