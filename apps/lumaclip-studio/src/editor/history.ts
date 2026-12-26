@@ -12,7 +12,15 @@ export interface History {
   future: readonly ClipEdit[];
 }
 
-export const startHistory = (now: ClipEdit): History => ({ past: [], now, future: [] });
+/**
+ * `untouched` is the recording as it was made: Undo leads back there in the end, also from
+ * what was done to the clip some other time.
+ */
+export const startHistory = (now: ClipEdit, untouched = now): History => ({
+  past: sameEdit(now, untouched) ? [] : [untouched],
+  now,
+  future: [],
+});
 
 /**
  * One step further. `more`: it goes on with the step before (a slider that is still being
@@ -20,7 +28,9 @@ export const startHistory = (now: ClipEdit): History => ({ past: [], now, future
  */
 export function step(h: History, next: ClipEdit, more = false): History {
   if (sameEdit(h.now, next)) return h;
-  const past = more && h.past.length > 0 ? h.past : [...h.past, h.now].slice(-MOST_STEPS);
+  const past = more && h.past.length > 0 ? [...h.past] : [...h.past, h.now];
+  // The first one stays: it is the way back to the beginning.
+  if (past.length > MOST_STEPS) past.splice(1, past.length - MOST_STEPS);
   return { past, now: next, future: [] };
 }
 

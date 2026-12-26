@@ -7,7 +7,7 @@ import { library } from "../state/library";
 import { useStore } from "../state/store";
 import { toast } from "../state/toasts";
 import type { AspectPreset, LengthPlan } from "../types";
-import { frameOfGame, keepLast, keptLast, keptMs, playedMs, shapeOf, withCrop } from "../utils/edit";
+import { frameOfGame, keepLast, keptLast, keptMs, letGoOfLast, playedMs, shapeOf, withCrop } from "../utils/edit";
 import { cropApplies, exportCropSize, ratioOf } from "../utils/exports";
 import { fineClock } from "../utils/format";
 import { useOpen } from "./open";
@@ -99,6 +99,11 @@ const planNote = (plan: LengthPlan): string => {
   return plan.fps < 50 ? `${side} ${plan.fps}` : side;
 };
 
+const lastTitle = (secs: LastChoice, chosen: boolean): string => {
+  if (secs === null) return "Keep all of it";
+  return chosen ? "Back to what was kept before" : `Keep the last ${lastName(secs)}`;
+};
+
 function KeepLast() {
   const { clip, session, player, planner } = useOpen();
   const kept = useStore(session.edit, (e) => keptLast(e, clip.duration_ms));
@@ -106,15 +111,22 @@ function KeepLast() {
   const toDiscord = useStore(destination, (d) => d === "discord");
   const choices = lastChoices(clip.duration_ms);
 
+  /** The length that is chosen already lets go again. */
   const keep = (secs: LastChoice) => {
-    session.change(keepLast(session.now, secs, clip.duration_ms));
+    const { now } = session;
+    const letGo = secs !== null && keptLast(now, clip.duration_ms) === secs;
+    session.change(
+      letGo
+        ? letGoOfLast(now, session.history.get().past, LAST_CHOICES, clip.duration_ms)
+        : keepLast(now, secs, clip.duration_ms)
+    );
     player.seek(session.now.start_ms);
   };
-  useKeys((key) => {
+  useKeys((key, e) => {
     const at = ["1", "2", "3", "4"].indexOf(key);
     if (at < 0) return false;
     // A length that the clip does not have is all of it.
-    keep(choices.includes(LAST_CHOICES[at]) ? LAST_CHOICES[at] : null);
+    if (!e.repeat) keep(choices.includes(LAST_CHOICES[at]) ? LAST_CHOICES[at] : null);
     return true;
   });
   if (choices.length < 2) return null;
@@ -129,7 +141,7 @@ function KeepLast() {
             key={lastName(secs)}
             type="button"
             aria-pressed={kept === secs}
-            title={`${secs === null ? "Keep all of it" : `Keep the last ${lastName(secs)}`} (${LAST_CHOICES.indexOf(secs) + 1})`}
+            title={`${lastTitle(secs, kept === secs)} (${LAST_CHOICES.indexOf(secs) + 1})`}
             onClick={() => keep(secs)}
           >
             {lastName(secs)}

@@ -85,7 +85,7 @@ function changeWhenNew<K extends keyof LibraryState>(key: K, value: LibraryState
   if (JSON.stringify(value) !== JSON.stringify(library.get()[key])) change({ [key]: value });
 }
 
-/** The nights that the Library's map shows. */
+/** The newest evening in the Library can be some weeks ago. */
 const SESSION_DAYS = 85;
 
 export async function readMediaBase() {

@@ -71,6 +71,47 @@ test("a change is kept at once, and a quick series after 200 ms at the latest", 
   same(kept.length, 6, "and nothing is told twice");
 });
 
+test("Undo goes all the way back, whenever the clip was changed", async () => {
+  answers.save_clip_edit = ({ edit }) => void kept.push(edit && edit.start_ms);
+  // As the window finds a clip that was changed before it was opened.
+  library.set((l) => ({ ...l, clips: [{ ...clip(), edit: { ...open().now, start_ms: 45000 } }] }));
+  const session = open();
+  same(session.now.start_ms, 45000);
+  start(session, 50000);
+  // The clip is left and opened again: the steps are still there, one by one.
+  const again = open();
+  same(again.now.start_ms, 50000);
+  again.undo();
+  same(again.now.start_ms, 45000, "the last step");
+  again.undo();
+  same(again.now, again.untouched, "the recording as it was made");
+  mock.timers.tick(500);
+  await settled();
+  same(kept.at(-1), null, "and nothing is kept with it any more");
+  const third = open();
+  third.redo();
+  third.redo();
+  same(third.now.start_ms, 50000, "also Redo is still there");
+});
+
+test("the steps go with the file they were made for", () => {
+  const session = open();
+  start(session, 1000);
+  // Its recording was made smaller. The program has kept the edit with the new one.
+  const stamp = { file_size_bytes: 300, duration_ms: 60000 };
+  library.set((l) => ({ ...l, clips: [{ ...clip(), file_size_bytes: 300, edit: { ...session.now, stamp } }] }));
+  const smaller = open();
+  smaller.undo();
+  same([smaller.now.start_ms, smaller.now.stamp], [0, stamp], "back to the new file, not to the old one");
+  // Somebody else has changed it meanwhile: another window, or a copy of the catalogue.
+  start(session, 2000);
+  library.set((l) => ({ ...l, clips: [{ ...clip(), file_size_bytes: 500, edit: { ...session.now, start_ms: 7000 } }] }));
+  const other = open();
+  same(other.now.start_ms, 7000);
+  other.undo();
+  same(other.now.start_ms, 0, "steps that do not lead to it are of no use");
+});
+
 test("the newest edit is the last one the program gets, however long it takes", async () => {
   const slow = [];
   answers.save_clip_edit = ({ edit }) => {

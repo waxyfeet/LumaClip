@@ -97,7 +97,7 @@ pub struct HealthProblem {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecorderHealth {
     pub lamp: Lamp,
-    /// Seconds a save would really hold right now.
+    /// Seconds a save would really hold right now, of the length the user chose.
     pub ready_secs: u32,
     /// The length the user chose.
     pub target_secs: u32,

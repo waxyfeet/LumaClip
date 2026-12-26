@@ -97,29 +97,35 @@ export function openEdit(
   return keptPieces(next).length > 0 ? next : fresh;
 }
 
+/**
+ * A number as the program keeps it, with 32 bits: 1.05 comes back from there as
+ * 1.0499999523162842. Compared as they are, a look would be another one the next time.
+ */
+const kept32 = Math.fround;
+
 /** An edit as text, without what says nothing about the result. */
 const factsOf = (e: ClipEdit): string =>
   JSON.stringify([
     e.start_ms,
     e.end_ms,
     e.options.cut_ranges.map((c) => [c.start_ms, c.end_ms]),
-    e.options.speed,
+    kept32(e.options.speed),
     e.options.crop && e.options.crop.aspect !== "original"
-      ? [e.options.crop.aspect, e.options.crop.pan_x, e.options.crop.pan_y]
+      ? [e.options.crop.aspect, kept32(e.options.crop.pan_x), kept32(e.options.crop.pan_y)]
       : null,
     e.options.audio_fade,
     e.options.cut_fade ?? false,
-    e.tracks.map((t) => [t.track_index, t.muted, t.gain, t.noise_reduction]),
+    e.tracks.map((t) => [t.track_index, t.muted, kept32(t.gain), t.noise_reduction]),
     e.even_loudness,
     toneFacts(e.tone),
   ]);
 
 const toneFacts = (t: ToneMapParams) => [
   t.algorithm,
-  t.target_peak_nits,
-  t.exposure,
-  t.saturation,
-  t.contrast,
+  kept32(t.target_peak_nits),
+  kept32(t.exposure),
+  kept32(t.saturation),
+  kept32(t.contrast),
 ];
 
 export const sameEdit = (a: ClipEdit, b: ClipEdit): boolean =>
@@ -261,14 +267,38 @@ export function endAt(edit: ClipEdit, ms: number, durationMs: number): ClipEdit 
   return tidy(moveEnd(room, ms, durationMs));
 }
 
+/** Cuts that would leave nothing of it belong to another idea. */
+const orWhole = (edit: ClipEdit): ClipEdit =>
+  lengthOf(keptPieces(edit)) >= Math.min(SHORTEST_KEPT_MS, edit.end_ms - edit.start_ms)
+    ? tidy(edit)
+    : withCuts(edit, []);
+
 /** The last seconds of the recording, or (null) all of it. Cuts inside of it stay. */
 export function keepLast(edit: ClipEdit, secs: number | null, durationMs: number): ClipEdit {
   const start_ms = secs === null ? 0 : within(durationMs - secs * 1000, 0, durationMs);
-  const next = { ...edit, start_ms, end_ms: durationMs };
-  // Cuts that would leave nothing of it belong to another idea.
-  return lengthOf(keptPieces(next)) >= Math.min(SHORTEST_KEPT_MS, durationMs)
-    ? tidy(next)
-    : withCuts(next, []);
+  return orWhole({ ...edit, start_ms, end_ms: durationMs });
+}
+
+/**
+ * Lets go of the length that was chosen: what was kept before comes back, with the cuts that
+ * lay outside of it. `past`: the steps before, the newest last. The ones that are only
+ * another of the `lengths` do not count. What else was changed since then stays.
+ */
+export function letGoOfLast(
+  edit: ClipEdit,
+  past: readonly ClipEdit[],
+  lengths: readonly (number | null)[],
+  durationMs: number
+): ClipEdit {
+  const isLength = (e: ClipEdit) => {
+    const last = keptLast(e, durationMs);
+    return typeof last === "number" && lengths.includes(last);
+  };
+  const before = [...past].reverse().find((e) => !isLength(e));
+  if (!before) return keepLast(edit, null, durationMs);
+  const { start_ms, end_ms, options } = before;
+  const outside = options.cut_ranges.filter((c) => c.start_ms < edit.start_ms);
+  return orWhole(withCuts({ ...edit, start_ms, end_ms }, [...outside, ...edit.options.cut_ranges]));
 }
 
 /** Which of these is in effect: seconds, null for all of it, undefined for neither. */

@@ -68,7 +68,7 @@ pub(crate) fn lines(
         _ if !status.replay_enabled => 0,
         // The light counts a few seconds less than the chosen length as the whole of it.
         Lamp::Recording => health.target_secs,
-        _ => health.ready_secs.min(health.target_secs),
+        _ => health.ready_secs,
     };
     let capturing = matches!(status.state, RecorderState::Buffering | RecorderState::ManualRecording);
     let paused = status.state == RecorderState::Paused;

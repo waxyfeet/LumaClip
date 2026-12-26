@@ -1,5 +1,5 @@
 //! Writes down when which game was played and which parts of it were not recorded: the
-//! line of the evening that the Library draws.
+//! Library says so above the clips of the last evening.
 //!
 //! [`look`] reads the recorder's status, [`Tracker`] decides what it means for the session,
 //! and the thread of [`spawn`] adds the clock and the catalogue. The same thread sees to it

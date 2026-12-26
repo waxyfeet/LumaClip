@@ -10,7 +10,7 @@ Zero-copy 10-bit HDR gameplay replay &amp; inline clipper for Windows 11 + NVIDI
 
 <br />
 
-<img src="docs/assets/library.jpg" alt="The Library of LumaClip: the clips of an evening below the line of what was played, with the brightness of each HDR clip (demo clips)" width="100%" />
+<img src="docs/assets/library.jpg" alt="The Library of LumaClip: the clips of an evening, with the brightness of each HDR clip (demo clips)" width="100%" />
 
 </div>
 
@@ -33,7 +33,7 @@ LumaClip is a native Windows 11 zero-copy D3D11 + HLSL + NVENC gameplay recorder
 
 - **One key, and the last minutes are safe**: `Alt+F10` saves the replay (`15s–20m`) up to the moment you press it; a second key can save only the last 30 seconds. A short tone answers the key, another one says that the file is complete, and a third one, with a message, that something could not be saved.
 - **`Ctrl+C` in the Library, `Ctrl+V` in Discord**: LumaClip makes a copy that fits what your Discord takes (`10 / 20 / 25 / 50 / 100 MB`, or any size from `5` to `500 MB`), in the best picture that size can hold and never below `720` lines, and puts it on the clipboard. Or it posts to a channel of yours, with your own words and nothing added. Clips can also be dragged into any other program.
-- **A Library of evenings**: clips stand by the evening they were played, below a line of the whole session: which games, where each clip is, and what was not recorded and why. The small bars under a clip show how bright it was, in amber where it went beyond a normal screen. Several saves of one moment lie on a pile.
+- **A Library of evenings**: clips stand by the evening they were played. When some of the last one was not recorded, a sentence says how much, and why. The small bars under a clip show how bright it was, in amber where it went beyond a normal screen. Several saves of one moment lie on a pile.
 - **Go through the night**: plays the clips of an evening one after the other. `&uarr;` gives a star, `Enter` keeps, `&darr;` deletes, and just typing gives a name. Nothing is deleted before you finish.
 - **Nothing is lost quietly**: a deleted clip can be brought back for 10 seconds, then it goes to the Recycle Bin. The storage limit takes the oldest clips without a star on the drive you record to, also to the Recycle Bin, and says which. Clips are deleted for good only where the drive has no Recycle Bin or one that is too small for them, or when the limit needs room on a drive that is nearly full, and LumaClip says so before. A clip that could not be saved waits and is tried again. One light tells what the recorder does, and the last 10 seconds can be played at any time as proof.
 

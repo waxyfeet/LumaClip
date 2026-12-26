@@ -1,5 +1,6 @@
 import { memo, useMemo } from "react";
 import { Icon } from "../kit/icons";
+import { useLibrary } from "../state/library";
 import { useStore } from "../state/store";
 import { openNight } from "../state/view";
 import { timeOfDay } from "../utils/evenings";
@@ -7,7 +8,7 @@ import { count } from "../utils/format";
 import type { PendingSave } from "../utils/pendingSaves";
 import { keepOnly } from "./actions";
 import { Card } from "./Card";
-import { EveningLine } from "./EveningLine";
+import { whatIsMissing } from "./missing";
 import { blocks, closePile, usePlace } from "./place";
 import { blockId, blocksOf, clipsOf, isOpen, type Cell, type ClipCell, type Shelf } from "./shelf";
 
@@ -24,7 +25,7 @@ interface EveningProps {
   open: readonly string[] | null;
 }
 
-/** An evening: what people call it, what was played, and its clips. */
+/** An evening: what people call it, and its clips. */
 export const Evening = memo(function Evening({ shelf, name, beside, first, whole, columns, open }: EveningProps) {
   const { evening, cells, clips } = shelf;
   const parts = useMemo(() => blocksOf(cells, columns), [cells, columns]);
@@ -40,7 +41,7 @@ export const Evening = memo(function Evening({ shelf, name, beside, first, whole
         <span className="grow" />
         {whole && unseen >= 2 && <GoThrough evening={evening} main={first} />}
       </header>
-      {first && whole && <EveningLine shelf={shelf} />}
+      {first && whole && <Missing evening={evening} />}
       {parts.map((part, i) => (
         <Block
           key={i}
@@ -53,6 +54,13 @@ export const Evening = memo(function Evening({ shelf, name, beside, first, whole
     </section>
   );
 });
+
+/** Only there when something is missing: whoever looks for a moment then knows why. */
+function Missing({ evening }: { evening: string }) {
+  const sessions = useLibrary((l) => l.sessions);
+  const text = useMemo(() => whatIsMissing(evening, sessions), [evening, sessions]);
+  return text && <p className="lib-missing">{text}</p>;
+}
 
 /** The main button of the screen; while clips are selected that one is in their bar. */
 function GoThrough({ evening, main }: { evening: string; main: boolean }) {

@@ -5,7 +5,7 @@ import { patchClips, telling } from "../state/library";
 import { createStore, type Store } from "../state/store";
 import { sentence, toast } from "../state/toasts";
 import type { ClipEdit, ClipRecord, ToneMapParams } from "../types";
-import { cutOut, newEdit, openEdit, storedEdit, tidy } from "../utils/edit";
+import { cutOut, editOf, newEdit, openEdit, sameEdit, storedEdit, tidy } from "../utils/edit";
 import { redo, startHistory, step, undo, type History } from "./history";
 
 /** After this long without a call a change is kept at once: the window may be closed next. */
@@ -35,6 +35,16 @@ function keep(id: string, edit: ClipEdit | null): Promise<void> {
   return call;
 }
 
+/** The steps of the clips that were changed in this window, for when they are opened again. */
+const histories = new Map<string, History>();
+
+/** Undo goes on where the clip was left, if it is still the same file with the same edit. */
+function historyOf(clip: ClipRecord, edit: ClipEdit, untouched: ClipEdit): History {
+  const left = histories.get(clip.id);
+  const fits = left && editOf({ ...clip, edit: left.now }) !== null && sameEdit(left.now, edit);
+  return fits ? left : startHistory(edit, untouched);
+}
+
 /** A piece that is being chosen to be cut out; `to` is null while its end is awaited. */
 export interface Marked {
   from: number;
@@ -62,8 +72,8 @@ export class EditSession {
   ) {
     const edit = openEdit(clip, tone);
     this.untouched = newEdit(clip, tone);
-    this.history = createStore(startHistory(edit));
-    this.edit = createStore(edit);
+    this.history = createStore(historyOf(clip, edit, this.untouched));
+    this.edit = createStore(this.now);
   }
 
   /** The edit that counts, without a drag that is still under way. */
@@ -145,6 +155,7 @@ export class EditSession {
 
   private put(history: History) {
     const changed = history.now !== this.history.get().now;
+    histories.set(this.clip.id, history);
     this.history.set(history);
     this.edit.set(history.now);
     if (!changed) return;

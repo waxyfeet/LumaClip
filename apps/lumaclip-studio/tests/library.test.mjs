@@ -6,7 +6,7 @@ import { loadTs } from "./load-ts.mjs";
 const { matcher } = await loadTs("src/library/search.ts");
 const shelf = await loadTs("src/library/shelf.ts");
 const nights = await loadTs("src/library/nights.ts");
-const line = await loadTs("src/library/nightLine.ts");
+const { whatIsMissing } = await loadTs("src/library/missing.ts");
 const words = await loadTs("src/library/words.ts");
 const offline = await loadTs("src/utils/offline.ts");
 const evenings = await loadTs("src/utils/evenings.ts");
@@ -180,44 +180,39 @@ test("more clips make a night brighter, up to a point", () => {
   eq(nights.strengthOf(50), nights.strengthOf(20));
 });
 
-const session = (id, game, from, to, gaps = []) => ({
-  id,
-  game_name: game,
-  game_exe: `${game.toLowerCase()}.exe`,
-  started_at: at(`2026-12-25 ${from}`).toISOString(),
-  ended_at: at(`2026-12-25 ${to}`).toISOString(),
-  gaps: gaps.map(([f, t, reason]) => ({ from: at(`2026-12-25 ${f}`).toISOString(), to: at(`2026-12-25 ${t}`).toISOString(), reason })),
-});
-
-test("the night line has a stretch for each game, its clips and what was not recorded", () => {
-  const hades = (when, id) => clip(`2026-12-25 ${when}`, { id, game_exe: "hades.exe", game_name: "Hades" });
-  const shelves = shelf.shelvesOf([hades("20:30", "h1"), hades("21:02", "h2"), clip("2026-12-25 21:30", { id: "p1", game_exe: "portal.exe" })], []);
-  const sessions = [
-    session("s2", "Portal", "21:01", "22:01", [["21:31", "21:37", "1Password was on screen"]]),
-    session("s1", "Hades", "20:00", "21:00"),
-    { ...session("s0", "Hades", "20:00", "21:00"), started_at: at("2026-12-24 20:00").toISOString() },
+test("an evening says what was not recorded, and nothing when all of it was", () => {
+  const session = (started, ...gaps) => ({
+    id: started,
+    game_name: "Hades",
+    game_exe: "hades.exe",
+    started_at: at(started).toISOString(),
+    ended_at: at(started.replace(/ .*/, " 23:59")).toISOString(),
+    gaps: gaps.map(([from, seconds, reason]) => {
+      const begins = at(`${started.slice(0, 10)} ${from}`);
+      return { from: begins.toISOString(), to: new Date(begins.getTime() + seconds * 1000).toISOString(), reason };
+    }),
+  });
+  const say = (...gaps) => whatIsMissing("2026-12-25", [session("2026-12-25 20:00", ...gaps)]);
+  eq(say(), null);
+  eq(say(["20:10", 59, "Paused"]), null, "too little to be worth a line");
+  eq(say(["20:10", 60, "Paused"]), "1 minute was not recorded: Paused.");
+  eq(say(["20:10", 240, "The game was closed"], ["21:00", 3600, "The PC was asleep"]), null, "nobody played then");
+  eq(say(["20:10", 3600, "Paused"]), "1 hour was not recorded: Paused.");
+  eq(say(["20:10", 40, "Paused"], ["20:20", 40, "Paused"]), "1 minute was not recorded: Paused.", "short ones count together");
+  eq(
+    say(["20:10", 300, "Paused"], ["21:00", 3600, "The recorder had stopped"], ["22:30", 60, "Paused"]),
+    "1 hour 6 minutes were not recorded: The recorder had stopped, Paused.",
+    "the longest reason first"
+  );
+  eq(say(["20:10", 90, "A"], ["20:20", 80, "B"], ["20:30", 70, "C"]), "4 minutes were not recorded: A, B, and more.");
+  // Two games of this evening, and one of the evening before.
+  const both = [
+    session("2026-12-24 20:00", ["20:10", 900, "Yesterday"]),
+    session("2026-12-25 20:00", ["20:10", 120, "1Password was on screen"]),
+    session("2026-12-25 22:00", ["22:10", 120, "1Password was on screen"]),
   ];
-  const night = line.nightLineOf(shelves[0], sessions, null);
-  same(night.stretches.map((s) => [s.game, s.minutes, s.breakBefore]), [["Hades", 60, 0], ["Portal", 60, 1]]);
-  same(night.stretches[0].marks, [{ key: "h2", at: 1 }, { key: "h1", at: 0.5 }], "saved just after the game had closed: still its own");
-  same(night.stretches[1].marks.map((m) => m.key), ["p1"], "and not a mark in the next game");
-  same(night.stretches[1].gaps, [{ from: 0.5, to: 0.6, reason: "1Password was on screen" }]);
-  eq(night.sentence, "Everything was recorded, except 6 minutes: 1Password was on screen.");
-  eq(night.endedAt, at("2026-12-25 22:01").getTime());
-  // A game is running: its stretch goes on until now.
-  const running = line.nightLineOf(shelves[0], sessions, at("2026-12-25 23:01").getTime());
-  eq(running.stretches[1].minutes, 120);
-  eq(line.nightLineOf(shelves[0], [sessions[2]], null), null, "nothing is known about this evening");
-});
-
-test("the sentence about the night is true for a short gap, many gaps and mostly gaps", () => {
-  const say = line.recordedSentence;
-  const min = 60_000;
-  eq(say(60 * min, []), "Everything was recorded.");
-  eq(say(60 * min, [{ ms: 40_000, reason: "Paused" }]), "Everything was recorded, except 40 seconds: Paused.");
-  eq(say(180 * min, [{ ms: 5 * min, reason: "Paused" }, { ms: 60 * min, reason: "The recorder had stopped" }, { ms: min, reason: "Paused" }]),
-    "Everything was recorded, except 1 hour 6 minutes: The recorder had stopped, Paused.");
-  eq(say(60 * min, [{ ms: 48 * min, reason: "Paused" }]), "Only 12 minutes of 1 hour were recorded: Paused.");
+  eq(whatIsMissing("2026-12-25", both), "4 minutes were not recorded: 1Password was on screen.");
+  eq(whatIsMissing("2026-12-23", both), null, "nothing is known about that evening");
 });
 
 const GB = 1024 ** 3;
