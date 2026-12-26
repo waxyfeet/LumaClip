@@ -1,6 +1,6 @@
 // What stands where in the Library: evenings, and in each of them the cards in rows. Pure,
 // so that "which card is below this one" can be answered without looking at the page.
-import type { ClipRecord } from "../types";
+import type { ClipRecord, Screenshot } from "../types";
 import { playedAt } from "../utils/clips";
 import { byEvening, eveningOf } from "../utils/evenings";
 import type { PendingSave } from "../utils/pendingSaves";
@@ -19,9 +19,15 @@ export interface Shelf {
   cells: Cell[];
   /** All clips of it, those lower in a pile too. */
   clips: ClipRecord[];
+  /** Newest first. They stand in a row of their own below the cards. */
+  shots: readonly Screenshot[];
 }
 
+/** The evening that has the main button of the screen: the first one with clips. -1: none has any. */
+export const mainOf = (shelves: readonly Shelf[]) => shelves.findIndex((s) => s.cells.length > 0);
+
 const NOTHING: readonly ClipRecord[] = [];
+const NO_SHOTS: readonly Screenshot[] = [];
 
 const cellOf = (pile: ClipRecord[]): ClipCell => ({
   key: pile[0].id,
@@ -30,33 +36,43 @@ const cellOf = (pile: ClipRecord[]): ClipCell => ({
   below: pile.length > 1 ? pile.slice(1) : NOTHING,
 });
 
-const sameClips = (a: readonly ClipRecord[], b: readonly ClipRecord[]) =>
-  a.length === b.length && a.every((clip, i) => clip === b[i]);
+const sameItems = <T>(a: readonly T[], b: readonly T[]) => a.length === b.length && a.every((one, i) => one === b[i]);
 
 /**
- * The clips by evening, newest first, in the order they were played. An evening in which
- * nothing changed keeps its object from `before`, so that it is not drawn again.
+ * The clips by evening, newest first, in the order they were played, and the screenshots of
+ * each. An evening in which nothing changed keeps its object from `before`, so that it is
+ * not drawn again.
  */
 export function shelvesOf(
   clips: readonly ClipRecord[],
   saves: readonly PendingSave[],
-  before: readonly Shelf[] = []
+  before: readonly Shelf[] = [],
+  screenshots: readonly Screenshot[] = []
 ): Shelf[] {
   const at = new Map(clips.map((c) => [c, playedAt(c).getTime()]));
   const inTime = [...clips].sort((a, b) => at.get(b)! - at.get(a)!);
   const old = new Map(before.map((s) => [s.evening, s]));
-  const shelves = byEvening(inTime).map(({ key, clips: list }): Shelf => {
-    const same = old.get(key);
-    if (same && same.cells.every((c) => !c.save) && sameClips(same.clips, list)) return same;
-    return { evening: key, clips: list, cells: pilesOf(list).map(cellOf) };
-  });
+  const taken = new Map(byEvening(screenshots).map((e) => [e.key, e.clips]));
+  const shelfOf = (evening: string, list: ClipRecord[]): Shelf => {
+    const shots = taken.get(evening) ?? NO_SHOTS;
+    const same = old.get(evening);
+    if (same && same.cells.every((c) => !c.save) && sameItems(same.clips, list) && sameItems(same.shots, shots)) {
+      return same;
+    }
+    return { evening, clips: list, cells: pilesOf(list).map(cellOf), shots };
+  };
+  const shelves = byEvening(inTime).map(({ key, clips: list }) => shelfOf(key, list));
+  for (const evening of taken.keys()) {
+    if (!shelves.some((s) => s.evening === evening)) shelves.push(shelfOf(evening, []));
+  }
+  shelves.sort((a, b) => (a.evening < b.evening ? 1 : -1));
   // Saves are few, and the evening they belong to may have no clip yet.
   for (const save of [...saves].reverse()) {
     const evening = eveningOf(new Date(save.startedAtMs));
     const cell: Cell = { key: `save-${save.id}`, save };
     const i = shelves.findIndex((s) => s.evening === evening);
     if (i >= 0) shelves[i] = { ...shelves[i], cells: [cell, ...shelves[i].cells] };
-    else shelves.unshift({ evening, clips: [], cells: [cell] });
+    else shelves.unshift({ evening, clips: [], cells: [cell], shots: NO_SHOTS });
   }
   return shelves;
 }

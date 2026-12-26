@@ -220,8 +220,8 @@ export const ROWS = [
   {
     id: "key-picture",
     part: "keys",
-    name: "Take a picture",
-    words: "hotkey shortcut button bind screenshot photo alt f1",
+    name: "Take a screenshot",
+    words: "hotkey shortcut button bind picture photo alt f1",
     fields: ["hotkeys.take_screenshot"],
     normal: "Alt F1",
   },
@@ -371,8 +371,8 @@ export const ROWS = [
   {
     id: "hdr-original",
     part: "rare",
-    name: "Keep the HDR original of pictures",
-    words: "screenshot jxr jpeg xr photo",
+    name: "Keep the HDR original of screenshots",
+    words: "picture jxr jpeg xr photo",
     fields: ["screenshots.keep_hdr_original"],
     normal: "on",
   },

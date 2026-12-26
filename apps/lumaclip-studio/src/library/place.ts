@@ -28,6 +28,8 @@ export interface Place {
   picked: ReadonlySet<string>;
   /** The clips of the pile that is open. */
   pile: readonly string[] | null;
+  /** Evenings whose screenshots are all shown, and not only one row of them. */
+  allShots: ReadonlySet<string>;
   /** The card with the keyboard: Tab comes into the grid there. */
   current: string | null;
   /** The menu that is open and its card; `at`: where the right mouse button was pressed. */
@@ -44,6 +46,7 @@ export const place = createStore<Place>({
   starred: false,
   picked: NONE,
   pile: null,
+  allShots: NONE,
   current: null,
   menu: null,
   naming: null,
@@ -61,6 +64,8 @@ export const memory = {
   clips: new Map<string, string[]>(),
   /** The block of cards each card is in. */
   blocks: new Map<string, string>(),
+  /** The screenshot that was open last: coming back from it, the keyboard goes on there. */
+  shot: null as string | null,
   /** Where a selection with Shift begins. */
   pickedFrom: null as string | null,
   /** How everything stood before something was looked for; `then`: the keyboard's card after that. */
@@ -116,6 +121,14 @@ export function showCard(key: string) {
 /** An arrow key: from the card with the keyboard, else from the one that had it last. */
 export const step = (to: Step) =>
   goTo(stepFrom(memory.rows, focusedCard() ?? place.get().current ?? "", to));
+
+/** From the screenshots of an evening: up to its last cards, or down to those of the next one. */
+export function leaveShots(evening: string, down: boolean, column: number) {
+  const row = down
+    ? memory.rows.find((r) => r.evening < evening)
+    : memory.rows.filter((r) => r.evening >= evening).at(-1);
+  goTo(row?.keys.filter((k) => !k.startsWith("save-")).slice(0, column + 1).at(-1) ?? null);
+}
 
 /** The evening comes to the top; Tab and the arrows go on at its first card. */
 export function goToEvening(evening: string) {

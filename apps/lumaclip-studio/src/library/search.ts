@@ -1,12 +1,10 @@
 // Finding clips by what people remember: names, games, stars and days as they say them.
 import type { ClipRecord } from "../types";
-import { ownName, playedAt } from "../utils/clips";
+import { ownName, playedAt, type Played } from "../utils/clips";
 import { DAYS, eveningBefore, eveningOf, MONTHS, noonOf } from "../utils/evenings";
 
-export type Findable = Pick<
-  ClipRecord,
-  "title" | "game_name" | "starred" | "recorded_at" | "created_at"
->;
+/** A clip, a save under way, or a screenshot. */
+export type Findable = Played & Pick<ClipRecord, "title" | "game_name" | "starred">;
 
 /** Capitals and accents do not matter: "pokemon" finds "Pokémon". */
 const plain = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();

@@ -93,7 +93,7 @@ impl Made {
             fps: plan.out_fps,
             notes: soft.into_iter().chain(colour_note(&done)).collect(),
         };
-        let copy = folder.keep(file, &name, &made_of, facts).map_err(no_place)?;
+        let copy = folder.keep(file, &format!("{name}.mp4"), &made_of, facts).map_err(no_place)?;
         self.desk.mark_as_made(&folder.path(&copy));
         self.copies[n] = Some(Ready { copy, folder, was_there: false });
         Ok(())

@@ -281,7 +281,7 @@ impl RecorderHandle {
     pub fn send_take_screenshot(&self) {
         if let Err(why) = self.tell(PipelineCommand::TakeScreenshot { reply: None }) {
             // A hotkey that does nothing must say so instead of failing silently.
-            let message = format!("No picture was taken: {why}");
+            let message = format!("No screenshot was taken: {why}");
             self.shared.ui.notify(DaemonUiEvent::PipelineError { message });
         }
     }

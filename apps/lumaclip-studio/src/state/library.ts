@@ -13,12 +13,14 @@ import {
   getUnsavedRecordings,
   listClips,
   listPlaySessions,
+  listScreenshots,
   reconcileLibrary,
 } from "../api";
 import type {
   ClipRecord,
   OfflineState,
   PlaySession,
+  Screenshot,
   StorageOutlook,
   TidyReceipt,
   UnsavedRecordingsInfo,
@@ -35,6 +37,8 @@ export interface LibraryState {
   /** Newest first. Empty without meaning "no clips" while `loaded` is false. */
   clips: ClipRecord[];
   loaded: boolean;
+  /** Newest first, without those whose file or drive is away. */
+  screenshots: Screenshot[];
   /** Why the newest try to read the list failed. The list before it stays on screen. */
   error: string | null;
   /** A refresh that the user asked for is running. */
@@ -62,6 +66,7 @@ export interface LibraryState {
 export const library = createStore<LibraryState>({
   clips: [],
   loaded: false,
+  screenshots: [],
   error: null,
   refreshing: false,
   offline: { clips: {} },
@@ -98,6 +103,10 @@ export function pictureOf(clip: ClipRecord, state = library.get()): string | nul
   const version = `${clip.file_size_bytes}-${momentOf(clip)}-${state.pictures[clip.id] ?? 0}`;
   return `${state.mediaBase}/thumb/${clip.id}?v=${version}`;
 }
+
+/** A screenshot as it was taken, and a small picture of it. Neither ever changes. */
+export const wholeScreenshot = (id: string, { mediaBase } = library.get()) => mediaBase && `${mediaBase}/picture/${id}`;
+export const smallScreenshot = (id: string, { mediaBase } = library.get()) => mediaBase && `${mediaBase}/shot/${id}?v=1`;
 
 /**
  * A question whose answers can overtake each other: one that is older than what is on
@@ -137,24 +146,31 @@ const readSessions = question(
 export const readUnsaved = question(getUnsavedRecordings, (now) => changeWhenNew("unsaved", now));
 
 /**
- * Changes made here that the program has not confirmed yet, and how many changes there
- * have been in all, those it told about by itself too.
+ * Changes made here that the program has not confirmed yet, and a number that is another one
+ * after each beginning and end of a change, and after what the program told about by itself.
  */
 const told = { open: new Set<Promise<unknown>>(), made: 0 };
+/** The same for screenshots. Neither list waits for changes of the other. */
+const toldOfShots: typeof told = { open: new Set(), made: 0 };
 
 /** Every change of clips goes through here, so that the list is not read past it. */
-export async function telling<T>(what: Promise<T>): Promise<T> {
-  told.made += 1;
-  told.open.add(what);
+export async function telling<T>(what: Promise<T>, of = told): Promise<T> {
+  of.made += 1;
+  of.open.add(what);
   try {
     return await what;
   } finally {
-    told.open.delete(what);
+    of.open.delete(what);
+    // A list that was asked for before this can be from before the change.
+    of.made += 1;
   }
 }
 
+/** Every change of screenshots, likewise. */
+export const tellingOfShot = <T>(what: Promise<T>) => telling(what, toldOfShots);
+
 /** A clip that did not change keeps its object, so that its card is not drawn again. */
-function keepUnchanged(before: ClipRecord[], now: ClipRecord[]): ClipRecord[] {
+function keepUnchanged<T extends { id: string }>(before: T[], now: T[]): T[] {
   const known = new Map(before.map((c) => [c.id, c]));
   const next = now.map((clip) => {
     const old = known.get(clip.id);
@@ -163,6 +179,46 @@ function keepUnchanged(before: ClipRecord[], now: ClipRecord[]): ClipRecord[] {
   const same = next.length === before.length && next.every((c, i) => c === before[i]);
   return same ? before : next;
 }
+
+let readingShots: Promise<boolean> | null = null;
+let readShotsAgain = false;
+
+async function readShotList(): Promise<boolean> {
+  let worked = false;
+  while (readShotsAgain) {
+    readShotsAgain = false;
+    const { made } = toldOfShots;
+    try {
+      const now = await listScreenshots();
+      if (toldOfShots.open.size > 0 || toldOfShots.made !== made) {
+        await Promise.allSettled([...toldOfShots.open]);
+        readShotsAgain = true;
+        continue;
+      }
+      changeWhenNew("screenshots", keepUnchanged(library.get().screenshots, now));
+      worked = true;
+    } catch (e) {
+      console.error(e);
+      worked = false;
+    }
+  }
+  readingShots = null;
+  return worked;
+}
+
+/**
+ * Reads the screenshots again, and says whether that worked. Apart from the clips: the
+ * program looks for the file of each, which can take long, and the clips do not wait for that.
+ */
+export function readScreenshots(): Promise<boolean> {
+  readShotsAgain = true;
+  readingShots ??= readShotList();
+  return readingShots;
+}
+
+/** Changes a screenshot on screen at once; the program is told by whoever calls this. */
+export const patchScreenshot = (id: string, patch: Partial<Screenshot>) =>
+  change({ screenshots: library.get().screenshots.map((s) => (s.id === id ? { ...s, ...patch } : s)) });
 
 const inList = (clips: readonly ClipRecord[]) => (id: string) => clips.some((c) => c.id === id);
 
@@ -208,6 +264,7 @@ async function readList(): Promise<ClipRecord[] | null> {
  */
 export function refreshLibrary(): Promise<ClipRecord[] | null> {
   readAgain = true;
+  void readScreenshots();
   reading ??= readList();
   return reading;
 }

@@ -8,6 +8,7 @@ pub mod exports;
 pub mod extras;
 pub mod jobs;
 pub mod library;
+pub mod pictures;
 pub mod recorder;
 pub mod settings;
 pub mod shell;

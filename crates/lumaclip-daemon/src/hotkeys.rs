@@ -75,7 +75,7 @@ fn plan(cfg: &HotkeyConfig) -> Plan<'_> {
         (HK_DROP_MARKER, "Mark this moment", Some(cfg.drop_marker.as_str())),
         (HK_MANUAL_REC, "Record until I stop", Some(cfg.toggle_manual_record.as_str())),
         (HK_TOGGLE_REPLAY, "Instant Replay on or off", given(&cfg.toggle_replay)),
-        (HK_TAKE_SCREENSHOT, "Take a picture", given(&cfg.take_screenshot)),
+        (HK_TAKE_SCREENSHOT, "Take a screenshot", given(&cfg.take_screenshot)),
         (HK_SAVE_LAST_30, "Save the last 30 seconds", given(&cfg.save_last_30)),
     ] {
         let Some(combo) = combo.map(str::trim) else {

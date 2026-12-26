@@ -24,14 +24,16 @@ import {
   library,
   pictureReady,
   readMediaBase,
+  readScreenshots,
   refreshLibrary,
   refreshOnReturn,
   sayKept,
   seen,
 } from "./library";
 import { readTelemetry } from "./recorder";
+import { sayShotsKept } from "./shots";
 import { toast } from "./toasts";
-import { showStart, view } from "./view";
+import { openShot, showStart, view } from "./view";
 
 const IN_FRONT_MS = 1000;
 const BEHIND_MS = 4000;
@@ -53,7 +55,7 @@ async function askRecorder() {
   if (missedEnds > 0) void refreshLibrary();
 }
 
-function hear(event: RecorderUiEvent) {
+export function hear(event: RecorderUiEvent) {
   switch (event.kind) {
     case "save_started":
       // The first sign that the key or button did something.
@@ -83,8 +85,17 @@ function hear(event: RecorderUiEvent) {
     case "thumbnail_ready":
       pictureReady(event.clip_id, event.thumbnail_path);
       break;
-    case "screenshot_saved":
-      toast(`Picture saved: ${event.game_name}${event.is_hdr ? ", in HDR" : ""}`);
+    case "screenshot_saved": {
+      const { screenshot_id, game_name, is_hdr } = event;
+      void readScreenshots();
+      toast(`Screenshot saved: ${game_name}${is_hdr ? ", in HDR" : ""}`, {
+        key: "shot",
+        action: { label: "Show it", run: () => openShot(screenshot_id), leaves: true },
+      });
+      break;
+    }
+    case "screenshots_kept":
+      sayShotsKept(event);
       break;
     case "marker_dropped":
       toast("Moment marked");

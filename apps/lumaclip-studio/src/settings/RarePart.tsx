@@ -108,8 +108,8 @@ export function RarePart({ onShowStart }: { onShowStart: () => void }) {
       >
         <Switch label="Copies for Discord in AV1" on={av1Copies} onChange={setAv1Copies} />
       </Row>
-      <Row id="hdr-original" note="A second file (.jxr) next to each picture of an HDR game, with all of its light">
-        <Switch label="Keep the HDR original of pictures" on={original} onChange={setOriginal} />
+      <Row id="hdr-original" note="A second file (.jxr) next to each screenshot of an HDR game, with all of its light">
+        <Switch label="Keep the HDR original of screenshots" on={original} onChange={setOriginal} />
       </Row>
       <FfmpegRow />
       <ReportRow />

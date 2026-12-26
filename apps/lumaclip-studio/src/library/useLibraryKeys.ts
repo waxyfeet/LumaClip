@@ -1,6 +1,6 @@
 import { useKeys } from "../kit/keys";
 import { library, refreshByHand } from "../state/library";
-import { toast } from "../state/toasts";
+import { toast, undoNewest } from "../state/toasts";
 import type { ClipRecord } from "../types";
 import { awaySentence, unreachablePlaceOf } from "../utils/offline";
 import { askWhatToCopy, clipsById, open, pickedClips, remove, toggleStar, toSend } from "./actions";
@@ -70,6 +70,8 @@ export function useLibraryKeys(showKeys: () => void) {
       case "Ctrl+A":
         pickAll();
         return true;
+      case "Ctrl+Z":
+        return undoNewest();
       case "Escape":
         if (picked.size > 0) pickNone();
         else if (pile) closePile();

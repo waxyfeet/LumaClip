@@ -7,6 +7,7 @@ pub mod in_use;
 pub mod ipc;
 pub mod lost;
 pub mod rescue;
+pub mod screenshots;
 pub mod sessions;
 
 use anyhow::{Context, Result};
@@ -21,6 +22,7 @@ pub use frame::*;
 pub use hdr::*;
 pub use in_use::*;
 pub use ipc::*;
+pub use screenshots::*;
 
 /// Validates that a clip/webhook/marker ID is safe for path construction and database keys.
 pub fn is_safe_id(id: &str) -> bool {

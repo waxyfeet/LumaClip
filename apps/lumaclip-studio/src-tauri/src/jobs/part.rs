@@ -133,7 +133,7 @@ pub(crate) fn still_fits(then: EditStamp, now: EditStamp, shrunk: &[(EditStamp, 
 
 /// `text` as (part of) the name of a file: without what Windows does not take, and short
 /// enough for every folder. Can be empty.
-fn as_file_name(text: &str) -> String {
+pub(crate) fn as_file_name(text: &str) -> String {
     let allowed = |c: char| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { ' ' } else { c };
     let name: String = text.chars().map(allowed).collect();
     let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();

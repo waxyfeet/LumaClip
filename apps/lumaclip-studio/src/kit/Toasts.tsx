@@ -1,25 +1,21 @@
 import { createPortal } from "react-dom";
 import { useStore } from "../state/store";
-import { dismissToast, toasts } from "../state/toasts";
+import { act, dismissToast, toasts } from "../state/toasts";
+import { canLeave, useView } from "../state/view";
 import { Icon } from "./icons";
 
 /** The notices at the bottom of the window, over everything and within reach always. */
 export function Toasts() {
   const all = useStore(toasts);
+  const free = useView(canLeave);
   return createPortal(
     <div className="toasts" role="status" aria-live="polite">
       {all.map((t) => (
         <div key={t.id} className={t.bad ? "toast bad" : "toast"}>
           {t.bad && <Icon name="warning" />}
           <span>{t.text}</span>
-          {t.action && (
-            <button
-              type="button"
-              onClick={() => {
-                dismissToast(t.id);
-                t.action?.run();
-              }}
-            >
+          {t.action && (free || !t.action.leaves) && (
+            <button type="button" onClick={() => act(t)}>
               {t.action.label}
             </button>
           )}

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { defaultTone, setOpenClip } from "../api";
 import { jobStage } from "../kit/controls";
 import { Icon } from "../kit/icons";
-import { useKeys } from "../kit/keys";
+import { useFreeKeyboard, useKeys } from "../kit/keys";
 import { cancel, jobs } from "../state/jobs";
 import { useLibrary } from "../state/library";
 import { useStore } from "../state/store";
@@ -175,25 +175,4 @@ function Gone() {
       </div>
     </div>
   );
-}
-
-/**
- * A button that was clicked with the mouse does not keep the keyboard, so that Space plays
- * and does not press it once more. Whoever goes there with Tab keeps the focus.
- */
-function useFreeKeyboard() {
-  const byMouse = useRef(false);
-  useEffect(() => {
-    const stop = new AbortController();
-    const on = { capture: true, signal: stop.signal };
-    window.addEventListener("pointerdown", () => (byMouse.current = true), on);
-    window.addEventListener("keydown", () => (byMouse.current = false), on);
-    return () => stop.abort();
-  }, []);
-  return useCallback((e: React.FocusEvent<HTMLElement>) => {
-    // Menus and dialogs are drawn elsewhere and need it.
-    if (byMouse.current && e.target instanceof HTMLButtonElement && e.currentTarget.contains(e.target)) {
-      e.target.blur();
-    }
-  }, []);
 }

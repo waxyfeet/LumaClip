@@ -33,12 +33,12 @@ const OTHER_FILES: [&str; 14] = [
 
 /// What messages put between quotes that is no name of the user's: technical words, what
 /// the keys do, and the voice programs that are on everybody's list.
-const HARMLESS: [&str; 26] = [
+const HARMLESS: [&str; 27] = [
     "av1_10_bit", "hevc_10_bit", "av1_nvenc", "hevc_nvenc", "h264_nvenc", "libplacebo", "zscale",
     "tonemap", "aac", "yuv420p", "yuv420p10le", "p010le", "tv", "main", "<unnamed>",
     "tokio-runtime-worker", "Save clip", "Save the last 30 seconds", "Mark this moment",
-    "Take a picture", "Record until I stop", "Instant Replay on or off", "Discord", "Discord PTB",
-    "Discord Canary", "TeamSpeak",
+    "Take a screenshot", "Take a picture", "Record until I stop", "Instant Replay on or off",
+    "Discord", "Discord PTB", "Discord Canary", "TeamSpeak",
 ];
 
 /// Words the log itself is written with. A program on a list can have one as its name

@@ -14,7 +14,7 @@ import { automaticName } from "../utils/clips";
 import { count } from "../utils/format";
 import { takenOutMessage } from "../utils/offline";
 import { library, patchClips, putClip, readOutlook, refreshLibrary, seen, telling } from "./library";
-import { toast, toastError } from "./toasts";
+import { toast, toastError, UNDO } from "./toasts";
 
 /** Shows a change at once, tells the program, and takes it back when that fails. */
 async function tryChange(
@@ -94,7 +94,7 @@ export async function removeClips(ids: string[]) {
     const gone = new Set(batch.clip_ids);
     library.set((state) => ({ ...state, clips: state.clips.filter((c) => !gone.has(c.id)) }));
     if (gone.size > 0) {
-      const undo = { label: "Undo", run: () => void bringBack(batch) };
+      const undo = { label: UNDO, run: () => void bringBack(batch) };
       toast(goingText(batch), { key: "delete", ms: batch.undo_secs * 1000, action: undo });
     }
     if (batch.kept.length > 0) {

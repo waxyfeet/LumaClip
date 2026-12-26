@@ -24,7 +24,7 @@ beforeEach(() => {
   mock.timers.reset();
   mock.timers.enable({ apis: ["setTimeout", "Date"] });
   for (const { id } of toasts.get()) dismissToast(id);
-  answers = { list_clips: () => [], get_offline_state: () => ({ clips: {} }) };
+  answers = { list_clips: () => [], list_screenshots: () => [], get_offline_state: () => ({ clips: {} }) };
 });
 
 test("a notice with a button stays when others come after it", () => {

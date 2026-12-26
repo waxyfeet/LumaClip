@@ -102,6 +102,49 @@ export interface ClipRecord {
   sdr_white_nits: number | null;
 }
 
+/** A part of a picture, in its own pixels. */
+export interface PictureCrop {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface Screenshot {
+  id: string;
+  title: string;
+  game_name: string;
+  game_exe: string;
+  file_path: string;
+  created_at: string;
+  width: number;
+  height: number;
+  is_hdr: boolean;
+  /** Always false: nothing tidies screenshots away. */
+  starred: boolean;
+  /** The part that is kept; null: all of it. The file itself is never changed. */
+  crop: PictureCrop | null;
+  /** The size of the PNG alone. */
+  picture_bytes: number;
+  /** The HDR capture as it was, next to the PNG. */
+  has_original: boolean;
+}
+
+/** What `copyScreenshot` put on the clipboard. */
+export interface CopiedPicture {
+  bytes: number;
+  /** The PNG would not have fitted into Discord. */
+  as_jpeg: boolean;
+}
+
+/** What becomes of a screenshot that was just deleted. */
+export interface ScreenshotGoing {
+  /** How long Undo is offered, for the ones deleted just before as well. */
+  undo_secs: number;
+  /** It will not be in the Recycle Bin. */
+  for_good: boolean;
+}
+
 /** A stretch of a game being played while LumaClip ran. */
 export interface PlaySession {
   id: string;
@@ -352,6 +395,8 @@ export type RecorderUiEvent =
   | { kind: "library_tidied"; receipt: TidyReceipt }
   /** Clips that could not be deleted when the time for Undo was over: they are back. */
   | { kind: "clips_kept"; kept: NotDeleted[] }
+  /** The same for screenshots. */
+  | { kind: "screenshots_kept"; kept: Pick<NotDeleted, "title" | "reason">[] }
   | { kind: "thumbnail_ready"; clip_id: string; thumbnail_path: string }
   | {
       kind: "screenshot_saved";

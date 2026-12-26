@@ -33,7 +33,7 @@ pub(super) fn fail_screenshot(reply: ScreenshotReply, ui_notifier: &UiNotifier, 
             let _ = tx.send(Err(anyhow!("{why}")));
         }
         None => ui_notifier.notify(DaemonUiEvent::PipelineError {
-            message: format!("No picture was taken: {why}."),
+            message: format!("No screenshot was taken: {why}."),
         }),
     }
 }
@@ -68,7 +68,7 @@ pub(super) fn spawn_screenshot_worker(
                 Ok(record) => record,
                 Err(e) => {
                     tracing::error!("Screenshot failed: {e:#}");
-                    let message = about_a_failed("picture", &e, &cfg);
+                    let message = about_a_failed("screenshot", &e, &cfg);
                     match reply {
                         Some(tx) => {
                             let _ = tx.send(Err(anyhow!(message)));
@@ -105,7 +105,7 @@ pub(super) fn spawn_screenshot_worker(
             tracing::error!("Could not start the screenshot thread: {e}");
             if from_hotkey {
                 spawn_failure_notifier.notify(DaemonUiEvent::PipelineError {
-                    message: format!("The picture was not saved: the save could not be started ({e})"),
+                    message: format!("The screenshot was not saved: the save could not be started ({e})"),
                 });
             }
             None

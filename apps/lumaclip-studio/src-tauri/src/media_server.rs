@@ -1,4 +1,5 @@
 use crate::commands::editor::prepared_in;
+use crate::state::load_config_for;
 use lumaclip_core::{is_safe_id, ClipCatalog, LumaClipPaths};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,6 +18,8 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// The Library can ask for hundreds of pictures at once. This many files are open for them
 /// at a time.
 static PICTURES: Semaphore = Semaphore::const_new(8);
+/// So many small pictures of screenshots are made at a time: a game may be running.
+static MAKING_SMALL: Semaphore = Semaphore::const_new(2);
 
 /// Lightweight local HTTP/1.1 Range-capable media server (`127.0.0.1:<port>`) serving:
 /// - `/video/<clip_id>` -> direct Range-capable playback of the original `.mp4` (<150 ms editor open)
@@ -24,6 +27,8 @@ static PICTURES: Semaphore = Semaphore::const_new(8);
 /// - `/filmstrip/<clip_id>/<idx>` -> timeline filmstrip JPEG frames
 /// - `/proxy/<clip_id>` -> optional on-demand GPU tone-mapped H.264 preview proxy
 /// - `/audio/<clip_id>/<track_idx>` -> demuxed `.m4a` audio lanes for real-time Web Audio mixing
+/// - `/picture/<screenshot_id>` -> the PNG of a screenshot
+/// - `/shot/<screenshot_id>` -> a small WebP of it, made when it is asked for the first time
 /// - `/friend/<clip_id>` -> the picture of a clip as a friend's normal screen shows it
 /// - `/proof/<name>.mp4` -> the film of the last seconds that proves the recorder works
 ///
@@ -326,7 +331,41 @@ async fn resolve_route_async(
             return clip_path.map(|p| (p, "video/mp4"));
         }
     }
-    None
+    match segs.as_slice() {
+        ["picture", id] if is_safe_id(id) => Some((screenshot_file(paths, id).await?, "image/png")),
+        ["shot", id] if is_safe_id(id) => small_screenshot(paths, id).await,
+        _ => None,
+    }
+}
+
+/// Also of one that was deleted, for as long as Undo can bring it back: the window shows it
+/// again before the catalogue does.
+async fn screenshot_file(paths: &LumaClipPaths, id: &str) -> Option<PathBuf> {
+    let (db_file, id) = (paths.db_file.clone(), id.to_string());
+    let look = move || Some(ClipCatalog::open(&db_file).ok()?.get_screenshot(&id).ok()??.file_path);
+    tokio::task::spawn_blocking(look).await.ok()?
+}
+
+/// The small picture of a screenshot, or the screenshot itself when none can be made.
+async fn small_screenshot(paths: &LumaClipPaths, id: &str) -> Option<(PathBuf, &'static str)> {
+    let small = paths.thumbnails_dir.join(format!("{id}.webp"));
+    if small.is_file() {
+        return Some((small, "image/webp"));
+    }
+    let picture = screenshot_file(paths, id).await?;
+    let _turn = MAKING_SMALL.acquire().await.ok()?;
+    let paths = paths.clone();
+    let make = move || {
+        let ffmpeg = load_config_for(&paths).ok().and_then(|config| config.ffmpeg_path);
+        match lumaclip_export::make_small_picture(&picture, &small, ffmpeg.as_deref()) {
+            Ok(()) => (small, "image/webp"),
+            Err(e) => {
+                tracing::warn!("{e:#}");
+                (picture, "image/png")
+            }
+        }
+    };
+    tokio::task::spawn_blocking(make).await.ok()
 }
 
 fn resolve_route(path: &str, version: &str, paths: &LumaClipPaths) -> Option<(PathBuf, &'static str)> {
@@ -545,6 +584,76 @@ mod tests {
             assert!(answer.contains("immutable"), "{answer}");
             assert!(answer.ends_with(&format!("\r\n\r\npicture {id}")), "{answer}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_screenshot_and_its_small_picture_are_served_until_it_is_gone() {
+        use lumaclip_core::{chrono::Utc, RawFrame, RawPixelFormat, ScreenshotRecord};
+        use lumaclip_export::{write_still, ToneMapParams};
+
+        let root = std::env::temp_dir().join(format!("lumaclip_media_shots_{}", Uuid::new_v4()));
+        let paths = LumaClipPaths {
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            cache_dir: root.clone(),
+            default_clips_dir: root.join("clips"),
+            config_file: root.join("config.toml"),
+            db_file: root.join("clips.db"),
+            ring_file: root.join("ring.luma"),
+            thumbnails_dir: root.join("thumbnails"),
+            previews_dir: root.join("previews"),
+        };
+        std::fs::create_dir_all(&paths.thumbnails_dir).unwrap();
+        let png = root.join("shot.png");
+        let (width, height) = (320, 180);
+        let data = [60, 40, 200, 255].repeat(width as usize * height as usize);
+        let mut frame = RawFrame { width, height, format: RawPixelFormat::Bgra8, data };
+        write_still(&mut frame, false, None, &ToneMapParams::default(), &png, None).unwrap();
+        let shot = ScreenshotRecord {
+            id: "s1".into(),
+            title: "Shot".into(),
+            game_name: "Game".into(),
+            game_exe: "game.exe".into(),
+            file_path: png.clone(),
+            hdr_original_path: None,
+            thumbnail_path: None,
+            created_at: Utc::now(),
+            width,
+            height,
+            is_hdr: false,
+            peak_nits: 0,
+            file_size_bytes: 1,
+            starred: false,
+        };
+        let catalog = ClipCatalog::open(&paths.db_file).unwrap();
+        catalog.insert_screenshot(&shot).unwrap();
+
+        let server = start_media_server(paths.clone()).await.unwrap();
+        let (port, token) = (server.port, server.token.clone());
+        let ask = |path: &str| {
+            let raw = format!("GET /{token}{path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            async move { request(port, &raw).await }
+        };
+        let size = std::fs::metadata(&png).unwrap().len();
+        let whole = ask("/picture/s1").await;
+        assert!(whole.starts_with("HTTP/1.1 200 OK"), "{whole}");
+        assert!(whole.contains("Content-Type: image/png") && whole.contains(&format!("Content-Length: {size}\r\n")));
+        // A WebP, or the picture itself where there is no FFmpeg.
+        let small = ask("/shot/s1?v=1").await;
+        assert!(small.starts_with("HTTP/1.1 200 OK") && small.contains("Content-Type: image/"), "{small}");
+        let made = paths.thumbnails_dir.join("s1.webp");
+        assert_eq!(small.contains("image/webp"), made.is_file());
+
+        for unknown in ["/picture/s2", "/shot/s2", "/picture/../clips.db", "/shot/", "/picture/s1/x"] {
+            assert!(ask(unknown).await.starts_with("HTTP/1.1 404"), "{unknown}");
+        }
+        let now = Utc::now();
+        catalog.begin_screenshot_delete("s1", false, now).unwrap();
+        assert!(ask("/picture/s1").await.starts_with("HTTP/1.1 200"), "Undo shows it at once");
+        let later = now + lumaclip_core::chrono::Duration::seconds(12);
+        catalog.finish_screenshot_deletes(later, &mut |_, _| Ok(true)).unwrap();
+        assert!(ask("/picture/s1").await.starts_with("HTTP/1.1 404"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

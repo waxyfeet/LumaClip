@@ -1,6 +1,6 @@
 // The keyboard. Screens, menus and dialogs lie on top of each other; a key goes to the
 // topmost one first, and nothing below a dialog hears it.
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, type FocusEvent } from "react";
 
 /** Gets a key as text ("Ctrl+Z", "Delete", "?", "Space"). True: it was for this one. */
 export type KeyHandler = (key: string, event: KeyboardEvent) => boolean | void;
@@ -109,6 +109,28 @@ export function useKeys(
       layers.splice(layers.indexOf(layer), 1);
     };
   }, [modal, whileTyping, active]);
+}
+
+/**
+ * A button that was clicked with the mouse does not keep the keyboard, so that Space is a key
+ * of the screen (play, full size) and does not press it once more. Whoever goes there with
+ * Tab keeps the focus. For `onFocus` of what is around the buttons.
+ */
+export function useFreeKeyboard() {
+  const byMouse = useRef(false);
+  useEffect(() => {
+    const stop = new AbortController();
+    const on = { capture: true, signal: stop.signal };
+    window.addEventListener("pointerdown", () => (byMouse.current = true), on);
+    window.addEventListener("keydown", () => (byMouse.current = false), on);
+    return () => stop.abort();
+  }, []);
+  return useCallback((e: FocusEvent<HTMLElement>) => {
+    // Menus and dialogs are drawn elsewhere and need it.
+    if (byMouse.current && e.target instanceof HTMLButtonElement && e.currentTarget.contains(e.target)) {
+      e.target.blur();
+    }
+  }, []);
 }
 
 /** A key from the settings as it is shown on a key cap: "Alt F10". */

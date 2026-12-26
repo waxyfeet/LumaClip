@@ -90,6 +90,29 @@ test("clips stand by evening in the order they were played, and what did not cha
   eq(next[1], first[1], "the evening nothing happened to is the same object");
 });
 
+test("screenshots stand with the clips of their evening, and some evenings have only screenshots", () => {
+  const { recorded_at, ...taken } = clip("2026-12-24 21:00", { title: "alone" });
+  const at0110 = { ...taken, id: "night", created_at: at("2026-12-26 01:10").toISOString() };
+  const a = clip("2026-12-25 23:34", { title: "a" });
+  const b = clip("2026-12-23 22:00", { title: "b" });
+  const first = shelf.shelvesOf([a, b], [], [], [at0110, taken]);
+  same(stands(first), [["2026-12-25", "a"], ["2026-12-24"], ["2026-12-23", "b"]], "in their place between the others");
+  same(first.map((s) => s.shots), [[at0110], [taken], []]);
+  same(shelf.rowsOf(first, 4, null).map((r) => r.keys), [[a.id], [b.id]], "the arrow keys of the clips pass them by");
+
+  const next = shelf.shelvesOf([a, b], [], first, [at0110]);
+  eq(next[0], first[0], "nothing happened to it");
+  same(stands(next), [["2026-12-25", "a"], ["2026-12-23", "b"]], "without clips and screenshots there is no evening");
+  const cropped = shelf.shelvesOf([a, b], [], next, [{ ...at0110, crop: { x: 0, y: 0, width: 32, height: 32 } }]);
+  assert.notStrictEqual(cropped[0], next[0]);
+  eq(cropped[1], next[1]);
+
+  const save = { id: "s1", kind: "replay", gameName: "Hades", startedAtMs: at("2026-12-24 21:05").getTime(), endedAtMs: null, clipId: null, card: true };
+  const saving = shelf.shelvesOf([a], [save], [], [taken]);
+  same(stands(saving)[1], ["2026-12-24", "save-s1"], "a first clip is on its way there");
+  same(saving[1].shots, [taken]);
+});
+
 test("a save under way stands at the front of its evening, also when that has no clip yet", () => {
   const save = (id, when) => ({ id, kind: "replay", gameName: "Hades", startedAtMs: at(when).getTime(), endedAtMs: null, clipId: null, card: true });
   const old = clip("2026-12-23 22:00", { title: "old" });

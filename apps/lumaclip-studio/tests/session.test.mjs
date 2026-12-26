@@ -38,6 +38,7 @@ beforeEach(() => {
   answers = {
     save_clip_edit: ({ edit }) => void kept.push(edit.start_ms),
     get_offline_state: () => ({ clips: {} }),
+    list_screenshots: () => [],
   };
   const fresh = {
     id: `clip ${++tests}`, duration_ms: 60000, file_size_bytes: 500, width: 2560, height: 1440, is_hdr: false,

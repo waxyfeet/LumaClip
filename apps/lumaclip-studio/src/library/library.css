@@ -123,6 +123,40 @@
   flex: none;
 }
 
+/* The screenshots of an evening: two in the width of a card, below its cards. */
+.lib-shots {
+  display: grid;
+  grid-template-columns: repeat(calc(var(--cols) * 2), minmax(0, 1fr));
+  gap: var(--gap);
+}
+.lib-grid + .lib-shots {
+  margin-top: 22px;
+}
+.lib-shot {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--raised);
+  font-size: 13px;
+  text-align: center;
+  color: var(--soft);
+}
+.lib-shot:hover {
+  background: var(--lifted);
+  color: var(--ink);
+}
+.lib-shot:focus-visible {
+  outline: 2px solid var(--live);
+}
+.lib-shot img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
 /* What was not recorded of the newest one. Mostly there is nothing to say. */
 .lib-missing {
   margin: -6px 0 16px;
