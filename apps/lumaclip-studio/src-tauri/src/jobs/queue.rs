@@ -750,6 +750,7 @@ mod tests {
     #[test]
     fn progress_is_told_at_most_five_times_a_second_and_a_new_step_at_once() {
         let bench = Bench::new();
+        let begun = Instant::now();
         let (id, _) = bench.add("copy", |on, _| {
             on.step("Making the copy");
             for i in 0..50 {
@@ -761,11 +762,13 @@ mod tests {
             fine()
         });
         let told = bench.until(&id, JobState::Done);
+        // Half a second, or much more while the computer is busy with something else.
+        let most = begun.elapsed().as_millis() as usize / 200;
         let stages: Vec<&str> = told.iter().map(|j| j.stage.as_str()).collect();
         assert_eq!(&stages[..3], ["Waiting", "Starting", "Making the copy"]);
         assert_eq!(&stages[stages.len() - 2..], ["Copying", ""]);
         let progress = told.iter().filter(|j| j.progress.is_some()).count();
-        assert!((1..=4).contains(&progress), "{progress} times in half a second or a little more");
+        assert!((1..=most).contains(&progress), "{progress} times instead of {most} at most");
     }
 
     #[test]
