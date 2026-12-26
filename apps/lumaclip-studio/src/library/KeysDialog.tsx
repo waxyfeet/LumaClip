@@ -2,7 +2,9 @@ import { Dialog } from "../kit/Dialog";
 import { keyCap } from "../kit/keys";
 import { useConfig } from "../state/config";
 
-const KEYS: [keys: string[], what: string][] = [
+export type KeyLine = [keys: string[], what: string];
+
+const KEYS: KeyLine[] = [
   [["Arrows"], "From clip to clip"],
   [["Home", "End"], "The newest and the oldest"],
   [["Enter"], "Open"],
@@ -11,6 +13,7 @@ const KEYS: [keys: string[], what: string][] = [
   [["S"], "Star"],
   [["F2"], "Change the name"],
   [["Del"], "Delete"],
+  [["Ctrl Z"], "Bring back what was just deleted"],
   [["X"], "Select"],
   [["Ctrl A"], "Select everything shown"],
   [["Ctrl F", "/"], "Find"],
@@ -18,10 +21,10 @@ const KEYS: [keys: string[], what: string][] = [
   [["Esc"], "Back out"],
 ];
 
-/** All keys of the Library. */
-export function KeysDialog({ onClose }: { onClose: () => void }) {
+/** All keys of a screen: of the Library, unless others are given. */
+export function KeysDialog({ lines = KEYS, onClose }: { lines?: KeyLine[]; onClose: () => void }) {
   const save = useConfig()?.hotkeys.save_replay;
-  const keys = save ? [...KEYS, [[keyCap(save)], "Save a clip, also while you play"] as (typeof KEYS)[number]] : KEYS;
+  const keys = save ? [...lines, [[keyCap(save)], "Save a clip, also while you play"] as KeyLine] : lines;
   return (
     <Dialog title="Keys" onClose={onClose} className="lib-keys">
       <dl>

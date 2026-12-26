@@ -101,9 +101,9 @@ impl Copies {
         })
     }
 
-    /// Gives a finished copy its name and puts it on the list.
+    /// Gives a finished copy its name (with its ending) and puts it on the list.
     pub(crate) fn keep(&self, file: Unfinished, name: &str, made_of: &str, facts: Facts) -> std::io::Result<Copy> {
-        let place = file.keep_as(&self.folder, &format!("{name}.mp4"))?;
+        let place = file.keep_as(&self.folder, name)?;
         let copy = Copy {
             file: place.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             file_size_bytes: facts.file_size_bytes,
@@ -193,7 +193,7 @@ mod tests {
                 fps: 60,
                 notes: Vec::new(),
             };
-            copies.keep(file, name, made_of, facts).unwrap()
+            copies.keep(file, &format!("{name}.mp4"), made_of, facts).unwrap()
         }
 
         fn files(&self) -> Vec<String> {

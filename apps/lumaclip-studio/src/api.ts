@@ -9,6 +9,7 @@ import type {
   CatalogueCopy,
   ClipEdit,
   ClipRecord,
+  CopiedPicture,
   CropSettings,
   DaemonTelemetry,
   DeleteBatch,
@@ -22,6 +23,7 @@ import type {
   MonitorInfo,
   OfflineState,
   OutputOptions,
+  PictureCrop,
   PlaySession,
   PreparedAudioLane,
   PreparedEditorBundle,
@@ -29,6 +31,8 @@ import type {
   RecorderUiEvent,
   ResolvedProgramPath,
   RunningProgram,
+  Screenshot,
+  ScreenshotGoing,
   SoundKind,
   StorageOutlook,
   StripPicture,
@@ -120,6 +124,26 @@ export const listCatalogueCopies = () => invoke<CatalogueCopy[]>("list_catalogue
 export const restoreCatalogueCopy = (name: string) =>
   invoke<number>("restore_catalogue_copy", { name });
 export const openClipsFolder = () => invoke<void>("open_clips_folder");
+
+// --- Screenshots ---
+
+/** Newest first, without those whose file or drive is away. */
+export const listScreenshots = () => invoke<Screenshot[]>("list_screenshots");
+/** An empty name gives it the automatic one back. */
+export const renameScreenshot = (id: string, title: string) =>
+  invoke<void>("rename_screenshot", { id, title });
+/** Remembers which part is kept; null: all of it. */
+export const cropScreenshot = (id: string, crop: PictureCrop | null) =>
+  invoke<void>("crop_screenshot", { id, crop });
+/** This part of it on the clipboard, as small as Discord wants it. */
+export const copyScreenshot = (id: string, crop: PictureCrop | null) =>
+  invoke<CopiedPicture>("copy_screenshot", { id, crop });
+export const showScreenshotInFolder = (id: string) => invoke<void>("show_screenshot_in_folder", { id });
+export const openHdrOriginal = (id: string) => invoke<void>("open_hdr_original", { id });
+/** Out of the Library now, to the Recycle Bin when the time for Undo is over. */
+export const deleteScreenshot = (id: string) => invoke<ScreenshotGoing>("delete_screenshot", { id });
+/** Says how many came back. */
+export const undoDeleteScreenshots = (ids: string[]) => invoke<number>("undo_delete_screenshots", { ids });
 
 // --- The editor ---
 

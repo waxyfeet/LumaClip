@@ -111,9 +111,12 @@ export function receiptText({ removed }: TidyReceipt, now: Date): string {
   return `${how}: ${shortName(tidied(first), now)}${rest.length > 0 ? `, and ${rest.length} more` : ""}`;
 }
 
-/** What becomes of the clips that Undo can still bring back. */
-export function goingText({ undo_count: n, for_good_count: forGood }: DeleteBatch): string {
-  const clips = count(n, "clip");
+/** What becomes of the clips (or screenshots) that Undo can still bring back. */
+export function goingText(
+  { undo_count: n, for_good_count: forGood }: Pick<DeleteBatch, "undo_count" | "for_good_count">,
+  what = "clip"
+): string {
+  const clips = count(n, what);
   if (forGood === 0) return `${clips} ${n === 1 ? "goes" : "go"} to the Recycle Bin.`;
   // There is none, it is switched off, or it is too small for all of them.
   const why = `Windows cannot put ${forGood === 1 ? "it" : "them"} into the Recycle Bin.`;
@@ -124,8 +127,8 @@ export function goingText({ undo_count: n, for_good_count: forGood }: DeleteBatc
 /** So many clips are named for each reason. */
 const NAMED = 2;
 
-/** Clips that were to be deleted and are still there, all in one notice. */
-export function keptText(kept: readonly NotDeleted[]): string {
+/** Clips (or screenshots) that were to be deleted and are still there, all in one notice. */
+export function keptText(kept: readonly Pick<NotDeleted, "title" | "reason">[], what = "clip"): string {
   if (kept.length === 1) return `"${kept[0].title}" was not deleted: ${kept[0].reason}.`;
   const named = (titles: string[]) => {
     const more = titles.length - NAMED;
@@ -135,7 +138,7 @@ export function keptText(kept: readonly NotDeleted[]): string {
   const reasons = [...new Set(kept.map((k) => k.reason))].map(
     (reason) => `${named(kept.filter((k) => k.reason === reason).map((k) => k.title))}: ${reason}.`
   );
-  return `${count(kept.length, "clip")} were not deleted. ${reasons.join(" ")}`;
+  return `${count(kept.length, what)} were not deleted. ${reasons.join(" ")}`;
 }
 
 /** "1 recording is waiting to be saved (2.1 GB)" */

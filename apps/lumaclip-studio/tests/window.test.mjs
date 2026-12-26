@@ -11,7 +11,7 @@ const m = await loadWindow(`
   export { copyRecordings } from "./library/actions";
   export { Bar } from "./library/Bar";
   export { Evening } from "./library/Evening";
-  export { blocks, goTo, memory, move, openPile, pick, place, settle } from "./library/place";
+  export { blocks, goTo, leaveShots, memory, move, openPile, pick, place, settle } from "./library/place";
   export { rowsOf, shelvesOf } from "./library/shelf";
   export { useLibraryKeys } from "./library/useLibraryKeys";
   export { begin, jobChanged, jobs, readJobs } from "./state/jobs";
@@ -65,7 +65,7 @@ function openLibrary(...clips) {
 }
 /** The program has answered, and the change is on the page. */
 async function settled() {
-  await new Promise((go) => setTimeout(go, 5));
+  await new Promise((go) => setImmediate(go));
   cards.again();
 }
 const said = () => m.toasts.get().map((t) => t.text);
@@ -75,6 +75,7 @@ beforeEach(() => {
   page.asked.length = 0;
   page.answers = {
     list_clips: () => m.library.get().clips,
+    list_screenshots: () => [],
     get_offline_state: () => m.library.get().offline,
     delete_clips: ({ clipIds }) => ({
       token: "t",
@@ -182,6 +183,30 @@ test("a key that is held down does its work once; only the arrows and what scrol
   const button = Object.assign(new HTMLElement(), { closest: () => button });
   eq(page.press("Enter", { target: button }), false, "presses the button");
   eq(page.press("Enter", { target: button, repeat: true }), true, "does not press it again");
+});
+
+test("from the screenshots of an evening the arrows lead to the clips above and below", () => {
+  const on = (id, day) => clip(id, 0, 0, { recorded_at: new Date(2026, 11, day, 21, id.charCodeAt(0)).toISOString() });
+  openLibrary(...["g", "f", "e", "d", "c", "b"].map((id) => on(id, 25)), on("y", 23), on("x", 23));
+  const at = (evening, down, column) => (m.leaveShots(evening, down, column), document.activeElement.dataset.card);
+  eq(at("2026-12-25", false, 0), "c", "the last row of its clips");
+  eq(at("2026-12-25", false, 3), "b", "the card that stands nearest");
+  eq(at("2026-12-25", true, 1), "x", "the evening after it");
+  eq(at("2026-12-24", false, 1), "b", "an evening without clips");
+  eq(at("2026-12-24", true, 0), "y");
+  eq(at("2026-12-23", true, 0), "y", "nothing comes after the last one: it stays where it is");
+});
+
+test("a clip that was just deleted comes back with Ctrl+Z", async () => {
+  openLibrary(clip("a", 50), clip("b", 40));
+  eq(page.press("z", { ctrlKey: true }), false, "nothing was deleted yet");
+  page.answers.undo_delete = () => 1;
+  await m.removeClips(["a"]);
+  eq(page.press("z", { ctrlKey: true }), true);
+  await settled();
+  same(told("undo_delete"), [{ token: "t" }]);
+  same(said(), ["1 clip back in the Library."]);
+  eq(page.press("z", { ctrlKey: true }), false, "once");
 });
 
 test("a clip that cannot be reached is not copied, and that is said", async () => {

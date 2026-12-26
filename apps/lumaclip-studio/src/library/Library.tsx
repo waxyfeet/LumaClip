@@ -12,6 +12,7 @@ import { Lines } from "./Lines";
 import { giveKeyboard, isFiltered, memory, move, nothingHasKeyboard, place, settle, showCard, usePlace } from "./place";
 import { watchPreview } from "./preview";
 import { CARD_GAP, look, useGrid } from "./sight";
+import { mainOf } from "./shelf";
 import { Side } from "./Side";
 import { useLibraryKeys } from "./useLibraryKeys";
 import { useMinute } from "./useMinute";
@@ -32,9 +33,10 @@ export function Library() {
   const pile = usePlace((p) => p.pile);
   const picking = usePlace((p) => p.picked.size > 0);
   const loaded = useLibrary((l) => l.loaded);
-  const isEmpty = useLibrary((l) => l.clips.length === 0);
-  const found = shelves.reduce((sum, s) => sum + s.clips.length, 0);
+  const noClips = useLibrary((l) => l.clips.length === 0);
+  const isEmpty = useLibrary((l) => l.clips.length + l.screenshots.length === 0);
   const whole = !isFiltered(shown);
+  const main = mainOf(shelves);
   const columns = grid?.columns ?? 0;
 
   useLibraryKeys(() => setKeys(true));
@@ -50,7 +52,7 @@ export function Library() {
     <div className="app">
       <header className="top">
         <LampButton />
-        <Find found={found} />
+        <Find shelves={shelves} />
         <JobsButton />
         <SaveButton />
         <SettingsButton />
@@ -81,12 +83,15 @@ export function Library() {
                 name={eveningName(shelf.evening, now)}
                 beside={besideName(shelf.evening, now)}
                 first={i === 0}
+                main={i === main}
                 whole={whole}
                 columns={columns}
                 open={pile && shelf.clips.some((c) => pile.includes(c.id)) ? pile : null}
               />
             ))
           )}
+          {/* Only screenshots so far: how to get clips is said below them. */}
+          {loaded && noClips && whole && shelves.length > 0 && main < 0 && <NoClips />}
         </main>
         <Bar />
       </div>
@@ -157,6 +162,11 @@ function useComeBack(list: React.RefObject<HTMLElement | null>, isMeasured: bool
     look();
     // After the cards near it are on the page, and only when nothing else has it.
     queueMicrotask(() => {
+      const { shot } = memory;
+      memory.shot = null;
+      if (shot && nothingHasKeyboard()) {
+        document.querySelector<HTMLElement>(`[data-shot="${CSS.escape(shot)}"]`)?.focus({ preventScroll: true });
+      }
       const { current } = place.get();
       if (current && nothingHasKeyboard()) giveKeyboard(current);
     });

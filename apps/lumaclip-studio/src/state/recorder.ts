@@ -88,7 +88,7 @@ async function tell(what: Promise<void>, failed: string) {
 }
 
 export const mark = () => tell(markMoment(), "The moment was not marked");
-export const picture = () => tell(takePicture(), "No picture was taken");
+export const picture = () => tell(takePicture(), "No screenshot was taken");
 export const recordOrStop = () => tell(toggleRecording(), "Recording did not start");
 export const pause = (paused: boolean) =>
   tell(setPaused(paused), paused ? "Not paused" : "Still paused");

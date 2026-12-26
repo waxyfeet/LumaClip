@@ -8,12 +8,19 @@ export interface Toast {
   text: string;
   /** Something did not work. Stays longer. */
   bad: boolean;
-  action: { label: string; run: () => void } | null;
+  action: ToastAction | null;
+}
+
+interface ToastAction {
+  label: string;
+  run: () => void;
+  /** It opens another screen. The button is only there while the one that is open can be left. */
+  leaves?: boolean;
 }
 
 interface ToastOptions {
   bad?: boolean;
-  action?: { label: string; run: () => void };
+  action?: ToastAction;
   /** How long it stays. */
   ms?: number;
   /** A message with the same key takes the place of the one before it. */
@@ -43,6 +50,22 @@ export function toast(text: string, options: ToastOptions = {}): number {
   const ms = options.ms ?? Math.max(next.bad ? 8000 : 3600, Math.min(reading, 12000));
   timers.set(id, window.setTimeout(() => dismissToast(id), ms));
   return id;
+}
+
+/** On the button that takes back what a notice tells of. */
+export const UNDO = "Undo";
+
+/** The button of a notice: the notice goes with it. */
+export function act({ id, action }: Toast) {
+  dismissToast(id);
+  action?.run();
+}
+
+/** Ctrl+Z where a screen has no steps of its own: the newest notice with Undo. False: there is none. */
+export function undoNewest(): boolean {
+  const notice = toasts.get().filter((t) => t.action?.label === UNDO).at(-1);
+  if (notice) act(notice);
+  return notice !== undefined;
 }
 
 /** Says why something did not work. */

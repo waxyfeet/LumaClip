@@ -5,10 +5,10 @@
 //! tried again. The list is kept in memory only; what is unfinished when LumaClip quits is
 //! gone, which is why quitting asks first ([`Jobs::unfinished`]).
 
-mod copies;
+pub(crate) mod copies;
 mod desk;
-mod files;
-mod part;
+pub(crate) mod files;
+pub(crate) mod part;
 mod queue;
 mod saving;
 mod sending;

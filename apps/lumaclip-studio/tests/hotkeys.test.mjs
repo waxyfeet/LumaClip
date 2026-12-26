@@ -131,7 +131,7 @@ test("the same key on two actions is found, and no key is not the same as no key
 test("what the recorder says about a key stands at the right action", () => {
   const said = [
     "Save clip: Alt+F10 is taken by another program, probably the NVIDIA overlay. Close it or choose another key.",
-    'Take a picture: Alt+F9 is already the key for "Mark this moment". Choose another key.',
+    'Take a screenshot: Alt+F9 is already the key for "Mark this moment". Choose another key.',
   ];
   assert.match(m.keyWarning("save_replay", "Alt+F10", said), /^Alt\+F10 is taken by another program/);
   assert.match(m.keyWarning("take_screenshot", "Alt+F9", said), /^Alt\+F9 is already/);

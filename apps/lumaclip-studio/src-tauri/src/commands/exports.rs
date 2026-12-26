@@ -164,35 +164,39 @@ pub(crate) async fn reveal_exported_file(
 ) -> Result<(), String> {
     let known = KnownFiles::of(&state);
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let canonical = known.check(&path)?;
-        let raw_str = canonical.to_string_lossy();
-        let clean = if let Some(unc) = raw_str.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{unc}")
-        } else if let Some(local) = raw_str.strip_prefix(r"\\?\") {
-            local.to_string()
-        } else {
-            raw_str.into_owned()
-        };
-        let select_arg = format!("/select,\"{clean}\"");
-        let wide_exe: Vec<u16> = "explorer.exe".encode_utf16().chain(std::iter::once(0)).collect();
-        let wide_arg: Vec<u16> = select_arg.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let res = ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(wide_exe.as_ptr()),
-                PCWSTR(wide_arg.as_ptr()),
-                None,
-                SW_SHOWNORMAL,
-            );
-            if (res.0 as isize) <= 32 {
-                return Err(format!("explorer.exe failed with code {}", res.0 as isize));
-            }
-        }
-        Ok(())
+        show_in_explorer(&known.check(&path)?)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Opens the folder of a file, with the file selected.
+pub(crate) fn show_in_explorer(file: &Path) -> Result<(), String> {
+    let raw_str = file.to_string_lossy();
+    let clean = if let Some(unc) = raw_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw_str.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw_str.into_owned()
+    };
+    let select_arg = format!("/select,\"{clean}\"");
+    let wide_exe: Vec<u16> = "explorer.exe".encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_arg: Vec<u16> = select_arg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide_exe.as_ptr()),
+            PCWSTR(wide_arg.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        );
+        if (res.0 as isize) <= 32 {
+            return Err(format!("explorer.exe failed with code {}", res.0 as isize));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

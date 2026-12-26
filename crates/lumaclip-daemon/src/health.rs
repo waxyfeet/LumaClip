@@ -88,8 +88,11 @@ pub fn problem(
 
 /// Turns the facts into the one answer that is shown.
 pub fn judge(f: &Facts) -> RecorderHealth {
+    // A save begins with a whole picture, so it often holds a few seconds more than the
+    // length that was chosen. Nobody asked for those: they are not counted.
+    let ready_secs = f.ready_secs.min(f.target_secs);
     let mut health = RecorderHealth {
-        ready_secs: f.ready_secs,
+        ready_secs,
         target_secs: f.target_secs,
         recording_secs: f.recording_secs,
         ..Default::default()
@@ -100,7 +103,7 @@ pub fn judge(f: &Facts) -> RecorderHealth {
         health.line = line;
         health.problems = problems;
     };
-    let still_there = || match f.ready_secs {
+    let still_there = || match ready_secs {
         0 => None,
         secs => Some(format!("the last {} can still be saved", clock(secs))),
     };
@@ -184,19 +187,19 @@ pub fn judge(f: &Facts) -> RecorderHealth {
         (Some(game), _) => game.clone(),
         (None, _) => "Your screen".to_string(),
     };
-    let full = f.ready_secs + FULL_WITHIN_SECS >= f.target_secs;
+    let full = ready_secs + FULL_WITHIN_SECS >= f.target_secs;
     let mut line = if full {
         format!("last {} ready", clock(f.target_secs))
-    } else if f.ready_secs == 0 {
+    } else if ready_secs == 0 {
         format!("just started, filling up to {}", clock(f.target_secs))
     } else {
-        format!("last {} ready, filling up to {}", clock(f.ready_secs), clock(f.target_secs))
+        format!("last {} ready, filling up to {}", clock(ready_secs), clock(f.target_secs))
     };
     if let Some(short) = f.missing.iter().map(|p| p.short.as_str()).find(|s| !s.is_empty()) {
-        line = if f.ready_secs == 0 {
+        line = if ready_secs == 0 {
             format!("just started, {short}")
         } else {
-            format!("last {} ready, {short}", clock(f.ready_secs.min(f.target_secs)))
+            format!("last {} ready, {short}", clock(ready_secs))
         };
     }
     if let Some(secs) = f.recording_secs {
@@ -466,7 +469,10 @@ mod tests {
         assert_eq!(says(&playing(120)), is(Lamp::Recording, "Hades II", "last 2:00 ready"));
         // Stored in pieces of 3 seconds: 1:58 of 2:00 is all there is to have.
         assert_eq!(says(&playing(118)), is(Lamp::Recording, "Hades II", "last 2:00 ready"));
+        // A save begins with a whole picture: a little more than was asked for. Every number
+        // that is shown says what was asked for.
         assert_eq!(says(&playing(124)), is(Lamp::Recording, "Hades II", "last 2:00 ready"));
+        assert_eq!(judge(&playing(124)).ready_secs, 120);
         assert_eq!(
             says(&playing(41)),
             is(Lamp::Filling, "Hades II", "last 0:41 ready, filling up to 2:00")
@@ -482,6 +488,10 @@ mod tests {
         assert_eq!(
             says(&closed),
             is(Lamp::Closed, "Hades II has closed", "the last 1:40 can still be saved")
+        );
+        assert_eq!(
+            says(&Facts { ready_secs: 123, ..closed.clone() }),
+            is(Lamp::Closed, "Hades II has closed", "the last 2:00 can still be saved")
         );
         // Once its footage is gone there is nothing left to say about that game.
         assert_eq!(

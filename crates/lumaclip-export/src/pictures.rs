@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Films and picture files write colours down in two different ways, and a picture file does
 /// not say which it uses: every program expects the one of old television.
-const AS_JPEG: &str = "scale=out_color_matrix=bt601:out_range=pc,format=yuvj420p";
-const AS_WEBP: &str = "scale=out_color_matrix=bt601:out_range=tv,format=yuv420p";
+pub(crate) const AS_JPEG: &str = "scale=out_color_matrix=bt601:out_range=pc,format=yuvj420p";
+pub(crate) const AS_WEBP: &str = "scale=out_color_matrix=bt601:out_range=tv,format=yuv420p";
 
-static NEVER: AtomicBool = AtomicBool::new(false);
+pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
 
 /// Where FFmpeg has to start for its first picture to be the one on screen at `at_ms`. It
 /// begins with the first one at or after the time it is given, which is one too late, and
@@ -42,7 +42,7 @@ fn small(width: u32, is_hdr: bool, max_cll: u16) -> String {
     steps
 }
 
-fn strings<const N: usize>(args: [&str; N]) -> [String; N] {
+pub(crate) fn strings<const N: usize>(args: [&str; N]) -> [String; N] {
     args.map(String::from)
 }
 

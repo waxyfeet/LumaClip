@@ -1,7 +1,6 @@
 // Clips by the evening they were played in. An evening lasts until six in the morning: what
 // happened at one o'clock at night belongs to the day before.
-import type { ClipRecord } from "../types";
-import { playedAt } from "./clips";
+import { playedAt, type Played } from "./clips";
 
 const STARTS_AT_HOUR = 6;
 /** From this hour on it is "Tonight", before it "Today". */
@@ -60,16 +59,16 @@ export function besideName(evening: string, now: Date): string {
   return ago > 1 && ago < 7 ? dateOf(evening, now) : "";
 }
 
-export interface Evening {
+export interface Evening<T> {
   /** `eveningOf` */
   key: string;
   /** In the order of the list they came from (the Library's: newest first). */
-  clips: ClipRecord[];
+  clips: T[];
 }
 
-/** The clips by evening, newest evening first. */
-export function byEvening(clips: readonly ClipRecord[]): Evening[] {
-  const found = new Map<string, ClipRecord[]>();
+/** The clips (or screenshots) by evening, newest evening first. */
+export function byEvening<T extends Played>(clips: readonly T[]): Evening<T>[] {
+  const found = new Map<string, T[]>();
   for (const clip of clips) {
     const key = eveningOf(playedAt(clip));
     const there = found.get(key);
@@ -80,7 +79,7 @@ export function byEvening(clips: readonly ClipRecord[]): Evening[] {
 }
 
 /** "tonight 21:48", "yesterday 14:00", "Wednesday 21:08", "18 October 22:14": when, inside a sentence. */
-export function whenPlayed(clip: Pick<ClipRecord, "recorded_at" | "created_at">, now: Date): string {
+export function whenPlayed(clip: Played, now: Date): string {
   const at = playedAt(clip);
   const evening = eveningOf(at);
   const ago = daysBetween(evening, eveningOf(now));

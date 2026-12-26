@@ -17,7 +17,7 @@
   flex: none;
 }
 
-/* --- The bar at the top --- */
+/* --- The bar at the top, also that of a screenshot --- */
 .ed-name {
   flex: 0 20 auto;
   display: flex;

@@ -206,10 +206,11 @@ pub fn automatic_title(game_name: &str, at: DateTime<Utc>) -> String {
 }
 
 /// Whether `title` is one that LumaClip gave a clip of `game_name`: [`automatic_title`],
-/// with the "(Trim)" that an edit of such a clip got. Which time it names does not matter:
+/// with the "(Trim)" that an edit of such a clip got, or with the seconds that a screenshot
+/// has. Which time it names does not matter:
 /// it was the local time of another day, or of another time zone. The window tells the same
 /// from the title (`ownName` in `utils/clips.ts`).
-fn is_automatic_title(title: &str, game_name: &str) -> bool {
+pub(crate) fn is_automatic_title(title: &str, game_name: &str) -> bool {
     let mut title = title.trim();
     while let Some(whole) = title.strip_suffix("(Trim)") {
         title = whole.trim_end();
@@ -219,7 +220,8 @@ fn is_automatic_title(title: &str, game_name: &str) -> bool {
         || title == game_name
         || time.is_some_and(|time| {
             // With a leap year in front, the 29th of February is a day like any other.
-            chrono::NaiveDateTime::parse_from_str(&format!("2000 {time}"), "%Y %b %d %H:%M").is_ok()
+            let is = |form| chrono::NaiveDateTime::parse_from_str(&format!("2000 {time}"), form).is_ok();
+            is("%Y %b %d %H:%M") || is("%Y %b %d %H:%M:%S")
         })
 }
 
@@ -673,13 +675,13 @@ enum Taken {
 /// file looks that has come back.
 static REMOVING: Mutex<()> = Mutex::new(());
 
-fn one_removal_at_a_time() -> MutexGuard<'static, ()> {
+pub(crate) fn one_removal_at_a_time() -> MutexGuard<'static, ()> {
     REMOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Whether the time to take a delete back is over. A time that lies ahead (the clock was
 /// set back since) is over too, or the delete would wait until the clock has caught up.
-fn undo_is_over(trashed_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+pub(crate) fn undo_is_over(trashed_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     let undo = chrono::Duration::seconds(i64::from(UNDO_SECS));
     !trashed_at.is_some_and(|t| t <= now && now - t < undo)
 }
@@ -722,7 +724,7 @@ pub fn unreachable_clips(
 }
 
 /// The version of the catalogue's tables and columns that this program writes.
-pub(crate) const SCHEMA_VERSION: i64 = 4;
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 /// How long a connection waits while another one writes.
 const WAIT_FOR_OTHERS: Duration = Duration::from_secs(5);
 
@@ -892,6 +894,18 @@ impl ClipCatalog {
                 "#,
             )?;
         }
+        if version < 5 {
+            // What the user does with a screenshot: the part of it that is kept, and a delete
+            // that Undo can still take back. New columns again, which an earlier version does
+            // not see.
+            self.conn.execute_batch(
+                r#"
+                ALTER TABLE screenshots ADD COLUMN crop_json TEXT;
+                ALTER TABLE screenshots ADD COLUMN trashed_at TEXT;
+                ALTER TABLE screenshots ADD COLUMN trash_for_good INTEGER;
+                "#,
+            )?;
+        }
         self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()
     }
@@ -928,7 +942,7 @@ impl ClipCatalog {
     /// Runs `write` so that what it commits is on the disk when this returns. Otherwise the
     /// last commits can be gone after a power cut. That is no loss for most of them; it is
     /// for "take this delete back".
-    fn surely_written<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn surely_written<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn.pragma_update(None, "synchronous", "FULL")?;
         let result = write();
         // Left at FULL, later writes would only be slower.
@@ -964,11 +978,11 @@ impl ClipCatalog {
         Ok(())
     }
 
-    const SCREENSHOT_COLUMNS: &'static str =
+    pub(crate) const SCREENSHOT_COLUMNS: &'static str =
         "id, title, game_name, game_exe, file_path, hdr_original_path, thumbnail_path, \
          created_at, width, height, is_hdr, peak_nits, file_size_bytes, starred";
 
-    fn row_to_screenshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScreenshotRecord> {
+    pub(crate) fn row_to_screenshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScreenshotRecord> {
         let id: String = r.get(0)?;
         let created_str: String = r.get(7)?;
         let path = |v: Option<String>| v.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
@@ -1515,7 +1529,7 @@ impl ClipCatalog {
 
     /// Whether `file` is gone from a folder that is there. The folder is asked after the
     /// file was missed, or a drive that has just gone away would make its files look deleted.
-    fn file_is_gone(file: &Path) -> bool {
+    pub(crate) fn file_is_gone(file: &Path) -> bool {
         matches!(file.try_exists(), Ok(false)) && Self::is_clip_folder_available(file)
     }
 
@@ -1820,6 +1834,7 @@ impl ClipCatalog {
             let tx = ImmediateTxGuard::begin(&self.conn)?;
             let deletes = format!("UPDATE clips SET {} WHERE trash_batch IS NOT NULL", Self::SHOW_AGAIN);
             self.conn.execute(&deletes, [])?;
+            self.conn.execute(Self::SHOW_SCREENSHOTS_AGAIN, [])?;
             let spared = format!("UPDATE clips SET taken_back_at = ?1 WHERE {}", Self::IN_LIBRARY);
             self.conn.execute(&spared, params![now.to_rfc3339()])?;
             tx.commit()
@@ -2368,7 +2383,7 @@ impl ClipCatalog {
             })
     }
 
-    fn optional_time(raw: Option<String>) -> Option<DateTime<Utc>> {
+    pub(crate) fn optional_time(raw: Option<String>) -> Option<DateTime<Utc>> {
         DateTime::parse_from_rfc3339(raw?.trim()).ok().map(|t| t.with_timezone(&Utc))
     }
 
@@ -2590,6 +2605,9 @@ mod tests {
 
     /// Takes a catalogue back to what version 3 of the schema was.
     const UNDO_VERSION_4: &str = "
+        ALTER TABLE screenshots DROP COLUMN crop_json;
+        ALTER TABLE screenshots DROP COLUMN trashed_at;
+        ALTER TABLE screenshots DROP COLUMN trash_for_good;
         ALTER TABLE clips DROP COLUMN recorded_at;
         ALTER TABLE clips DROP COLUMN origin;
         ALTER TABLE clips DROP COLUMN source_id;

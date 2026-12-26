@@ -10,6 +10,9 @@ mod frame_rate;
 mod mp4_index;
 mod pictures;
 mod process;
+mod screenshots;
+#[cfg(test)]
+mod screenshot_tests;
 pub mod shrink;
 pub mod still;
 pub mod tonemap;
@@ -29,6 +32,7 @@ pub use pictures::{
     generate_tonemapped_thumbnail, grab_still_frame_to_clipboard, render_sdr_still,
     try_load_cached_filmstrip_frames, StripFrame,
 };
+pub use screenshots::{copy_to_share, make_small_picture, SharedPicture};
 pub use still::{write_still, WrittenStill};
 pub use tonemap::{
     ToneMapAlgorithm, ToneMapParams, LOOK_BRIGHTER, LOOK_NATURAL, LOOK_VIVID,

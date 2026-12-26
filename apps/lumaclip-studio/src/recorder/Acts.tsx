@@ -41,7 +41,7 @@ export function Acts({ health, paused }: { health: RecorderHealth; paused: boole
         run: recordOrStop,
       },
       { id: "mark", label: "Mark this moment", hotkey: keys?.drop_marker, run: mark },
-      { id: "picture", label: "Take a picture", hotkey: keys?.take_screenshot, run: picture }
+      { id: "picture", label: "Take a screenshot", hotkey: keys?.take_screenshot, run: picture }
     );
   }
   if (!paused && game !== null && lamp !== "closed" && lamp !== "stopped" && lamp !== "off") {

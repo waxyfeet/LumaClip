@@ -68,7 +68,7 @@ pub(crate) fn lines(
         _ if !status.replay_enabled => 0,
         // The light counts a few seconds less than the chosen length as the whole of it.
         Lamp::Recording => health.target_secs,
-        _ => health.ready_secs.min(health.target_secs),
+        _ => health.ready_secs,
     };
     let capturing = matches!(status.state, RecorderState::Buffering | RecorderState::ManualRecording);
     let paused = status.state == RecorderState::Paused;
@@ -128,7 +128,7 @@ pub(crate) fn lines(
         ),
         item(Choice::CopyForDiscord, copy, newest.is_some()),
         with_key(item(Choice::Mark, "Mark this moment".into(), capturing), Some(&keys.drop_marker)),
-        with_key(item(Choice::Picture, "Take a picture".into(), capturing), keys.take_screenshot.as_deref()),
+        with_key(item(Choice::Picture, "Take a screenshot".into(), capturing), keys.take_screenshot.as_deref()),
         with_key(
             item(Choice::Record, record, capturing || recording),
             Some(&keys.toggle_manual_record),
@@ -299,7 +299,7 @@ mod tests {
                 "Save the last 0:30 | Alt+F11",
                 "Copy the last 0:30 of Hades II for Discord",
                 "Mark this moment | Alt+F9",
-                "Take a picture | Alt+F1",
+                "Take a screenshot | Alt+F1",
                 "Record until I stop | Alt+F8",
                 "-",
                 "Off until the next game",
@@ -323,7 +323,7 @@ mod tests {
                 "(Save the last 0:30 | Alt+F11)",
                 "(Copy the newest clip for Discord)",
                 "(Mark this moment | Alt+F9)",
-                "(Take a picture | Alt+F1)",
+                "(Take a screenshot | Alt+F1)",
                 "(Record until I stop | Alt+F8)",
                 "-",
                 "(Off until the next game)",
@@ -379,7 +379,7 @@ mod tests {
         let menu = read(&lines(&playing(60), &keys, None, false));
         assert_eq!(menu[3], "Save the last 0:30");
         assert_eq!(menu[5], "Mark this moment");
-        assert_eq!(menu[6], "Take a picture");
+        assert_eq!(menu[6], "Take a screenshot");
     }
 
     #[test]

@@ -30,6 +30,7 @@ const ICONS = {
   wide: <rect x="2" y="5" width="14" height="8" rx="1.5" />,
   square: <rect x="3.5" y="3.5" width="11" height="11" rx="1.5" />,
   ok: <path d="m4 9.5 3.2 3.2L14 6" />,
+  crop: <path d="M5.5 2v10.5H16M2 5.5h10.5V16" />,
   cut: <><circle cx="5" cy="5" r="2" /><circle cx="5" cy="13" r="2" /><path d="m6.7 6.2 8 6.3M6.7 11.8l8-6.3" /></>,
   mark: <path d="M9 3.5 14.5 9 9 14.5 3.5 9z" fill="currentColor" />,
   film: <><rect x="2.5" y="4" width="13" height="10" rx="1.5" /><path d="M6 4v10M12 4v10" /></>,

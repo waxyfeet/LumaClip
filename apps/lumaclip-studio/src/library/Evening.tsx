@@ -1,5 +1,6 @@
 import { memo, useMemo } from "react";
 import { Icon } from "../kit/icons";
+import { useLibrary } from "../state/library";
 import { useStore } from "../state/store";
 import { openNight } from "../state/view";
 import { timeOfDay } from "../utils/evenings";
@@ -7,9 +8,10 @@ import { count } from "../utils/format";
 import type { PendingSave } from "../utils/pendingSaves";
 import { keepOnly } from "./actions";
 import { Card } from "./Card";
-import { EveningLine } from "./EveningLine";
+import { whatIsMissing } from "./missing";
 import { blocks, closePile, usePlace } from "./place";
 import { blockId, blocksOf, clipsOf, isOpen, type Cell, type ClipCell, type Shelf } from "./shelf";
+import { Shots } from "./Shots";
 
 interface EveningProps {
   shelf: Shelf;
@@ -17,6 +19,8 @@ interface EveningProps {
   beside: string;
   /** The first one on the page. */
   first: boolean;
+  /** The first one with clips: it has the main button of the screen. */
+  main: boolean;
   /** All its clips are shown: nothing is filtered. */
   whole: boolean;
   columns: number;
@@ -24,9 +28,9 @@ interface EveningProps {
   open: readonly string[] | null;
 }
 
-/** An evening: what people call it, what was played, and its clips. */
-export const Evening = memo(function Evening({ shelf, name, beside, first, whole, columns, open }: EveningProps) {
-  const { evening, cells, clips } = shelf;
+/** An evening: what people call it, its clips, and its screenshots. */
+export const Evening = memo(function Evening({ shelf, name, beside, first, main, whole, columns, open }: EveningProps) {
+  const { evening, cells, clips, shots } = shelf;
   const parts = useMemo(() => blocksOf(cells, columns), [cells, columns]);
   const unseen = clips.filter((c) => c.reviewed_at === null).length;
   const Name = first ? "h1" : "h2";
@@ -35,12 +39,14 @@ export const Evening = memo(function Evening({ shelf, name, beside, first, whole
       <header>
         <Name>{name}</Name>
         <span className="soft cut">
-          {[beside, clips.length > 0 && count(clips.length, "clip")].filter(Boolean).join(", ")}
+          {[beside, clips.length > 0 && count(clips.length, "clip"), shots.length > 0 && count(shots.length, "screenshot")]
+            .filter(Boolean)
+            .join(", ")}
         </span>
         <span className="grow" />
-        {whole && unseen >= 2 && <GoThrough evening={evening} main={first} />}
+        {whole && unseen >= 2 && <GoThrough evening={evening} main={main} />}
       </header>
-      {first && whole && <EveningLine shelf={shelf} />}
+      {main && whole && <Missing evening={evening} />}
       {parts.map((part, i) => (
         <Block
           key={i}
@@ -50,9 +56,17 @@ export const Evening = memo(function Evening({ shelf, name, beside, first, whole
           open={open && part.some((c) => !c.save && isOpen(c, open)) ? open : null}
         />
       ))}
+      {shots.length > 0 && <Shots evening={evening} shots={shots} columns={columns} />}
     </section>
   );
 });
+
+/** Only there when something is missing: whoever looks for a moment then knows why. */
+function Missing({ evening }: { evening: string }) {
+  const sessions = useLibrary((l) => l.sessions);
+  const text = useMemo(() => whatIsMissing(evening, sessions), [evening, sessions]);
+  return text && <p className="lib-missing">{text}</p>;
+}
 
 /** The main button of the screen; while clips are selected that one is in their bar. */
 function GoThrough({ evening, main }: { evening: string; main: boolean }) {

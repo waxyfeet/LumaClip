@@ -29,7 +29,7 @@ export const HOTKEYS: readonly HotkeyAction[] = [
     optional: false,
   },
   { field: "drop_marker", name: "Mark this moment", recorderName: "Mark this moment", optional: false },
-  { field: "take_screenshot", name: "Take a picture", recorderName: "Take a picture", optional: true },
+  { field: "take_screenshot", name: "Take a screenshot", recorderName: "Take a screenshot", optional: true },
   {
     field: "toggle_replay",
     name: "Instant Replay on and off",

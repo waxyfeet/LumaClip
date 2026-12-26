@@ -276,7 +276,7 @@ mod tests {
     fn only_a_missing_save_key_is_worth_a_balloon() {
         let other = [
             "Save the last 30 seconds: Alt+F11 is taken by another program. Close it or choose another key.",
-            "Take a picture: Alt+F1 is taken by another program. Close it or choose another key.",
+            "Take a screenshot: Alt+F1 is taken by another program. Close it or choose another key.",
         ];
         for (warning, notice) in [
             (

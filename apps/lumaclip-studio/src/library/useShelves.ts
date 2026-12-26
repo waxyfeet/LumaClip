@@ -17,6 +17,7 @@ export interface Shown {
 export function useShelves(today: string): Shown {
   const clips = useLibrary((l) => l.clips);
   const pending = useLibrary((l) => l.saves);
+  const screenshots = useLibrary((l) => l.screenshots);
   const query = useDeferredValue(usePlace((p) => p.query)).trim();
   const game = usePlace((p) => p.game);
   const starred = usePlace((p) => p.starred);
@@ -31,7 +32,8 @@ export function useShelves(today: string): Shown {
       return fits({ title: s.gameName, game_name: s.gameName, starred: false, recorded_at: at, created_at: at });
     });
     const everything = game === null && !starred && !matches;
-    return (before.current = shelvesOf(everything ? clips : clips.filter(fits), saves, before.current));
-  }, [clips, pending, game, starred, matches]);
+    const [shown, shots] = everything ? [clips, screenshots] : [clips.filter(fits), screenshots.filter(fits)];
+    return (before.current = shelvesOf(shown, saves, before.current, shots));
+  }, [clips, pending, screenshots, game, starred, matches]);
   return { shelves, query, game, starred };
 }

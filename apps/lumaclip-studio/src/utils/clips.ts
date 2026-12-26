@@ -1,8 +1,11 @@
 // What a clip is about: when it was played, which moment it is for, what it is called.
 import type { ClipRecord } from "../types";
 
+/** A clip, or a screenshot: that is made when it is taken. */
+export type Played = Pick<ClipRecord, "created_at"> & Partial<Pick<ClipRecord, "recorded_at">>;
+
 /** When it was played. For an edit or a recovered recording that is not when it was made. */
-export const playedAt = (clip: Pick<ClipRecord, "recorded_at" | "created_at">): Date =>
+export const playedAt = (clip: Played): Date =>
   new Date(clip.recorded_at ?? clip.created_at);
 
 /** A replay is saved a moment after what it is for. */
@@ -28,7 +31,8 @@ export function momentOf(clip: MomentFacts): number {
 }
 
 const MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec";
-const AUTOMATIC_ENDING = new RegExp(`^(?: — (?:${MONTHS}) \\d{2} \\d{2}:\\d{2})?$`);
+/** With the seconds for a screenshot. */
+const AUTOMATIC_ENDING = new RegExp(`^(?: — (?:${MONTHS}) \\d{2} \\d{2}:\\d{2}(?::\\d{2})?)?$`);
 
 /**
  * The name the user gave it; null while it has only the one LumaClip made up. The catalogue
@@ -48,9 +52,7 @@ export function ownName(clip: Pick<ClipRecord, "title" | "game_name">): string |
  * The name LumaClip gives a clip ("Hades II — Dec 25 21:04"), for when the user empties
  * the field: the same as `finalize_saved_clip` in the recorder makes.
  */
-export function automaticName(
-  clip: Pick<ClipRecord, "game_name" | "recorded_at" | "created_at">
-): string {
+export function automaticName(clip: Played & Pick<ClipRecord, "game_name">): string {
   const at = playedAt(clip);
   const two = (n: number) => String(n).padStart(2, "0");
   const month = MONTHS.split("|")[at.getMonth()];

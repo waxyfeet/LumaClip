@@ -3,7 +3,7 @@
 use crate::commands::library::NotDeleted;
 use crate::{keys, sounds, tray, tray_menu};
 use anyhow::{Context, Result};
-use lumaclip_core::{DaemonTelemetry, RecorderState, SaveInProgress, TidyReceipt};
+use lumaclip_core::{DaemonTelemetry, KeptScreenshot, RecorderState, SaveInProgress, TidyReceipt};
 use lumaclip_daemon::{health::clock, DaemonUiEvent, RecorderHandle};
 use serde::Serialize;
 use std::sync::mpsc::Receiver;
@@ -43,6 +43,10 @@ pub enum RecorderEventPayload {
         file_path: String,
         game_name: String,
         is_hdr: bool,
+    },
+    /// The same as `ClipsKept`, for screenshots.
+    ScreenshotsKept {
+        kept: Vec<KeptScreenshot>,
     },
     MarkerDropped {
         label: String,
@@ -175,7 +179,7 @@ fn balloon_for(event: &DaemonUiEvent, status: &DaemonTelemetry, announce: bool) 
             }
             ("Clip saved", text)
         }
-        DaemonUiEvent::ScreenshotSaved { game_name, .. } => ("Picture saved", game_name.clone()),
+        DaemonUiEvent::ScreenshotSaved { game_name, .. } => ("Screenshot saved", game_name.clone()),
         DaemonUiEvent::MarkerDropped { .. } => ("Moment marked", game()),
         DaemonUiEvent::ManualRecordToggled { recording: true } => ("Recording until you stop it", game()),
         DaemonUiEvent::ManualRecordToggled { recording: false } => ("Recording stopped", "It is being saved.".into()),

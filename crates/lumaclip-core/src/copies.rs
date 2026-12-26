@@ -501,7 +501,10 @@ pub(crate) mod tests {
             for part in PARTS {
                 let _ = std::fs::remove_file(with_suffix(&place.db_file(), part));
             }
-            let sql = format!("CREATE TABLE clips (id TEXT, created_at TEXT); INSERT INTO clips (id) VALUES {ids};");
+            let sql = format!(
+                "CREATE TABLE clips (id TEXT, created_at TEXT); INSERT INTO clips (id) VALUES {ids}; \
+                 CREATE TABLE screenshots (id TEXT);"
+            );
             let conn = Connection::open(place.db_file()).unwrap();
             conn.execute_batch(&format!("{sql} PRAGMA user_version = 3;")).unwrap();
         };

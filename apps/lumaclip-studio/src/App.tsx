@@ -6,6 +6,7 @@ import { Library } from "./library/Library";
 import { Night } from "./night/Night";
 import { RecorderPanel } from "./recorder/RecorderPanel";
 import { Settings } from "./settings/Settings";
+import { Shot } from "./shot/Shot";
 import { FirstStart } from "./start/FirstStart";
 import { startWindow } from "./state/start";
 import { useView } from "./state/view";
@@ -22,6 +23,8 @@ export function App() {
         <Editor key={screen.clipId} clipId={screen.clipId} />
       ) : screen.name === "night" ? (
         <Night key={screen.evening} evening={screen.evening} />
+      ) : screen.name === "shot" ? (
+        <Shot key={screen.id} id={screen.id} />
       ) : (
         <Library />
       )}

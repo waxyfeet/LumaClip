@@ -45,6 +45,7 @@ export async function loadWindow(exports) {
  */
 export function openPage() {
   const cards = new Map();
+  /** Who listens to the window, by event. */
   const heard = {};
   class HTMLElement {
     constructor(card) {
@@ -73,12 +74,17 @@ export function openPage() {
     press(key, more = {}) {
       let used = false;
       const e = { key, target: document.activeElement, repeat: false, ...more, preventDefault: () => (used = true) };
-      heard.keydown(e);
+      for (const hear of [...heard.keydown]) hear(e);
       return used;
+    },
+    /** A button of the mouse goes down somewhere. */
+    point() {
+      for (const hear of [...(heard.pointerdown ?? [])]) hear({});
     },
   };
   Object.assign(globalThis, {
     HTMLElement,
+    HTMLButtonElement: class extends HTMLElement {},
     HTMLInputElement: class extends HTMLElement {},
     HTMLTextAreaElement: class extends HTMLElement {},
     ResizeObserver: class {
@@ -95,10 +101,18 @@ export function openPage() {
       removeEventListener() {},
     },
     window: {
-      setTimeout: (f, ms) => setTimeout(f, ms).unref(),
-      clearTimeout,
-      addEventListener: (what, f) => void (heard[what] = f),
-      removeEventListener() {},
+      // Those of the moment: a test may have put a clock of its own in their place.
+      setTimeout(f, ms) {
+        const timer = setTimeout(f, ms);
+        timer.unref?.();
+        return timer;
+      },
+      clearTimeout: (timer) => clearTimeout(timer),
+      addEventListener(what, f, on) {
+        (heard[what] ??= new Set()).add(f);
+        on?.signal?.addEventListener("abort", () => heard[what].delete(f));
+      },
+      removeEventListener: (what, f) => void heard[what]?.delete(f),
       getSelection: () => "",
       matchMedia: () => ({ matches: false, addEventListener() {} }),
       __TAURI_INTERNALS__: {

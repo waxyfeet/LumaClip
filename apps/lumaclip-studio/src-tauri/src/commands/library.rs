@@ -453,6 +453,7 @@ pub(crate) fn spawn_housekeeping(paths: &LumaClipPaths) {
             ),
             Err(e) => tracing::warn!("Could not finish deletes from before this start: {e:#}"),
         }
+        super::pictures::finish_old_deletes(&paths);
     });
 }
 

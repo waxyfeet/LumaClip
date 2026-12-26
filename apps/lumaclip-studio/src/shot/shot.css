@@ -1,0 +1,182 @@
+/* One screenshot: the picture, and a row of tools below it. */
+.shot-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 16px 20px 8px;
+}
+.shot-stage {
+  flex: 1 1 0;
+  display: flex;
+  min-height: 0;
+}
+.shot-stage.is-full {
+  overflow: auto;
+  /* It is moved with the mouse: bars would only cover it. */
+  scrollbar-width: none;
+}
+.shot-pic {
+  position: relative;
+  flex: none;
+  /* In the middle, and never beyond the edge that it is scrolled from. */
+  margin: auto;
+  background: var(--raised);
+}
+.shot-pic > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.shot-zoom {
+  position: absolute;
+  inset: 0;
+  cursor: zoom-in;
+}
+.shot-zoom.is-whole {
+  cursor: default;
+}
+.is-full .shot-zoom {
+  cursor: grab;
+  touch-action: none;
+}
+.is-full .shot-zoom:active {
+  cursor: grabbing;
+}
+.shot-zoom:focus-visible {
+  outline-offset: -2px;
+}
+.shot-failed {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  padding: 20px;
+  text-align: center;
+  color: var(--soft);
+}
+
+/* --- Cropping: what is outside of the frame is dark --- */
+.shot-cropping {
+  position: absolute;
+  inset: 0;
+  cursor: crosshair;
+  touch-action: none;
+}
+.shot-dark {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.shot-dark i {
+  position: absolute;
+  box-shadow: 0 0 0 9999px rgba(8, 9, 12, 0.7);
+}
+.shot-frame {
+  position: absolute;
+  outline: 2px solid var(--act);
+  outline-offset: -1px;
+  border-radius: 0;
+  cursor: move;
+}
+.shot-frame:focus-visible {
+  outline: 3px solid var(--live);
+  outline-offset: -1px;
+  border-radius: 0;
+}
+/* The sides can be held anywhere along them, and the corners show it. */
+.shot-frame i {
+  position: absolute;
+}
+.shot-frame [data-grip="n"],
+.shot-frame [data-grip="s"] {
+  left: 0;
+  right: 0;
+  height: 16px;
+  cursor: ns-resize;
+}
+.shot-frame [data-grip="e"],
+.shot-frame [data-grip="w"] {
+  top: 0;
+  bottom: 0;
+  width: 16px;
+  cursor: ew-resize;
+}
+.shot-frame [data-grip^="n"] {
+  top: -8px;
+}
+.shot-frame [data-grip^="s"] {
+  bottom: -8px;
+}
+.shot-frame [data-grip$="e"] {
+  right: -8px;
+}
+.shot-frame [data-grip$="w"] {
+  left: -8px;
+}
+.shot-frame [data-grip="ne"],
+.shot-frame [data-grip="nw"],
+.shot-frame [data-grip="se"],
+.shot-frame [data-grip="sw"] {
+  width: 28px;
+  height: 28px;
+}
+.shot-frame [data-grip="ne"],
+.shot-frame [data-grip="sw"] {
+  cursor: nesw-resize;
+}
+.shot-frame [data-grip="nw"],
+.shot-frame [data-grip="se"] {
+  cursor: nwse-resize;
+}
+.shot-frame [data-grip="ne"]::after,
+.shot-frame [data-grip="nw"]::after,
+.shot-frame [data-grip="se"]::after,
+.shot-frame [data-grip="sw"]::after {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border: 0 solid var(--act);
+}
+.shot-frame [data-grip="ne"]::after {
+  border-width: 4px 4px 0 0;
+}
+.shot-frame [data-grip="nw"]::after {
+  border-width: 4px 0 0 4px;
+}
+.shot-frame [data-grip="se"]::after {
+  border-width: 0 4px 4px 0;
+}
+.shot-frame [data-grip="sw"]::after {
+  border-width: 0 0 4px 4px;
+}
+
+/* --- The tools --- */
+.shot-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 64px;
+}
+.shot-tools > * {
+  flex: none;
+}
+.shot-tools > .cut {
+  flex: 0 1 auto;
+  margin-left: 8px;
+}
+.shot-tools > .grow {
+  flex: 1 1 0;
+}
+/* The notices stand above the tools: after a delete the next one can be meant to go as well. */
+body:has(.shot-tools) .toasts {
+  bottom: 84px;
+}
+/* As wide as with the longest that it says, so that nothing beside it moves. */
+.shot-tools > .main {
+  width: 276px;
+  height: 42px;
+  margin-left: 4px;
+}

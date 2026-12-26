@@ -151,6 +151,35 @@ test("the last seconds of the recording", () => {
   same(short(m.keepTheEnd(edit(50000, 60000), 18000)), [50000, 60000], "it fits already");
 });
 
+test("a second click lets go of a length", () => {
+  const all = edit(0, 120000);
+  const last = (e, secs) => m.keepLast(e, secs, 120000);
+  const letGo = (e, ...past) => m.letGoOfLast(e, past, [15, 30, 60, null], 120000);
+  same(short(letGo(last(all, 15), all)), [0, 120000], "all of it again");
+  same(short(letGo(last(all, 15), all, last(all, 30))), [0, 120000], "not one length after the other");
+  same(short(letGo(last(all, 15))), [0, 120000], "nothing is known from before");
+  const own = edit(10000, 40000, [[20000, 21000]]);
+  same(short(letGo(last(own, 15), all, own)), [10000, 40000, [20000, 21000]], "a start and an end of one's own, with the cut");
+  const since = (e) => ({ ...e, even_loudness: true });
+  same(letGo(since(last(own, 15)), own), since(own), "what else was changed since then stays");
+  const cut = edit(0, 120000, [[50000, 60000], [110000, 111000]]);
+  const now = m.putBack(m.cutOut(last(cut, 15), 115000, 116000), 0);
+  same(short(letGo(now, cut)), [0, 120000, [50000, 60000], [115000, 116000]], "and so do cuts, and what was put back");
+});
+
+test("numbers count as the program keeps them", () => {
+  // It has 32 bits for each of them: 1.05 is another number when it comes back.
+  const back = (n) => JSON.parse(JSON.stringify(Math.fround(n)));
+  assert.notEqual(back(1.05), 1.05);
+  const tone = { ...TONE, saturation: back(TONE.saturation) };
+  assert.ok(m.sameTone(tone, TONE), "the usual look is still the usual one");
+  assert.ok(!m.sameTone({ ...TONE, saturation: 1.1025 }, TONE), "the next step of the slider is not");
+  const untouched = edit(0, 60000);
+  eq(m.storedEdit({ ...untouched, tone }, untouched), null, "nothing was changed in this clip");
+  const quiet = (gain) => ({ ...untouched, tracks: untouched.tracks.map((t) => ({ ...t, gain })) });
+  assert.ok(m.sameEdit(quiet(back(0.35)), quiet(0.35)), "nor by a volume");
+});
+
 test("sliding what is kept", () => {
   const e = edit(10000, 20000, [[12000, 13000], [18000, 19000]]);
   same(short(m.tidy(m.slide(e, 2500, 60000))), [13000, 22500, [18000, 19000]], "a cut that is left behind goes");

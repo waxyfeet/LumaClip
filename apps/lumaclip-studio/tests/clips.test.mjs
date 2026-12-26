@@ -38,6 +38,7 @@ test("names the user gave, and the ones LumaClip makes up", () => {
   eq(own("  "), null, "nothing");
   eq(own("Phase two, no hits"), "Phase two, no hits", "a name");
   eq(own("Hades II — the last boss"), "Hades II — the last boss", "a name that starts with the game");
+  eq(own("Hades II — Dec 25 21:04:33"), null, "a screenshot has the seconds in it");
   // Local time, as the recorder writes it.
   const at = new Date(2026, 0, 5, 9, 7).toISOString();
   eq(m.automaticName({ game_name, recorded_at: at, created_at: "" }), "Hades II — Jan 05 09:07", "automatic");

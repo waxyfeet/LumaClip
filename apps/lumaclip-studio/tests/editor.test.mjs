@@ -33,6 +33,8 @@ const from = (start_ms) => ({ ...fresh, start_ms });
 test("undo and redo go through everything", () => {
   let h = m.startHistory(fresh);
   eq(m.undo(h), h, "nothing to undo");
+  eq(m.undo(m.startHistory(from(1000), fresh)).now, fresh, "what was done some other time goes back at once");
+  eq(m.startHistory(from(0), fresh).past.length, 0, "but only when there is something");
   h = m.step(h, from(1000));
   h = m.step(h, from(2000));
   eq(m.step(h, from(2000)), h, "no step when nothing changes");
