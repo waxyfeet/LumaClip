@@ -4,7 +4,6 @@ import { useLibrary } from "../state/library";
 import { useStore } from "../state/store";
 import { openNight } from "../state/view";
 import { timeOfDay } from "../utils/evenings";
-import { count } from "../utils/format";
 import type { PendingSave } from "../utils/pendingSaves";
 import { keepOnly } from "./actions";
 import { Card } from "./Card";
@@ -12,6 +11,7 @@ import { whatIsMissing } from "./missing";
 import { blocks, closePile, usePlace } from "./place";
 import { blockId, blocksOf, clipsOf, isOpen, type Cell, type ClipCell, type Shelf } from "./shelf";
 import { Shots } from "./Shots";
+import { bothText } from "./words";
 
 interface EveningProps {
   shelf: Shelf;
@@ -39,9 +39,7 @@ export const Evening = memo(function Evening({ shelf, name, beside, first, main,
       <header>
         <Name>{name}</Name>
         <span className="soft cut">
-          {[beside, clips.length > 0 && count(clips.length, "clip"), shots.length > 0 && count(shots.length, "screenshot")]
-            .filter(Boolean)
-            .join(", ")}
+          {[beside, bothText(clips.length, shots.length)].filter(Boolean).join(", ")}
         </span>
         <span className="grow" />
         {whole && unseen >= 2 && <GoThrough evening={evening} main={main} />}

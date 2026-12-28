@@ -15,6 +15,10 @@ import { placeName } from "../utils/offline";
 
 const GB = 1024 ** 3;
 
+/** "11 clips, 1 screenshot": without what there is none of. */
+export const bothText = (clips: number, screenshots: number): string =>
+  [clips > 0 && count(clips, "clip"), screenshots > 0 && count(screenshots, "screenshot")].filter(Boolean).join(", ");
+
 /** "38", "4.2", "0": for a figure one glances at. */
 function gigabytes(bytes: number): string {
   const gb = bytes / GB;

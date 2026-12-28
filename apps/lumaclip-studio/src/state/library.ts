@@ -39,6 +39,8 @@ export interface LibraryState {
   loaded: boolean;
   /** Newest first, without those whose file or drive is away. */
   screenshots: Screenshot[];
+  /** They have been read: before that, none does not mean that there are none. */
+  shotsLoaded: boolean;
   /** Why the newest try to read the list failed. The list before it stays on screen. */
   error: string | null;
   /** A refresh that the user asked for is running. */
@@ -67,6 +69,7 @@ export const library = createStore<LibraryState>({
   clips: [],
   loaded: false,
   screenshots: [],
+  shotsLoaded: false,
   error: null,
   refreshing: false,
   offline: { clips: {} },
@@ -196,6 +199,7 @@ async function readShotList(): Promise<boolean> {
         continue;
       }
       changeWhenNew("screenshots", keepUnchanged(library.get().screenshots, now));
+      changeWhenNew("shotsLoaded", true);
       worked = true;
     } catch (e) {
       console.error(e);

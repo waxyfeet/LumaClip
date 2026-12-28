@@ -172,7 +172,7 @@ test("the map shows twelve weeks from Monday, the newest on top, and nothing for
   const shelves = shelf.shelvesOf([clip("2026-12-25 22:00"), clip("2026-12-25 23:00", { starred: true }), clip("2026-12-21 22:00")], []);
   const weeks = nights.weeksOf(shelves, NOW);
   eq(weeks.length, 12);
-  same(weeks[0].nights.map((n) => n && n.clips), [1, 0, 0, 0, 2, null, null]);
+  same(weeks[0].nights.map((n) => n && n.count), [1, 0, 0, 0, 2, null, null]);
   eq(weeks[0].nights[4].starred, 1);
   eq(weeks[11].nights[0].evening, "2026-10-05");
   same(weeks.map((w) => w.month), ["Dec", "", "", "", "Nov", "", "", "", "Oct", "", "", ""]);

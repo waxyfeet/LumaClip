@@ -6,9 +6,12 @@ import type { Shelf } from "./shelf";
 
 export const WEEKS = 12;
 
+/** What is counted: the clips, or the screenshots when only those are shown. */
+export type What = "clip" | "screenshot";
+
 export interface Night {
   evening: string;
-  clips: number;
+  count: number;
   starred: number;
 }
 
@@ -22,8 +25,8 @@ export interface Week {
 /** 0 for Monday to 6 for Sunday. */
 const weekday = (evening: string) => (noonOf(evening).getDay() + 6) % 7;
 
-export function weeksOf(shelves: readonly Shelf[], now: Date): Week[] {
-  const there = new Map(shelves.map((s) => [s.evening, s.clips]));
+export function weeksOf(shelves: readonly Shelf[], now: Date, what: What = "clip"): Week[] {
+  const there = new Map(shelves.map((s) => [s.evening, what === "clip" ? s.clips : s.shots]));
   const tonight = eveningOf(now);
   const monday = eveningBefore(tonight, weekday(tonight));
   let month = -1;
@@ -36,8 +39,8 @@ export function weeksOf(shelves: readonly Shelf[], now: Date): Week[] {
     const nights = Array.from({ length: 7 }, (_, d) => {
       const evening = eveningBefore(first, -d);
       if (evening > tonight) return null;
-      const clips = there.get(evening) ?? [];
-      return { evening, clips: clips.length, starred: clips.filter((c) => c.starred).length };
+      const found = there.get(evening) ?? [];
+      return { evening, count: found.length, starred: found.filter((c) => c.starred).length };
     });
     return { month: label, nights };
   });
@@ -48,10 +51,10 @@ export const strengthOf = (clips: number): number =>
   clips === 0 ? 0 : Math.min(0.8, 0.16 + Math.min(clips, 12) * 0.055);
 
 /** "Friday 25 December, 7 clips, 2 with a star" */
-export function nightName({ evening, clips, starred }: Night, now: Date): string {
+export function nightName({ evening, count: n, starred }: Night, now: Date, what: What = "clip"): string {
   const day = `${DAYS[noonOf(evening).getDay()]} ${dateOf(evening, now)}`;
-  if (clips === 0) return `${day}, no clips`;
-  return `${day}, ${count(clips, "clip")}${starred > 0 ? `, ${starred} with a star` : ""}`;
+  if (n === 0) return `${day}, no ${what}s`;
+  return `${day}, ${count(n, what)}${starred > 0 ? `, ${starred} with a star` : ""}`;
 }
 
 export type MapStep = "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End";

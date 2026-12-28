@@ -4,7 +4,7 @@ import { useKeys } from "../kit/keys";
 import { findSettings } from "../settings/find";
 import { openSettings } from "../state/view";
 import { count } from "../utils/format";
-import { goTo, memory, move, place, usePlace } from "./place";
+import { goTo, move, place, step, usePlace } from "./place";
 import type { Shelf } from "./shelf";
 
 const FIELD = "lib-find";
@@ -14,18 +14,12 @@ export const goToSearch = () => {
   field?.select();
 };
 
-/** The first clip that was found, else the first screenshot. */
-function goToFirst() {
-  const card = memory.rows.flatMap((r) => r.keys).find((k) => !k.startsWith("save-"));
-  if (card) goTo(card);
-  else document.querySelector<HTMLElement>("[data-shot]")?.focus();
-}
-
 /** Finds clips and screenshots while the user types, and settings by their name. */
 export function Find({ shelves }: { shelves: readonly Shelf[] }) {
   const clips = shelves.reduce((sum, s) => sum + s.clips.length, 0);
   const shots = shelves.reduce((sum, s) => sum + s.shots.length, 0);
   const query = usePlace((p) => p.query);
+  const kind = usePlace((p) => p.kind);
   const [typing, setTyping] = useState(false);
   const [at, setAt] = useState(-1);
   const box = useRef<HTMLDivElement>(null);
@@ -48,7 +42,7 @@ export function Find({ shelves }: { shelves: readonly Shelf[] }) {
       else if (key === "ArrowUp" && at >= 0) setAt(at - 1);
       else if (key === "Enter" && at >= 0) openSetting(at);
       else if (key === "Enter" && clips + shots === 0 && settings.length > 0) openSetting(0);
-      else if (key === "Enter" || key === "ArrowDown") goToFirst();
+      else if (key === "Enter" || key === "ArrowDown") step("first");
       else return false;
       return true;
     },
@@ -78,7 +72,8 @@ export function Find({ shelves }: { shelves: readonly Shelf[] }) {
         />
         <span className="lib-found num" role="status">
           {/* There is room for one of them. */}
-          {looking && (clips === 0 && shots > 0 ? count(shots, "screenshot") : count(clips, "clip"))}
+          {looking &&
+            (kind === "screenshot" || (clips === 0 && shots > 0) ? count(shots, "screenshot") : count(clips, "clip"))}
         </span>
         {looking ? (
           <button type="button" aria-label="Empty the search" title="Empty the search (Esc)" onClick={leave}>
