@@ -421,6 +421,7 @@ mod tests {
             id: "j".into(),
             kind: kind.into(),
             clip_ids: Vec::new(),
+            webhook_id: None,
             title: String::new(),
             state: JobState::Running,
             stage: String::new(),

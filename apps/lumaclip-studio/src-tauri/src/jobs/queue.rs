@@ -67,6 +67,7 @@ pub(crate) trait Work: Send {
 pub(crate) struct NewJob {
     pub(crate) kind: String,
     pub(crate) clip_ids: Vec<String>,
+    pub(crate) webhook_id: Option<String>,
     pub(crate) title: String,
     /// The request as text. The same one while the first is not over is no second job: a
     /// double click must not post twice.
@@ -171,6 +172,7 @@ impl Queue {
             id: Uuid::new_v4().to_string(),
             kind: new.kind,
             clip_ids: new.clip_ids,
+            webhook_id: new.webhook_id,
             title: new.title,
             state: JobState::Waiting,
             stage: String::new(),
@@ -512,6 +514,7 @@ mod tests {
             let job = NewJob {
                 kind: "copy_for_discord".into(),
                 clip_ids: clips.iter().map(|clip| clip.to_string()).collect(),
+                webhook_id: None,
                 title: String::new(),
                 request: format!("{part} of {clips:?}"),
                 work: Box::new(work),
@@ -525,6 +528,7 @@ mod tests {
             let job = NewJob {
                 kind: "save_file".into(),
                 clip_ids: vec![format!("clip-{name}")],
+                webhook_id: None,
                 title: name.into(),
                 request: name.into(),
                 work: Box::new(work),
@@ -825,6 +829,7 @@ mod tests {
         let late = NewJob {
             kind: "save_file".into(),
             clip_ids: Vec::new(),
+            webhook_id: None,
             title: String::new(),
             request: "late".into(),
             work: Box::new(Task { doing: Box::new(|_, _| fine()), tries: 0, thrown_away, is_copy: false }),

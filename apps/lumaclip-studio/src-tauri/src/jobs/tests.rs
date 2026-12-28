@@ -655,6 +655,7 @@ fn a_post_that_may_have_arrived_is_only_sent_again_when_somebody_posts_it_again(
     let job = bench.failed(post(&["escape"], "gg"));
     let why = "Discord did not confirm the post. Look in #clips before you post it again.";
     assert_eq!((job.unsure, job.can_retry, job.error.as_deref()), (true, false, Some(why)));
+    assert_eq!(job.webhook_id.as_deref(), Some("clips"), "the button for this channel goes on with it");
     assert!(bench.queue.retry(&job.id).is_err());
     let (title, body) = told_by_balloon(&job, false).unwrap();
     assert_eq!((title.as_str(), body), ("Not sure that it arrived", format!("{why}\nPost in #clips: The escape")));
@@ -1000,6 +1001,7 @@ fn a_balloon_says_how_a_job_ended() {
         id: String::new(),
         kind: kind.into(),
         clip_ids: Vec::new(),
+        webhook_id: None,
         title: "Copy for Discord: Hades II, the last 30 s".into(),
         state,
         stage: String::new(),

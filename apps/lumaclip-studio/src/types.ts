@@ -538,6 +538,8 @@ export interface JobInfo {
   id: string;
   kind: JobKind;
   clip_ids: string[];
+  /** Of a post: the channel it goes to. */
+  webhook_id: string | null;
   title: string;
   state: JobState;
   /** What it is doing ("Making the copy", "Sending 4 of 18 MB"). */

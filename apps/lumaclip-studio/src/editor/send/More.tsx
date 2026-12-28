@@ -1,5 +1,4 @@
-// "More": what is not sending. Whatever changes the recording itself asks first, and says
-// what cannot be brought back.
+// "More": what is not sending.
 import { useRef, useState } from "react";
 import { copyFrame, setOpenClip, showInFolder } from "../../api";
 import { Dialog } from "../../kit/Dialog";
@@ -7,22 +6,22 @@ import { Icon } from "../../kit/icons";
 import { Menu } from "../../kit/Popover";
 import { begin } from "../../state/jobs";
 import { removeClips, setMoment } from "../../state/library";
-import { ask } from "../../state/question";
 import { useStore } from "../../state/store";
 import { sentence, toast, toastError } from "../../state/toasts";
 import { openLibrary } from "../../state/view";
-import type { JobRequest, ShrinkStrength } from "../../types";
-import { sameEdit } from "../../utils/edit";
+import type { ShrinkStrength } from "../../types";
 import { formatBytes } from "../../utils/format";
-import { keptBeforeStart, losses } from "../losses";
+import { keptBeforeStart } from "../losses";
 import { clipNow, useOpen, type OpenClip } from "../open";
+import { onTheRecording, replace, replaceNote, useUntouched } from "./Replace";
 
-export function More() {
+/** `withReplace`: "Replace the original" has no button of its own beside this one. */
+export function More({ withReplace }: { withReplace?: boolean }) {
   const open = useOpen();
   const { clip, session, player } = open;
   const button = useRef<HTMLButtonElement>(null);
   const [shown, setShown] = useState<"menu" | "smaller" | null>(null);
-  const untouched = useStore(session.edit, (e) => sameEdit(e, session.untouched));
+  const untouched = useUntouched();
   const kept = useStore(session.edit, (e) => keptBeforeStart(e, clip));
   return (
     <>
@@ -68,13 +67,17 @@ export function More() {
               disabled: untouched,
               run: () => session.startOver(),
             },
-            {
-              label: "Replace the original",
-              icon: "warning",
-              note: untouched ? "Nothing is changed yet" : "Asks before it does",
-              disabled: untouched,
-              run: () => void replace(open),
-            },
+            ...(withReplace
+              ? [
+                  {
+                    label: "Replace the original",
+                    icon: "warning" as const,
+                    note: replaceNote(untouched),
+                    disabled: untouched,
+                    run: () => void replace(open),
+                  },
+                ]
+              : []),
             {
               label: "Make the recording smaller",
               icon: "arrowDown",
@@ -110,28 +113,6 @@ async function showMoment({ clip, player }: OpenClip) {
   await setMoment(clipNow(clip), ms);
   // A failure has been told by then.
   if (clipNow(clip).moment_ms === ms) toast("The Library shows this moment now.");
-}
-
-async function replace(open: OpenClip) {
-  const { clip, session } = open;
-  const yes = await ask({
-    title: "Replace the original?",
-    text: `The recording is overwritten by what you see here. ${losses(session.now, clip).join(" ")} This cannot be undone.`,
-    yes: "Replace it",
-    danger: true,
-  });
-  if (yes) {
-    await onTheRecording(open, { kind: "replace_original", clip_id: clip.id, edit: session.now, keep_hdr: true });
-  }
-}
-
-/** Windows does not let a file be replaced that is being read: the film is let go of first. */
-async function onTheRecording({ session, player }: OpenClip, request: JobRequest) {
-  await session.save();
-  const film = player.address;
-  player.show(null);
-  // Refused: nothing happens to the file, and the film comes back.
-  if (!(await begin(request))) player.show(film);
 }
 
 async function remove({ clip, session }: OpenClip) {

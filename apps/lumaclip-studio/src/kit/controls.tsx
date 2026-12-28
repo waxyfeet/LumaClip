@@ -175,6 +175,16 @@ export const jobIcon = ({ phase }: JobShown, icon: IconName): IconName =>
 export const jobReason = ({ phase, job }: JobShown): string | undefined =>
   !job ? undefined : phase === "ready" ? doneMessage(job) : (job.error ?? undefined);
 
+/** Below a button for a job: why it did not work, read out at once. */
+export function JobTrouble({ phase, job }: JobShown) {
+  if (phase !== "failed" && phase !== "unsure") return null;
+  return (
+    <p className="bad small selectable" role="alert">
+      {job?.error}
+    </p>
+  );
+}
+
 interface JobButtonProps {
   request: () => JobRequest | null;
   /** See `useJobButton`. */
@@ -195,7 +205,6 @@ export function JobButton({ request, known, icon, children, done, className = "b
   const { phase, job, run } = useJobButton(request, known);
   const fill = useRef(0);
   fill.current = phase === "working" ? (job?.progress ?? 0) : 0;
-  const wrong = phase === "failed" || phase === "unsure";
   return (
     <>
       <button
@@ -210,11 +219,7 @@ export function JobButton({ request, known, icon, children, done, className = "b
         <Icon name={jobIcon({ phase, job }, icon)} />
         {jobText({ phase, job }, done) ?? children}
       </button>
-      {wrong && (
-        <p className="bad small selectable" role="alert">
-          {job?.error}
-        </p>
-      )}
+      <JobTrouble phase={phase} job={job} />
     </>
   );
 }
