@@ -18,7 +18,7 @@ The gameplay recorder built for NVIDIA RTX, in one Windows 11 app.
 
 ---
 
-- **Quality**: 10-bit HDR, AV1 on RTX 40 and 50 cards, and up to 70 Mbps at 1440p60.
+- **Quality**: 10-bit HDR, AV1 on RTX 40 and 50 cards, and a bitrate limit you can set as high as 200 Mbps. In our own side-by-side, it looks better than ShadowPlay.
 - **Performance**: 0.3 FPS from ShadowPlay on average in [our benchmark](https://waxyfeet.github.io/LumaClip/performance.html). Runs of the same recorder differ by as much. (One game on one PC, 1440p60, seven runs from `Balanced` to the sharpest quality, mouse pointer visible.)
 - **Built in**: a library, a ten-second editor, copies that fit Discord, upright videos for Shorts and TikTok, and separate tracks for game, voice and microphone.
 
