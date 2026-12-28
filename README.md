@@ -4,7 +4,7 @@
 
 # LumaClip
 
-Zero-copy 10-bit HDR gameplay replay &amp; inline clipper for Windows 11 + NVIDIA RTX.
+The gameplay recorder built for NVIDIA RTX: instant replay, screenshots, a library and an editor in one Windows 11 app.
 
 **[Download LumaClipSetup.exe](https://github.com/waxyfeet/LumaClip/releases/latest)** &nbsp;&middot;&nbsp; **[Website](https://waxyfeet.github.io/LumaClip/)** &nbsp;&middot;&nbsp; **[Releases](https://github.com/waxyfeet/LumaClip/releases)** &nbsp;&middot;&nbsp; **[Contributing](CONTRIBUTING.md)**
 
@@ -16,16 +16,26 @@ Zero-copy 10-bit HDR gameplay replay &amp; inline clipper for Windows 11 + NVIDI
 
 ---
 
-> *Fed up with how poorly NVIDIA ShadowPlay handles HDR and tired of waiting on Steam Recording to properly leverage RTX 40+ NVENC, I built my own ultra-lightweight, near-zero-overhead gameplay clipper for instant capture, quick inline editing, and effortless sharing.*
+LumaClip records your games on the video encoder of an NVIDIA RTX card. One key saves the last minutes, and everything after that is in the same app: go through the evening, cut a clip, choose what friends hear, and paste it in Discord.
 
-LumaClip is a native Windows 11 zero-copy D3D11 + HLSL + NVENC gameplay recorder with its own Library and editor, focused on solving one job cleanly: **true 10-bit HDR replay fidelity, small replay files, 0% desktop GPU standby, and fast sharing without opening a full editor**.
+It is a native recorder written in Rust that works on the graphics card from capture to encoder. Nothing is injected into your games, there is no account, and your clips are ordinary MP4 files on your own drive.
 
 | Built For | Intentionally Not |
 |---|---|
 | Windows 11 gamers on **NVIDIA RTX** GPUs (`20 / 30 / 40 / 50`) | Cross-platform, Windows 10, AMD, or Intel capture |
-| True **10-bit HDR** replays with 0% GPU/NVENC/disk standby on desktop | Livestreaming, scenes, or overlays (use OBS) |
-| Instant replay &rarr; trim in seconds &rarr; **Discord**, **Shorts/TikTok/Reels**, or **YouTube** | A full multi-track timeline NLE (use DaVinci Resolve) |
+| Recording in the background while you play: **instant replay**, **full recordings** and **screenshots** | Livestreaming, scenes, or overlays (use OBS) |
+| Sorting, cutting and sharing in the same app: **Discord**, **Shorts/TikTok/Reels**, or **YouTube** | A full multi-track timeline NLE (use DaVinci Resolve) |
+| Games in **10-bit HDR**, and copies that look right on a normal screen | Recordings of anything but games by default |
 | Local-first MP4 files (`LumaClip\Clips` &amp; `LumaClip\Exports`), zero DLL injection | Cloud clip hosting, accounts, or game-hook injection |
+
+---
+
+## Light on the Game
+
+- **The encoder is a chip of its own.** With `Keep the game smooth`, the default, LumaClip leaves out the encoder features that would run on the cores your game renders with.
+- **No picture is converted twice.** A frame the game has not replaced is encoded again as it is.
+- **It sleeps until a game is open.** On the desktop it uses no GPU, encoder or disk for recording.
+- **The window costs nothing while it is closed.** Only the native recorder is left, without a browser engine in memory.
 
 ---
 

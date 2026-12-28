@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LumaClip — 10-Bit HDR Replay &amp; Inline Clipper</title>
-  <meta name="description" content="A lightweight Windows 11 HDR gameplay recorder for NVIDIA RTX cards: press a key, trim in seconds, paste it in Discord.">
+  <title>LumaClip — The gameplay recorder built for NVIDIA RTX</title>
+  <meta name="description" content="Instant replay, screenshots, a library and an editor in one Windows 11 app, built for NVIDIA RTX cards. Free and open source.">
   <link rel="icon" type="image/png" href="assets/icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,9 +16,10 @@
     <div class="container nav-bar">
       <a class="wordmark" href="#top">LumaClip</a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="#hdr">HDR Lab</a>
+        <a href="#performance">Performance</a>
         <a href="#trim">Editor</a>
         <a href="#night">Library</a>
+        <a href="#hdr">HDR</a>
         <a href="#sheet">Specification</a>
         <a href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub</a>
       </nav>
@@ -29,9 +30,9 @@
     <section class="hero">
       <div class="container">
         <div class="hero-top">
-          <h1>Ten-bit HDR replay, zero bloat.</h1>
+          <h1>The gameplay recorder built for NVIDIA RTX.</h1>
           <div class="hero-side">
-            <p class="lead">Press a key, and the last minutes of your game are safe. Ctrl+C in LumaClip, Ctrl+V in Discord.</p>
+            <p class="lead">Instant replay, screenshots, a library and an editor in one app. Press a key, and the last minutes of your game are safe.</p>
             <div class="actions">
               <a class="btn btn--primary" href="https://github.com/waxyfeet/LumaClip/releases/latest" target="_blank" rel="noopener">Download v2.1.0</a>
               <a class="btn" href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub Repo</a>
@@ -57,30 +58,107 @@
       <div class="container">
         <div class="figures-grid">
           <div class="figure-cell">
+            <div class="figure">20 MIN</div>
+            <p class="small">of instant replay at most, from 15 seconds up. It is kept on your drive or, if you like, in memory.</p>
+          </div>
+          <div class="figure-cell">
+            <div class="figure">4 TRACKS</div>
+            <p class="small">for the game, voice chat, your microphone and everything else. Decide afterwards what others hear.</p>
+          </div>
+          <div class="figure-cell">
             <div class="figure">10-BIT</div>
-            <p class="small">AV1 on the NVENC chip of RTX 40 and 50 cards, HEVC on RTX 20 and 30, in HDR when your game is in HDR.</p>
+            <p class="small">AV1 on RTX 40 and 50 cards, HEVC on RTX 20 and 30, in HDR when your game is in HDR.</p>
           </div>
           <div class="figure-cell">
             <div class="figure">0 MB</div>
-            <p class="small">WebView2 memory while you play. With the window closed only the native Rust recorder is left.</p>
-          </div>
-          <div class="figure-cell">
-            <div class="figure">20 MIN</div>
-            <p class="small">Configurable circular disk ring buffer (15 seconds to 20 minutes) without bloating system RAM.</p>
-          </div>
-          <div class="figure-cell">
-            <div class="figure">20 MB</div>
-            <p class="small">or whatever your Discord takes: a copy of a clip is made to fit, in the best picture that size can hold, and is ready to paste.</p>
+            <p class="small">of browser engine in memory with the window closed. Only the native Rust recorder is left while you play.</p>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="section" id="hdr">
+    <section class="section" id="performance">
+      <div class="container">
+        <div class="section-head">
+          <h2>Light on the game.</h2>
+          <p class="lead">A recorder should leave the graphics card to the game. These are the choices LumaClip makes for that.</p>
+        </div>
+
+        <div class="sheet">
+          <div class="sheet-row">
+            <span class="small">Encoding</span>
+            <div>
+              <div class="sheet-value">On a chip of its own</div>
+              <p class="sheet-sub">NVENC is separate from the cores your game renders with. By default LumaClip leaves out the encoder features that would use those cores.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Pictures</span>
+            <div>
+              <div class="sheet-value">Never converted twice</div>
+              <p class="sheet-sub">When the game has no new picture, the last one is encoded again as it is.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Standby</span>
+            <div>
+              <div class="sheet-value">Asleep until you play</div>
+              <p class="sheet-sub">On the desktop, recording uses no GPU, encoder or disk. It starts when a game does.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section well grained" id="trim">
+      <div class="container split-grid">
+        <div class="split-copy">
+          <h2>The ten-second editor.</h2>
+          <p class="lead">Keep the last 15 seconds, 30 seconds or a minute, and see at once what that will look like in Discord. Cut out what drags on. Press Ctrl+C.</p>
+          <p class="muted">Or send it to Shorts, TikTok and Reels as an upright video, to YouTube in HDR, or save a file your way. Game, voice chat, microphone and everything else are separate tracks, so you decide afterwards what your friends hear. The recording itself stays as it was.</p>
+        </div>
+
+        <figure>
+          <div class="print-frame">
+            <div class="print-crop">
+              <img class="print-img" src="assets/editor.jpg" alt="The editor of LumaClip: the last 30 seconds of a clip are kept, and it says what they will look like in Discord">
+            </div>
+          </div>
+          <figcaption class="print-caption">
+            <span class="plate-num">Plate 02 — The editor: 30 seconds, 720p, 18 MB, ready to paste (demo clip)</span>
+            <span>Ctrl+V straight into chat</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="night">
+      <div class="container split-grid">
+        <div class="split-copy">
+          <h2>Go through the night.</h2>
+          <p class="lead">After playing, LumaClip shows you the clips of the evening one after the other. Up gives a star, Enter keeps, Down deletes.</p>
+          <p class="muted">Nothing is deleted before you finish, a deleted clip can be brought back, and what goes, goes to the Recycle Bin if the drive has one that is large enough. When the space you allow is used up, the oldest clips without a star go first. LumaClip says which, and says before when they cannot be brought back.</p>
+        </div>
+
+        <figure>
+          <div class="print-frame">
+            <div class="print-crop">
+              <img class="print-img" src="assets/night.jpg" alt="Going through the clips of an evening in LumaClip with three keys: star it, keep, delete">
+            </div>
+          </div>
+          <figcaption class="print-caption">
+            <span class="plate-num">Plate 03 — Going through the clips of an evening (demo clips)</span>
+            <span>Three keys, no mouse</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section well grained" id="hdr">
       <div class="container">
         <div class="section-head">
           <h2>HDR for you, the right look for them.</h2>
-          <p class="lead">ShadowPlay washes out highlights when you toggle HDR per game. LumaClip keeps the HDR original and shows you, before you send it, exactly what a friend with a normal screen will see.</p>
+          <p class="lead">LumaClip keeps the HDR original and shows you, before you send it, exactly what a friend with a normal screen will see.</p>
         </div>
 
         <div class="picker-layout">
@@ -117,7 +195,7 @@
               </div>
             </div>
             <figcaption class="print-caption">
-              <span class="plate-num">Plate 02 — What friends see: one key changes between the original and the exact picture of the copy (demo clip)</span>
+              <span class="plate-num">Plate 04 — What friends see: one key changes between the original and the exact picture of the copy (demo clip)</span>
               <span>HDR capture and color conversion on the GPU</span>
             </figcaption>
           </figure>
@@ -125,51 +203,7 @@
       </div>
     </section>
 
-    <section class="section well grained" id="trim">
-      <div class="container split-grid">
-        <div class="split-copy">
-          <h2>The ten-second editor.</h2>
-          <p class="lead">Keep the last 15 seconds, 30 seconds or a minute, and see at once what that will look like in Discord. Cut out what drags on. Press Ctrl+C.</p>
-          <p class="muted">Or send it to Shorts, TikTok and Reels as an upright video, to YouTube in HDR, or save a file your way. Game, voice chat, microphone and everything else are separate tracks, so you decide afterwards what your friends hear. The recording itself stays as it was.</p>
-        </div>
-
-        <figure>
-          <div class="print-frame">
-            <div class="print-crop">
-              <img class="print-img" src="assets/editor.jpg" alt="The editor of LumaClip: the last 30 seconds of a clip are kept, and it says what they will look like in Discord">
-            </div>
-          </div>
-          <figcaption class="print-caption">
-            <span class="plate-num">Plate 03 — The editor: 30 seconds, 720p, 18 MB, ready to paste (demo clip)</span>
-            <span>Ctrl+V straight into chat</span>
-          </figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section class="section" id="night">
-      <div class="container split-grid">
-        <div class="split-copy">
-          <h2>Go through the night.</h2>
-          <p class="lead">After playing, LumaClip shows you the clips of the evening one after the other. Up gives a star, Enter keeps, Down deletes.</p>
-          <p class="muted">Nothing is deleted before you finish, a deleted clip can be brought back, and what goes, goes to the Recycle Bin if the drive has one that is large enough. When the space you allow is used up, the oldest clips without a star go first. LumaClip says which, and says before when they cannot be brought back.</p>
-        </div>
-
-        <figure>
-          <div class="print-frame">
-            <div class="print-crop">
-              <img class="print-img" src="assets/night.jpg" alt="Going through the clips of an evening in LumaClip with three keys: star it, keep, delete">
-            </div>
-          </div>
-          <figcaption class="print-caption">
-            <span class="plate-num">Plate 04 — Going through the clips of an evening (demo clips)</span>
-            <span>Three keys, no mouse</span>
-          </figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section class="section well grained" id="sheet">
+    <section class="section" id="sheet">
       <div class="container">
         <div class="section-head">
           <h2>Technical sheet.</h2>
@@ -181,7 +215,7 @@
             <span class="small">Capture Engine</span>
             <div>
               <div class="sheet-value">Windows Graphics Capture (Game-Only Standby)</div>
-              <p class="sheet-sub">Alt-tab resilient, zero DLL injection, anti-cheat safe. Ignores desktop apps unless explicitly toggled.</p>
+              <p class="sheet-sub">Alt-tab resilient, and nothing is injected into your games. Ignores desktop apps unless explicitly toggled.</p>
             </div>
           </div>
           <div class="sheet-row">
@@ -221,7 +255,7 @@
     <div class="container footer-row">
       <div>
         <div class="wordmark">LumaClip</div>
-        <p class="small">HDR gameplay clips for Windows 11 and NVIDIA RTX.</p>
+        <p class="small">The gameplay recorder built for NVIDIA RTX, on Windows 11.</p>
       </div>
       <div class="nav-links">
         <a href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub</a>
