@@ -45,11 +45,16 @@ function typedProblem({ buffer, ffmpeg_path }: AppConfig): Problem | null {
   return wrong ? { row: wrong[0], text: wrong[1] ?? "" } : null;
 }
 
-/** Less room, or another drive, can mean that clips go: that is said, and asked. */
-async function agreesToLimit({ saved, draft }: Form): Promise<boolean> {
+/**
+ * Less room, or another drive, can mean that clips go: that is said, and asked. Null: by the
+ * time it was known how many, `draftNow` had another limit or folder.
+ */
+async function agreesToLimit({ saved, draft }: Form, draftNow = () => draft): Promise<boolean | null> {
   if (!mayTakeMore(saved, draft)) return true;
   const { max_unstarred_storage_gb: gb, clips_dir } = draft.buffer;
   const outlook = await getStorageOutlook(gb, clips_dir);
+  const { buffer } = draftNow();
+  if (buffer.max_unstarred_storage_gb !== gb || buffer.clips_dir !== clips_dir) return null;
   return outlook.over_count === 0 || ask(limitQuestion(outlook, gb));
 }
 
