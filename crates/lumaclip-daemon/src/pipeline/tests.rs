@@ -2,6 +2,9 @@ use super::handle::*;
 use super::*;
 use crate::health::problem;
 use lumaclip_core::LumaClipPaths;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 
 #[test]
 fn a_capture_outage_ends_the_open_gop_where_the_picture_stopped() {
@@ -223,6 +226,7 @@ fn without_a_game_nothing_is_recorded_but_a_trial() {
         assert_eq!(tel.audio_peak_db, -96.0);
     }
 
+    let _turn = the_monitor();
     // Probe whether DXGI desktop duplication is accessible in this session (sandboxed or
     // locked sessions return E_ACCESSDENIED 0x80070005). When accessible, run what the first
     // start does: a trial, a clip of it, and back to standby.
@@ -313,9 +317,19 @@ pub(super) fn elden_ring() -> Footage {
     }
 }
 
+/// Windows gives a program each monitor only once: the tests that record this PC's screen take
+/// turns. One that has to wait for another recorder is tried again after two seconds, then after
+/// five and fifteen, which can be too late.
+pub(super) fn the_monitor() -> parking_lot::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    // LumaClip does so when it starts. To anybody else Windows only gives the screen in SDR.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    TURN.lock()
+}
+
 /// Whether the recorder would refuse to record this PC's screen now. The tests that record
 /// it for a moment are skipped then: nobody can say when it is over.
-fn a_private_window_can_be_seen(cfg: &AppConfig) -> bool {
+pub(super) fn a_private_window_can_be_seen(cfg: &AppConfig) -> bool {
     use windows::Win32::Foundation::RECT;
     let everywhere = RECT { left: -32_000, top: -32_000, right: 32_000, bottom: 32_000 };
     crate::game_detect::private_window_in(everywhere, &cfg.privacy).is_some()
@@ -346,6 +360,7 @@ pub(super) fn temp_paths(tag: &str) -> (PathBuf, LumaClipPaths, AppConfig) {
 /// the first 3 s GOP boundary, used to fail with "buffer is still filling".
 #[test]
 fn save_replay_includes_the_in_progress_gop() {
+    let _turn = the_monitor();
     let (root, paths, mut cfg) = temp_paths("save_flush");
     cfg.buffer.storage_mode = RingStorageMode::RamOnly;
     cfg.buffer.replay_duration_secs = 30;
@@ -397,6 +412,7 @@ fn save_replay_includes_the_in_progress_gop() {
 /// capture is paused, and leaves the recording running.
 #[test]
 fn a_screenshot_is_taken_from_the_live_capture() {
+    let _turn = the_monitor();
     let (root, paths, mut cfg) = temp_paths("live_shot");
     cfg.buffer.storage_mode = RingStorageMode::RamOnly;
     cfg.video.allow_desktop_recording = true;
@@ -455,6 +471,7 @@ fn a_screenshot_is_taken_from_the_live_capture() {
     assert!(shot.width >= tel.width && shot.height >= tel.height, "{shot:?} vs {}x{}", tel.width, tel.height);
     assert!(shot.width >= 128 && shot.height >= 128);
     assert_eq!(shot.is_hdr, shot.hdr_original_path.is_some());
+    assert!(!shot.is_hdr || shot.peak_nits > 0, "a black picture");
     if let Some(original) = &shot.hdr_original_path {
         assert!(original.is_file());
     }
@@ -1073,8 +1090,8 @@ fn a_frame_is_encoded_again_only_when_it_is_the_one_converted_last() {
     assert_eq!(slot_to_encode_again(false, Some(41), 41, Some(1)), Some(1));
     // A new picture.
     assert_eq!(slot_to_encode_again(false, Some(41), 42, Some(1)), None);
-    // The first frame of a GOP is always converted, whatever was converted before:
-    // every rebuild of the encoder starts a GOP, and every GOP gets a histogram sample.
+    // The first frame of a GOP is converted whenever it is there, whatever was converted
+    // before: so every GOP gets a histogram sample.
     assert_eq!(slot_to_encode_again(true, Some(41), 41, Some(1)), None);
     // Nothing converted yet, or the pool was rebuilt since.
     assert_eq!(slot_to_encode_again(false, None, 41, Some(1)), None);

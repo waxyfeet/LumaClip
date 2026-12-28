@@ -114,7 +114,8 @@ impl PendingFrameGrab {
             // Hand the copy to the graphics card now, so that `is_ready` turns true soon:
             // without this it can sit in the command queue until something else flushes it.
             // (What is copied does not depend on it: commands on one context run in order,
-            // so the copy sees `src` as it is now whatever is drawn into it afterwards.)
+            // so the copy sees `src` as it is now whatever is drawn into it afterwards. One
+            // that Windows has lent is given back after them.)
             gpu.context.Flush();
 
             Ok(Self {

@@ -1,7 +1,9 @@
 //! Draws the Windows mouse pointer onto frames from Desktop Duplication.
 //!
 //! Desktop Duplication delivers the desktop image without the pointer; position and shape
-//! arrive as separate metadata. Window capture (WGC) has a switch for this, monitor capture
+//! arrive as separate metadata. (Or with it, and the metadata says that there is none to draw.
+//! Windows does that while any program captures a window.)
+//! Window capture (WGC) has a switch for this, monitor capture
 //! does not, so "Capture Mouse Cursor" needs the pointer drawn here.
 //!
 //! The pointer is drawn onto a *copy* of the desktop frame: the capturer keeps reusing its
@@ -582,7 +584,7 @@ pub(crate) mod test_support {
             texture.GetDesc(&mut desc);
             let (w, h) = (desc.Width as usize, desc.Height as usize);
             desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
+            (desc.BindFlags, desc.MiscFlags) = (0, 0);
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             let mut staging = None;
             device

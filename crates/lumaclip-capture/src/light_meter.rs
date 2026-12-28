@@ -110,16 +110,17 @@ impl LightMeter {
         &self.counts_view
     }
 
-    /// To be called when a shader that counts was queued.
-    pub(crate) fn frame_counted(&mut self) {
+    /// To be called when a shader that counts was queued. `false`: its count is fetched with the
+    /// one of a later frame, if there is one.
+    pub(crate) fn frame_counted(&mut self) -> bool {
         let now_us = qpc_now_us();
         self.from_us.get_or_insert(now_us);
         if self.copied_at_us.is_some_and(|at| now_us - at < FETCH_EVERY_US) {
-            return;
+            return false;
         }
         self.read_copy();
         if self.copy_on_its_way {
-            return;
+            return false;
         }
         unsafe {
             self.context.CopyResource(&self.copy, &self.counts);
@@ -127,6 +128,7 @@ impl LightMeter {
         }
         self.copy_on_its_way = true;
         self.copied_at_us = Some(now_us);
+        true
     }
 
     /// Adds the copy up if it has arrived. Does not wait for it.
@@ -186,8 +188,9 @@ mod tests {
     use std::time::{Duration, Instant};
     use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
 
-    /// Counts a frame of this one brightness, as the shader does it.
-    fn count_frame(meter: &mut LightMeter, nits: f32) {
+    /// Counts a frame of this one brightness, as the shader does it. Returns whether that is on
+    /// its way.
+    fn count_frame(meter: &mut LightMeter, nits: f32) -> bool {
         let pixels = 1000u32;
         let at = (nits_to_hist_bin(nits) * std::mem::size_of::<u32>()) as u32;
         let bin = D3D11_BOX { left: at, right: at + 4, top: 0, bottom: 1, front: 0, back: 1 };
@@ -195,8 +198,9 @@ mod tests {
             let data = &pixels as *const u32 as *const _;
             meter.context.UpdateSubresource(&meter.counts, 0, Some(&bin), data, 0, 0);
         }
-        meter.frame_counted();
+        let is_on_its_way = meter.frame_counted();
         unsafe { meter.context.Flush() };
+        is_on_its_way
     }
 
     fn next_sample(meter: &mut LightMeter, before: Option<LightSample>) -> LightSample {
@@ -223,17 +227,17 @@ mod tests {
         assert_eq!(meter.take(), None, "nothing measured yet");
 
         let begin = qpc_now_us();
-        count_frame(&mut meter, 100.0);
+        assert!(count_frame(&mut meter, 100.0));
         let first = next_sample(&mut meter, None);
         assert!(is_about(first.stats.max_cll, 100.0), "{first:?}");
         assert!((begin..=qpc_now_us()).contains(&first.at_us));
 
         // Too soon to be fetched: nothing is waited for, the sample before stands.
-        count_frame(&mut meter, 800.0);
+        assert!(!count_frame(&mut meter, 800.0));
         assert_eq!(meter.take(), Some(first));
 
         std::thread::sleep(Duration::from_micros(FETCH_EVERY_US as u64));
-        count_frame(&mut meter, 100.0);
+        assert!(count_frame(&mut meter, 100.0));
         let second = next_sample(&mut meter, Some(first));
         assert!(is_about(second.stats.max_cll, 800.0), "the flash is missing: {second:?}");
         assert!(second.at_us - first.at_us >= FETCH_EVERY_US / 2, "{first:?} {second:?}");

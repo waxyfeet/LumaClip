@@ -48,8 +48,9 @@ const SHADER_ENTRY_POINTS: [&str; 5] = [
 /// that the picture the encoder had last is never the one being overwritten. (There were
 /// 3 up to 1.1.0. Each holds a frame of video memory, 11 MB at 1440p.)
 pub const OUTPUT_POOL_SIZE: usize = 2;
-/// Views of the textures conversion reads from: the two buffers of a game-window capture,
-/// or the desktop image and its copy with the mouse pointer, and room for one change-over.
+/// Views of the textures conversion reads from: the two buffers of a game-window capture, the
+/// picture of a monitor that Windows lends, or the copies of it without and with the mouse
+/// pointer; and room for one change-over.
 const MAX_SRV_CACHE_ENTRIES: usize = 4;
 /// A view not used for this many conversions belongs to a capture that has ended (another
 /// game, a resized window, a switch to Full Monitor). It is dropped, because it keeps a
@@ -185,6 +186,9 @@ pub struct ConvertedSurface {
     pub width: u32,
     pub height: u32,
     pub shader_time_ms: f32,
+    /// How bright it is comes with the next [`ColorConvertPipeline::take_light_sample`], without
+    /// another conversion.
+    pub is_measured: bool,
 }
 
 /// Manages the compiled HLSL compute shaders, the P010/NV12 output pool, and 64-bin GPU nit histogram.
@@ -468,9 +472,7 @@ impl ColorConvertPipeline {
             ctx.CSSetShaderResources(0, Some(&[None]));
             let null_uavs = [None, None, None];
             ctx.CSSetUnorderedAccessViews(0, 3, Some(null_uavs.as_ptr()), None);
-            if params.collect_histogram != 0 {
-                self.light.frame_counted();
-            }
+            let is_measured = params.collect_histogram != 0 && self.light.frame_counted();
 
             self.last_slot = Some(slot_idx);
             Ok(ConvertedSurface {
@@ -480,8 +482,15 @@ impl ColorConvertPipeline {
                 width: self.out_width,
                 height: self.out_height,
                 shader_time_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                is_measured,
             })
         }
+    }
+
+    /// Lets go of the captured textures. To be called when they come from elsewhere now: they
+    /// take a lot of video memory, and nothing else drops them while there is nothing to convert.
+    pub fn forget_sources(&mut self) {
+        self.srv_cache.clear();
     }
 
     /// How bright the frames converted with `collect_histogram` since the last call were, up
@@ -1007,6 +1016,10 @@ mod tests {
         }
         let newest = many.last().expect("made above").as_raw() as usize;
         assert!(pipe.srv_cache.iter().any(|cached| cached.key.0 == newest));
+
+        // Nothing more is converted for now: whoever knows that says so.
+        pipe.forget_sources();
+        assert!(pipe.srv_cache.is_empty());
     }
 
     /// Runs where the recorder itself can run (an NVIDIA adapter).

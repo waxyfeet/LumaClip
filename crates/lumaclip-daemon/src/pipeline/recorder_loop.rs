@@ -10,21 +10,22 @@
 use super::*;
 use crate::game_detect::is_user_ignored_exe;
 use crate::health::{clock, problem, why_not_recording};
-use lumaclip_capture::{slept_us, NoPicture};
+use lumaclip_capture::{slept_us, NoPicture, Picture};
 use lumaclip_core::{HealthFix, HealthProblem};
 use std::collections::VecDeque;
 use std::ops::Add;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 mod report;
 mod requests;
+mod shortcut;
 #[cfg(test)]
 mod tests;
 
 use report::Counted;
 use requests::{Shots, Waiting};
+use shortcut::{Shortcut, WayBack};
 
 const SECOND: Duration = Duration::from_secs(1);
 /// How often the recorder looks whether something has changed that nobody tells it about.
@@ -131,8 +132,11 @@ fn obstacle(source: Source, look: &Look, is_paused: bool) -> Option<Obstacle> {
         return Some(Obstacle::Private(app.clone()));
     }
     match source {
-        // Windows hands out no pictures of a minimised window.
-        Source::Window(_) => look.game_is_minimised.then_some(Obstacle::InBackground),
+        // Windows hands out no pictures of a minimised window. And when something else comes up
+        // on the monitor that is recorded in its place, the window is recorded again.
+        Source::Window(_) | Source::Screen(_) => {
+            look.game_is_minimised.then_some(Obstacle::InBackground)
+        }
         // The whole screen stands in for the game's window: only the game may be on it.
         Source::MonitorOf(_) if !look.game_is_in_front => Some(Obstacle::InBackground),
         Source::MonitorOf(_) => (!look.game_fills_its_screen).then_some(Obstacle::InAWindow),
@@ -186,6 +190,8 @@ struct Recorder {
     /// whether only the game may be seen on it.
     area: Option<RECT>,
     only_the_game: bool,
+    /// The monitor may take the place of the game's window: see [`Shortcut`].
+    if_alone: bool,
     private_seen_at: Option<Instant>,
     front_window: isize,
     folder_watch: FolderWatch,
@@ -214,6 +220,8 @@ struct Recorder {
     slept_us: i64,
     no_window: Option<NoWindow>,
     second_look: SecondLook,
+    shortcut: Shortcut<Capture>,
+    way_back: Option<WayBack>,
     retry: Retry,
 
     sound: Sound,
@@ -261,6 +269,7 @@ impl Recorder {
             look: Look::default(),
             area: None,
             only_the_game: false,
+            if_alone: false,
             private_seen_at: None,
             front_window: 0,
             folder_watch: look_at_folders(&cfg, &shared.paths)?,
@@ -281,6 +290,8 @@ impl Recorder {
             slept_us: 0,
             no_window: None,
             second_look: SecondLook::default(),
+            shortcut: Shortcut::default(),
+            way_back: None,
             retry: Retry::default(),
             sound: Sound::new(&cfg.audio),
             reel: Reel::new(Store::new(Arc::clone(&shared.vitals), before)),
@@ -404,9 +415,11 @@ impl Recorder {
             Ok(lookout) => self.lookout = lookout,
             Err(e) => tracing::error!("{e:#}"),
         }
-        let (area, only_the_game, keep_game) = (self.area, self.only_the_game, self.is_recording());
+        let (area, only_the_game, if_alone) = (self.area, self.only_the_game, self.if_alone);
+        let keep_game = self.is_recording();
         self.lookout.ask(|wishes| {
-            (wishes.area, wishes.only_the_game, wishes.keep_game) = (area, only_the_game, keep_game);
+            (wishes.area, wishes.only_the_game) = (area, only_the_game);
+            (wishes.if_alone, wishes.keep_game) = (if_alone, keep_game);
         });
     }
 
@@ -415,7 +428,13 @@ impl Recorder {
         if look.area != self.area {
             return;
         }
-        self.reel.found_clean(look.clean_at_us);
+        let is_screen = matches!(self.source, Some(Source::Screen(_)));
+        // Another game can have the monitor to itself, too. That says nothing about this one.
+        let is_of = look.game.as_ref().map(|game| Source::Screen(game.hwnd_raw));
+        let is_of_another = is_screen && self.source != is_of;
+        if !is_of_another {
+            self.reel.found_clean(look.clean_at_us);
+        }
         let in_the_way = self.source.and_then(|source| obstacle(source, &look, false));
         if matches!(in_the_way, Some(Obstacle::Private(_))) {
             self.private_seen_at = Some(Instant::now());
@@ -428,8 +447,17 @@ impl Recorder {
             self.note_break(&why.reason());
             let light = self.light();
             self.reel.keep_only_clean(light);
+        } else if is_of_another || (is_screen && !look.game_is_alone) {
+            self.is_not_alone(&look);
         }
-        self.has_news |= Look { clean_at_us: look.clean_at_us, ..self.look.clone() } != look;
+        // What only the choice between window and monitor goes by is nothing to tell anybody.
+        let told = Look {
+            clean_at_us: look.clean_at_us,
+            game_is_alone: look.game_is_alone,
+            pointer_is_seen: look.pointer_is_seen,
+            ..self.look.clone()
+        };
+        self.has_news |= told != look;
         self.look = look;
     }
 
@@ -452,7 +480,10 @@ impl Recorder {
             Subject::Trial => Source::MainMonitor,
             Subject::Game(game) if self.cfg.video.capture_mode == CaptureMode::WgcGameWindow => {
                 let is_this = |no: &&NoWindow| no.hwnd_raw == game.hwnd_raw;
-                if self.no_window.as_ref().filter(is_this).is_some_and(NoWindow::is_given_up) {
+                let screen = Source::Screen(game.hwnd_raw);
+                if self.camera.as_ref().is_some_and(|camera| camera.source == screen) {
+                    screen
+                } else if self.no_window.as_ref().filter(is_this).is_some_and(NoWindow::is_given_up) {
                     Source::MonitorOf(game.hwnd_raw)
                 } else {
                     Source::Window(game.hwnd_raw)
@@ -500,7 +531,15 @@ impl Recorder {
                     self.watch(None);
                 }
             }
-            Some(why) => self.hide(&why, now),
+            Some(why) => {
+                self.hide(&why, now);
+                // It begins with the window again, and until then nobody has to know what else
+                // can be seen on the monitor.
+                let was_screen = matches!(self.source, Some(Source::Screen(_)));
+                if was_screen && self.camera.is_none() && !self.reel.waits() {
+                    self.watch(None);
+                }
+            }
         }
     }
 
@@ -509,14 +548,19 @@ impl Recorder {
         let Some(camera) = &self.camera else {
             return self.be_quiet();
         };
-        let shows_it_itself = matches!((why, camera.source), (Obstacle::Private(_), Source::Window(_)));
+        let is_done = match camera.source {
+            // It shows what is private itself.
+            Source::Window(_) => matches!(why, Obstacle::Private(_)),
+            // Recording begins with the window every time.
+            source => matches!(source, Source::Screen(_)),
+        };
         if self.hidden_since.is_none() {
             self.break_off(&why.reason());
             self.be_quiet();
             (self.hidden_since, self.is_blind) = (Some(now), false);
         }
         let waited = self.hidden_since.map_or(Duration::ZERO, |since| now.duration_since(since));
-        if shows_it_itself || waited >= CAMERA_WAITS {
+        if is_done || waited >= CAMERA_WAITS {
             self.close_camera();
         }
     }
@@ -614,10 +658,13 @@ impl Recorder {
     /// Has the lookout look for windows that must not be seen here.
     fn watch(&mut self, area: Option<RECT>) {
         let only_the_game = area.is_some() && matches!(self.source, Some(Source::MonitorOf(_)));
-        if (self.area, self.only_the_game) != (area, only_the_game) {
-            (self.area, self.only_the_game) = (area, only_the_game);
+        let if_alone = !self.cfg.video.always_the_window
+            && matches!(self.source, Some(Source::Window(_) | Source::Screen(_)));
+        let wished = (area, only_the_game, if_alone);
+        if (self.area, self.only_the_game, self.if_alone) != wished {
+            (self.area, self.only_the_game, self.if_alone) = wished;
             self.lookout.ask(|wishes| {
-                (wishes.area, wishes.only_the_game) = (area, only_the_game);
+                (wishes.area, wishes.only_the_game, wishes.if_alone) = wished;
             });
         }
     }
@@ -686,6 +733,8 @@ impl Recorder {
     /// There are no more pictures for a while, because of `why`.
     fn break_off(&mut self, why: &str) {
         self.second_look.end();
+        self.shortcut.end();
+        self.way_back = None;
         self.note_break(why);
         self.end_piece(Next::Nothing);
     }
@@ -753,6 +802,7 @@ impl Recorder {
         let Some(session) = self.session.take() else { return };
         (self.retry, self.no_window, self.is_locked) = (Retry::default(), None, false);
         (self.recording_ended, self.has_news) = (None, true);
+        self.shortcut = Shortcut::default();
         let next_is_a_game = next.is_some_and(|next| next.game().is_some());
         let is_wanted = match &session.subject {
             Subject::Game(game) => {
@@ -808,36 +858,49 @@ impl Recorder {
         if std::mem::replace(&mut self.front_window, front) != front {
             self.lookout.look_now();
         }
+        self.take_the_shortcut(at_us);
+        self.take_the_way_back(at_us);
+        let Some(camera) = &mut self.camera else { return Ok(()) };
+        let before = camera.newest;
         let Some(picture) = camera.look()? else {
-            if camera.saw_at.elapsed() >= BLIND_AFTER {
-                let is_locked = matches!(camera.why_blind(), Some(NoPicture::LockScreen));
+            if self.has_no_picture() {
+                let why = self.camera.as_ref().and_then(Camera::why_blind);
+                let is_locked = matches!(why, Some(NoPicture::LockScreen));
                 (self.is_blind, self.has_news) = (true, true);
                 self.break_off(if is_locked { "Windows was locked" } else { "The screen showed nothing" });
             }
             return Ok(());
         };
-        if at_us < self.begin_at_us {
+        let is_new = camera.newest != before;
+        if at_us < self.begin_at_us || (is_new && self.leaves_it_out()) {
             return Ok(());
         }
         self.photograph(&picture, at_us);
         self.make_room_for(at_us)?;
-        self.record(&picture, at_us)?;
+        self.record(picture, at_us)?;
+        self.look_for_the_way_back();
         self.doubt_the_window();
         Ok(())
     }
 
     /// A window that shows nothing new can be a game that is paused, or one whose pictures
     /// Windows does not hand out any more. Then the monitor is recorded in its place, as it is
-    /// for a window that has never shown anything.
+    /// for a window that has never shown anything. And the other way round.
     fn doubt_the_window(&mut self) {
         let (Some(camera), Some(card)) = (&self.camera, &self.card) else { return };
-        let Source::Window(hwnd_raw) = camera.source else { return };
+        let (Source::Window(hwnd_raw) | Source::Screen(hwnd_raw)) = camera.source else { return };
         // Only then the monitor shows what the window should.
         let is_alone = self.look.game_is_in_front && self.look.game_fills_its_screen;
         let same_for = if is_alone { camera.same_since.elapsed() } else { Duration::ZERO };
         let (now, video) = (Instant::now(), &self.cfg.video);
-        if self.second_look.finds_it_stuck(same_for, now, || monitor_beside(card, hwnd_raw, video)) {
+        let is_window = matches!(camera.source, Source::Window(_));
+        let beside = if is_window { monitor_beside } else { window_beside };
+        let is_stuck = self.second_look.finds_it_stuck(same_for, now, || beside(card, hwnd_raw, video));
+        if is_stuck && is_window {
             self.window_is_stuck(hwnd_raw);
+        } else if is_stuck {
+            self.back_to_the_window("the game goes on, but the screen shows nothing new");
+            self.shortcut.give_up();
         }
     }
 
@@ -876,7 +939,7 @@ impl Recorder {
         Ok(())
     }
 
-    fn record(&mut self, picture: &ID3D11Texture2D, at_us: i64) -> Result<()> {
+    fn record(&mut self, picture: Picture, at_us: i64) -> Result<()> {
         let (Some(camera), Some(card)) = (&mut self.camera, &self.card) else { return Ok(()) };
         let nth = self.reel.pictures();
         let Some(encoded) = camera.encode(card, picture, at_us, nth)? else { return Ok(()) };

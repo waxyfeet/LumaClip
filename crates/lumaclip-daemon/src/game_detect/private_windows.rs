@@ -70,7 +70,7 @@ pub fn private_window_in(area: RECT, privacy: &PrivacyGuardConfig) -> Option<Str
 
 /// A window's edges as they are drawn. `GetWindowRect` counts the invisible border for
 /// resizing too, several pixels on three sides.
-fn visible_frame(hwnd: HWND) -> RECT {
+pub(super) fn visible_frame(hwnd: HWND) -> RECT {
     let mut frame = RECT::default();
     unsafe {
         let asked = DwmGetWindowAttribute(
@@ -86,23 +86,40 @@ fn visible_frame(hwnd: HWND) -> RECT {
     frame
 }
 
+/// Whether a window lets what is behind it show through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SeeThrough {
+    No,
+    /// Some of it does, or can.
+    Partly,
+    /// There is nothing to see of it.
+    Wholly,
+}
+
+pub(super) fn see_through(hwnd: HWND) -> SeeThrough {
+    let style = ex_style(hwnd);
+    let is_clicked_through = style & WS_EX_TRANSPARENT.0 != 0;
+    if style & WS_EX_LAYERED.0 == 0 {
+        return if is_clicked_through { SeeThrough::Partly } else { SeeThrough::No };
+    }
+    let (mut key, mut alpha) = (COLORREF::default(), 0u8);
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    // Fails for a window that draws its own transparency.
+    let asked = unsafe {
+        GetLayeredWindowAttributes(hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags))
+    };
+    match alpha {
+        0 if asked.is_ok() && flags.contains(LWA_ALPHA) => SeeThrough::Wholly,
+        255 if asked.is_ok() && flags == LWA_ALPHA && !is_clicked_through => SeeThrough::No,
+        _ => SeeThrough::Partly,
+    }
+}
+
 /// Whether a window is a solid rectangle. In doubt it is not: then a private window behind
 /// it counts as seen, and the recording stays hidden.
-fn hides_what_is_behind(hwnd: HWND) -> bool {
-    let style = ex_style(hwnd);
-    if style & WS_EX_TRANSPARENT.0 != 0 || is_cloaked(hwnd) {
+pub(super) fn hides_what_is_behind(hwnd: HWND) -> bool {
+    if see_through(hwnd) != SeeThrough::No || is_cloaked(hwnd) {
         return false;
-    }
-    if style & WS_EX_LAYERED.0 != 0 {
-        let (mut key, mut alpha) = (COLORREF::default(), 0u8);
-        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
-        // Fails for a window that draws its own transparency.
-        let asked = unsafe {
-            GetLayeredWindowAttributes(hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags))
-        };
-        if asked.is_err() || flags != LWA_ALPHA || alpha != 255 {
-            return false;
-        }
     }
     // A window with a shape of its own leaves something free.
     let mut shape = RECT::default();
@@ -113,7 +130,7 @@ fn hides_what_is_behind(hwnd: HWND) -> bool {
 const READABLE: i32 = 8;
 
 /// Whether nothing of `window` can be seen behind the windows `in_front` of it.
-fn is_covered(window: RECT, in_front: &[RECT]) -> bool {
+pub(super) fn is_covered(window: RECT, in_front: &[RECT]) -> bool {
     let can_be_read = |r: &RECT| r.right - r.left >= READABLE && r.bottom - r.top >= READABLE;
     let mut left_over = vec![window];
     left_over.retain(can_be_read);
@@ -149,6 +166,43 @@ fn without(part: RECT, cover: RECT) -> [RECT; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SetLayeredWindowAttributes, LWA_COLORKEY, WINDOW_EX_STYLE,
+        WS_POPUP,
+    };
+
+    /// With windows that never come up on the screen.
+    #[test]
+    fn a_window_that_lets_something_through_hides_nothing() {
+        let (layered, clicked_through) = (WS_EX_LAYERED, WS_EX_TRANSPARENT);
+        for (style, alpha, expected) in [
+            (WINDOW_EX_STYLE(0), None, SeeThrough::No),
+            (clicked_through, None, SeeThrough::Partly),
+            // It draws its own transparency.
+            (layered, None, SeeThrough::Partly),
+            (layered, Some((255, LWA_ALPHA)), SeeThrough::No),
+            (layered | clicked_through, Some((255, LWA_ALPHA)), SeeThrough::Partly),
+            (layered, Some((128, LWA_ALPHA)), SeeThrough::Partly),
+            (layered, Some((0, LWA_ALPHA)), SeeThrough::Wholly),
+            (layered, Some((0, LWA_ALPHA | LWA_COLORKEY)), SeeThrough::Wholly),
+            // One colour of it is missing.
+            (layered, Some((255, LWA_COLORKEY)), SeeThrough::Partly),
+            (layered, Some((0, LWA_COLORKEY)), SeeThrough::Partly),
+        ] {
+            let hwnd = unsafe {
+                let none = PCWSTR::null();
+                CreateWindowExW(style, w!("STATIC"), none, WS_POPUP, 0, 0, 100, 100, None, None, None, None)
+            }
+            .expect("a window");
+            if let Some((alpha, flags)) = alpha {
+                unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, flags) }.unwrap();
+            }
+            let found = (see_through(hwnd), hides_what_is_behind(hwnd));
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+            assert_eq!(found, (expected, expected == SeeThrough::No), "{style:?} {alpha:?}");
+        }
+    }
 
     fn guard(programs: &[&str], titles: &[&str]) -> PrivacyGuardConfig {
         let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect();

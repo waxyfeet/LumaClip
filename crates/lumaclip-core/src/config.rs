@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMode {
-    /// Windows.Graphics.Capture Game-Window capture (continues capturing borderless games
-    /// even when alt-tabbed to Discord/Chrome!) with automatic DXGI fallback.
+    /// The game and nothing else, also when another program is in front of it: the picture of
+    /// its window (Windows.Graphics.Capture), or of the monitor while that costs the game less
+    /// and only the game can be seen there ([`VideoConfig::always_the_window`]).
     WgcGameWindow,
     /// Full monitor DXGI Output5 Desktop Duplication.
     DxgiMonitor,
@@ -214,6 +215,11 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoConfig {
     pub capture_mode: CaptureMode,
+    /// With [`CaptureMode::WgcGameWindow`]: take the game's window all the time, also while the
+    /// monitor shows the same and costs the game less. A field of its own because an older
+    /// LumaClip ignores it; a third capture mode would make it take the file for damaged.
+    #[serde(default)]
+    pub always_the_window: bool,
     pub resolution: ResolutionPreset,
     pub fps: u32,
     pub codec: VideoCodec,
@@ -263,6 +269,7 @@ impl Default for VideoConfig {
     fn default() -> Self {
         Self {
             capture_mode: CaptureMode::WgcGameWindow,
+            always_the_window: false,
             resolution: ResolutionPreset::Native,
             fps: 60,
             codec: VideoCodec::Av110Bit,
@@ -1846,6 +1853,22 @@ mod encoder_mode_tests {
                 "{mode:?}, zero_cuda_contention = {zero_cuda_contention}"
             );
         }
+    }
+
+    /// The names of the capture modes are what an older LumaClip can read. One that it does not
+    /// know would make it take the whole file for damaged.
+    #[test]
+    fn settings_from_before_the_choice_get_the_capture_that_costs_least() {
+        let chosen = VideoConfig { always_the_window: true, ..VideoConfig::default() };
+        let written = toml::to_string(&chosen).unwrap();
+        assert!(written.contains("capture_mode = \"wgc_game_window\""), "{written}");
+        let read: VideoConfig = toml::from_str(&written).unwrap();
+        assert!(read.always_the_window);
+
+        let old: Vec<_> = written.lines().filter(|l| !l.starts_with("always_the_window")).collect();
+        let read: VideoConfig = toml::from_str(&old.join("\n")).unwrap();
+        assert!(!read.always_the_window);
+        assert_eq!(read.capture_mode, CaptureMode::WgcGameWindow);
     }
 
     #[test]

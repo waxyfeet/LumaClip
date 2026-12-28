@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::game_detect::{
-    a_private_window_is_in_front, fills_its_screen, private_name, private_window_in, window_title,
-    ForegroundWindowInfo,
+    a_private_window_is_in_front, fills_its_screen, is_alone, monitor_area, pointer_is_in,
+    private_name, private_window_in, window_title, ForegroundWindowInfo,
 };
 use lumaclip_core::PrivacyGuardConfig;
 use parking_lot::Condvar;
@@ -20,6 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const LOOK_FOR_GAMES_EVERY: Duration = Duration::from_millis(250);
+/// While a monitor is recorded because the game is alone on it. When that ends, the pictures
+/// since the last look go, and the shorter that is, the less is missing in a clip.
+const LOOK_WHETHER_ALONE_EVERY: Duration = Duration::from_millis(50);
 const LOOK_AT_FOLDERS_EVERY: Duration = Duration::from_secs(15);
 /// What a recording leaves free on its drive: Windows and the game need some too.
 const KEEP_FREE_BYTES: u64 = 1 << 30;
@@ -49,9 +52,10 @@ impl<W> Shared<W> {
     }
 
     /// Waits until it is time to look. `None`: never again.
-    fn next(&self, every: Duration) -> Option<Arc<W>> {
+    fn next(&self, every: impl Fn(&W) -> Duration) -> Option<Arc<W>> {
         let mut ask = self.ask.lock();
         if !ask.now && !ask.stop {
+            let every = every(&ask.wishes);
             self.asked.wait_for(&mut ask, every);
         }
         ask.now = false;
@@ -63,7 +67,7 @@ impl<W: Clone + Send + Sync + 'static, L: Send + 'static> Watch<W, L> {
     /// `look` hands out what is worth telling.
     fn start(
         name: &str,
-        every: Duration,
+        every: impl Fn(&W) -> Duration + Send + 'static,
         wishes: W,
         mut look: impl FnMut(&W) -> Option<L> + Send + 'static,
     ) -> Result<Self> {
@@ -74,7 +78,7 @@ impl<W: Clone + Send + Sync + 'static, L: Send + 'static> Watch<W, L> {
         thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                while let Some(wishes) = watched.next(every) {
+                while let Some(wishes) = watched.next(&every) {
                     // One look that goes wrong must not end the looking.
                     let look = std::panic::AssertUnwindSafe(|| look(&wishes));
                     let seen = std::panic::catch_unwind(look).unwrap_or_else(|payload| {
@@ -122,6 +126,9 @@ pub(super) struct Wishes {
     pub(super) area: Option<RECT>,
     /// The monitor stands in for the game's window: nothing else may be kept of it.
     pub(super) only_the_game: bool,
+    /// The monitor can be recorded in place of the game's window: while the mouse pointer can be
+    /// seen, but nothing else at all. See [`Look::game_is_alone`] and [`Look::pointer_is_seen`].
+    pub(super) if_alone: bool,
     /// A recording is under way: no other game takes the place of this one while it runs.
     pub(super) keep_game: bool,
 }
@@ -134,13 +141,29 @@ impl Wishes {
             forced: cfg.video.forced_game_executables.clone(),
             area: None,
             only_the_game: false,
+            if_alone: false,
             keep_game: false,
         }
     }
 
     pub(super) fn follow(&mut self, cfg: &AppConfig) {
-        let Self { area, only_the_game, keep_game, .. } = *self;
-        *self = Self { area, only_the_game, keep_game, ..Self::of(cfg) };
+        let Self { area, only_the_game, if_alone, keep_game, .. } = *self;
+        *self = Self { area, only_the_game, if_alone, keep_game, ..Self::of(cfg) };
+    }
+
+    /// The monitor that is recorded because the game is alone on it.
+    fn alone_on(&self) -> Option<RECT> {
+        self.area.filter(|_| self.if_alone)
+    }
+
+    /// Where a private window that is seen pauses the recording. Where nothing else may be seen at
+    /// all it does not: the game's own window is recorded again.
+    fn private_in(&self) -> Option<RECT> {
+        self.area.filter(|_| !self.if_alone)
+    }
+
+    fn look_every(&self) -> Duration {
+        self.alone_on().map_or(LOOK_FOR_GAMES_EVERY, |_| LOOK_WHETHER_ALONE_EVERY)
     }
 }
 
@@ -161,6 +184,13 @@ pub(super) struct Look {
     pub(super) game_is_in_front: bool,
     pub(super) game_fills_its_screen: bool,
     pub(super) game_is_minimised: bool,
+    /// The game is in front, fills its monitor, and no other program shows anything there.
+    /// Only looked for when it is wished ([`Wishes::if_alone`]) and makes a difference: while the
+    /// monitor is recorded, or could be because the pointer is there.
+    pub(super) game_is_alone: bool,
+    /// The game is in front, and the mouse pointer can be seen on its monitor. Only looked for
+    /// when it is wished, too.
+    pub(super) pointer_is_seen: bool,
     /// The private window that can be seen in the recording. The game's own can be one, by
     /// its title.
     pub(super) private_window: Option<String>,
@@ -178,7 +208,7 @@ pub(super) struct Look {
 
 pub(super) fn look_for_games(cfg: &AppConfig) -> Result<Lookout> {
     let mut finder = Finder::default();
-    Watch::start("lumaclip-lookout", LOOK_FOR_GAMES_EVERY, Wishes::of(cfg), move |wishes| {
+    Watch::start("lumaclip-lookout", Wishes::look_every, Wishes::of(cfg), move |wishes| {
         finder.look(wishes, session_flags() == Some(WTS_SESSIONSTATE_LOCK))
     })
 }
@@ -214,6 +244,10 @@ impl Finder {
     /// says how far the recording may be kept.
     fn look(&mut self, wishes: &Wishes, is_locked: bool) -> Option<Look> {
         let began_us = qpc_now_us();
+        if self.told.as_ref().is_some_and(|told| told.area != wishes.area) {
+            // What was clean until now says nothing about this picture.
+            self.clean_at_us = 0;
+        }
         self.find_game(wishes);
         let game = self.current.as_ref().map(|current| Arc::clone(&current.game));
         let shows = game.as_deref().map(|game| window(game.hwnd_raw));
@@ -221,12 +255,16 @@ impl Finder {
             .as_deref()
             .zip(shows)
             .and_then(|(game, hwnd)| private_name(&wishes.privacy, &game.exe, &window_title(hwnd)))
-            .or_else(|| private_window_in(wishes.area?, &wishes.privacy));
+            .or_else(|| private_window_in(wishes.private_in()?, &wishes.privacy));
         let in_front = process_of(unsafe { GetForegroundWindow() });
         let game_is_in_front = game.as_ref().is_some_and(|game| game.pid == in_front);
         let game_fills_its_screen = shows.is_some_and(fills_its_screen);
-        let only_the_game = game_is_in_front && game_fills_its_screen;
-        let may_be_kept = only_the_game || !wishes.only_the_game;
+        let (game_is_alone, pointer_is_seen) = self.what_is_on_its_screen(wishes);
+        let may_be_kept = if wishes.alone_on().is_some() {
+            game_is_alone
+        } else {
+            !wishes.only_the_game || (game_is_in_front && game_fills_its_screen)
+        };
         if private_window.is_none() && !is_locked && may_be_kept {
             self.clean_at_us = began_us;
         }
@@ -234,6 +272,8 @@ impl Finder {
             game_is_in_front,
             game_fills_its_screen,
             game_is_minimised: shows.is_some_and(|hwnd| unsafe { IsIconic(hwnd) }.as_bool()),
+            game_is_alone,
+            pointer_is_seen,
             game,
             private_window,
             private_window_is_in_front: a_private_window_is_in_front(&wishes.privacy),
@@ -246,6 +286,19 @@ impl Finder {
         }
         self.told = Some(seen.clone());
         Some(Look { clean_at_us: self.clean_at_us, ..seen })
+    }
+
+    /// See [`Look::game_is_alone`] and [`Look::pointer_is_seen`].
+    fn what_is_on_its_screen(&self, wishes: &Wishes) -> (bool, bool) {
+        let is_in_front = |game: &&Arc<Game>| process_of(unsafe { GetForegroundWindow() }) == game.pid;
+        let current = self.current.as_ref().filter(|_| wishes.if_alone).map(|current| &current.game);
+        let Some(hwnd) = current.filter(is_in_front).map(|game| window(game.hwnd_raw)) else {
+            return (false, false);
+        };
+        let Some(area) = wishes.area.or_else(|| monitor_area(hwnd)) else { return (false, false) };
+        let pointer_is_seen = pointer_is_in(area);
+        let makes_a_difference = pointer_is_seen || wishes.area.is_some();
+        (makes_a_difference && is_alone(hwnd, area, &wishes.privacy), pointer_is_seen)
     }
 
     fn find_game(&mut self, wishes: &Wishes) {
@@ -405,7 +458,7 @@ impl Folders {
 
 pub(super) fn look_at_folders(cfg: &AppConfig, paths: &LumaClipPaths) -> Result<FolderWatch> {
     let wishes = FolderWishes::of(cfg, paths);
-    Watch::start("lumaclip-folders", LOOK_AT_FOLDERS_EVERY, wishes, |wishes| {
+    Watch::start("lumaclip-folders", |_| LOOK_AT_FOLDERS_EVERY, wishes, |wishes| {
         Some(Folders::look(wishes))
     })
 }
@@ -417,7 +470,7 @@ mod tests {
     #[test]
     fn a_watch_looks_at_once_and_whenever_it_is_asked() {
         let (tell, told) = unbounded();
-        let watch = Watch::start("test", Duration::from_secs(600), 1, move |wish| {
+        let watch = Watch::start("test", |_| Duration::from_secs(600), 1, move |wish| {
             if *wish == 3 {
                 panic!("a look that goes wrong");
             }
@@ -454,6 +507,46 @@ mod tests {
         assert!(!open.is_locked && open.clean_at_us > 0);
         let locked = finder.look(&wishes, true).unwrap();
         assert_eq!((locked.is_locked, locked.clean_at_us), (true, open.clean_at_us));
+    }
+
+    /// There is no game here, so nothing is alone, whatever this PC shows.
+    #[test]
+    fn a_monitor_in_place_of_a_window_is_clean_only_while_the_game_is_alone_on_it() {
+        let (mut finder, mut wishes) = (Finder::default(), Wishes::of(&AppConfig::default()));
+        wishes.ignored = vec!["*".into()];
+        wishes.if_alone = true;
+        // The window is recorded: nothing else gets into the picture.
+        let window = finder.look(&wishes, false).unwrap();
+        assert!(!window.game_is_alone && window.clean_at_us > 0);
+        // That was about the window.
+        wishes.area = Some(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+        for _ in 0..2 {
+            let screen = finder.look(&wishes, false).unwrap();
+            assert_eq!((screen.game_is_alone, screen.clean_at_us), (false, 0));
+            assert_eq!(screen.private_window, None);
+        }
+        wishes.area = None;
+        assert!(finder.look(&wishes, false).unwrap().clean_at_us > window.clean_at_us);
+    }
+
+    #[test]
+    fn a_monitor_that_only_the_game_may_be_on_is_looked_at_more_often() {
+        let mut wishes = Wishes::of(&AppConfig::default());
+        let area = Some(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+        for (area, if_alone, every, private_in) in [
+            (None, false, LOOK_FOR_GAMES_EVERY, None),
+            // The window is recorded, and the monitor could be.
+            (None, true, LOOK_FOR_GAMES_EVERY, None),
+            (area, false, LOOK_FOR_GAMES_EVERY, area),
+            (area, true, LOOK_WHETHER_ALONE_EVERY, None),
+        ] {
+            (wishes.area, wishes.if_alone) = (area, if_alone);
+            assert_eq!(wishes.look_every(), every);
+            assert_eq!(wishes.private_in(), private_in);
+            // New settings do not change what is recorded.
+            wishes.follow(&AppConfig::default());
+            assert_eq!(wishes.look_every(), every);
+        }
     }
 
     #[test]

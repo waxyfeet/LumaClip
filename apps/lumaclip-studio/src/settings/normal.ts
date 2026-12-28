@@ -16,6 +16,7 @@ export const NORMAL = {
   ffmpeg_path: null,
   video: {
     capture_mode: "wgc_game_window",
+    always_the_window: false,
     resolution: "native",
     fps: 60,
     codec: "av110_bit",

@@ -5,6 +5,10 @@
 //! picture, just as it does for a game that is paused. Which of the two it is only the
 //! monitor knows, and it is looked at for a moment. No longer than that, because it also
 //! shows what is beside the game.
+//!
+//! While the monitor is recorded in place of the window it is the other way round: then the
+//! window is looked at. When the mouse pointer can be seen, that alone puts it into what the
+//! monitor shows. With something new there the look is over: the monitor had only stood still.
 
 use super::*;
 
@@ -83,6 +87,12 @@ impl SecondLook {
     /// window is recorded as before, and the user is told.
     pub(super) fn is_shut_out(&self) -> bool {
         self.is_shut_out
+    }
+
+    /// It has the monitor, and nobody else in this program can have it. Or the window, while the
+    /// monitor is recorded.
+    pub(super) fn is_looking(&self) -> bool {
+        self.monitor.is_some()
     }
 
     /// Lets go of the monitor: Windows gives a program each of them only once.
@@ -191,7 +201,7 @@ mod tests {
     fn the_look_ends_when_the_window_shows_something_or_the_recording_breaks_off() {
         let mut scene = Scene::new();
         assert_eq!(scene.play(6, 0.0, |_| SomethingNew), None);
-        assert!(scene.is_open.get());
+        assert!(scene.is_open.get() && scene.look.is_looking());
         // The next picture comes: a loading screen is over.
         assert_eq!(scene.play(1, 6.0, |_| SomethingNew), None);
         assert!(!scene.is_open.get());
@@ -204,7 +214,7 @@ mod tests {
         let mut scene = Scene::new();
         scene.play(6, 0.0, |_| SomethingNew);
         scene.look.end();
-        assert!(!scene.is_open.get());
+        assert!(!scene.is_open.get() && !scene.look.is_looking());
         assert_eq!(scene.play(20, 0.0, |_| SomethingNew), None, "and does not begin again at once");
     }
 
