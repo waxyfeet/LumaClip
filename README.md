@@ -19,7 +19,7 @@ The gameplay recorder built for NVIDIA RTX, in one Windows 11 app.
 ---
 
 - **Quality**: 10-bit HDR, AV1 on RTX 40 and 50 cards, and up to 70 Mbps at 1440p60.
-- **Performance**: 0.3 FPS from ShadowPlay on average in [our benchmark](https://waxyfeet.github.io/LumaClip/performance.html). Runs of the same recorder differ by as much. (One game on one PC, 1440p60 on `High`, up to 35 Mbps, mouse pointer visible.)
+- **Performance**: 0.3 FPS from ShadowPlay on average in [our benchmark](https://waxyfeet.github.io/LumaClip/performance.html). Runs of the same recorder differ by as much. (One game on one PC, 1440p60, seven runs from `Balanced` to the sharpest quality, mouse pointer visible.)
 - **Built in**: a library, a ten-second editor, copies that fit Discord, upright videos for Shorts and TikTok, and separate tracks for game, voice and microphone.
 
 LumaClip records your games on the video encoder of an NVIDIA RTX card. One key saves the last minutes, and everything after that is in the same app: go through the evening, cut a clip, choose what friends hear, and paste it in Discord.
@@ -38,9 +38,9 @@ It is a native recorder written in Rust that works on the graphics card from cap
 
 ## Light on the Game
 
-<img src="docs/assets/performance.png" alt="Time added to every frame in the Gears of War: E-Day benchmark: ShadowPlay 0.89 ms, LumaClip 2.2.0 0.99 ms, LumaClip 2.1.0 1.39 ms, Steam 1.46 ms" width="100%" />
+<img src="docs/assets/performance.png" alt="Time added to every frame in the Gears of War: E-Day benchmark: ShadowPlay 0.89 ms, LumaClip 2.2.0 0.98 ms, LumaClip 2.1.0 1.39 ms, Steam 1.46 ms" width="100%" />
 
-With the mouse pointer on the screen, LumaClip 2.2.0 is on par with ShadowPlay in this benchmark: the difference is no larger than from one run to the next. It takes 29% less time from each frame than 2.1.0. One game, one PC: **[every run, and what the figures do not say](https://waxyfeet.github.io/LumaClip/performance.html)**.
+With the mouse pointer on the screen, LumaClip 2.2.0 is on par with ShadowPlay in this benchmark: the difference is no larger than from one run to the next. It takes 29% less time from each frame than 2.1.0. One game, one PC: **[the runs, and what the figures do not say](https://waxyfeet.github.io/LumaClip/performance.html)**.
 
 - **The encoder is a chip of its own.** With `Keep the game smooth`, the default, LumaClip leaves out the encoder features that would run on the cores your game renders with.
 - **No picture is converted twice.** A frame the game has not replaced is encoded again as it is.
