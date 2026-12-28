@@ -147,6 +147,8 @@ pub(crate) struct JobInfo {
     /// The `kind` of its request.
     pub(crate) kind: String,
     pub(crate) clip_ids: Vec<String>,
+    /// Of a post: the channel it goes to.
+    pub(crate) webhook_id: Option<String>,
     /// "Copy for Discord: Hades II, the last 15 s"
     pub(crate) title: String,
     pub(crate) state: JobState,
@@ -342,6 +344,7 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
     let title = part::title_of(&request, &clips, channel.as_deref());
     let as_json = serde_json::to_value(&request).map_err(|e| e.to_string())?;
     let kind = as_json["kind"].as_str().unwrap_or_default().to_string();
+    let webhook_id = as_json["webhook_id"].as_str().map(str::to_string);
     // What is kept with a clip and what is chosen in Settings can have changed since the same
     // was asked for.
     let parts: Vec<Option<&ClipEdit>> = asked.iter().map(|asked| asked.part.as_ref().ok()).collect();
@@ -360,7 +363,7 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
         ReplaceOriginal { .. } => Box::new(saving::ReplaceOriginal { desk, clip: first }),
         Shrink { strength, .. } => Box::new(saving::Shrink { desk, clip_ids: clip_ids.clone(), strength }),
     };
-    Ok(NewJob { kind, clip_ids, title, request: as_text, work })
+    Ok(NewJob { kind, clip_ids, webhook_id, title, request: as_text, work })
 }
 
 /// What a balloon at the tray icon says about a job that is over, for when LumaClip's window

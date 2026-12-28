@@ -6,8 +6,8 @@ use super::*;
 use crate::pipeline::tests::{temp_paths, tiny_gop};
 use lumaclip_core::{Lamp, RecorderHealth};
 
-struct Stage {
-    recorder: Recorder,
+pub(super) struct Stage {
+    pub(super) recorder: Recorder,
     events: std::sync::mpsc::Receiver<DaemonUiEvent>,
     folder: PathBuf,
     /// When the next picture is taken.
@@ -15,7 +15,7 @@ struct Stage {
 }
 
 impl Stage {
-    fn new(change: impl FnOnce(&mut AppConfig)) -> Self {
+    pub(super) fn new(change: impl FnOnce(&mut AppConfig)) -> Self {
         let (folder, paths, mut cfg) = temp_paths("stage");
         cfg.buffer.storage_mode = RingStorageMode::RamOnly;
         change(&mut cfg);
@@ -70,7 +70,7 @@ impl Stage {
         }
     }
 
-    fn wait_until_written(&mut self) {
+    pub(super) fn wait_until_written(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !self.recorder.reel.store.is_written() {
             assert!(Instant::now() < deadline, "the footage was not stored");
@@ -99,7 +99,7 @@ impl Stage {
 
     /// Waits for the save of a recording that was still going on as well: it would make the
     /// folder again.
-    fn end(self) {
+    pub(super) fn end(self) {
         let workers = Arc::clone(&self.recorder.shared.save_workers);
         let _ = self.recorder.finish();
         for save in std::mem::take(&mut *workers.lock()) {
@@ -121,6 +121,7 @@ fn playing(game: &Arc<Game>) -> Look {
 #[test]
 fn what_may_be_recorded_depends_on_what_can_be_seen() {
     let window = Source::Window(1);
+    let screen = Source::Screen(1);
     let stand_in = Source::MonitorOf(1);
     let look = |in_front, fills, minimised| Look {
         game_is_in_front: in_front,
@@ -128,9 +129,12 @@ fn what_may_be_recorded_depends_on_what_can_be_seen() {
         game_is_minimised: minimised,
         ..Look::default()
     };
-    // The game's own window shows nothing but the game, whatever is in front of it.
-    assert_eq!(obstacle(window, &look(false, false, false), false), None);
-    assert_eq!(obstacle(window, &look(false, false, true), false), Some(Obstacle::InBackground));
+    // The game's own window shows nothing but the game, whatever is in front of it. And it is
+    // there whenever the monitor cannot be recorded in its place any more.
+    for source in [window, screen] {
+        assert_eq!(obstacle(source, &look(false, false, false), false), None);
+        assert_eq!(obstacle(source, &look(false, false, true), false), Some(Obstacle::InBackground));
+    }
     // The whole screen shows everything. In its place only a game that covers it is recorded.
     assert_eq!(obstacle(stand_in, &look(true, true, false), false), None);
     assert_eq!(obstacle(stand_in, &look(false, true, false), false), Some(Obstacle::InBackground));
@@ -141,7 +145,7 @@ fn what_may_be_recorded_depends_on_what_can_be_seen() {
     }
 
     let private = Look { private_window: Some("1Password".into()), ..look(true, true, false) };
-    for source in [window, stand_in, Source::ChosenMonitor, Source::MainMonitor] {
+    for source in [window, screen, stand_in, Source::ChosenMonitor, Source::MainMonitor] {
         assert_eq!(obstacle(source, &private, false), Some(Obstacle::Private("1Password".into())));
         // It is not looked at any more what can be seen.
         assert_eq!(obstacle(source, &private, true), Some(Obstacle::Paused));
@@ -575,13 +579,100 @@ fn what_a_private_window_shows_is_told_and_not_kept() {
     stage.end();
 }
 
+/// It can come and go many times a minute, and nobody has to be told anything about it.
+#[test]
+fn the_pointer_says_which_picture_costs_less_and_is_no_news() {
+    let mut stage = Stage::new(|_| {});
+    let hades = game(7, "Hades II");
+    let look = |game_is_alone, pointer_is_seen| Look {
+        game_is_alone,
+        pointer_is_seen,
+        ..playing(&hades)
+    };
+    stage.see(look(false, false));
+    assert!(!stage.recorder.screen_costs_less());
+    stage.recorder.has_news = false;
+    stage.recorder.saw(look(true, true));
+    assert!(!stage.recorder.has_news);
+    assert!(stage.recorder.screen_costs_less());
+    // The monitor's picture would have to be copied for it.
+    stage.recorder.cfg.video.capture_cursor = true;
+    assert!(!stage.recorder.screen_costs_less());
+
+    stage.recorder.saw(Look { game_is_in_front: false, ..look(false, false) });
+    assert!(stage.recorder.has_news);
+
+    // What was found out about one game says nothing about the next one.
+    stage.film(&Subject::Game(Arc::clone(&hades)), 1);
+    stage.recorder.shortcut.give_up();
+    stage.see(look(true, true));
+    assert!(stage.recorder.shortcut.is_given_up);
+    stage.see(Look::default());
+    assert!(!stage.recorder.shortcut.is_given_up);
+    stage.end();
+}
+
+/// Without a camera, as when it has been stopped and the last piece still waits for a look.
+#[test]
+fn what_comes_up_over_a_game_is_not_kept_of_its_screen() {
+    let mut stage = Stage::new(|_| {});
+    let hades = game(7, "Hades II");
+    let (subject, began_us) = (Subject::Game(Arc::clone(&hades)), stage.clock_us);
+    let area = Some(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+    let look = |game_is_alone, secs: i64| Look {
+        area,
+        game_is_alone,
+        game_fills_its_screen: true,
+        clean_at_us: began_us + secs * 1_000_000,
+        ..playing(&hades)
+    };
+    stage.recorder.source = Some(Source::Window(1));
+    stage.recorder.watch(None);
+    assert!(stage.recorder.if_alone, "the monitor may take its place");
+    stage.recorder.source = Some(Source::Screen(1));
+    stage.recorder.watch(area);
+    stage.recorder.reel.is_watched = true;
+    stage.see(look(true, 2));
+    stage.film(&subject, 4);
+    assert!(stage.recorder.reel.waits(), "nobody has looked at the last two seconds");
+    assert!(stage.light().problems.is_empty(), "nothing is missing: {:?}", stage.light().problems);
+
+    // A message comes up after three of them. It is no obstacle: the window does not show it.
+    stage.see(look(false, 3));
+    stage.wait_until_written();
+    assert!(!stage.recorder.reel.waits());
+    assert_eq!(stage.recorder.reel.store.ready_secs(), 3);
+    assert_eq!(stage.recorder.obstacle, None);
+    assert_eq!(stage.recorder.source_of(&subject), Source::Window(1));
+
+    // Another game comes up. It has the screen to itself, and that is not a picture of this one.
+    stage.recorder.source = Some(Source::Screen(1));
+    stage.see(look(true, 4));
+    stage.film(&subject, 2);
+    let nightline = Arc::new(Game { hwnd_raw: 2, ..(*game(8, "Nightline GT")).clone() });
+    stage.see(Look { game: Some(nightline), ..look(true, 6) });
+    stage.wait_until_written();
+    assert!(!stage.recorder.reel.waits());
+    assert_eq!(stage.recorder.reel.store.ready_secs(), 3, "nothing since the last look at this one");
+
+    // Who wants the window gets nothing else, from now on.
+    let mut cfg = stage.recorder.wanted.clone();
+    cfg.video.always_the_window = true;
+    stage.recorder.obey(PipelineCommand::UpdateConfig(Box::new(cfg)));
+    stage.recorder.source = Some(Source::Window(1));
+    stage.recorder.watch(None);
+    assert!(!stage.recorder.if_alone);
+    stage.end();
+}
+
 /// A game goes on behind the lock screen, and so do its sound and the microphone.
 #[test]
 fn nothing_is_recorded_while_windows_is_locked() {
     let hades = game(7, "Hades II");
     let open = Look { game_fills_its_screen: true, ..playing(&hades) };
     let locked = Look { is_locked: true, ..open.clone() };
-    for source in [Source::Window(1), Source::MonitorOf(1), Source::ChosenMonitor, Source::MainMonitor] {
+    let of_the_game = [Source::Window(1), Source::Screen(1), Source::MonitorOf(1)];
+    for source in of_the_game.into_iter().chain([Source::ChosenMonitor, Source::MainMonitor]) {
         assert_eq!(obstacle(source, &open, false), None);
         assert_eq!(obstacle(source, &locked, false), Some(Obstacle::Locked));
     }
@@ -604,6 +695,18 @@ fn nothing_is_recorded_while_windows_is_locked() {
     assert_eq!((light.lamp, light.title.as_str()), (Lamp::Hidden, "Windows is locked"));
     assert_eq!(light.line, "the last 0:05 can still be saved");
     assert!(stage.recorder.is_recording(), "it goes on afterwards");
+
+    // Nobody has to know what else is on a monitor that is not recorded any more. But whoever
+    // chose it still has to be told of a private window there.
+    let area = Some(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+    for (source, is_done) in [(Source::Screen(1), true), (Source::ChosenMonitor, false)] {
+        stage.recorder.source = Some(source);
+        stage.recorder.watch(area);
+        stage.see(Look { area, game_is_alone: true, ..at(&locked, 5) });
+        assert_eq!(stage.recorder.area.is_none(), is_done, "{source:?}");
+    }
+    stage.recorder.source = Some(Source::Window(1));
+    stage.recorder.watch(None);
 
     stage.see(at(&open, 9));
     assert_eq!(stage.recorder.obstacle, None);

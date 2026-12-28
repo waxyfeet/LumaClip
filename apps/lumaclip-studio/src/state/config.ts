@@ -18,9 +18,10 @@ export async function readConfig(): Promise<AppConfig> {
 
 /**
  * Saves what was changed from `base` to `edited` on top of the settings as they are now:
- * the recorder, the tray menu and other parts of the window change them as well.
+ * the recorder, the tray menu and other parts of the window change them as well. `onSaved`:
+ * before the window hears of it.
  */
-export async function saveConfigEdits(base: AppConfig, edited: AppConfig): Promise<AppConfig> {
+export async function saveConfigEdits(base: AppConfig, edited: AppConfig, onSaved?: () => void): Promise<AppConfig> {
   const next = mergeSettings(base, edited, await getConfig());
   // Every save also tells Windows whether to start LumaClip. The installer sets that too, so
   // what is written down can be out of date: saving something else leaves it as it is.
@@ -31,6 +32,7 @@ export async function saveConfigEdits(base: AppConfig, edited: AppConfig): Promi
     );
   }
   await updateConfig(next);
+  onSaved?.();
   config.set(next);
   return next;
 }

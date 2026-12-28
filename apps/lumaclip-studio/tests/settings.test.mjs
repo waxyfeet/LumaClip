@@ -122,7 +122,7 @@ test("the normal values are the recorder's own", () => {
   const defaults = (name) => rust.split(`impl Default for ${name} {`)[1].split("\n}")[0];
   const field = (body, name) => new RegExp(`\\b${name}: ([^,\\n]+),`).exec(body)?.[1];
   for (const [struct, part, names] of [
-    ["VideoConfig", "video", ["fps", "custom_cq", "custom_max_bitrate_mbps", "zero_cuda_contention", "dual_nvenc_split_frame", "ten_bit_sdr", "capture_cursor", "allow_desktop_recording"]],
+    ["VideoConfig", "video", ["always_the_window", "fps", "custom_cq", "custom_max_bitrate_mbps", "zero_cuda_contention", "dual_nvenc_split_frame", "ten_bit_sdr", "capture_cursor", "allow_desktop_recording"]],
     ["AudioConfig", "audio", ["capture_game_track", "capture_voice_track", "capture_mic_track", "capture_other_desktop_track", "aac_bitrate_kbps", "auto_highlight_audio_spikes", "spike_threshold_db"]],
     ["SoundConfig", "sounds", ["enabled", "volume"]],
     ["PrivacyGuardConfig", "privacy", ["enabled"]],
@@ -180,6 +180,10 @@ test("a row knows when it is not normal, and the way back", () => {
   const older = { supports_av1_10bit: false, supports_hevc_10bit: true };
   same(unusual(settings((c) => (c.video.codec = "hevc10_bit")), older), []);
   same(unusual(settings((c) => (c.video.codec = "hevc10_bit"))), ["format"]);
+
+  // One row, two fields.
+  same(unusual(settings((c) => (c.video.always_the_window = true))), ["capture"]);
+  same(unusual(settings((c) => (c.video.capture_mode = "dxgi_monitor"))), ["capture"]);
 });
 
 test("changes are counted by row", () => {

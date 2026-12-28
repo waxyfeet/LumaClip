@@ -1,9 +1,11 @@
+mod alone;
 mod names;
 mod private_windows;
 
 pub use names::{
     is_name_for_every_clip, prettify_game_name, resolve_game_name, steam_title_for_path,
 };
+pub(crate) use alone::{is_alone, pointer_is_in};
 pub use private_windows::{is_privacy_blocked_window, private_name, private_window_in};
 
 use lumaclip_core::PrivacyGuardConfig;
@@ -405,8 +407,8 @@ pub struct GameLists<'a> {
 /// LumaClip mid-game immediately detects already-running games. Among those, a known game
 /// comes before a window that only fills the screen.
 ///
-/// Meant to be asked every 250 ms. Costs a few microseconds per open window; the program
-/// of a window that was not there before is looked up once.
+/// Meant to be asked several times a second. Costs a few microseconds per open window; the
+/// program of a window that was not there before is looked up once.
 pub fn find_active_game_window(
     privacy: &PrivacyGuardConfig,
     lists: GameLists<'_>,
@@ -1428,6 +1430,16 @@ fn expand_short_path(path: String) -> String {
         return path; // gone, or no access: keep what Windows reported
     }
     String::from_utf16_lossy(&buf[..len])
+}
+
+/// The monitor this window is on, as a part of the desktop.
+pub(crate) fn monitor_area(hwnd: HWND) -> Option<RECT> {
+    let mut info =
+        MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)
+    }
 }
 
 /// Whether nothing beside this window can be seen on its monitor.

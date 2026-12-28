@@ -690,6 +690,7 @@ fn show_waiting_balloons(ctx: &TrayContext, hwnd: HWND) {
         nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
         write_wide_fixed(&mut nid.szInfoTitle, &title);
         write_wide_fixed(&mut nid.szInfo, &body);
+        ctx.recorder.notice_comes();
         notify(NIM_MODIFY, &nid);
     }
 }

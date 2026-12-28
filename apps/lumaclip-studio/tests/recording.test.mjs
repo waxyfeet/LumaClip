@@ -134,6 +134,21 @@ test("a sound track gets one of the bitrates there are", () => {
   same(m.SOUND_KBPS.map(m.soundKbps), [...m.SOUND_KBPS], "the offered ones stay what they are");
 });
 
+test("where the picture comes from is written so that an older LumaClip can read it", () => {
+  for (const { capture } of m.CAPTURES) {
+    for (const before of ["wgc_game_window", "dxgi_monitor"]) {
+      const written = video({ capture_mode: before, always_the_window: before === "wgc_game_window" });
+      m.setCapture(written, capture);
+      eq(m.captureOf(written), capture);
+      // It takes a settings file with a third name in it for damaged.
+      eq(written.capture_mode, capture === "screen" ? "dxgi_monitor" : "wgc_game_window");
+    }
+  }
+  // Settings from before there was a choice.
+  eq(m.captureOf(video({ capture_mode: "wgc_game_window" })), "automatic");
+  eq(m.captureOf(video({ capture_mode: "dxgi_monitor" })), "screen");
+});
+
 test("what the recording gives way to is the game unless it was chosen otherwise", () => {
   // The names the recorder reads (EncoderMode in crates/lumaclip-core/src/config.rs).
   same(m.ENCODER_MODES.map((c) => c.mode), ["performance", "quality"], "the normal one first");

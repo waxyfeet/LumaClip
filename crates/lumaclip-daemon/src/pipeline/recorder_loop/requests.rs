@@ -14,8 +14,8 @@ const ONE_SAVE_WITHIN: Duration = Duration::from_millis(1500);
 const ONE_PICTURE_WITHIN: Duration = Duration::from_millis(500);
 /// Loud moments this close to another mark are the same moment.
 pub(super) const MARKS_APART_US: i64 = 10_000_000;
-/// The windows are looked at four times a second. Without an answer for this long, what is
-/// not known to be clean is left out.
+/// The windows are looked at four times a second or more. Without an answer for this long, what
+/// is not known to be clean is left out.
 const LOOK_ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 /// One that has gone to sleep needs up to ten seconds.
 const DRIVE_ANSWERS_WITHIN: Duration = Duration::from_secs(20);
@@ -60,6 +60,7 @@ impl Recorder {
             }
             PipelineCommand::ToggleManualRecord => self.toggle_recording(),
             PipelineCommand::UpdateConfig(wanted) => self.follow(*wanted),
+            PipelineCommand::NoticeComes => self.make_way_for_a_notice(),
             // What they ask for is not in the message: it only ends the waiting.
             PipelineCommand::Trial | PipelineCommand::Shutdown => {}
         }
@@ -362,7 +363,8 @@ impl Recorder {
         self.folder_watch.ask(|wishes| *wishes = FolderWishes::of(cfg, &self.shared.paths));
         self.sound.follow(&cfg.audio);
         let picture_of = |cfg: &AppConfig| {
-            (cfg.video.capture_mode, cfg.video.monitor_id.clone(), cfg.video.monitor_index)
+            let screen = (cfg.video.monitor_id.clone(), cfg.video.monitor_index);
+            (cfg.video.capture_mode, cfg.video.always_the_window, screen)
         };
         if picture_of(&old) != picture_of(cfg) {
             self.no_window = None;
@@ -438,11 +440,15 @@ impl Recorder {
 
     /// Takes this picture as it was captured, before it is scaled and converted for the
     /// video. Only the copy is ordered here.
-    pub(super) fn photograph(&mut self, picture: &ID3D11Texture2D, at_us: i64) {
+    pub(super) fn photograph(&mut self, picture: &Picture, at_us: i64) {
         let Some(request) = self.shots.asked.take() else { return };
-        let (Some(camera), Some(card)) = (&self.camera, &self.card) else { return };
+        let (Some(camera), Some(card)) = (&mut self.camera, &self.card) else { return };
+        let Some(texture) = picture.texture() else {
+            self.shots.asked = Some(request);
+            return camera.ask_again();
+        };
         let (width, height) = camera.captured_size();
-        let grab = match PendingFrameGrab::begin(&card.gpu, picture, width, height) {
+        let grab = match PendingFrameGrab::begin(&card.gpu, texture, width, height) {
             Ok(grab) => grab,
             Err(e) => return fail_screenshot(request.reply, &self.shared.ui, &format!("{e:#}")),
         };
@@ -503,6 +509,16 @@ impl Recorder {
                 fail_screenshot(shot.reply, &self.shared.ui, "the graphics card did not hand it over");
             }
             Err(e) => fail_screenshot(shot.reply, &self.shared.ui, &format!("{e:#}")),
+        }
+    }
+
+    /// To be called before the window is recorded again. A picture of the monitor that has not
+    /// been found clean yet can show what came up there: the window's next one takes its place.
+    pub(super) fn take_the_picture_again(&mut self) {
+        let is_not_clean = |(at_us, _): &mut (i64, ScreenshotInFlight)| !self.reel.is_clean(*at_us);
+        if let Some((_, shot)) = self.shots.in_flight.take_if(is_not_clean) {
+            let asked_at = Instant::now();
+            self.shots.asked = Some(ScreenshotRequest { asked_at, reply: shot.reply });
         }
     }
 

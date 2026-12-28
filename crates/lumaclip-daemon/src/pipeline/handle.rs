@@ -38,6 +38,8 @@ pub enum PipelineCommand {
     PauseUntilNextGame,
     ToggleManualRecord,
     UpdateConfig(Box<AppConfig>),
+    /// See [`RecorderHandle::notice_comes`].
+    NoticeComes,
     /// A trial has begun or ended.
     Trial,
     Shutdown,
@@ -316,6 +318,14 @@ impl RecorderHandle {
         self.spawn_pipeline_locked(None)?;
         self.shared.ui.notify(DaemonUiEvent::StatusChanged);
         Ok(())
+    }
+
+    /// To be called right before LumaClip puts a notice of its own on the screen, so that it
+    /// does not get into the recording.
+    pub fn notice_comes(&self) {
+        if let Some(commands) = self.live_cmd_tx() {
+            let _ = commands.try_send(PipelineCommand::NoticeComes);
+        }
     }
 
     /// Records the main screen as if it were a game, for the page of the first start: there

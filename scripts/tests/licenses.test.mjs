@@ -29,6 +29,14 @@ test('a licence expression is met by what may be chosen from it', () => {
   assert.ok(met('Apache-2.0 WITH LLVM-exception OR GPL-3.0', 'Apache-2.0 WITH LLVM-exception'));
   assert.ok(!met('Apache-2.0 WITH LLVM-exception', 'Apache-2.0'));
   assert.ok(!met('', 'MIT'));
+  assert.ok(met('((MIT))', 'MIT'));
+});
+
+test('a licence expression that cannot be read to its end is left to a person', () => {
+  for (const expression of [
+    'MIT and GPL-3.0-only', 'MIT, GPL-3.0-only', 'MIT GPL-3.0-only', '(MIT', 'MIT)', '(MIT OR Zlib', 'MIT OR', 'MIT OR )',
+    'MIT OR AND', 'MIT OR GPL-3.0-only WITH',
+  ]) assert.ok(!isMet(expression, ['MIT', 'Zlib']), expression);
 });
 
 test('only what runs in the program counts, not what builds it', (t) => {

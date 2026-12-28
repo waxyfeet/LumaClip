@@ -9,7 +9,9 @@ use lumaclip_core::ColorSpaceEpoch;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, HRESULT};
 use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
@@ -21,6 +23,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
+use windows::Win32::System::Performance::QueryPerformanceCounter;
 
 const COLOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// An outage is over when the new duplication has worked for so long. One that Windows takes
@@ -147,7 +150,49 @@ impl Outage {
     }
 }
 
-/// Zero-copy DXGI Output5 Desktop Duplication capturer (fallback & full-monitor mode).
+/// A picture that a capture hands out. It stays on the graphics card.
+pub struct Picture {
+    texture: Option<ID3D11Texture2D>,
+    /// Windows has lent it, and gets it back when this is dropped.
+    lent_by: Option<IDXGIOutputDuplication>,
+}
+
+impl Picture {
+    /// `None`: it is still the one from before, and that was given back. What was made of it is
+    /// all there is; see [`DxgiOutputCapturer::ask_again`].
+    pub fn texture(&self) -> Option<&ID3D11Texture2D> {
+        self.texture.as_ref()
+    }
+}
+
+impl From<ID3D11Texture2D> for Picture {
+    fn from(texture: ID3D11Texture2D) -> Self {
+        Self { texture: Some(texture), lent_by: None }
+    }
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Some(dupl) = self.lent_by.take() {
+            self.texture = None;
+            // What the graphics card was told to do with it comes first: Windows sees to that.
+            let _ = unsafe { dupl.ReleaseFrame() };
+        }
+    }
+}
+
+/// The last desktop image.
+enum Desktop {
+    /// There is none, or it was taken in other colours or in another size.
+    None,
+    /// Windows had lent it, in this format, and has it back.
+    GivenBack(DXGI_FORMAT),
+    /// A copy: the mouse pointer is drawn on it, also when only the pointer moves.
+    Kept(ID3D11Texture2D),
+}
+
+/// DXGI Output5 Desktop Duplication capturer (fallback & full-monitor mode). Hands out the
+/// pictures of Windows without copying them, unless the mouse pointer is drawn on them.
 /// Requests `[R16G16B16A16_FLOAT, R10G10B10A2_UNORM, B8G8R8A8_UNORM]` for full HDR + MPO support.
 pub struct DxgiOutputCapturer {
     gpu: GpuDeviceContext,
@@ -158,7 +203,7 @@ pub struct DxgiOutputCapturer {
     monitors: Vec<ConnectedMonitor>,
     output6: IDXGIOutput6,
     dupl: Option<IDXGIOutputDuplication>,
-    last_texture: Option<ID3D11Texture2D>,
+    desktop: Desktop,
     color_epoch: ColorSpaceEpoch,
     width: u32,
     height: u32,
@@ -168,15 +213,20 @@ pub struct DxgiOutputCapturer {
     outage: Option<Outage>,
     last_color_poll: Instant,
     /// Present while "Capture Mouse Cursor" is on. Desktop duplication leaves the pointer
-    /// out of the desktop image, so it is drawn onto a copy of each frame.
+    /// out of the desktop image, so it is drawn onto a copy of each frame. (While Windows draws
+    /// it there itself nothing is: see [`Self::pointer_is_apart`].)
     cursor: Option<CursorOverlay>,
     /// `false` on a rotated display: the pointer position is reported in the rotated
     /// desktop's coordinates while the image is not rotated, so it would land elsewhere.
     pointer_drawable: bool,
+    /// See [`Self::pointer_is_apart`].
+    pointer_is_apart: bool,
+    /// See [`Self::count_from_now`]. On the clock of the pictures.
+    counts_from: i64,
     /// See [`Self::frame_serial`].
     frame_serial: u64,
-    /// The texture handed out last (its address; `0` for none), to notice a change
-    /// between the plain desktop image and the copy with the pointer on it.
+    /// The copy handed out last (its address; `0` for none, also when the picture was lent), to
+    /// notice a change between the plain desktop image and the one with the pointer on it.
     last_handed_out: usize,
 }
 
@@ -205,8 +255,7 @@ fn is_only_for_now(code: HRESULT) -> bool {
 /// Surface formats to ask desktop duplication for. An SDR display is asked for 8-bit BGRA
 /// only: with Auto Color Management (Windows 11 24H2+) the desktop is composed in FP16 even
 /// though the display is SDR, and an FP16 frame would go through the HDR shader into a
-/// stream tagged BT.709, giving dark, grey clips. DXGI converts to the requested format,
-/// all but the first picture (see `update_cached_texture`).
+/// stream tagged BT.709, giving dark, grey clips. DXGI converts to the requested format.
 fn duplication_formats(is_hdr: bool) -> &'static [DXGI_FORMAT] {
     if is_hdr {
         &[
@@ -240,6 +289,16 @@ unsafe fn most_is_new(
     covers_half(&parts, width, height)
 }
 
+/// Whether this answer brings a picture, and one that was made after `from`. With neither a time
+/// nor a number of pictures there is only news of the mouse pointer. What comes with that is no
+/// picture, least of all with the first answer: that one is black.
+fn brings_a_picture(answer: &DXGI_OUTDUPL_FRAME_INFO, from: i64) -> bool {
+    match answer.LastPresentTime {
+        0 => answer.AccumulatedFrames != 0,
+        made_at => made_at > from,
+    }
+}
+
 fn covers_half(parts: &[RECT], width: u32, height: u32) -> bool {
     let area = |part: &RECT| i64::from(part.right - part.left) * i64::from(part.bottom - part.top);
     parts.iter().map(area).sum::<i64>() * 2 >= i64::from(width) * i64::from(height)
@@ -262,7 +321,7 @@ impl DxgiOutputCapturer {
             monitors,
             output6,
             dupl: None,
-            last_texture: None,
+            desktop: Desktop::None,
             color_epoch: info.color_epoch,
             width: info.width,
             height: info.height,
@@ -271,6 +330,8 @@ impl DxgiOutputCapturer {
             last_color_poll: Instant::now(),
             cursor: None,
             pointer_drawable: true,
+            pointer_is_apart: false,
+            counts_from: 0,
             frame_serial: 0,
             last_handed_out: 0,
         };
@@ -307,7 +368,27 @@ impl DxgiOutputCapturer {
             self.start_drawing_the_pointer();
             // Windows reports a pointer when it changes, and to a new duplication: with this
             // one, a pointer that keeps its shape would not be drawn at all.
-            self.dupl = None;
+            self.begin_anew();
+            self.ask_again();
+        }
+    }
+
+    /// Lets go of a duplication that works, for another one at once: to wait is for those that
+    /// Windows refuses.
+    fn begin_anew(&mut self) {
+        self.dupl = None;
+        if let Some(outage) = &mut self.outage {
+            (outage.attempts, outage.retry_at) = (0, Instant::now());
+        }
+    }
+
+    /// For whoever needs the picture itself while the one from before is still the newest: Windows
+    /// is asked for the whole screen once more. Until it answers, in a moment, there is none.
+    pub fn ask_again(&mut self) {
+        if matches!(self.desktop, Desktop::GivenBack(_)) {
+            // A new duplication gets a picture of all there is, also when nothing moves.
+            self.begin_anew();
+            self.desktop = Desktop::None;
         }
     }
 
@@ -343,7 +424,33 @@ impl DxgiOutputCapturer {
         unsafe { self.output6.GetDesc1() }.ok().map(|desc| desc.DesktopCoordinates)
     }
 
-    /// A number that changes whenever [`Self::acquire_latest_texture`] hands out another
+    /// Whether the pictures stand the way the monitor shows them. Windows hands out those of a
+    /// rotated display unrotated.
+    pub fn is_upright(&self) -> bool {
+        self.pointer_drawable
+    }
+
+    /// Whether there is a mouse pointer on this monitor that is not in the pictures, by the last
+    /// frame that said anything about it. Otherwise there is none, or Windows draws it into them:
+    /// as long as any program captures a window, and for a pointer that leaves a trail.
+    pub fn pointer_is_apart(&self) -> bool {
+        self.pointer_is_apart
+    }
+
+    /// No picture counts any more that was made before now. When the last window has just been let
+    /// go of, Windows has already taken the mouse pointer out: it does so before that returns. The
+    /// picture without it can be the only new one for a long time, so none may be missed.
+    pub fn count_from_now(&mut self) {
+        let _ = unsafe { QueryPerformanceCounter(&mut self.counts_from) };
+    }
+
+    /// The same, and the picture that is there does not count either.
+    pub fn forget_what_was(&mut self) {
+        self.desktop = Desktop::None;
+        self.count_from_now();
+    }
+
+    /// A number that changes whenever [`Self::acquire_latest_picture`] hands out another
     /// picture than the time before (a new desktop image, the mouse pointer redrawn, the
     /// pointer gone), and stays the same while nothing on the display changed. Never equal
     /// to a number from another capturer.
@@ -382,7 +489,7 @@ impl DxgiOutputCapturer {
         let before =
             (self.color_epoch.is_hdr(), self.using_legacy_dupl, self.width, self.height);
 
-        // Release old duplication first, but retain `last_texture` across transient failures.
+        // Release old duplication first, but retain `desktop` across transient failures.
         self.dupl = None;
         let output6 = self.find_output()?;
         let info = query_output_info(&output6, self.monitor_index)?;
@@ -413,10 +520,13 @@ impl DxgiOutputCapturer {
         self.width = info.width;
         self.height = info.height;
         self.using_legacy_dupl = using_legacy_dupl;
-        if before != (self.color_epoch.is_hdr(), self.using_legacy_dupl, self.width, self.height) {
+        let is_other =
+            before != (self.color_epoch.is_hdr(), self.using_legacy_dupl, self.width, self.height);
+        if is_other {
             // Taken in other colours or in another size: not to be shown as a picture of now.
-            self.last_texture = None;
+            self.desktop = Desktop::None;
         }
+        let is_news = is_other || self.outage.is_none();
         self.pointer_drawable = unsafe {
             let rotation = dupl.GetDesc().Rotation;
             rotation == DXGI_MODE_ROTATION_IDENTITY || rotation == DXGI_MODE_ROTATION_UNSPECIFIED
@@ -429,12 +539,17 @@ impl DxgiOutputCapturer {
         self.dupl = Some(dupl);
         self.last_color_poll = Instant::now();
 
-        tracing::info!(
-            "DXGI DuplicateOutput1 initialized: {}x{} ({})",
-            self.width,
-            self.height,
-            if self.color_epoch.is_hdr() { "HDR10/scRGB" } else { "SDR" }
+        let colours = if self.color_epoch.is_hdr() { "HDR10/scRGB" } else { "SDR" };
+        let message = format!(
+            "DXGI DuplicateOutput1 initialized: {}x{} ({colours})",
+            self.width, self.height
         );
+        // A picture that stands still can be asked for again every few seconds.
+        if is_news {
+            tracing::info!("{message}");
+        } else {
+            tracing::debug!("{message}");
+        }
         Ok(())
     }
 
@@ -459,7 +574,7 @@ impl DxgiOutputCapturer {
             );
             // Clear stale cached texture immediately so DXGI_ERROR_WAIT_TIMEOUT can never
             // return a pre-transition surface into the new SDR/HDR epoch.
-            self.last_texture = None;
+            self.desktop = Desktop::None;
             let _ = self.recreate_duplication();
             return true;
         }
@@ -506,6 +621,13 @@ impl DxgiOutputCapturer {
         Ok(self.dupl.clone())
     }
 
+    /// A frame says where the mouse pointer is when that has changed.
+    fn take_note_of_the_pointer(&mut self, frame_info: &DXGI_OUTDUPL_FRAME_INFO) {
+        if frame_info.LastMouseUpdateTime != 0 {
+            self.pointer_is_apart = frame_info.PointerPosition.Visible.as_bool();
+        }
+    }
+
     /// The duplication has answered: what was wrong is over when it goes on doing so.
     fn answered(&mut self) {
         let is_over = |outage: &mut Outage| outage.answer(Instant::now());
@@ -544,14 +666,18 @@ impl DxgiOutputCapturer {
         Ok(())
     }
 
-    /// Non-blocking acquire (`timeout_ms = 0`) that drains the latest desktop frame directly into
-    /// a cached VRAM texture for the CFR pacer. Automatically recovers from `DXGI_ERROR_ACCESS_LOST`
-    /// (HDR toggle / resolution switch / UAC prompt) and polls live HDR state every 500 ms.
+    /// Non-blocking acquire (`timeout_ms = 0`) of the latest desktop frame. Automatically recovers
+    /// from `DXGI_ERROR_ACCESS_LOST` (HDR toggle / resolution switch / UAC prompt) and polls live
+    /// HDR state every 500 ms.
+    ///
+    /// The picture is to be dropped as soon as it is of no more use, and long before the next call.
+    /// While somebody has it Windows does not update it, and one that is given back just before the
+    /// next call is not ready then: every second picture would be missed.
     ///
     /// `Ok(None)`: no picture this time (see [`Self::no_picture_for`]); asking again is all
     /// there is to do. After an error [`GpuDeviceContext::is_lost_by`] tells whether the
     /// graphics device is gone.
-    pub fn acquire_latest_texture(&mut self) -> Result<Option<ID3D11Texture2D>> {
+    pub fn acquire_latest_picture(&mut self) -> Result<Option<Picture>> {
         if self.poll_color_space_if_due() {
             return Ok(None);
         }
@@ -559,47 +685,36 @@ impl DxgiOutputCapturer {
             return Ok(None);
         };
 
-        unsafe {
-            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource = None;
-            match dupl.AcquireNextFrame(0, &mut frame_info, &mut resource) {
-                Ok(()) => {
-                    self.answered();
-                    let should_copy = !(frame_info.LastPresentTime == 0
-                        && frame_info.AccumulatedFrames == 0
-                        && self.last_texture.is_some());
-                    let mut update_res = Ok(false);
-                    let mut new_image = false;
-                    if should_copy {
-                        if let Some(res) = resource {
-                            if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
-                                // Copy to our persistent VRAM texture so we can ReleaseFrame immediately
-                                // and never stall DWM presentation!
-                                update_res = self.update_cached_texture(&tex);
-                                new_image = matches!(update_res, Ok(true));
-                            }
-                        }
-                    }
-                    // The pointer shape can only be fetched while the frame is held.
-                    self.read_pointer_update(&dupl, &frame_info);
-                    // Always release the DXGI frame on every Ok(()) path before propagating errors
-                    let _ = dupl.ReleaseFrame();
-                    update_res?;
-                    Ok(self.hand_out(new_image).filter(|_| self.no_picture_for().is_none()))
-                }
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    // Screen didn't change since last tick; reuse latest cached VRAM frame (CFR smooth!)
-                    self.answered();
-                    Ok(self.hand_out(false).filter(|_| self.no_picture_for().is_none()))
-                }
-                Err(e) => self.duplication_lost(dupl, e).map(|()| None),
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        match unsafe { dupl.AcquireNextFrame(0, &mut frame_info, &mut resource) } {
+            Ok(()) => {
+                self.answered();
+                self.take_note_of_the_pointer(&frame_info);
+                let is_new = brings_a_picture(&frame_info, self.counts_from);
+                // From here on it is given back whatever happens.
+                let lent = Picture {
+                    texture: resource.filter(|_| is_new).and_then(|res| res.cast().ok()),
+                    lent_by: Some(dupl.clone()),
+                };
+                let is_new = lent.texture().map_or(Ok(false), |image| self.take_note_of(image));
+                // The pointer shape can only be fetched while the frame is held.
+                unsafe { self.read_pointer_update(&dupl, &frame_info) };
+                let picture = self.hand_out(is_new?.then_some(lent));
+                Ok(picture.filter(|_| self.no_picture_for().is_none()))
             }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                // Screen didn't change since last tick (CFR smooth!)
+                self.answered();
+                Ok(self.hand_out(None).filter(|_| self.no_picture_for().is_none()))
+            }
+            Err(e) => self.duplication_lost(dupl, e).map(|()| None),
         }
     }
 
     /// Whether most of the monitor shows something new since the last call. For whoever wants
-    /// to know no more than that: no picture is copied, and
-    /// [`Self::acquire_latest_texture`] does not get to see the ones that were counted here.
+    /// to know no more than that: no picture is handed out, and
+    /// [`Self::acquire_latest_picture`] does not get to see the ones that were counted here.
     pub fn has_changed(&mut self) -> Result<bool> {
         let Some(dupl) = self.duplication()? else {
             return Ok(false);
@@ -610,6 +725,7 @@ impl DxgiOutputCapturer {
             match dupl.AcquireNextFrame(0, &mut frame_info, &mut resource) {
                 Ok(()) => {
                     self.answered();
+                    self.take_note_of_the_pointer(&frame_info);
                     // Without that time only the mouse pointer has moved.
                     let has_changed = frame_info.LastPresentTime != 0
                         && most_is_new(&dupl, &frame_info, self.width, self.height);
@@ -675,26 +791,33 @@ impl DxgiOutputCapturer {
         }
     }
 
-    /// Hands out [`Self::frame_with_pointer`] and moves [`Self::frame_serial`] on when the
-    /// picture is not the one handed out last time: `new_image` (a desktop image was just
-    /// copied), the pointer was redrawn, or another texture is handed out (the pointer
-    /// appeared or went, so the plain image and the copy changed places).
-    fn hand_out(&mut self, new_image: bool) -> Option<ID3D11Texture2D> {
+    /// Hands out the newest picture, `new` when a desktop image has just come. Moves
+    /// [`Self::frame_serial`] on when it is not the one handed out last time: a new image, the
+    /// pointer was redrawn, or another texture (the pointer appeared or went, so the plain image
+    /// and the copy changed places).
+    fn hand_out(&mut self, new: Option<Picture>) -> Option<Picture> {
         let draws_before = self.cursor.as_ref().map(CursorOverlay::draws);
         let frame = self.frame_with_pointer();
         let draws_after = self.cursor.as_ref().map(CursorOverlay::draws);
         let handed_out = frame.as_ref().map_or(0, |tex| tex.as_raw() as usize);
-        if new_image || draws_after != draws_before || handed_out != self.last_handed_out {
+        if new.is_some() || draws_after != draws_before || handed_out != self.last_handed_out {
             self.frame_serial = crate::next_frame_serial();
         }
         self.last_handed_out = handed_out;
-        frame
+        match self.desktop {
+            Desktop::None => None,
+            Desktop::Kept(_) => frame.map(Picture::from),
+            Desktop::GivenBack(_) => Some(new.unwrap_or(Picture { texture: None, lent_by: None })),
+        }
     }
 
-    /// The frame to hand on: the cached desktop image, with the mouse pointer drawn on a
+    /// The copy of the desktop image, where there is one, with the mouse pointer drawn on a
     /// copy of it when "Capture Mouse Cursor" is on and the pointer is on this display.
     fn frame_with_pointer(&mut self) -> Option<ID3D11Texture2D> {
-        let desktop = self.last_texture.clone()?;
+        let Desktop::Kept(desktop) = &self.desktop else {
+            return None;
+        };
+        let desktop = desktop.clone();
         if !self.pointer_drawable {
             return Some(desktop);
         }
@@ -721,63 +844,67 @@ impl DxgiOutputCapturer {
         }
     }
 
-    /// `false`: the picture was left out.
-    fn update_cached_texture(&mut self, src: &ID3D11Texture2D) -> Result<bool> {
-        unsafe {
-            let mut src_desc = Default::default();
-            src.GetDesc(&mut src_desc);
+    /// A new desktop image has come. It is copied when the pointer is drawn on it, or when it
+    /// cannot be read where it is. `false`: it is left out.
+    fn take_note_of(&mut self, image: &ID3D11Texture2D) -> Result<bool> {
+        let desc = desc_of(image);
+        if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && !self.color_epoch.is_hdr() {
+            // What comes the way the desktop is composed, whatever was asked for, cannot be
+            // recorded in SDR.
+            return Ok(false);
+        }
+        let before = match &self.desktop {
+            Desktop::None => None,
+            Desktop::GivenBack(format) => Some(*format),
+            Desktop::Kept(copy) => Some(desc_of(copy).Format),
+        };
+        if before.is_some_and(|before| before != desc.Format) && !self.using_legacy_dupl {
+            self.refresh_color_epoch();
+        }
+        (self.width, self.height) = (desc.Width, desc.Height);
 
-            if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && !self.color_epoch.is_hdr() {
-                // The first picture of a duplication comes the way the desktop is composed,
-                // whatever was asked for. Such a picture cannot be recorded in SDR; the next
-                // one follows with the display's next refresh and is as it should be.
-                return Ok(false);
+        let is_readable = desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0;
+        if self.cursor.is_none() && is_readable {
+            self.desktop = Desktop::GivenBack(desc.Format);
+            return Ok(true);
+        }
+        let shape = |desc: D3D11_TEXTURE2D_DESC| (desc.Width, desc.Height, desc.Format);
+        let copy = match std::mem::replace(&mut self.desktop, Desktop::None) {
+            Desktop::Kept(copy) if shape(desc_of(&copy)) == shape(desc) => copy,
+            _ => {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    MiscFlags: 0,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    CPUAccessFlags: 0,
+                    ..desc
+                };
+                let mut copy = None;
+                unsafe { self.gpu.device.CreateTexture2D(&desc, None, Some(&mut copy)) }?;
+                copy.context("CreateTexture2D returned no texture")?
             }
-
-            let (needs_realloc, format_changed) = match &self.last_texture {
-                None => (true, false),
-                Some(existing) => {
-                    let mut ex_desc = Default::default();
-                    existing.GetDesc(&mut ex_desc);
-                    let fmt_changed = ex_desc.Format != src_desc.Format;
-                    let dim_changed =
-                        ex_desc.Width != src_desc.Width || ex_desc.Height != src_desc.Height;
-                    (dim_changed || fmt_changed, fmt_changed)
-                }
-            };
-
-            if format_changed && !self.using_legacy_dupl {
-                self.refresh_color_epoch();
-            }
-
-            if needs_realloc {
-                let mut dst_desc = src_desc;
-                dst_desc.BindFlags =
-                    windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                dst_desc.MiscFlags = 0;
-                dst_desc.Usage = windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT;
-                dst_desc.CPUAccessFlags = 0;
-                let mut dst = None;
-                self.gpu.device.CreateTexture2D(&dst_desc, None, Some(&mut dst))?;
-                self.last_texture = dst;
-                self.width = src_desc.Width;
-                self.height = src_desc.Height;
-            }
-
-            if let Some(ref dst) = self.last_texture {
-                self.gpu.context.CopyResource(dst, src);
-                if let Some(overlay) = self.cursor.as_mut() {
-                    overlay.mark_desktop_changed();
-                }
-            }
+        };
+        unsafe { self.gpu.context.CopyResource(&copy, image) };
+        self.desktop = Desktop::Kept(copy);
+        if let Some(overlay) = self.cursor.as_mut() {
+            overlay.mark_desktop_changed();
         }
         Ok(true)
     }
 }
 
+fn desc_of(texture: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    desc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
 
     #[test]
     fn an_sdr_display_is_never_duplicated_as_fp16() {
@@ -786,37 +913,205 @@ mod tests {
         assert!(duplication_formats(true).contains(&DXGI_FORMAT_B8G8R8A8_UNORM));
     }
 
+    #[test]
+    fn news_of_the_pointer_is_no_picture_and_neither_is_one_from_before() {
+        let answer = |made_at, pictures| DXGI_OUTDUPL_FRAME_INFO {
+            LastPresentTime: made_at,
+            LastMouseUpdateTime: 500,
+            AccumulatedFrames: pictures,
+            ..Default::default()
+        };
+        assert!(!brings_a_picture(&answer(0, 0), 0));
+        assert!(brings_a_picture(&answer(300, 1), 0) && brings_a_picture(&answer(0, 1), 0));
+        let counts = [299, 300, 301].map(|made_at| brings_a_picture(&answer(made_at, 2), 300));
+        assert_eq!(counts, [false, false, true]);
+    }
+
+    fn address(picture: &Picture) -> Option<usize> {
+        picture.texture().map(|texture| texture.as_raw() as usize)
+    }
+
+    fn copy_of(cap: &DxgiOutputCapturer) -> Option<&ID3D11Texture2D> {
+        if let Desktop::Kept(copy) = &cap.desktop { Some(copy) } else { None }
+    }
+
     /// Runs only where the recorder itself can run (NVIDIA adapter, a desktop to duplicate):
     /// the real pointer of this desktop, drawn by the real driver.
     #[test]
     fn monitor_capture_numbers_its_pictures() {
-        let Some((_turn, _gpu, mut cap)) = real_capture(true) else { return };
-        // What the recorder relies on to skip converting a picture twice: while the
-        // number stays, the very same texture is handed out; a new number is a higher one.
-        let started = Instant::now();
-        let mut last: Option<(u64, usize)> = None;
-        let (mut ticks, mut pictures) = (0u32, 0u32);
-        while started.elapsed() < Duration::from_millis(600) {
-            if let Some(frame) = cap.acquire_latest_texture().expect("acquire") {
-                ticks += 1;
-                let serial = cap.frame_serial();
-                assert_ne!(serial, 0, "a picture was handed out without a number");
-                let raw = frame.as_raw() as usize;
-                match last {
-                    Some((prev_serial, prev_raw)) if serial == prev_serial => {
-                        assert_eq!(raw, prev_raw, "the same number for another texture");
+        for cursor in [true, false] {
+            let Some((_turn, _gpu, mut cap)) = real_capture(cursor) else { return };
+            // What the recorder relies on to skip converting a picture twice: while the
+            // number stays, the very same texture is handed out, or none when it was given
+            // back; a new number is a higher one.
+            let started = Instant::now();
+            let mut last: Option<(u64, Option<usize>)> = None;
+            let (mut ticks, mut pictures) = (0u32, 0u32);
+            while started.elapsed() < Duration::from_millis(600) {
+                if let Some(picture) = cap.acquire_latest_picture().expect("acquire") {
+                    ticks += 1;
+                    let (serial, raw) = (cap.frame_serial(), address(&picture));
+                    assert_ne!(serial, 0, "a picture was handed out without a number");
+                    match last {
+                        Some((prev_serial, prev_raw)) if serial == prev_serial => {
+                            let expected = prev_raw.filter(|_| cursor);
+                            assert_eq!(raw, expected, "the same number for another texture");
+                        }
+                        Some((prev_serial, _)) => {
+                            assert!(serial > prev_serial, "numbers only go up");
+                            assert!(raw.is_some(), "a new picture, and nothing to see");
+                            pictures += 1;
+                        }
+                        None => pictures += 1,
                     }
-                    Some((prev_serial, _)) => {
-                        assert!(serial > prev_serial, "numbers only go up");
-                        pictures += 1;
-                    }
-                    None => pictures += 1,
+                    last = Some((serial, raw));
                 }
-                last = Some((serial, raw));
+                std::thread::sleep(Duration::from_millis(8));
             }
-            std::thread::sleep(Duration::from_millis(8));
+            assert!(pictures > 0, "no picture");
+            assert_eq!(copy_of(&cap).is_some(), cursor, "copied only for the pointer");
+            eprintln!("monitor capture: {ticks} ticks, {pictures} different pictures");
         }
-        eprintln!("monitor capture: {ticks} ticks, {pictures} different pictures");
+    }
+
+    /// Windows' own picture is converted into the same as a copy of it is, and once it has been
+    /// given back nothing of it stands in the way: Windows gives a program one duplication per
+    /// monitor.
+    #[test]
+    fn a_lent_picture_is_as_good_as_a_copy_and_leaves_nothing_behind() {
+        use crate::cursor_overlay::test_support::read_back;
+
+        let Some((_turn, gpu, mut cap)) = real_capture(false) else { return };
+        let mut pipe = crate::ColorConvertPipeline::new(gpu.clone(), 1280, 720, true)
+            .expect("ColorConvertPipeline::new");
+        for _ in 0..3 {
+            let mut found = None;
+            assert!(poll_until(&mut cap, |cap, picture| {
+                let Some(lent) = picture.filter(|picture| picture.texture().is_some()) else {
+                    return false;
+                };
+                let desc = D3D11_TEXTURE2D_DESC { MiscFlags: 0, ..desc_of(lent.texture().unwrap()) };
+                let mut copy = None;
+                unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut copy)) }.expect("copy");
+                let copy = copy.unwrap();
+                unsafe { gpu.context.CopyResource(&copy, lent.texture().unwrap()) };
+                let of_lent = pipe.convert(lent.texture().unwrap(), cap.color_epoch(), true);
+                // Before the graphics card has done any of it.
+                drop(lent);
+                let of_copy = pipe.convert(&copy, cap.color_epoch(), true);
+                found = Some((of_lent.expect("convert"), of_copy.expect("convert")));
+                true
+            }));
+            let (of_lent, of_copy) = found.unwrap();
+            assert_ne!(of_lent.slot_index, of_copy.slot_index);
+            let luma = |texture| read_back(&gpu.device, &gpu.context, texture, 2);
+            assert!(luma(&of_lent.texture) == luma(&of_copy.texture), "another picture");
+            // The conversion still knows the texture.
+            cap.recreate_duplication().expect("the monitor is free");
+        }
+    }
+
+    #[test]
+    fn a_picture_can_be_had_again_while_nothing_moves() {
+        let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
+        let is_there = |picture: Option<Picture>| picture.is_some_and(|p| p.texture().is_some());
+        assert!(poll_until(&mut cap, |_, picture| is_there(picture)), "no picture");
+        let before = cap.frame_serial();
+        let started = Instant::now();
+        cap.ask_again();
+        // On most screens something moves by itself, and that would do as an answer here.
+        assert!(cap.dupl.is_none() && matches!(cap.desktop, Desktop::None), "nobody is asked");
+        assert!(poll_until(&mut cap, |_, picture| is_there(picture)), "no picture");
+        assert!(cap.frame_serial() > before, "it could be taken for the one from before");
+        eprintln!("the screen as a whole once more: after {:?}", started.elapsed());
+        assert!(poll_until(&mut cap, |cap, _| cap.outage.is_none()), "nothing was wrong");
+    }
+
+    /// However often, and also when Windows has just taken the screen away: nothing has failed,
+    /// so there is nothing to wait for. The first answer of a new duplication is only about the
+    /// mouse pointer when one can be seen, and the picture that comes with it is black.
+    #[test]
+    fn a_picture_that_is_asked_for_again_comes_soon_and_is_not_black() {
+        use crate::cursor_overlay::test_support::read_back;
+
+        let Some((_turn, gpu, mut cap)) = real_capture(false) else { return };
+        assert!(poll_until(&mut cap, |_, picture| picture.is_some()), "no picture");
+        let mut waited = Vec::new();
+        for nth in 0..6 {
+            if nth == 3 {
+                lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
+                assert!(poll_until(&mut cap, |_, picture| picture.is_some()), "no picture");
+            }
+            cap.ask_again();
+            let started = Instant::now();
+            let picture = loop {
+                assert!(started.elapsed() < Duration::from_millis(750), "after {waited:?}");
+                let picture = cap.acquire_latest_picture().expect("acquire");
+                if let Some(picture) = picture.filter(|picture| picture.texture().is_some()) {
+                    break picture;
+                }
+            };
+            waited.push(started.elapsed());
+            let texture = picture.texture().unwrap();
+            let is_hdr = desc_of(texture).Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let bytes = read_back(&gpu.device, &gpu.context, texture, if is_hdr { 8 } else { 4 });
+            assert!(bytes.iter().any(|&byte| byte != 0), "a black picture");
+        }
+        eprintln!("asked again in a row: after {waited:?}");
+    }
+
+    /// The pointer is drawn on a copy, and that is of the newest picture. So is what is around it.
+    #[test]
+    fn the_copy_for_the_pointer_is_kept_up_to_date() {
+        use crate::cursor_overlay::test_support::read_back;
+        use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let Some((_turn, gpu, mut cap)) = real_capture(true) else { return };
+        let (format, bpp) = if cap.color_epoch().is_hdr() {
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8)
+        } else {
+            (DXGI_FORMAT_B8G8R8A8_UNORM, 4)
+        };
+        let (width, height) = (16, 4);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        // In the upper half, and as wide as that.
+        let pointer = decode_pointer_shape(2, width, height / 2, width * 4, &[255; 128]);
+        let overlay = cap.cursor.as_mut().expect("the pointer is drawn");
+        overlay.set_shape(&gpu.device, &pointer.expect("a shape")).unwrap();
+        overlay.set_position(0, 0, true);
+        cap.pointer_drawable = true;
+        let mut copies = Vec::new();
+        for shade in [7, 200] {
+            let pixels = vec![shade; (width * height * bpp) as usize];
+            let begin = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: width * bpp,
+                ..Default::default()
+            };
+            let mut image = None;
+            unsafe { gpu.device.CreateTexture2D(&desc, Some(&begin), Some(&mut image)) }.unwrap();
+            assert!(cap.take_note_of(&image.unwrap()).expect("copied"));
+            let copy = copy_of(&cap).expect("a copy");
+            assert!(read_back(&gpu.device, &gpu.context, copy, bpp as usize) == pixels, "{shade}");
+            copies.push(copy.as_raw());
+            let drawn = cap.frame_with_pointer().expect("a picture");
+            let drawn = read_back(&gpu.device, &gpu.context, &drawn, bpp as usize);
+            let (upper, lower) = drawn.split_at(pixels.len() / 2);
+            assert!(lower == &pixels[..lower.len()], "{shade}: around the pointer");
+            assert!(upper != &pixels[..upper.len()], "{shade}: no pointer");
+        }
+        assert_eq!(copies[0], copies[1], "a new one for every picture");
     }
 
     #[test]
@@ -832,9 +1127,10 @@ mod tests {
         let mut frames = 0u32;
         let mut found = None;
         while found.is_none() && started.elapsed() < Duration::from_millis(600) {
-            if let Some(frame) = cap.acquire_latest_texture().expect("acquire") {
+            if let Some(picture) = cap.acquire_latest_picture().expect("acquire") {
                 frames += 1;
-                let desktop = cap.last_texture.clone().expect("a frame implies a desktop image");
+                let frame = picture.texture().expect("a copy is there all the time").clone();
+                let desktop = copy_of(&cap).expect("a frame implies a desktop image").clone();
                 if frame.as_raw() != desktop.as_raw() {
                     let rect = cap.cursor.as_ref().and_then(|c| c.visible_pointer_rect());
                     found = Some((frame, desktop, rect.expect("composited without a pointer")));
@@ -856,6 +1152,7 @@ mod tests {
         let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
         let a = read_back(&gpu.device, &gpu.context, &frame, bpp);
         let b = read_back(&gpu.device, &gpu.context, &desktop, bpp);
+        assert!(b.iter().any(|&byte| byte != 0), "the copy is empty");
         let width = desc.Width as usize;
         let (mut inside, mut outside) = (0u32, 0u32);
         for (i, (pa, pb)) in a.chunks_exact(bpp).zip(b.chunks_exact(bpp)).enumerate() {
@@ -884,12 +1181,17 @@ mod tests {
     ) -> Option<(std::sync::MutexGuard<'static, ()>, GpuDeviceContext, DxgiOutputCapturer)> {
         static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // LumaClip does so when it starts. To anybody else Windows only gives the screen in SDR.
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let Ok(gpu) = GpuDeviceContext::create_nvidia() else {
             eprintln!("skipped: no NVIDIA adapter");
             return None;
         };
         match DxgiOutputCapturer::new(gpu.clone(), 0, cursor) {
-            Ok(cap) => Some((turn, gpu, cap)),
+            Ok(cap) => {
+                assert!(!cap.using_legacy_dupl, "that would test the way out for old PCs");
+                Some((turn, gpu, cap))
+            }
             Err(e) => {
                 eprintln!("skipped: the desktop cannot be duplicated here ({e:#})");
                 None
@@ -900,11 +1202,11 @@ mod tests {
     /// Asks for pictures for up to three seconds, until one satisfies `enough`.
     fn poll_until(
         cap: &mut DxgiOutputCapturer,
-        mut enough: impl FnMut(&DxgiOutputCapturer, Option<ID3D11Texture2D>) -> bool,
+        mut enough: impl FnMut(&DxgiOutputCapturer, Option<Picture>) -> bool,
     ) -> bool {
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(3) {
-            let frame = cap.acquire_latest_texture().expect("acquire");
+            let frame = cap.acquire_latest_picture().expect("acquire");
             if enough(cap, frame) {
                 return true;
             }
@@ -916,6 +1218,41 @@ mod tests {
     fn lose(cap: &mut DxgiOutputCapturer, code: HRESULT) -> Result<()> {
         let dupl = cap.dupl.clone().expect("a duplication to lose");
         cap.duplication_lost(dupl, windows::core::Error::from_hresult(code))
+    }
+
+    /// With the mouse pointer drawn on it the last picture is kept, and without it only what was
+    /// made of it.
+    #[test]
+    fn what_was_there_can_be_forgotten() {
+        for cursor in [true, false] {
+            let Some((_turn, _gpu, mut cap)) = real_capture(cursor) else { return };
+            assert!(poll_until(&mut cap, |_, picture| picture.is_some()), "no picture");
+            // The time alone says which of the next ones count.
+            cap.count_from_now();
+            assert!(cap.acquire_latest_picture().expect("acquire").is_some(), "it was still good");
+            let (before, mut from, mut to) = (cap.frame_serial(), 0, 0);
+            unsafe { QueryPerformanceCounter(&mut from) }.unwrap();
+            cap.forget_what_was();
+            unsafe { QueryPerformanceCounter(&mut to) }.unwrap();
+            assert!((from..=to).contains(&cap.counts_from), "too many of them count, or too few");
+            // Something new can have come in this very moment.
+            let next = cap.acquire_latest_picture().expect("acquire");
+            assert!(next.is_none() || cap.frame_serial() > before, "the one from before");
+        }
+    }
+
+    #[test]
+    fn where_the_pointer_is_stands_until_there_is_news_of_it() {
+        let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
+        for (told_at, is_visible, is_apart) in
+            [(5, true, true), (0, false, true), (6, false, false), (0, true, false)]
+        {
+            let mut news =
+                DXGI_OUTDUPL_FRAME_INFO { LastMouseUpdateTime: told_at, ..Default::default() };
+            news.PointerPosition.Visible = is_visible.into();
+            cap.take_note_of_the_pointer(&news);
+            assert_eq!(cap.pointer_is_apart(), is_apart, "{told_at}");
+        }
     }
 
     #[test]
@@ -930,11 +1267,11 @@ mod tests {
             assert!(cap.dupl.is_some(), "not replaced: {:?}", cap.no_picture_reason());
             // The last picture stays until the new duplication has one, also when its first
             // cannot be used.
-            let frame = cap.acquire_latest_texture().expect("acquire").expect("no gap");
-            let mut desc = Default::default();
-            unsafe { frame.GetDesc(&mut desc) };
+            let frame = cap.acquire_latest_picture().expect("acquire").expect("no gap");
+            let format = frame.texture().map(|texture| desc_of(texture).Format);
             let hdr = cap.color_epoch().is_hdr();
-            assert!(hdr || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, "{:?}", desc.Format);
+            assert!(hdr || format.map_or(true, |f| f == DXGI_FORMAT_B8G8R8A8_UNORM), "{format:?}");
+            drop(frame);
             assert!(poll_until(&mut cap, |cap, _| cap.no_picture_for().is_none()));
         }
         // One that has worked for a second begins again from the start.
@@ -954,7 +1291,7 @@ mod tests {
         assert!(poll_until(&mut cap, |cap, _| cap.outage.is_none()));
         let (started, mut pictures, mut granted) = (Instant::now(), 0, 0);
         while started.elapsed() < Duration::from_millis(700) {
-            pictures += u32::from(cap.acquire_latest_texture().expect("acquire").is_some());
+            pictures += u32::from(cap.acquire_latest_picture().expect("acquire").is_some());
             if cap.dupl.is_some() {
                 granted += 1;
                 lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
@@ -1026,7 +1363,7 @@ mod tests {
         }
         // The first picture of a duplication is new as a whole.
         assert!(times >= 1);
-        assert!(cap.last_texture.is_none(), "a picture was copied");
+        assert!(matches!(cap.desktop, Desktop::None), "a picture was handed out");
         eprintln!("most of the screen was new in {times} of 10 looks");
     }
 
@@ -1046,7 +1383,7 @@ mod tests {
         cap.monitors.iter_mut().for_each(|m| m.id.push_str(" elsewhere"));
         lose(&mut cap, DXGI_ERROR_ACCESS_LOST).expect("not a lost device");
         for _ in 0..20 {
-            assert!(cap.acquire_latest_texture().expect("acquire").is_none());
+            assert!(cap.acquire_latest_picture().expect("acquire").is_none());
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(cap.no_picture_for().unwrap() >= Duration::from_millis(100));
@@ -1095,7 +1432,8 @@ mod tests {
             let mut pipe = crate::ColorConvertPipeline::new(gpu.clone(), 1280, 720, true)
                 .expect("ColorConvertPipeline::new");
             assert!(poll_until(&mut cap, |cap, frame| {
-                frame.is_some_and(|f| pipe.convert(&f, cap.color_epoch(), true).is_ok())
+                let texture = frame.as_ref().and_then(Picture::texture);
+                texture.is_some_and(|f| pipe.convert(f, cap.color_epoch(), true).is_ok())
             }));
             assert!(pipe.take_light_sample().is_none(), "nothing has been fetched yet");
             lose(&mut cap, DXGI_ERROR_DEVICE_REMOVED).expect_err("this ends the capture");
@@ -1109,14 +1447,19 @@ mod tests {
     #[test]
     fn the_pointer_can_be_switched_while_recording() {
         let Some((_turn, _gpu, mut cap)) = real_capture(false) else { return };
+        // Before the first picture as well: how the pointer looks may have been told already.
+        cap.set_cursor(true);
+        assert!(cap.dupl.is_none(), "nobody will tell it again");
+        cap.set_cursor(false);
         assert!(poll_until(&mut cap, |_, frame| frame.is_some()), "no picture");
         cap.set_cursor(true);
         assert!(cap.cursor.is_some(), "the pointer shaders must build on real hardware");
         // Nobody moves the mouse here: the pointer has to come with the new duplication.
         let drawn = poll_until(&mut cap, |cap, frame| {
-            let desktop = cap.last_texture.as_ref().map(|tex| tex.as_raw());
-            frame.is_some_and(|frame| Some(frame.as_raw()) != desktop)
+            let desktop = copy_of(cap).map(|tex| tex.as_raw() as usize);
+            frame.is_some_and(|frame| address(&frame) != desktop)
         });
+        assert!(copy_of(&cap).is_some(), "there is nothing it could be drawn on");
         if !drawn {
             eprintln!("not checked: the pointer is hidden or not on this display");
         }
@@ -1124,8 +1467,10 @@ mod tests {
         assert!(cap.dupl.is_some());
         cap.set_cursor(false);
         let serial = cap.frame_serial();
-        let frame = cap.acquire_latest_texture().expect("acquire").expect("no gap");
-        assert_eq!(Some(frame.as_raw()), cap.last_texture.as_ref().map(|tex| tex.as_raw()));
+        let frame = cap.acquire_latest_picture().expect("acquire").expect("no gap");
+        // The copy, until the screen shows something new.
+        let desktop = copy_of(&cap).map(|tex| tex.as_raw() as usize);
+        assert!(address(&frame).is_some() && desktop.map_or(true, |d| address(&frame) == Some(d)));
         assert!(!drawn || cap.frame_serial() > serial, "a picture without the pointer is new");
     }
 

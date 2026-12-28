@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn everything_else_works_at_once() {
-        let changes: [Change; 14] = [
+        let changes: [Change; 15] = [
             |c| c.hotkeys.save_replay = "Alt+F1".into(),
             |c| c.sounds.volume = 0,
             |c| c.audio.mic_device_id = Some("{2}".into()),
@@ -306,6 +306,7 @@ mod tests {
             |c| c.video.capture_cursor = true,
             |c| c.video.monitor_id = Some("2".into()),
             |c| c.video.capture_mode = CaptureMode::DxgiMonitor,
+            |c| c.video.always_the_window = true,
             |c| c.video.allow_desktop_recording = true,
             |c| c.video.ignored_game_executables.push("a.exe".into()),
             |c| c.privacy.enabled = false,

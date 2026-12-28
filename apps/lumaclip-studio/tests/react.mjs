@@ -35,7 +35,11 @@ export const useCallback = (f, deps) => useMemo(() => f, deps);
 export const useDeferredValue = (value) => value;
 export const useId = () => "id";
 export const useSyncExternalStore = (_, get) => get();
-export const createContext = (value) => ({ value });
+export const createContext = (value) => {
+  const context = { value };
+  // Enough where only one of a kind stands on a page.
+  return Object.assign(context, { Provider: ({ value, children }) => ((context.value = value), children) });
+};
 export const useContext = ({ value }) => value;
 export const memo = (type) => type;
 export const Fragment = ({ children }) => children;

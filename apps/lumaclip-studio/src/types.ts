@@ -538,6 +538,8 @@ export interface JobInfo {
   id: string;
   kind: JobKind;
   clip_ids: string[];
+  /** Of a post: the channel it goes to. */
+  webhook_id: string | null;
   title: string;
   state: JobState;
   /** What it is doing ("Making the copy", "Sending 4 of 18 MB"). */
@@ -733,6 +735,8 @@ export interface AppConfig {
   export_choices?: OutputOptions;
   video: {
     capture_mode: CaptureMode;
+    /** Only with "wgc_game_window". See `captureOf` in utils/recording.ts. */
+    always_the_window: boolean;
     resolution: ResolutionPreset;
     fps: number;
     codec: VideoCodec;

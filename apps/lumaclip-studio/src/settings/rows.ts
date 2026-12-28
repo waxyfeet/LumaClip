@@ -323,9 +323,9 @@ export const ROWS = [
     id: "capture",
     part: "rare",
     name: "Capture",
-    words: "mode window whole screen monitor fullscreen wgc dxgi black picture",
-    fields: ["video.capture_mode"],
-    normal: "the game's own window",
+    words: "mode window whole screen monitor fullscreen wgc dxgi black picture automatic overlay pointer fps performance",
+    fields: ["video.capture_mode", "video.always_the_window"],
+    normal: "automatic",
   },
   {
     id: "ten-bit",

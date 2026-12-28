@@ -15,6 +15,7 @@ import { Looks } from "./Looks";
 import { FinishedFile, MainButton, useFinished } from "./MainButton";
 import { More } from "./More";
 import { Post } from "./Post";
+import { Replace, useUntouched } from "./Replace";
 
 /** `inert`: the recording is being replaced, and what is set here belongs to the old one. */
 export function Send({ inert }: { inert: boolean }) {
@@ -55,7 +56,7 @@ export function Send({ inert }: { inert: boolean }) {
               </MainButton>
               <div className="ed-pair">
                 <Post />
-                <More />
+                <More withReplace />
               </div>
             </>
           }
@@ -72,13 +73,20 @@ export function Send({ inert }: { inert: boolean }) {
   );
 }
 
-function Column({ children, foot }: { children: ReactNode; foot: ReactNode }) {
+interface ColumnProps {
+  children: ReactNode;
+  foot: ReactNode;
+  /** The last line: what becomes of the recording. */
+  note?: string;
+}
+
+function Column({ children, foot, note = "The recording itself is never changed." }: ColumnProps) {
   return (
     <>
       <div className="ed-scroll">{children}</div>
       <div className="ed-foot">
         {foot}
-        <p className="small soft">The recording itself is never changed.</p>
+        <p className="small soft">{note}</p>
       </div>
     </>
   );
@@ -88,8 +96,10 @@ function SaveFile({ to, children }: { to: "shorts" | "youtube" | "file"; childre
   const { clip, session } = useOpen();
   const job = useJobButton(() => fileRequest(clip, session.now, to));
   const file = useFinished(job);
+  const untouched = useUntouched();
   return (
     <Column
+      note={untouched ? "Nothing is changed yet, so nothing to replace." : "Saving a file leaves the recording as it is."}
       foot={
         <>
           {file && (
@@ -105,8 +115,8 @@ function SaveFile({ to, children }: { to: "shorts" | "youtube" | "file"; childre
           <MainButton job={job} icon="file" done="Saved">
             Save the file
           </MainButton>
-          <div className="ed-pair">
-            <span />
+          <div className="ed-pair ed-replace">
+            <Replace />
             <More />
           </div>
         </>

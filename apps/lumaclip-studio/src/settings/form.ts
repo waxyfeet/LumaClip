@@ -1,5 +1,5 @@
 // The settings as the dialog holds them: changed here first, and saved as a whole.
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getAutostart } from "../api";
 import { readConfig, saveConfigEdits, useConfig } from "../state/config";
 import { sentence } from "../state/toasts";
@@ -15,7 +15,8 @@ export interface Form {
   draft: AppConfig;
   /** The rows that are set to something else than what is saved. */
   changed: RowId[];
-  change: (edit: (draft: AppConfig) => void) => void;
+  /** `saved`: the settings as they are at that moment. */
+  change: (edit: (draft: AppConfig, saved: AppConfig) => void) => void;
   /** Something that was typed is still being looked at: Save waits for it. */
   isChecking: boolean;
   /** Why something of that did not get onto its list. */
@@ -98,19 +99,19 @@ export function useSettingsForm() {
   }, [readAutostart]);
 
   // Windows has the last word on what starts with it: the dialog shows that and not what
-  // was once written down.
+  // was once written down. At once: the end of a save must not come in between.
   const isOn = autostart?.on;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!live) return;
     const saved = isOn === undefined ? live : { ...live, start_with_windows: isOn };
     setHeld((h) => ({ saved, draft: h ? mergeSettings(h.saved, h.draft, saved) : saved }));
   }, [live, isOn]);
 
-  const change = useCallback((edit: (draft: AppConfig) => void) => {
+  const change = useCallback((edit: (draft: AppConfig, saved: AppConfig) => void) => {
     setHeld((h) => {
       if (!h) return h;
       const draft = structuredClone(h.draft);
-      edit(draft);
+      edit(draft, h.saved);
       return { ...h, draft };
     });
   }, []);
@@ -143,13 +144,22 @@ export function useSettingsForm() {
 
   const latest = useRef(held);
   latest.current = held;
-  /** Saves everything. When it fails, the dialog shows again what is really set. */
-  const save = useCallback(async () => {
-    const now = latest.current;
+  /**
+   * Saves everything, as it stands now or as it stood in `now`. When it fails, the dialog
+   * shows again what is really set.
+   */
+  const save = useCallback(async (now: Pick<Form, "saved" | "draft"> | null = latest.current) => {
     if (!now) return;
+    const { start_with_windows: on } = now.draft;
+    const isStartChanged = on !== now.saved.start_with_windows;
+    // From here on a change is one of what was just saved: it may have been put back since.
+    const isSaved = () => {
+      if (isStartChanged) setAutostart((was) => was && { ...was, on });
+      setHeld((h) => h && { ...h, saved: mergeSettings(now.saved, now.draft, h.saved) });
+    };
     try {
-      await saveConfigEdits(now.saved, withCleanPaths(now.draft));
-      if (now.draft.start_with_windows !== now.saved.start_with_windows) await readAutostart();
+      await saveConfigEdits(now.saved, withCleanPaths(now.draft), isSaved);
+      if (isStartChanged) await readAutostart();
     } catch (e) {
       await Promise.all([readConfig().catch(console.error), readAutostart()]);
       throw e;
