@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>On par with ShadowPlay — LumaClip</title>
+  <meta name="description" content="LumaClip, ShadowPlay and Steam in the same game benchmark: every run, and what the figures do not say.">
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@300;400&family=Sofia+Sans+Extra+Condensed:wght@200;400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    .runs { overflow-x: auto; }
+    .runs table { width: 100%; min-width: 660px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    .runs th, .runs td { padding: 0.75rem 0 0.75rem 1rem; text-align: right; border-top: 1px solid var(--color-rule); font-weight: 300; }
+    .runs th:first-child { text-align: left; padding-left: 0; }
+    .runs thead th { border-top: 0; color: var(--color-muted); }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="wordmark" href="./">LumaClip</a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./">Home</a>
+        <a href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>What recording costs your game.</h2>
+          <p class="lead">The next version of LumaClip is on par with ShadowPlay while the mouse pointer is on the screen. On average they are 0.3 FPS apart, and three runs of the same recorder differ by just as much.</p>
+        </div>
+
+        <figure>
+          <div class="print-frame">
+            <img src="assets/performance.png" alt="Time added to every frame in the Gears of War: E-Day benchmark: ShadowPlay 0.89 ms, the next version of LumaClip 0.99 ms, LumaClip 2.1.0 1.39 ms, Steam 1.46 ms" style="display:block;width:100%;height:auto">
+          </div>
+          <figcaption class="print-caption">
+            <span class="plate-num">Measured in one game on one PC, 28 December 2026</span>
+            <span>Shorter bars are better</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section well grained">
+      <div class="container">
+        <div class="section-head">
+          <h2>What changed.</h2>
+          <p class="lead">While any program captures a window, Windows draws the mouse pointer into the picture itself, and has to put every picture of the game together once more for that.</p>
+        </div>
+
+        <div class="sheet">
+          <div class="sheet-row">
+            <span class="small">Before</span>
+            <div>
+              <div class="sheet-value">Always the game's window</div>
+              <p class="sheet-sub">Whatever shows the pointer, such as menus and strategy games, paid for that extra work on every frame.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Now</span>
+            <div>
+              <div class="sheet-value">The cheaper of the two</div>
+              <p class="sheet-sub">While the pointer shows and only the game is on the monitor, LumaClip records the monitor instead. It changes over inside the running recording, so you still get one clip.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Also</span>
+            <div>
+              <div class="sheet-value">One copy less</div>
+              <p class="sheet-sub">LumaClip no longer copies each picture of the monitor before converting it for the encoder.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>Every run.</h2>
+          <p class="lead">The game's own benchmark, about a minute long, three runs each.</p>
+        </div>
+
+        <div class="runs" tabindex="0" role="region" aria-label="Every run">
+          <table>
+            <thead><tr><th scope="col">Average FPS</th><th scope="col">Run 1</th><th scope="col">Run 2</th><th scope="col">Run 3</th><th scope="col">Mean</th><th scope="col">FPS lost</th><th scope="col">Added per frame</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">No recorder</th><td>58.22</td><td>58.08</td><td>58.33</td><td>58.21</td><td>–</td><td>–</td></tr>
+              <tr><th scope="row">ShadowPlay</th><td>55.10</td><td>55.46</td><td>55.48</td><td>55.35</td><td>4.9%</td><td>0.89 ms</td></tr>
+              <tr><th scope="row">LumaClip, next version</th><td>54.82</td><td>55.15</td><td>55.12</td><td>55.03</td><td>5.5%</td><td>0.99 ms</td></tr>
+              <tr><th scope="row">LumaClip 2.1.0</th><td>53.89</td><td>53.70</td><td>53.97</td><td>53.85</td><td>7.5%</td><td>1.39 ms</td></tr>
+              <tr><th scope="row">Steam Game Recording</th><td>53.61</td><td>53.63</td><td>53.71</td><td>53.65</td><td>7.8%</td><td>1.46 ms</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section well grained">
+      <div class="container">
+        <div class="section-head">
+          <h2>What the figures do not say.</h2>
+          <p class="lead">They describe one case, and are no promise for every game.</p>
+        </div>
+
+        <div class="sheet">
+          <div class="sheet-row">
+            <span class="small">ShadowPlay</span>
+            <div>
+              <div class="sheet-value">On par, not ahead</div>
+              <p class="sheet-sub">ShadowPlay's average is 0.3 FPS higher. Its own runs lie 0.4 FPS apart, and LumaClip's 0.3, so three runs each cannot settle who is ahead.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Pointer hidden</span>
+            <div>
+              <div class="sheet-value">No change from 2.1.0</div>
+              <p class="sheet-sub">Many games hide the pointer while you play. LumaClip then records the window as before, at the same cost as before.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Settings</span>
+            <div>
+              <div class="sheet-value">Each recorder used its own</div>
+              <p class="sheet-sub">LumaClip recorded 1440p at 60 FPS in High quality, with a two-minute replay. ShadowPlay and Steam were not matched to that.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Order</span>
+            <div>
+              <div class="sheet-value">Not measured side by side</div>
+              <p class="sheet-sub">The next version ran in the evening, all the others earlier the same day. Nothing was measured without a recorder in the evening.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Hardware</span>
+            <div>
+              <div class="sheet-value">One PC, one game</div>
+              <p class="sheet-sub">Gears of War: E-Day in 4K and HDR with DLSS Balanced, on a GeForce RTX 4080 and a Ryzen 7 7800X3D.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <div>
+        <div class="wordmark">LumaClip</div>
+        <p class="small">The gameplay recorder built for NVIDIA RTX, on Windows 11.</p>
+      </div>
+      <div class="nav-links">
+        <a href="https://github.com/waxyfeet/LumaClip" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/waxyfeet/LumaClip/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/waxyfeet/LumaClip/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+</body>
+</html>

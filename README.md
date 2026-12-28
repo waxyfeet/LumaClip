@@ -32,6 +32,10 @@ It is a native recorder written in Rust that works on the graphics card from cap
 
 ## Light on the Game
 
+<img src="docs/assets/performance.png" alt="Time added to every frame in the Gears of War: E-Day benchmark: ShadowPlay 0.89 ms, the next version of LumaClip 0.99 ms, LumaClip 2.1.0 1.39 ms, Steam 1.46 ms" width="100%" />
+
+With the mouse pointer on the screen, the next version of LumaClip is on par with ShadowPlay in this benchmark: the difference is no larger than from one run to the next. It takes 29% less time from each frame than 2.1.0. One game, one PC: **[every run, and what the figures do not say](https://waxyfeet.github.io/LumaClip/performance.html)**.
+
 - **The encoder is a chip of its own.** With `Keep the game smooth`, the default, LumaClip leaves out the encoder features that would run on the cores your game renders with.
 - **No picture is converted twice.** A frame the game has not replaced is encoded again as it is.
 - **It sleeps until a game is open.** On the desktop it uses no GPU, encoder or disk for recording.
