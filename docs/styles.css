@@ -277,6 +277,25 @@ h3 {
   justify-items: start;
 }
 
+/* The three lines below the headline */
+.hero h1.claim {
+  font-size: clamp(3rem, 6vw, 5.5rem);
+}
+
+.hero h1.claim span {
+  display: block;
+}
+
+.claims {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: var(--space-lg) var(--gap-columns);
+}
+
+.claims-note {
+  margin-block: var(--space-lg) var(--space-xl);
+}
+
 /* Darkroom Print Frames (tidy double-hairline matte frame + edge trim to hide desktop slivers) */
 .print-frame {
   background: var(--color-paper-2);
