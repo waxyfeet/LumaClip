@@ -93,7 +93,7 @@
       <div class="container">
         <div class="section-head">
           <h2>Every run.</h2>
-          <p class="lead">The game's own benchmark, about a minute long, three runs each.</p>
+          <p class="lead">The game's own benchmark, about a minute long. More quality made no difference we could measure: LumaClip 2.2.0 stayed between 54.8 and 55.2 FPS in all seven runs.</p>
         </div>
 
         <div class="runs" tabindex="0" role="region" aria-label="Every run">
@@ -102,7 +102,9 @@
             <tbody>
               <tr><th scope="row">No recorder</th><td>58.22</td><td>58.08</td><td>58.33</td><td>58.21</td><td>–</td><td>–</td></tr>
               <tr><th scope="row">ShadowPlay</th><td>55.10</td><td>55.46</td><td>55.48</td><td>55.35</td><td>4.9%</td><td>0.89 ms</td></tr>
-              <tr><th scope="row">LumaClip 2.2.0</th><td>54.82</td><td>55.15</td><td>55.12</td><td>55.03</td><td>5.5%</td><td>0.99 ms</td></tr>
+              <tr><th scope="row">LumaClip 2.2.0, High</th><td>54.82</td><td>55.15</td><td>55.12</td><td>55.03</td><td>5.5%</td><td>0.99 ms</td></tr>
+              <tr><th scope="row">LumaClip 2.2.0, Balanced</th><td>55.14</td><td>54.96</td><td>55.10</td><td>55.07</td><td>5.4%</td><td>0.98 ms</td></tr>
+              <tr><th scope="row">LumaClip 2.2.0, sharpest</th><td>55.09</td><td>–</td><td>–</td><td>55.09</td><td>5.4%</td><td>0.97 ms</td></tr>
               <tr><th scope="row">LumaClip 2.1.0</th><td>53.89</td><td>53.70</td><td>53.97</td><td>53.85</td><td>7.5%</td><td>1.39 ms</td></tr>
               <tr><th scope="row">Steam Game Recording</th><td>53.61</td><td>53.63</td><td>53.71</td><td>53.65</td><td>7.8%</td><td>1.46 ms</td></tr>
             </tbody>
@@ -141,10 +143,17 @@
             </div>
           </div>
           <div class="sheet-row">
+            <span class="small">Quality</span>
+            <div>
+              <div class="sheet-value">The sharpest setting ran once</div>
+              <p class="sheet-sub">High aims for CQ 20 with a limit of 35 Mbps. The sharpest LumaClip can aim for is CQ 12, here with a limit of 80 Mbps. Balanced aims for CQ 26, and had the same limit of 80 Mbps here. A limit is the most a recording may take: how much these took was not measured.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
             <span class="small">Order</span>
             <div>
               <div class="sheet-value">Not measured side by side</div>
-              <p class="sheet-sub">LumaClip 2.2.0 ran in the evening, all the others earlier the same day. Nothing was measured without a recorder in the evening.</p>
+              <p class="sheet-sub">LumaClip 2.2.0 ran on High in the evening of 28 December, and with the other two settings the next morning. All the others ran earlier on 28 December. Nothing was measured without a recorder beside LumaClip 2.2.0.</p>
             </div>
           </div>
           <div class="sheet-row">
