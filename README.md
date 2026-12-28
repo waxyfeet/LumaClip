@@ -4,7 +4,9 @@
 
 # LumaClip
 
-The gameplay recorder built for NVIDIA RTX: instant replay, screenshots, a library and an editor in one Windows 11 app.
+**High-quality clips. ShadowPlay-level performance. A whole lot more built in.**
+
+The gameplay recorder built for NVIDIA RTX, in one Windows 11 app.
 
 **[Download LumaClipSetup.exe](https://github.com/waxyfeet/LumaClip/releases/latest)** &nbsp;&middot;&nbsp; **[Website](https://waxyfeet.github.io/LumaClip/)** &nbsp;&middot;&nbsp; **[Releases](https://github.com/waxyfeet/LumaClip/releases)** &nbsp;&middot;&nbsp; **[Contributing](CONTRIBUTING.md)**
 
@@ -15,6 +17,10 @@ The gameplay recorder built for NVIDIA RTX: instant replay, screenshots, a libra
 </div>
 
 ---
+
+- **Quality**: 10-bit HDR, AV1 on RTX 40 and 50 cards, and up to 70 Mbps at 1440p60.
+- **Performance**: 0.3 FPS from ShadowPlay on average in [our benchmark](https://waxyfeet.github.io/LumaClip/performance.html). Runs of the same recorder differ by as much. (One game on one PC, 1440p60 on `High`, up to 35 Mbps, mouse pointer visible.)
+- **Built in**: a library, a ten-second editor, copies that fit Discord, upright videos for Shorts and TikTok, and separate tracks for game, voice and microphone.
 
 LumaClip records your games on the video encoder of an NVIDIA RTX card. One key saves the last minutes, and everything after that is in the same app: go through the evening, cut a clip, choose what friends hear, and paste it in Discord.
 
