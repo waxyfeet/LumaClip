@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>On par with ShadowPlay — LumaClip</title>
-  <meta name="description" content="LumaClip, ShadowPlay and Steam in the same game benchmark: every run, and what the figures do not say.">
+  <meta name="description" content="LumaClip, ShadowPlay and Steam in the same game benchmark: the runs, and what the figures do not say.">
   <link rel="icon" type="image/png" href="assets/icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -34,15 +34,15 @@
       <div class="container">
         <div class="section-head">
           <h2>What recording costs your game.</h2>
-          <p class="lead">LumaClip 2.2.0 is on par with ShadowPlay while the mouse pointer is on the screen. On average they are 0.3 FPS apart, and three runs of the same recorder differ by just as much.</p>
+          <p class="lead">LumaClip 2.2.0 is on par with ShadowPlay while the mouse pointer is on the screen. On average they are 0.3 FPS apart, and runs of the same recorder differ by just as much.</p>
         </div>
 
         <figure>
           <div class="print-frame">
-            <img src="assets/performance.png" alt="Time added to every frame in the Gears of War: E-Day benchmark: ShadowPlay 0.89 ms, LumaClip 2.2.0 0.99 ms, LumaClip 2.1.0 1.39 ms, Steam 1.46 ms" style="display:block;width:100%;height:auto">
+            <img src="assets/performance.png" alt="Time added to every frame in the Gears of War: E-Day benchmark: ShadowPlay 0.89 ms, LumaClip 2.2.0 0.98 ms, LumaClip 2.1.0 1.39 ms, Steam 1.46 ms" style="display:block;width:100%;height:auto">
           </div>
           <figcaption class="print-caption">
-            <span class="plate-num">Measured in one game on one PC, 28 December 2026</span>
+            <span class="plate-num">Measured in one game on one PC, 28 and 29 December 2026</span>
             <span>Shorter bars are better</span>
           </figcaption>
         </figure>
@@ -92,19 +92,19 @@
     <section class="section">
       <div class="container">
         <div class="section-head">
-          <h2>Every run.</h2>
-          <p class="lead">The game's own benchmark, about a minute long, three runs each.</p>
+          <h2>The runs.</h2>
+          <p class="lead">The game's own benchmark, about a minute long. LumaClip 2.2.0 ran seven times, from Balanced to the sharpest quality it has, and the FPS stayed the same.</p>
         </div>
 
         <div class="runs" tabindex="0" role="region" aria-label="Every run">
           <table>
-            <thead><tr><th scope="col">Average FPS</th><th scope="col">Run 1</th><th scope="col">Run 2</th><th scope="col">Run 3</th><th scope="col">Mean</th><th scope="col">FPS lost</th><th scope="col">Added per frame</th></tr></thead>
+            <thead><tr><th scope="col">Average FPS</th><th scope="col">Runs</th><th scope="col">Lowest</th><th scope="col">Highest</th><th scope="col">Mean</th><th scope="col">FPS lost</th><th scope="col">Added per frame</th></tr></thead>
             <tbody>
-              <tr><th scope="row">No recorder</th><td>58.22</td><td>58.08</td><td>58.33</td><td>58.21</td><td>–</td><td>–</td></tr>
-              <tr><th scope="row">ShadowPlay</th><td>55.10</td><td>55.46</td><td>55.48</td><td>55.35</td><td>4.9%</td><td>0.89 ms</td></tr>
-              <tr><th scope="row">LumaClip 2.2.0</th><td>54.82</td><td>55.15</td><td>55.12</td><td>55.03</td><td>5.5%</td><td>0.99 ms</td></tr>
-              <tr><th scope="row">LumaClip 2.1.0</th><td>53.89</td><td>53.70</td><td>53.97</td><td>53.85</td><td>7.5%</td><td>1.39 ms</td></tr>
-              <tr><th scope="row">Steam Game Recording</th><td>53.61</td><td>53.63</td><td>53.71</td><td>53.65</td><td>7.8%</td><td>1.46 ms</td></tr>
+              <tr><th scope="row">No recorder</th><td>3</td><td>58.08</td><td>58.33</td><td>58.21</td><td>–</td><td>–</td></tr>
+              <tr><th scope="row">ShadowPlay</th><td>3</td><td>55.10</td><td>55.48</td><td>55.35</td><td>4.9%</td><td>0.89 ms</td></tr>
+              <tr><th scope="row">LumaClip 2.2.0</th><td>7</td><td>54.82</td><td>55.15</td><td>55.05</td><td>5.4%</td><td>0.98 ms</td></tr>
+              <tr><th scope="row">LumaClip 2.1.0</th><td>3</td><td>53.70</td><td>53.97</td><td>53.85</td><td>7.5%</td><td>1.39 ms</td></tr>
+              <tr><th scope="row">Steam Game Recording</th><td>3</td><td>53.61</td><td>53.71</td><td>53.65</td><td>7.8%</td><td>1.46 ms</td></tr>
             </tbody>
           </table>
         </div>
@@ -123,7 +123,7 @@
             <span class="small">ShadowPlay</span>
             <div>
               <div class="sheet-value">On par, not ahead</div>
-              <p class="sheet-sub">ShadowPlay's average is 0.3 FPS higher. Its own runs lie 0.4 FPS apart, and LumaClip's 0.3, so three runs each cannot settle who is ahead.</p>
+              <p class="sheet-sub">ShadowPlay's average is 0.3 FPS higher. Its own runs lie 0.4 FPS apart, and LumaClip's 0.3, so these runs cannot settle who is ahead.</p>
             </div>
           </div>
           <div class="sheet-row">
@@ -137,14 +137,21 @@
             <span class="small">Settings</span>
             <div>
               <div class="sheet-value">Each recorder used its own</div>
-              <p class="sheet-sub">LumaClip recorded 1440p at 60 FPS in High quality, with a two-minute replay. ShadowPlay and Steam were not matched to that.</p>
+              <p class="sheet-sub">LumaClip recorded 1440p at 60 FPS with a two-minute replay, 2.1.0 on High and 2.2.0 on three settings. ShadowPlay and Steam were not matched to that.</p>
+            </div>
+          </div>
+          <div class="sheet-row">
+            <span class="small">Quality</span>
+            <div>
+              <div class="sheet-value">One average for three settings</div>
+              <p class="sheet-sub">The average of 2.2.0 takes in High (CQ 20, at most 35 Mbps: 54.82, 55.15 and 55.12 FPS), Balanced (CQ 26, at most 80 Mbps here: 55.14, 54.96 and 55.10) and the sharpest setting (CQ 12, at most 80 Mbps: 55.09, one run). How much of those limits the recordings took was not measured.</p>
             </div>
           </div>
           <div class="sheet-row">
             <span class="small">Order</span>
             <div>
               <div class="sheet-value">Not measured side by side</div>
-              <p class="sheet-sub">LumaClip 2.2.0 ran in the evening, all the others earlier the same day. Nothing was measured without a recorder in the evening.</p>
+              <p class="sheet-sub">LumaClip 2.2.0 ran on High in the evening of 28 December, and with the other two settings the next morning. All the others ran earlier on 28 December. Nothing was measured without a recorder beside LumaClip 2.2.0.</p>
             </div>
           </div>
           <div class="sheet-row">
