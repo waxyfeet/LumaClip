@@ -65,6 +65,9 @@
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
+.ed-pair.ed-replace {
+  grid-template-columns: 1fr auto;
+}
 
 /* What comes out. */
 .ed-result {

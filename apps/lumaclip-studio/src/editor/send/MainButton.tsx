@@ -1,7 +1,7 @@
 // The one white button of the screen, and what stands below it once a file is finished.
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { copyExportedFiles, showInFolder } from "../../api";
-import { jobIcon, jobText, type useJobButton } from "../../kit/controls";
+import { JobTrouble, jobIcon, jobText, type useJobButton } from "../../kit/controls";
 import { Icon, type IconName } from "../../kit/icons";
 import { toast, toastError } from "../../state/toasts";
 import type { JobResult } from "../../types";
@@ -29,7 +29,8 @@ export function MainButton({ job: { phase, job, run }, icon, done, keys, disable
         disabled={disabled}
         aria-busy={phase === "working"}
         style={{ "--fill": `${(phase === "working" ? (job?.progress ?? 0) : 0) * 100}%` } as React.CSSProperties}
-        onClick={() => void run()}
+        // The second half of a double click was not meant for what the button says by then.
+        onClick={(e) => e.detail < 2 && void run()}
       >
         <Icon name={jobIcon({ phase, job }, icon)} />
         {text ?? children}
@@ -39,7 +40,7 @@ export function MainButton({ job: { phase, job, run }, icon, done, keys, disable
       <span className="unseen" role="status">
         {phase === "working" ? job?.stage : phase === "idle" ? "" : text}
       </span>
-      {phase === "failed" && <p className="bad small selectable">{job?.error}</p>}
+      <JobTrouble phase={phase} job={job} />
     </>
   );
 }

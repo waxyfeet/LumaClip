@@ -15,7 +15,14 @@ use std::path::Path;
 
 /// More than any recording has. A damaged index must not make LumaClip ask for all memory.
 const MAX_INDEX_BYTES: u64 = 512 << 20;
-const MAX_FRAMES: usize = 50_000_000;
+/// In all tracks together. A day at 240 pictures a second with two sound tracks has fewer.
+const MAX_FRAMES: usize = 30_000_000;
+
+/// Sound that is not compressed has an entry for each of its 48,000 moments a second. As many
+/// as play for this long are read as one packet, about like those of other formats.
+const PACKET_SECS: f64 = 0.02;
+/// Nothing else has entries that are this short.
+const MOMENT_SECS: f64 = 0.001;
 
 /// Moments from the window are whole milliseconds: a picture that appears at 1016.67 ms is
 /// the one that is meant by 1016.
@@ -146,14 +153,17 @@ impl Track {
             }
             let windows = (length.round() as usize).max(1);
             let window_secs = length / windows as f64;
-            let mut bytes = vec![0u64; windows];
+            // One window at a time, as the frames come in order: a damaged index can say that
+            // the clip lasts for years.
+            let (mut window, mut bytes) = (0, 0u64);
             for frame in self.between(start, end) {
-                let window = ((frame.at - start).max(0.0) / window_secs) as usize;
-                bytes[window.min(windows - 1)] += frame.bytes as u64;
+                let its = (((frame.at - start).max(0.0) / window_secs) as usize).min(windows - 1);
+                if its != window {
+                    (window, bytes) = (its, 0);
+                }
+                bytes += frame.bytes as u64;
+                busiest = busiest.max(bytes as f64 * 8.0 / window_secs / 1000.0);
                 counted += 1;
-            }
-            for window_bytes in bytes {
-                busiest = busiest.max(window_bytes as f64 * 8.0 / window_secs / 1000.0);
             }
         }
         (counted >= 2 && busiest > 0.0).then_some(busiest.round() as u32)
@@ -184,16 +194,17 @@ impl Mp4Index {
         let mut audio = Vec::new();
         let mut other_tracks = 0;
         let mut bytes_needed = 0;
+        let mut room = MAX_FRAMES;
         for (_, trak) in boxes(moov).filter(|(name, _)| *name == b"trak") {
             let kind = child(child(trak, b"mdia")?, b"hdlr")?.get(8..12);
             match kind {
                 Some(b"vide") if video.is_none() => {
-                    let (track, end) = parse_track(trak, movie_timescale)?;
+                    let (track, end) = parse_track(trak, movie_timescale, &mut room)?;
                     video = Some(track);
                     bytes_needed = end.max(bytes_needed);
                 }
                 Some(b"soun") => {
-                    let (track, end) = parse_track(trak, movie_timescale)?;
+                    let (track, end) = parse_track(trak, movie_timescale, &mut room)?;
                     audio.push(track);
                     bytes_needed = end.max(bytes_needed);
                 }
@@ -255,7 +266,7 @@ fn picture_ends_at(moov: &[u8], secs: f64) -> Result<Vec<(usize, u32)>> {
 fn read_moov(file: &mut File, path: &Path) -> Result<(u64, Vec<u8>)> {
     let file_len = file.metadata()?.len();
     let mut at = 0u64;
-    while at + 8 <= file_len {
+    while at.saturating_add(8) <= file_len {
         let mut head = [0u8; 16];
         file.seek(SeekFrom::Start(at))?;
         file.read_exact(&mut head[..8])?;
@@ -282,39 +293,93 @@ fn read_moov(file: &mut File, path: &Path) -> Result<(u64, Vec<u8>)> {
     bail!("{} has no complete index", path.display())
 }
 
-/// One track, and how long the file has to be for its last frame to be there.
-fn parse_track(trak: &[u8], movie_timescale: u32) -> Result<(Track, u64)> {
+/// How large the entries of a track are, one after the other in the file: all the same, or as
+/// they are listed.
+struct Sizes<'a> {
+    count: usize,
+    /// 0: they are listed.
+    same: u32,
+    listed: &'a [u8],
+}
+
+impl<'a> Sizes<'a> {
+    fn read(stsz: &'a [u8]) -> Result<Self> {
+        let (same, count) = (u32_at(stsz, 4)?, u32_at(stsz, 8)? as usize);
+        let listed: &[u8] = match same {
+            0 => stsz.get(12..12 + count * 4).context("sizes missing")?,
+            _ => &[],
+        };
+        Ok(Self { count, same, listed })
+    }
+
+    /// What `count` entries take up from this one on. `None`: there are not so many.
+    fn bytes(&self, from: usize, count: usize) -> Option<u64> {
+        let to = from + count;
+        if to > self.count {
+            return None;
+        }
+        Some(match self.same {
+            0 => {
+                let sizes = self.listed[from * 4..to * 4].chunks_exact(4);
+                sizes.map(|size| u32::from_be_bytes(size.try_into().unwrap()) as u64).sum()
+            }
+            same => same as u64 * count as u64,
+        })
+    }
+
+    /// How many entries that last `secs` each are read as one frame.
+    fn together(&self, secs: f64) -> usize {
+        if self.same != 0 && secs < MOMENT_SECS { (PACKET_SECS / secs) as usize } else { 1 }
+    }
+}
+
+/// One track, and how long the file has to be for its last frame to be there. `room`: how many
+/// frames the tracks that are still to be read may have.
+fn parse_track(trak: &[u8], movie_timescale: u32, room: &mut usize) -> Result<(Track, u64)> {
     let mdia = child(trak, b"mdia")?;
     let mdhd = child(mdia, b"mdhd")?;
     let timescale = u32_at(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 })?.max(1) as f64;
     let stbl = child(child(mdia, b"minf")?, b"stbl")?;
     let format = child(stbl, b"stsd")?.get(12..16).context("no format")?.try_into()?;
 
-    let stsz = child(stbl, b"stsz")?;
-    let (one_size, count) = (u32_at(stsz, 4)?, u32_at(stsz, 8)? as usize);
-    if count > MAX_FRAMES {
-        bail!("{count} frames");
-    }
-    let sizes: Vec<u32> = if one_size != 0 {
-        vec![one_size; count]
-    } else {
-        let listed = stsz.get(12..12 + count * 4).context("sizes missing")?;
-        listed.chunks_exact(4).map(|size| u32::from_be_bytes(size.try_into().unwrap())).collect()
-    };
-
-    let mut frames: Vec<Frame> = Vec::with_capacity(count);
-    let mut time = 0u64;
+    let sizes = Sizes::read(child(stbl, b"stsz")?)?;
     let times: Vec<[u32; 2]> = table(child(stbl, b"stts")?)?.collect();
     let beginning = Beginning::of(&times, timescale);
-    'times: for [run, step] in times {
-        for _ in 0..run {
-            let Some(&bytes) = sizes.get(frames.len()) else { break 'times };
-            frames.push(Frame { at: time as f64, secs: step as f64 / timescale, bytes, key: false });
-            time += step as u64;
-        }
+    let together = |step: u32| sizes.together(step as f64 / timescale);
+    // Counted before there is room made for them: what a damaged file says may be anything.
+    let (mut left, mut count) = (sizes.count, 0);
+    for &[run, step] in &times {
+        let run = left.min(run as usize);
+        left -= run;
+        count += run.div_ceil(together(step));
     }
-    if frames.len() != count {
+    if left > 0 {
         bail!("times missing");
+    }
+    *room = room.checked_sub(count).with_context(|| format!("{count} frames"))?;
+    let (from, hidden, plays) = edit_list(trak, movie_timescale)?;
+    // One more, for a packet that is divided where the track starts to play.
+    let mut frames: Vec<Frame> = Vec::with_capacity(count + 1);
+    let (mut time, mut read) = (0u64, 0);
+    for [run, step] in times {
+        let end = sizes.count.min(read + run as usize);
+        while read < end {
+            let mut n = together(step).min(end - read);
+            // Where the track starts to play a packet starts as well.
+            let before = ((hidden - time as f64) / step as f64).ceil() as usize;
+            if (1..n).contains(&before) {
+                n = before;
+            }
+            let bytes = sizes.bytes(read, n).context("sizes missing")?;
+            frames.push(Frame {
+                at: time as f64,
+                secs: n as f64 * step as f64 / timescale,
+                bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+                key: false,
+            });
+            time += n as u64 * step as u64;
+            read += n;
+        }
     }
     if let Ok(ctts) = child(stbl, b"ctts") {
         let mut shifted = frames.iter_mut();
@@ -336,7 +401,6 @@ fn parse_track(trak: &[u8], movie_timescale: u32) -> Result<(Track, u64)> {
         Err(_) => frames.iter_mut().for_each(|frame| frame.key = true),
     }
 
-    let (from, hidden, plays) = edit_list(trak, movie_timescale)?;
     for frame in &mut frames {
         frame.at = (frame.at - hidden) / timescale + from;
     }
@@ -372,7 +436,7 @@ fn edit_list(trak: &[u8], movie_timescale: u32) -> Result<(f64, f64, f64)> {
 }
 
 /// Where the last byte of the track lies in the file.
-fn data_end(stbl: &[u8], sizes: &[u32]) -> Result<u64> {
+fn data_end(stbl: &[u8], sizes: &Sizes) -> Result<u64> {
     let chunks: Vec<u64> = match child(stbl, b"co64") {
         Ok(co64) => table::<2>(co64)?.map(|[high, low]| (high as u64) << 32 | low as u64).collect(),
         Err(_) => table::<1>(child(stbl, b"stco")?)?.map(|[at]| at as u64).collect(),
@@ -385,11 +449,12 @@ fn data_end(stbl: &[u8], sizes: &[u32]) -> Result<u64> {
         while let Some([_, frames, _]) = runs.next_if(|run| run[0] <= number) {
             per_chunk = frames as usize;
         }
-        let inside = sizes.get(next..next + per_chunk).context("places missing")?;
-        end = end.max(at + inside.iter().map(|&size| size as u64).sum::<u64>());
+        let inside = sizes.bytes(next, per_chunk).context("places missing")?;
+        // Beyond the end of every file, for a place that cannot be.
+        end = end.max(at.saturating_add(inside));
         next += per_chunk;
     }
-    if next != sizes.len() {
+    if next != sizes.count {
         bail!("places missing");
     }
     Ok(end)
@@ -586,6 +651,92 @@ pub(crate) mod tests {
             lies[count..count + 4].copy_from_slice(&u32::MAX.to_be_bytes());
             assert!(Mp4Index::parse(&lies).is_err(), "{}", String::from_utf8_lossy(name));
         }
+    }
+
+    /// Sound that is not compressed: `count` moments of `bytes` each, all in one place that
+    /// starts at byte 100. `edits` as in [`trak`].
+    fn plain_sound(count: u32, ticks: u32, bytes: u32, edits: &[(u32, i32)]) -> Vec<u8> {
+        let stbl = [
+            mp4_box(b"stsd", &[&numbers(&[0, 1, 16])[..], b"ipcm", &[0; 8]].concat()),
+            counted(b"stts", 1, &[count, ticks]),
+            mp4_box(b"stsz", &numbers(&[0, bytes, count])),
+            counted(b"stsc", 1, &[1, count, 1]),
+            counted(b"stco", 1, &[100]),
+        ]
+        .concat();
+        let mdia = [
+            mp4_box(b"mdhd", &numbers(&[0, 0, 0, 48_000, 0, 0])),
+            mp4_box(b"hdlr", &[&numbers(&[0, 0]), &b"soun"[..], &[0; 13]].concat()),
+            mp4_box(b"minf", &mp4_box(b"stbl", &stbl)),
+        ]
+        .concat();
+        let elst: Vec<u32> =
+            edits.iter().flat_map(|&(ticks, start)| [ticks, start as u32, 0x1_0000]).collect();
+        let edts = mp4_box(b"edts", &counted(b"elst", edits.len(), &elst));
+        mp4_box(b"trak", &[edts, mp4_box(b"mdia", &mdia)].concat())
+    }
+
+    #[test]
+    fn sound_without_compression_is_read_in_packets() {
+        let with = |sound: Vec<u8>| {
+            let picture = trak(b"vide", 1000, &[(20, 5), (20, 6)], None, &[]);
+            Mp4Index::parse(&moov(&[picture, sound]))
+        };
+        // An hour: 172.8 million moments of two channels with 16 bits.
+        let index = with(plain_sound(48_000 * 3600, 1, 4, &[])).unwrap();
+        let sound = &index.audio[0];
+        assert_eq!(sound.shown().len(), 180_000);
+        assert!((sound.ends_at() - 3600.0).abs() < 1e-6);
+        assert_eq!(sound.shown()[1], Frame { at: 0.02, secs: 0.02, bytes: 960 * 4, key: true });
+        assert_eq!(index.bytes_needed, 100 + 48_000 * 3600 * 4);
+
+        // It waits for 40 ms and then plays from the middle of a packet, for 50 ms.
+        let index = with(plain_sound(4801, 1, 4, &[(40, -1), (50, 1440)])).unwrap();
+        let sound = &index.audio[0];
+        assert_eq!(times(&sound.frames), [10, 30, 40, 60, 80, 100]);
+        assert_eq!(times(sound.shown()), [40, 60, 80]);
+        assert_eq!(sound.frames.iter().map(|f| f.bytes).sum::<u32>(), 4801 * 4);
+        assert!((sound.starts_at() - 0.04).abs() < 1e-9 && (sound.ends_at() - 0.09).abs() < 1e-9);
+
+        // It starts between two moments: the later one is the first that is heard.
+        let index = with(plain_sound(4800, 2, 4, &[(50, 1441)])).unwrap();
+        assert!((index.audio[0].starts_at() - 1.0 / 48_000.0).abs() < 1e-9);
+
+        // Packets that happen to be of one size are left as they are.
+        let index = with(plain_sound(50, 1024, 300, &[])).unwrap();
+        assert_eq!(index.audio[0].shown().len(), 50);
+        // Few bytes can claim a great many of them.
+        assert!(with(plain_sound(u32::MAX, 1024, 300, &[])).is_err());
+    }
+
+    #[test]
+    fn what_a_damaged_index_claims_takes_no_memory() {
+        // The picture waits for 32 years before it starts.
+        let frames = [(20, 1000); 100];
+        let long = Mp4Index::parse(&moov(&[trak(b"vide", 1000, &frames, None, &[(u32::MAX, -1); 240])])).unwrap();
+        let end = long.ends_at();
+        assert!(end > 1e9, "{end}");
+        let kbps = long.video.busiest_second_kbps(&[(0.0, end)]).unwrap();
+        assert!((200..=400).contains(&kbps), "{kbps}");
+
+        // A place that lies beyond all numbers is one that the file does not reach.
+        let co64 = [counted(b"co64", 1, &[u32::MAX, u32::MAX - 99]), counted(b"stsc", 1, &[1, 1, 1])].concat();
+        assert_eq!(data_end(&co64, &Sizes { count: 1, same: 1000, listed: &[] }).unwrap(), u64::MAX);
+
+        // One frame too many in all tracks together: refused before there is room made for them.
+        let sound = plain_sound(MAX_FRAMES as u32 - 99, 1024, 300, &[]);
+        let read = Mp4Index::parse(&moov(&[trak(b"vide", 1000, &frames, None, &[]), sound]));
+        let refused = read.err().expect("30 million frames fit, and one more does not");
+        assert!(refused.to_string().ends_with(" frames"), "{refused}");
+    }
+
+    #[test]
+    fn a_box_that_claims_to_reach_beyond_all_numbers_is_the_last_one() {
+        let path = std::env::temp_dir().join(format!("lumaclip_index_{}.mp4", std::process::id()));
+        std::fs::write(&path, [&numbers(&[1])[..], b"free", &[0xff; 8], &[0; 8]].concat()).unwrap();
+        let read = Mp4Index::read(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(format!("{:#}", read.unwrap_err()).contains("has no complete index"));
     }
 
     #[test]

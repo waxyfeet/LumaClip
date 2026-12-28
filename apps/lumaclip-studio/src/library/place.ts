@@ -18,12 +18,18 @@ import {
   type Step,
 } from "./shelf";
 
-export interface Place {
+/** What is looked for. */
+export interface Filter {
   query: string;
   /** Only this game. */
   game: string | null;
   /** Only clips with a star. */
   starred: boolean;
+  /** Only clips, or only screenshots. */
+  kind: "all" | "clip" | "screenshot";
+}
+
+export interface Place extends Filter {
   /** Ids of the clips that are selected. */
   picked: ReadonlySet<string>;
   /** The clips of the pile that is open. */
@@ -39,11 +45,10 @@ export interface Place {
 }
 
 const NONE: ReadonlySet<string> = new Set();
+const EVERYTHING: Filter = { query: "", game: null, starred: false, kind: "all" };
 
 export const place = createStore<Place>({
-  query: "",
-  game: null,
-  starred: false,
+  ...EVERYTHING,
   picked: NONE,
   pile: null,
   allShots: NONE,
@@ -77,9 +82,9 @@ export const blocks = createStore<ReadonlySet<string>>(new Set());
 /** Evenings that are in sight right now. */
 export const inSight = createStore<ReadonlySet<string>>(new Set());
 
-export const isFiltered = ({ query, game, starred }: Pick<Place, "query" | "game" | "starred">) =>
-  query.trim() !== "" || game !== null || starred;
-export const showAll = () => move({ query: "", game: null, starred: false });
+export const isFiltered = ({ query, game, starred, kind }: Filter) =>
+  query.trim() !== "" || game !== null || starred || kind !== "all";
+export const showAll = () => move(EVERYTHING);
 
 export const cardOf = (key: string) => document.querySelector<HTMLElement>(`[data-card="${CSS.escape(key)}"]`);
 /** Nothing has the keyboard: what had it left the page, or the user clicked beside the cards. */
@@ -118,9 +123,16 @@ export function showCard(key: string) {
   else fetchCard(key)?.scrollIntoView({ block: "center" });
 }
 
-/** An arrow key: from the card with the keyboard, else from the one that had it last. */
-export const step = (to: Step) =>
-  goTo(stepFrom(memory.rows, focusedCard() ?? place.get().current ?? "", to));
+/**
+ * An arrow key: from the card with the keyboard, else from the one that had it last. Where
+ * there are only screenshots it leads to them, and their own arrow keys go on from there.
+ */
+export function step(to: Step) {
+  const key = stepFrom(memory.rows, focusedCard() ?? place.get().current ?? "", to);
+  if (key) return goTo(key);
+  const shots = document.querySelectorAll<HTMLElement>("[data-shot]");
+  shots[to === "last" ? shots.length - 1 : 0]?.focus();
+}
 
 /** From the screenshots of an evening: up to its last cards, or down to those of the next one. */
 export function leaveShots(evening: string, down: boolean, column: number) {

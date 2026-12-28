@@ -1,9 +1,9 @@
-import { pictureOf, useLibrary } from "../state/library";
-import type { ClipRecord } from "../types";
+import { pictureOf, smallScreenshot, useLibrary } from "../state/library";
+import type { ClipRecord, Screenshot } from "../types";
 
-/** A clip's picture as small as a line of text; an even surface when there is none. */
-export function SmallPicture({ clip }: { clip: ClipRecord | null }) {
-  const address = useLibrary((l) => (clip ? pictureOf(clip, l) : null));
+/** The picture of a clip, else of a screenshot, as small as a line of text; an even surface when there is none. */
+export function SmallPicture({ clip, shot }: { clip: ClipRecord | null; shot?: Screenshot | null }) {
+  const address = useLibrary((l) => (clip ? pictureOf(clip, l) : shot ? smallScreenshot(shot.id, l) : null));
   return (
     <span className="lib-small">
       {address && (

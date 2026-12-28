@@ -1,6 +1,6 @@
 // The first start, on one page: what LumaClip will do, in sentences that can be changed,
 // and the proof that it does.
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { markOnboardingCompleted } from "../api";
 import { Lamp } from "../kit/Lamp";
 import { useKeys } from "../kit/keys";
@@ -17,7 +17,7 @@ import { sentence, toastError } from "../state/toasts";
 import { showStart } from "../state/view";
 import type { RecorderHealth } from "../types";
 import { chosenScreen } from "../utils/recording";
-import { waitsForNextGame } from "../utils/settings";
+import { mergeSettings, waitsForNextGame } from "../utils/settings";
 import { Choices } from "./Choices";
 import { NoCard, NoFfmpeg, foundText, useFfmpeg } from "./Missing";
 import { Proof, type Waiting } from "./Proof";
@@ -31,43 +31,89 @@ const isStillOn = ({ game }: Waiting, health: RecorderHealth): boolean =>
 
 /**
  * Every change counts at once: what is tried below is what is set. Gives back why one did
- * not, and what has to wait for the next game. `anew` lets the recorder begin again.
+ * not, and what has to wait for the next game; `settled` waits until nothing of this is
+ * under way. `anew` lets the recorder begin again.
  */
-export function useSavedAtOnce(form: Form | null, save: () => Promise<void>, anew: () => Promise<void>) {
+export function useSavedAtOnce(form: Form | null, save: (form: Form) => Promise<void>, anew: () => Promise<void>) {
   const [refused, setRefused] = useState<string | null>(null);
   const [waiting, setWaiting] = useState<Waiting | null>(null);
-  const running = useRef<Promise<void>>(Promise.resolve());
-  const tried = useRef("");
   // The next game, also the same one started again, is recorded with what is set now.
   const isOver = useStore(telemetry, (t) => waiting !== null && !!t && !isStillOn(waiting, t.health));
   useEffect(() => {
     if (isOver) setWaiting(null);
   }, [isOver]);
+
+  const newest = useRef(form);
+  newest.current = form;
+  // Saved is one after the other. What is changed during that comes in the next round.
+  const isSaving = useRef(false);
+  const [round, setRound] = useState(0);
+  const tried = useRef("");
+  /** The next round is of changes from before `refused` was said: it does not take it back. */
+  const isFromBefore = useRef(false);
+  const running = useRef<Promise<unknown>>(Promise.resolve());
+  const wantSettled = useRef<(() => void)[]>([]);
   useEffect(() => {
-    if (!form || form.changed.length === 0) return;
-    const { saved, draft, change } = form;
-    const wanted = JSON.stringify(draft);
-    if (tried.current === wanted) return;
+    if (isSaving.current) return;
+    const wanted = form && form.changed.length > 0 ? JSON.stringify(form.draft) : "";
+    // The same once more: it is saved, and Windows or the program has set it otherwise.
+    const isNew = wanted !== "" && wanted !== tried.current;
     tried.current = wanted;
-    const isForNextGame = waitsForNextGame(saved, draft);
-    const putBack = () => change((d) => Object.assign(d, structuredClone(saved)));
-    const saveIt = async () => {
+    const staysRefused = isFromBefore.current;
+    isFromBefore.current = false;
+    if (!form || !isNew) {
+      wantSettled.current.splice(0).forEach((go) => go());
+      return;
+    }
+    const { saved, draft, change } = form;
+    // Only what this round wanted: what was changed since then is still to be saved.
+    const putBack = () => change((d, now) => Object.assign(d, mergeSettings(draft, d, now)));
+    const saveIt = async (): Promise<boolean> => {
       try {
-        if (!(await agreesToLimit(form))) return putBack();
-        await save();
-        setRefused(null);
-        if (!isForNextGame) return;
-        const health = telemetry.get()?.health;
-        if (!health || !mayNotStartAgain(health)) return await anew();
-        setWaiting((was) => (was && isStillOn(was, health) ? was : { game: health.game, before: saved }));
+        const agrees = await agreesToLimit(form, () => newest.current?.draft ?? draft);
+        if (agrees) {
+          await save(form);
+          if (!staysRefused) setRefused(null);
+          return true;
+        }
+        // Null: another limit is wanted by now, or none. The next round is about that.
+        if (agrees === null) tried.current = "";
+        else {
+          // Asked was only about these two: what else was changed is still to be saved.
+          change((d, now) => {
+            const { max_unstarred_storage_gb, clips_dir } = mergeSettings(draft, d, now).buffer;
+            Object.assign(d.buffer, { max_unstarred_storage_gb, clips_dir });
+          });
+        }
       } catch (e) {
+        isFromBefore.current = true;
         setRefused(sentence(e));
+        // Somebody waits for the end of this to leave the page: it will not be read there.
+        if (wantSettled.current.length > 0) toastError("A change could not be made", e);
         putBack();
+      } finally {
+        isSaving.current = false;
+        setRound((n) => n + 1);
       }
+      return false;
     };
-    running.current = saveIt().finally(() => (tried.current = ""));
-  }, [form, save, anew]);
-  return { refused, waiting, running };
+    const saveAndTell = async () => {
+      if (!(await saveIt()) || !waitsForNextGame(saved, draft)) return;
+      const health = telemetry.get()?.health;
+      if (!health || !mayNotStartAgain(health)) return anew();
+      setWaiting((was) => (was && isStillOn(was, health) ? was : { game: health.game, before: saved }));
+    };
+    isSaving.current = true;
+    running.current = Promise.all([running.current, saveAndTell()]).catch(console.error);
+  }, [form, round, save, anew]);
+  const settled = useCallback(async () => {
+    await new Promise<void>((go) => {
+      wantSettled.current.push(go);
+      setRound((n) => n + 1);
+    });
+    await running.current;
+  }, []);
+  return { refused, waiting, settled };
 }
 
 export function FirstStart() {
@@ -85,7 +131,7 @@ export function FirstStart() {
     await startRecorderAgain();
     await ask();
   });
-  const { refused, waiting, running } = useSavedAtOnce(form, save, anew.current);
+  const { refused, waiting, settled } = useSavedAtOnce(form, save, anew.current);
   const ffmpeg = useFfmpeg(form?.saved.ffmpeg_path ?? null);
   const room = form?.saved.buffer;
   const outlook = useOutlook(room?.max_unstarred_storage_gb ?? 0, room?.clips_dir ?? "");
@@ -94,13 +140,19 @@ export function FirstStart() {
   // before stays: they have opened this page again.
   const codec = form?.saved.onboarding_completed ? undefined : form?.draft.video.codec;
   const change = form?.change;
+  // Once: when it cannot be saved, it is back as it was.
+  const isCodecSet = useRef(false);
   useEffect(() => {
-    if (!card || card.supports_av1_10bit || !card.supports_hevc_10bit || codec !== "av110_bit") return;
+    if (isCodecSet.current || !card || card.supports_av1_10bit || !card.supports_hevc_10bit || codec !== "av110_bit") return;
+    isCodecSet.current = true;
     change?.((d) => (d.video.codec = "hevc10_bit"));
   }, [card, codec, change]);
 
+  /** From here on the page takes no changes: they would come too late to be saved, or told. */
+  const [isLeaving, setLeaving] = useState(false);
   const leave = async () => {
-    await running.current;
+    setLeaving(true);
+    await settled();
     await proof.clearUp().catch((e) => toastError("The clip of the test is still in your Library", e));
     try {
       await markOnboardingCompleted();
@@ -147,7 +199,7 @@ export function FirstStart() {
   });
   return (
     <FormProvider value={form}>
-      <div className="fs">
+      <div className="fs" inert={isLeaving}>
         <header className="top">
           <Status />
           <p className="grow cut soft">{card && ffmpeg && foundText(card, screens, ffmpeg.found)}</p>

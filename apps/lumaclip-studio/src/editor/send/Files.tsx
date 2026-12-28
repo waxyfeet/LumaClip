@@ -20,7 +20,7 @@ import { clock, fineClock, formatBytes } from "../../utils/format";
 import { pictureSize } from "../../utils/jobs";
 import { ENCODED_AGAIN, encodesAgain, keptBeforeStart } from "../losses";
 import { useOpen } from "../open";
-import { makeTall } from "./destination";
+import { makeTall, type Destination } from "./destination";
 
 const USUAL: OutputOptions = { quality: "balanced", codec: "auto", max_height: null, max_fps: null };
 const AS_RECORDED: OutputOptions = { ...USUAL, quality: "best" };
@@ -35,6 +35,16 @@ export function fileRequest(clip: ClipRecord, edit: ClipEdit, to: "shorts" | "yo
   const output =
     to === "shorts" ? forPhones(cut.height > cut.width) : kept ? AS_RECORDED : choicesFor(clip, edit);
   return { kind: "save_file" as const, clip_id: clip.id, edit, output, keep_hdr: kept };
+}
+
+/** The file gets another picture than the recording keeps when it is replaced. */
+export function isOtherPicture(clip: ClipRecord, edit: ClipEdit, to: Destination): boolean {
+  if (to === "discord") return false;
+  const { keep_hdr, output } = fileRequest(clip, edit, to);
+  const { quality, codec, max_height, max_fps } = USUAL;
+  const isUsual =
+    output.quality === quality && output.codec === codec && output.max_height === max_height && output.max_fps === max_fps;
+  return !keep_hdr && (clip.is_hdr || !isUsual);
 }
 
 /** The remembered choices, without limits that this picture is below anyway. */

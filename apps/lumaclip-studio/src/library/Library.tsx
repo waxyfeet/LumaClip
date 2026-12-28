@@ -4,7 +4,7 @@ import { JobsButton, LampButton, SaveButton, SettingsButton } from "../kit/TopBa
 import { library, readUnsaved, refreshOnReturn, useLibrary } from "../state/library";
 import { besideName, eveningName, eveningOf } from "../utils/evenings";
 import { Bar } from "./Bar";
-import { NoClips, NoMatch, Reading } from "./Empty";
+import { NoClips, NoMatch, NoShots, Reading } from "./Empty";
 import { Evening } from "./Evening";
 import { Find } from "./Find";
 import { KeysDialog } from "./KeysDialog";
@@ -28,14 +28,16 @@ export function Library() {
   const now = new Date(useMinute() * 60_000);
   const today = eveningOf(now);
   const shown = useShelves(today);
-  const { shelves, query, game, starred } = shown;
+  const { shelves, query, game, starred, kind } = shown;
   const grid = useGrid(list);
   const pile = usePlace((p) => p.pile);
   const picking = usePlace((p) => p.picked.size > 0);
   const loaded = useLibrary((l) => l.loaded);
   const noClips = useLibrary((l) => l.clips.length === 0);
-  const isEmpty = useLibrary((l) => l.clips.length + l.screenshots.length === 0);
-  const whole = !isFiltered(shown);
+  const noShots = useLibrary((l) => l.screenshots.length === 0);
+  const shotsLoaded = useLibrary((l) => l.shotsLoaded);
+  /** All clips are shown, with or without the screenshots. */
+  const whole = kind !== "screenshot" && !isFiltered({ ...shown, kind: "all" });
   const main = mainOf(shelves);
   const columns = grid?.columns ?? 0;
 
@@ -43,9 +45,10 @@ export function Library() {
   useVisible();
   useComeBack(list, columns > 0);
   useStanding(list, shown, columns, pile);
-  // The filter of a game whose last clip has gone would show nothing for ever.
+  // The filter of a game of which everything has gone would show nothing for ever.
   useEffect(() => {
-    if (game && loaded && !library.get().clips.some((c) => c.game_name === game)) move({ game: null });
+    const { clips, screenshots } = library.get();
+    if (game && loaded && ![...clips, ...screenshots].some((c) => c.game_name === game)) move({ game: null });
   }, [game, loaded, shelves]);
 
   return (
@@ -67,12 +70,14 @@ export function Library() {
         >
           <Lines />
           {!loaded ? (
-            <Reading />
+            <Reading what="clips" />
           ) : shelves.length === 0 ? (
-            isEmpty ? (
+            noShots && kind === "screenshot" ? (
+              shotsLoaded ? <NoShots /> : <Reading what="screenshots" />
+            ) : noClips && (noShots || kind === "clip") ? (
               <NoClips />
             ) : (
-              <NoMatch query={query} game={game} starred={starred} />
+              <NoMatch query={query} game={game} starred={starred} kind={kind} />
             )
           ) : (
             grid &&
@@ -123,11 +128,11 @@ function useVisible() {
  */
 function useStanding(
   list: React.RefObject<HTMLElement | null>,
-  { shelves, query, game, starred }: Shown,
+  { shelves, query, game, starred, kind }: Shown,
   columns: number,
   pile: readonly string[] | null
 ) {
-  const filter = JSON.stringify([query, game, starred]);
+  const filter = JSON.stringify([query, game, starred, kind]);
   const last = useRef(filter);
   useLayoutEffect(() => {
     if (columns === 0) return;
@@ -138,7 +143,7 @@ function useStanding(
       last.current = filter;
       const { before } = memory;
       const now = place.get().current;
-      if (isFiltered({ query, game, starred })) {
+      if (isFiltered({ query, game, starred, kind })) {
         list.current.scrollTop = 0;
         memory.before = { scroll: before?.scroll ?? scroll, current: before ? before.current : current, then: now };
       } else if (before) {
@@ -150,7 +155,7 @@ function useStanding(
       }
     }
     look();
-  }, [list, shelves, filter, columns, pile, query, game, starred]);
+  }, [list, shelves, filter, columns, pile, query, game, starred, kind]);
 }
 
 /** Back from a clip the Library stands as it was left, with the keyboard at the same card. */

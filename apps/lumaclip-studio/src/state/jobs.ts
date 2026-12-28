@@ -154,5 +154,9 @@ const sameClips = (job: JobInfo, ids: readonly string[]) =>
 export const copyUnderWay = (all: readonly JobInfo[], clipIds: readonly string[]): JobInfo | undefined =>
   all.filter((j) => j.kind === "copy_for_discord" && isUnderWay(j) && sameClips(j, clipIds)).at(-1);
 
+/** The newest post of this clip in this channel that is under way, or may have arrived. */
+export const openPost = (all: readonly JobInfo[], clipId: string, channelId: string): JobInfo | undefined =>
+  all.filter((j) => j.webhook_id === channelId && j.clip_ids.includes(clipId) && (isUnderWay(j) || j.unsure)).at(-1);
+
 export const useJob = (id: string | null): JobInfo | null =>
   useStore(jobs, (all) => all.find((j) => j.id === id) ?? null);

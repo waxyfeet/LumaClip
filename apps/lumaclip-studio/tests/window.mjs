@@ -96,6 +96,8 @@ export function openPage() {
       body,
       activeElement: body,
       hidden: false,
+      hasFocus: () => true,
+      querySelectorAll: () => [],
       querySelector: (what) => cards.get(/^\[data-card="(.+)"\]$/.exec(what)?.[1]) ?? null,
       addEventListener() {},
       removeEventListener() {},
