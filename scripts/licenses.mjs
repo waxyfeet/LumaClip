@@ -25,19 +25,24 @@ const SAME_TEXT_AS = {
 };
 
 /** Whether a licence expression ("MIT OR Apache-2.0", in old packages "MIT/Apache-2.0") can
- * be met with these licences only. */
+ * be met with these licences only. One that cannot be read to its end is for a person. */
 export function isMet(expression, allowed) {
   const tokens = expression.replaceAll('/', ' OR ').match(/[()]|[^\s()]+/g) ?? [];
+  let isReadable = true;
   const next = (word) => tokens[0] === word && Boolean(tokens.shift());
+  const name = () => {
+    const word = tokens.shift() ?? '';
+    if (/^([()]|AND|OR|WITH)?$/.test(word)) isReadable = false;
+    return word;
+  };
   const one = () => {
     if (next('(')) {
       const met = either();
-      next(')');
+      if (!next(')')) isReadable = false;
       return met;
     }
-    let name = tokens.shift() ?? '';
-    if (next('WITH')) name += ` WITH ${tokens.shift()}`;
-    return allowed.includes(name);
+    const licence = name();
+    return allowed.includes(next('WITH') ? `${licence} WITH ${name()}` : licence);
   };
   const all = () => {
     let met = one();
@@ -49,7 +54,7 @@ export function isMet(expression, allowed) {
     while (next('OR')) met = all() || met;
     return met;
   };
-  return either();
+  return either() && isReadable && tokens.length === 0;
 }
 
 /** The packages from elsewhere whose code is in a program: what `name` needs to run, without
