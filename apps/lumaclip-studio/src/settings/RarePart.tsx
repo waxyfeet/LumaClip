@@ -5,12 +5,15 @@ import { useHardware } from "../state/config";
 import { sentence } from "../state/toasts";
 import type { FfmpegStatus } from "../types";
 import {
+  CAPTURES,
   SOUND_KBPS,
+  captureOf,
   chosenScreen,
   encoderModeOf,
   replayFileBytes,
   replayMemoryBytes,
   roughSize,
+  setCapture,
   soundKbps,
 } from "../utils/recording";
 import { exeEntryFileName as fileName, normalizeExeEntry } from "../utils/settings";
@@ -24,6 +27,7 @@ export function RarePart({ onShowStart }: { onShowStart: () => void }) {
   const { card } = useHardware();
   const { video } = draft;
   const isSharp = encoderModeOf(video) === "quality";
+  const capture = captureOf(video);
   const [tenBit, setTenBit] = useField((c) => c.video.ten_bit_sdr, (d, on: boolean) => (d.video.ten_bit_sdr = on));
   const [two, setTwo] = useField(
     (c) => c.video.dual_nvenc_split_frame,
@@ -47,22 +51,12 @@ export function RarePart({ onShowStart }: { onShowStart: () => void }) {
     <Part id="rare">
       <FormatRow />
       <ReplayPlaceRow />
-      <Row
-        id="capture"
-        note={
-          video.capture_mode === "dxgi_monitor"
-            ? "Records everything on the screen, messages that pop up too"
-            : "Records only the game, whatever lies beside it or on top of it"
-        }
-      >
+      <Row id="capture" note={CAPTURES.find((c) => c.capture === capture)?.meaning}>
         <Choice
           label="Capture"
-          value={video.capture_mode}
-          onChange={(mode) => change((d) => (d.video.capture_mode = mode))}
-          options={[
-            { value: "wgc_game_window", name: "The game's own window", note: "Nothing else is ever in the picture" },
-            { value: "dxgi_monitor", name: "The whole screen", note: "For a game that stays black in your clips" },
-          ]}
+          value={capture}
+          onChange={(chosen) => change((d) => setCapture(d.video, chosen))}
+          options={CAPTURES.map(({ capture: value, name, note }) => ({ value, name, note }))}
         />
       </Row>
       <Row id="ten-bit">

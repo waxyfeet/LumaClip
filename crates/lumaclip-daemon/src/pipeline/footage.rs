@@ -519,6 +519,8 @@ pub(super) struct Reel {
     /// When the last picture ended. `None`: nothing is being recorded.
     ended_us: Option<i64>,
     sound_from_us: i64,
+    /// Of pieces that have lost all their pictures; it goes with the next one.
+    heard: Vec<StoredAudioPacket>,
 }
 
 impl Reel {
@@ -531,6 +533,7 @@ impl Reel {
             is_watched: false,
             ended_us: None,
             sound_from_us: 0,
+            heard: Vec::new(),
         }
     }
 
@@ -548,9 +551,12 @@ impl Reel {
     pub(super) fn add(&mut self, picture: StoredVideoPacket, begin: impl FnOnce() -> GopChunk) {
         if self.ended_us.is_none() {
             self.sound_from_us = picture.pts_us - SOUND_BEFORE_US;
+            self.heard.clear();
         }
         self.ended_us = Some(picture.pts_us + picture.duration_us.max(0));
-        self.open.get_or_insert_with(begin).video_packets.push(picture);
+        let piece = self.open.get_or_insert_with(begin);
+        piece.audio_packets.append(&mut self.heard);
+        piece.video_packets.push(picture);
     }
 
     /// To be called after the first picture: sound from before it belongs to nothing.
@@ -648,6 +654,42 @@ impl Reel {
         while let Some(piece) = self.held.pieces.pop_front() {
             self.store.take(piece);
         }
+    }
+
+    /// From this time on a whole monitor is recorded. What came before did not need a look, so the
+    /// last one can be long ago.
+    pub(super) fn watch_from(&mut self, at_us: i64) {
+        self.is_watched = true;
+        self.held.clean_until_us = at_us - 1;
+    }
+
+    /// Whether everything that was recorded until now may be kept, as far as is known.
+    pub(super) fn is_all_clean(&self) -> bool {
+        let last = self.open.as_ref().or(self.held.pieces.back());
+        let last = last.and_then(|piece| piece.video_packets.last());
+        last.map_or(true, |picture| self.is_clean(picture.pts_us))
+    }
+
+    /// Something else has come up on the monitor since the last clean look: the pictures from
+    /// after that one go. Unlike [`Self::keep_only_clean`] this is no break. The next picture
+    /// comes in a moment, from elsewhere, and what is heard and marked until then is kept.
+    pub(super) fn go_on_from_the_last_clean(&mut self, light: HdrLightStats) {
+        self.end_piece(light, Next::Pictures);
+        let clean_until_us = self.held.clean_until_us;
+        self.ended_us = self.ended_us.map(|ended_us| ended_us.min(clean_until_us));
+        let mut marks = Vec::new();
+        for mut piece in std::mem::take(&mut self.held.pieces) {
+            piece.video_packets.retain(|p| p.pts_us <= clean_until_us);
+            if let Some(last) = piece.video_packets.last() {
+                piece.end_pts_us = piece.end_pts_us.min(last.pts_us + last.duration_us.max(1));
+                self.store.take(piece);
+            } else {
+                self.heard.append(&mut piece.audio_packets);
+                marks.append(&mut piece.markers);
+            }
+        }
+        marks.append(&mut self.marks);
+        self.marks = marks;
     }
 
     /// Lets go of everything that is not in the store yet.
@@ -983,6 +1025,100 @@ mod tests {
             kept(&mut reel),
             [(0, 1000, vec![900, 1010], vec![500]), (1000, 2000, vec![990], vec![1020])]
         );
+        reel.store.close();
+    }
+
+    #[test]
+    fn going_back_to_the_window_costs_pictures_but_no_sound_and_no_mark() {
+        let mut reel = reel(true);
+        shoot(&mut reel, 0, 1000);
+        hear(&mut reel, &[100, 650, 900]);
+        mark(&mut reel, &[300, 800]);
+        reel.found_clean(500_000);
+        assert!(!reel.is_all_clean());
+        reel.go_on_from_the_last_clean(HdrLightStats::default());
+        assert!(!reel.waits() && reel.is_all_clean());
+        assert_eq!((reel.pictures(), reel.ended_us()), (0, Some(500_000)));
+        reel.is_watched = false;
+        shoot(&mut reel, 1200, 1300);
+        hear(&mut reel, &[1000, 1250]);
+        end(&mut reel, Next::PictureAt(1_300_000));
+
+        // The clean look was in the piece before, so this one loses every picture.
+        reel.watch_from(1_300_000);
+        shoot(&mut reel, 1300, 2000);
+        end(&mut reel, Next::PictureAt(2_000_000));
+        shoot(&mut reel, 2000, 2200);
+        hear(&mut reel, &[2010, 2190]);
+        mark(&mut reel, &[2100]);
+        reel.found_clean(1_950_000);
+        reel.go_on_from_the_last_clean(HdrLightStats::default());
+        reel.is_watched = false;
+        mark(&mut reel, &[2300]);
+        shoot(&mut reel, 2400, 2500);
+        hear(&mut reel, &[2290]);
+        end(&mut reel, Next::PictureAt(2_500_000));
+        assert_eq!(
+            kept(&mut reel),
+            [
+                (0, 600, vec![100, 650, 900], vec![300, 800]),
+                (1200, 1300, vec![1000, 1250], vec![]),
+                (1300, 2000, vec![], vec![]),
+                (2400, 2500, vec![2010, 2190, 2290], vec![2100, 2300]),
+            ]
+        );
+        reel.store.close();
+    }
+
+    #[test]
+    fn what_was_heard_before_a_break_is_not_heard_after_it() {
+        let mut reel = reel(true);
+        // Nothing of it was ever looked at.
+        shoot(&mut reel, 100, 1000);
+        hear(&mut reel, &[900]);
+        reel.go_on_from_the_last_clean(HdrLightStats::default());
+        // The window cannot be had either.
+        end(&mut reel, Next::Nothing);
+        reel.is_watched = false;
+        shoot(&mut reel, 1500, 1600);
+        end(&mut reel, Next::Nothing);
+        assert_eq!(kept(&mut reel), [(1500, 1600, vec![], vec![])]);
+        reel.store.close();
+    }
+
+    /// While the window is recorded a look is only told when something has changed.
+    #[test]
+    fn a_first_look_at_the_monitor_that_finds_something_costs_pictures_and_nothing_else() {
+        let mut reel = reel(false);
+        shoot(&mut reel, 0, 9000);
+        end(&mut reel, Next::PictureAt(9_000_000));
+        reel.watch_from(9_000_000);
+        shoot(&mut reel, 9000, 9100);
+        hear(&mut reel, &[9050]);
+        reel.go_on_from_the_last_clean(HdrLightStats::default());
+        assert_eq!(reel.ended_us(), Some(8_999_999), "nobody has to wonder about a break");
+        reel.is_watched = false;
+        shoot(&mut reel, 9200, 9300);
+        end(&mut reel, Next::Nothing);
+        assert_eq!(
+            kept(&mut reel),
+            [(0, 9000, vec![], vec![]), (9200, 9300, vec![9050], vec![])]
+        );
+        reel.store.close();
+    }
+
+    /// A look from the time of the window did not ask what else is on the monitor.
+    #[test]
+    fn a_look_from_before_the_monitor_was_recorded_says_nothing_about_it() {
+        let mut reel = reel(false);
+        reel.found_clean(1_050_000);
+        reel.watch_from(1_000_000);
+        assert!(reel.is_clean(999_999) && !reel.is_clean(1_000_000));
+        shoot(&mut reel, 1000, 1100);
+        end(&mut reel, Next::Pictures);
+        assert!(reel.waits() && !reel.is_all_clean());
+        reel.found_clean(1_100_000);
+        assert!(!reel.waits() && reel.is_all_clean());
         reel.store.close();
     }
 

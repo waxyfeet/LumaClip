@@ -79,6 +79,39 @@ export const ENCODER_MODES: readonly { mode: EncoderMode; name: string; meaning:
 export const encoderModeOf = (video: { encoder_mode?: string | null }): EncoderMode =>
   video.encoder_mode === "quality" ? "quality" : "performance";
 
+export type Capture = "automatic" | "window" | "screen";
+
+/** Where the picture of a game comes from, the normal way first. */
+export const CAPTURES: readonly { capture: Capture; name: string; note: string; meaning: string }[] = [
+  {
+    capture: "automatic",
+    name: "Automatic",
+    note: "The game's window, or the screen while that costs the game less",
+    meaning: "Costs the game least. While the mouse pointer shows, an overlay like Discord's can be in the picture",
+  },
+  {
+    capture: "window",
+    name: "The game's own window",
+    note: "Nothing else is ever in the picture",
+    meaning: "Records only the game, whatever lies beside it or on top of it",
+  },
+  {
+    capture: "screen",
+    name: "The whole screen",
+    note: "For a game that stays black in your clips",
+    meaning: "Records everything on the screen, messages that pop up too",
+  },
+];
+
+/** The settings say it in two fields: an older LumaClip knows only the first of them. */
+export const captureOf = (video: Pick<Video, "capture_mode" | "always_the_window">): Capture =>
+  video.capture_mode === "dxgi_monitor" ? "screen" : video.always_the_window ? "window" : "automatic";
+
+export function setCapture(video: Pick<Video, "capture_mode" | "always_the_window">, capture: Capture) {
+  video.capture_mode = capture === "screen" ? "dxgi_monitor" : "wgc_game_window";
+  video.always_the_window = capture === "window";
+}
+
 /** The screen the settings mean; the main one while the chosen one is not connected. */
 export function chosenScreen(
   video: Pick<Video, "monitor_id" | "monitor_index">,

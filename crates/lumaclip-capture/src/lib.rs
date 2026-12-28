@@ -11,7 +11,7 @@ pub use display::{
     list_monitors, probe_system_hardware, query_monitor_color_epoch, resolve_monitor, DisplayInfo,
     HardwareCapabilities, MonitorCapabilityInfo, MonitorEntry, NvidiaAdapterInfo,
 };
-pub use dxgi_capture::{DxgiOutputCapturer, NoPicture};
+pub use dxgi_capture::{DxgiOutputCapturer, NoPicture, Picture};
 pub use frame_grab::PendingFrameGrab;
 pub use gpu_pipeline::{ColorConvertPipeline, ConvertedSurface, GpuDeviceContext};
 pub use light_meter::LightSample;

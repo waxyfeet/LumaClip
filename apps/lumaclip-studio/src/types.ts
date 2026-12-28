@@ -735,6 +735,8 @@ export interface AppConfig {
   export_choices?: OutputOptions;
   video: {
     capture_mode: CaptureMode;
+    /** Only with "wgc_game_window". See `captureOf` in utils/recording.ts. */
+    always_the_window: boolean;
     resolution: ResolutionPreset;
     fps: number;
     codec: VideoCodec;
