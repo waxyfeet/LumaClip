@@ -1,7 +1,7 @@
 //! The jobs that write a clip to the disk: a file for elsewhere, a clip of its own, the
 //! edited version in the place of the recording, the same recording in less room.
 
-use super::desk::{colour_note, make_folder, no_place, Asked, Desk};
+use super::desk::{colour_note, make_folder, no_place, Asked, Desk, CPU_TONEMAP_NOTE};
 use super::files::{remove, replace, NotReplaced, Unfinished};
 use super::part::{name_of, picture_of, stamp_of, why};
 use super::queue::{Failure, Running, Work};
@@ -15,11 +15,16 @@ use crate::commands::exports::{
 use crate::commands::library::drop_editor_cache;
 use anyhow::Context;
 use lumaclip_core::chrono::Utc;
-use lumaclip_core::{resolve_storage_layout, ClipOrigin, ClipOverwriteUpdate, ClipRecord};
+use lumaclip_core::{
+    resolve_storage_layout, ClipCatalog, ClipOrigin, ClipOverwriteUpdate, ClipRecord, HdrLightStats,
+    HighlightMarker, MarkerKind, PerSecondNitSample,
+};
 use lumaclip_export::shrink::{ShrinkRequest, ShrinkStrength};
+use lumaclip_export::stitch::{StitchInput, StitchRequest, StitchResult, StitchTier};
 use lumaclip_export::{ExportMode, ExportRequest, ExportResult, OutputOptions};
 use serde_json::json;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -372,5 +377,363 @@ fn size_in_words(bytes: u64) -> String {
     match bytes as f64 {
         size if size >= 1024.0 * MB => format!("{:.2} GB", size / (1024.0 * MB)),
         size => format!("{:.1} MB", size / MB),
+    }
+}
+
+pub(crate) struct StitchClips {
+    pub(crate) desk: Arc<Desk>,
+    pub(crate) clip_ids: Vec<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) allow_convert: bool,
+    pub(crate) delete_originals: bool,
+}
+
+fn is_non_video_extension(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "jxr"
+                | "bmp"
+                | "gif"
+                | "svg"
+                | "wav"
+                | "mp3"
+                | "flac"
+                | "ogg"
+                | "m4a"
+                | "txt"
+                | "json"
+                | "toml"
+        )
+    })
+}
+
+/// Majority `(game_name, game_exe)` across `sources`, tie-breaking by newest `happened_at()`.
+fn primary_game<'a>(sources: &'a [ClipRecord]) -> (&'a str, &'a str) {
+    let mut counts: Vec<(&'a str, &'a str, usize, lumaclip_core::chrono::DateTime<Utc>)> = Vec::new();
+    for clip in sources {
+        let key = clip.game_name.as_str();
+        let at = clip.happened_at();
+        if let Some(entry) = counts.iter_mut().find(|(g, _, _, _)| g.eq_ignore_ascii_case(key)) {
+            entry.2 += 1;
+            if at > entry.3 {
+                entry.3 = at;
+            }
+        } else {
+            counts.push((key, clip.game_exe.as_str(), 1, at));
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, _, count, latest)| (*count, *latest))
+        .map(|(name, exe, _, _)| (name, exe))
+        .unwrap_or(("", ""))
+}
+
+fn stitched_markers_and_nits(
+    sources: &[ClipRecord],
+    done: &StitchResult,
+) -> (Vec<HighlightMarker>, Vec<PerSecondNitSample>) {
+    let mut markers = Vec::new();
+    let mut nit_timeline: Vec<PerSecondNitSample> = Vec::new();
+    let mut offset_ms: u64 = 0;
+
+    for (idx, src) in sources.iter().enumerate() {
+        let seg_ms = done.input_durations_ms.get(idx).copied().unwrap_or(src.duration_ms);
+        if idx > 0 {
+            let label = if src.has_own_name() && !src.title.trim().is_empty() {
+                format!("Clip {} — {}", idx + 1, src.title.trim())
+            } else {
+                format!("Clip {}", idx + 1)
+            };
+            markers.push(HighlightMarker {
+                id: Uuid::new_v4().to_string(),
+                timestamp_ms: offset_ms.min(done.duration_ms),
+                kind: MarkerKind::StitchJoin,
+                label: Some(label),
+            });
+        }
+        for m in &src.markers {
+            let local_ms = m.timestamp_ms.min(seg_ms);
+            markers.push(HighlightMarker {
+                id: Uuid::new_v4().to_string(),
+                timestamp_ms: offset_ms.saturating_add(local_ms).min(done.duration_ms),
+                kind: m.kind,
+                label: m.label.clone(),
+            });
+        }
+        if done.is_hdr && src.is_hdr {
+            let offset_secs = ((offset_ms + 500) / 1000) as u32;
+            for sample in &src.nit_timeline {
+                let sec_offset = offset_secs.saturating_add(sample.sec_offset);
+                if nit_timeline.last().is_some_and(|prev| prev.sec_offset >= sec_offset) {
+                    continue;
+                }
+                nit_timeline.push(PerSecondNitSample { sec_offset, ..*sample });
+            }
+        }
+        offset_ms = offset_ms.saturating_add(seg_ms);
+    }
+    markers.sort_by_key(|m| m.timestamp_ms);
+    (markers, nit_timeline)
+}
+
+fn stitch_notes(done: &StitchResult) -> Vec<String> {
+    let mut notes = Vec::new();
+    match done.tier {
+        StitchTier::LosslessCopy => {}
+        StitchTier::LosslessVideoAudioPad => {
+            notes.push("Video stayed lossless; missing audio lanes were padded with silence.".into());
+        }
+        StitchTier::ConvertLcd => {
+            notes.push("Converted all clips to match the lowest common format.".into());
+        }
+    }
+    if done.tonemap_cpu_fallback {
+        notes.push(CPU_TONEMAP_NOTE.into());
+    }
+    notes
+}
+
+struct OriginalsCleanup {
+    recycled: u32,
+    deleted_for_good: u32,
+    failed: u32,
+    notes: Vec<String>,
+}
+
+/// Strictly post-commit deletion of stitched source clips (no 10s Undo timer, no TidyReceipt).
+/// Opens its own catalog connection so slow Recycle Bin shell calls never block `desk.db`.
+fn remove_originals_post_commit(desk: &Desk, sources: &[ClipRecord]) -> OriginalsCleanup {
+    let mut recycled: u32 = 0;
+    let mut deleted_for_good: u32 = 0;
+    let mut failed: u32 = 0;
+    let mut first_err: Option<String> = None;
+    let now = Utc::now();
+
+    let catalog = match ClipCatalog::open(&desk.paths.db_file) {
+        Ok(cat) => cat,
+        Err(e) => {
+            tracing::warn!("Could not open catalog to remove stitched originals: {e:#}");
+            return OriginalsCleanup {
+                recycled: 0,
+                deleted_for_good: 0,
+                failed: sources.len() as u32,
+                notes: vec![format!(
+                    "{} of {} original clips could not be deleted: The Library did not answer.",
+                    sources.len(),
+                    sources.len()
+                )],
+            };
+        }
+    };
+
+    for src in sources {
+        let mut remove = |path: &Path| desk.outside.remove_original_file(path);
+        match catalog.delete_clip_immediately(&src.id, now, &mut remove) {
+            Ok(Some(true)) => {
+                recycled += 1;
+                drop_editor_cache(&desk.paths, &src.id);
+            }
+            Ok(Some(false)) => {
+                deleted_for_good += 1;
+                drop_editor_cache(&desk.paths, &src.id);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(clip_id = %src.id, "Could not delete stitched original: {e:#}");
+                failed += 1;
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    let mut notes = Vec::new();
+    match (recycled, deleted_for_good) {
+        (1, 0) => notes.push("1 original moved to Recycle Bin.".into()),
+        (r, 0) if r > 1 => notes.push(format!("{r} originals moved to Recycle Bin.")),
+        (0, 1) => notes.push("1 original deleted for good.".into()),
+        (0, d) if d > 1 => notes.push(format!("{d} originals deleted for good.")),
+        (r, d) if r > 0 && d > 0 => {
+            notes.push(format!("{r} moved to Recycle Bin, {d} deleted for good."));
+        }
+        _ => {}
+    }
+    if failed > 0 {
+        let reason = first_err.unwrap_or_else(|| "Windows could not remove the file.".into());
+        notes.push(format!(
+            "{failed} of {} original clips could not be deleted: {reason}",
+            sources.len()
+        ));
+    }
+
+    OriginalsCleanup { recycled, deleted_for_good, failed, notes }
+}
+
+impl Work for StitchClips {
+    fn run(&mut self, on: &Running) -> Result<JobResult, Failure> {
+        let desk = &self.desk;
+        if self.clip_ids.len() < 2 {
+            return Err(Failure::for_good("Select at least 2 clips to stitch together."));
+        }
+
+        let mut sources = Vec::with_capacity(self.clip_ids.len());
+        for id in &self.clip_ids {
+            let clip = desk.clip_as_it_is(id)?;
+            if clip.width == 0
+                || clip.height == 0
+                || clip.duration_ms == 0
+                || is_non_video_extension(&clip.file_path)
+            {
+                return Err(Failure::for_good(format!(
+                    "\"{}\" is not a valid video clip.",
+                    clip.title
+                )));
+            }
+            sources.push(clip);
+        }
+
+        let folder = resolve_storage_layout(&desk.outside.config().buffer.clips_dir).clips_dir;
+        make_folder(&folder)?;
+        let file = Unfinished::making(&folder);
+        let inputs = sources
+            .iter()
+            .map(|clip| StitchInput {
+                path: clip.file_path.clone(),
+                width: clip.width,
+                height: clip.height,
+                fps: clip.fps,
+                codec: clip.codec,
+                is_hdr: clip.is_hdr,
+                max_cll: clip.hdr_stats.max_cll,
+                tracks: clip.tracks.clone(),
+            })
+            .collect();
+        let request = StitchRequest {
+            inputs,
+            output_path: file.path().to_path_buf(),
+            allow_convert: self.allow_convert,
+            supports_av1_hw: desk.outside.has_av1(),
+            ffmpeg_override: desk.outside.config().ffmpeg_path,
+        };
+
+        on.step("Stitching clips");
+        let done = desk.outside.stitch(&request, on.cancel(), &mut |p| on.progress(p));
+        on.go_on()?;
+        let done = done.map_err(|e| {
+            if on.cancel().load(Ordering::Relaxed) {
+                return Failure::Cancelled;
+            }
+            let msg = why(&e);
+            let is_format_refusal = !self.allow_convert
+                && (msg.contains("different video formats")
+                    || msg.contains("previously trimmed losslessly"));
+            if is_format_refusal {
+                Failure::for_good(msg)
+            } else {
+                Failure::try_again(msg)
+            }
+        })?;
+
+        let newest = sources
+            .iter()
+            .max_by_key(|c| c.happened_at())
+            .expect("sources has at least 2 clips");
+        let (game_name, game_exe) = primary_game(&sources);
+        let title = match self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => custom.to_string(),
+            None => {
+                let base = if game_name.trim().is_empty() { "Clip" } else { game_name.trim() };
+                format!("{base} ({} clips)", sources.len())
+            }
+        };
+
+        let id = Uuid::new_v4().to_string();
+        let stem = sources[0]
+            .file_path
+            .file_stem()
+            .map_or_else(|| sources[0].id.clone(), |s| s.to_string_lossy().into_owned());
+        let place = file
+            .keep_as(&folder, &format!("{stem}_stitch_{}.mp4", &id[..8]))
+            .map_err(no_place)?;
+
+        let mut hdr_stats = HdrLightStats::default();
+        if done.is_hdr {
+            for src in sources.iter().filter(|c| c.is_hdr) {
+                hdr_stats.merge(src.hdr_stats);
+            }
+        }
+        let mastering_display = done
+            .is_hdr
+            .then(|| sources.iter().find(|c| c.is_hdr).and_then(|c| c.mastering_display))
+            .flatten();
+        let sdr_white_nits = done
+            .is_hdr
+            .then(|| sources.iter().find(|c| c.is_hdr).and_then(|c| c.sdr_white_nits))
+            .flatten();
+        let (markers, nit_timeline) = stitched_markers_and_nits(&sources, &done);
+
+        let new = ClipRecord {
+            id,
+            title,
+            game_name: game_name.to_string(),
+            game_exe: game_exe.to_string(),
+            file_path: place.clone(),
+            created_at: Utc::now(),
+            duration_ms: done.duration_ms,
+            width: done.width,
+            height: done.height,
+            fps: done.fps,
+            codec: done.codec,
+            is_hdr: done.is_hdr,
+            hdr_stats,
+            mastering_display,
+            file_size_bytes: done.file_size_bytes,
+            starred: sources.iter().any(|c| c.starred),
+            tracks: done.tracks.clone(),
+            markers,
+            nit_timeline,
+            recorded_at: Some(newest.happened_at()),
+            origin: ClipOrigin::Edit,
+            source_id: Some(sources[0].id.clone()),
+            moment_ms: None,
+            sdr_white_nits,
+            ..Default::default()
+        };
+
+        if let Err(why) = desk.catalogue(|db| db.insert_clip(&new)) {
+            remove(&place);
+            return Err(Failure::try_again(why));
+        }
+
+        // Committed: from here on, never fail or roll back the stitched clip.
+        desk.outside.ask_for_picture(&new.id);
+        let mut notes = stitch_notes(&done);
+        let (deleted_originals, failed_original_deletes) = if self.delete_originals {
+            on.step("Removing original clips");
+            let cleanup = remove_originals_post_commit(desk, &sources);
+            if cleanup.recycled + cleanup.deleted_for_good > 0 {
+                desk.outside.library_changed();
+            }
+            notes.extend(cleanup.notes);
+            (
+                Some(cleanup.recycled + cleanup.deleted_for_good),
+                Some(cleanup.failed),
+            )
+        } else {
+            (None, None)
+        };
+
+        Ok(JobResult {
+            deleted_originals,
+            failed_original_deletes,
+            ..result_of(new, notes)
+        })
     }
 }

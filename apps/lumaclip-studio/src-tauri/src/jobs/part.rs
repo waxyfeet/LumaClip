@@ -170,6 +170,10 @@ pub(crate) fn title_of(request: &JobRequest, clips: &[ClipRecord], channel: Opti
         JobRequest::SaveAsClip { .. } => "New clip".into(),
         JobRequest::ReplaceOriginal { .. } => "Replace the original".into(),
         JobRequest::Shrink { .. } => "Make smaller".into(),
+        JobRequest::StitchClips { title: Some(custom), .. } if !custom.trim().is_empty() => {
+            return format!("Stitch: {}", custom.trim());
+        }
+        JobRequest::StitchClips { .. } => "Stitch".into(),
     };
     let of = match clips {
         [clip] if clip.has_own_name() => clip.title.trim().to_string(),

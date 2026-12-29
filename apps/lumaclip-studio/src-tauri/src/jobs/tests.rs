@@ -6,8 +6,9 @@ use super::desk::Outside;
 use super::*;
 use crate::commands::editor::{make_of, Slow};
 use chrono::Utc;
-use lumaclip_core::{ClipsInUse, MarkerKind};
+use lumaclip_core::{ClipsInUse, HdrLightStats, MarkerKind};
 use lumaclip_export::shrink::{ShrinkRequest, ShrinkResult};
+use lumaclip_export::stitch::{StitchRequest, StitchResult, StitchTier};
 use lumaclip_export::{run_export_cancellable, CutRangeMs, ExportMode, ExportRequest};
 use lumaclip_upload::{DiscordError, Posted, Sending};
 use serde_json::json;
@@ -38,6 +39,14 @@ struct World {
     answers: Mutex<VecDeque<DiscordError>>,
     posts: Mutex<Vec<(PathBuf, String)>>,
     pictures: Mutex<Vec<String>>,
+    stitch_requests: Mutex<Vec<StitchRequest>>,
+    stitch_tier: Mutex<Option<StitchTier>>,
+    stitch_durations_ms: Mutex<Option<Vec<u64>>>,
+    stitch_error: Mutex<Option<String>>,
+    stitch_tonemap_fallback: AtomicBool,
+    removed_originals: Mutex<Vec<PathBuf>>,
+    remove_results: Mutex<VecDeque<anyhow::Result<bool>>>,
+    library_changes: AtomicU32,
 }
 
 impl World {
@@ -180,7 +189,70 @@ impl Outside for Arc<World> {
         self.pictures.lock().unwrap().push(clip_id.into());
     }
 
-    fn library_changed(&self) {}
+    fn stitch(
+        &self,
+        request: &StitchRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32),
+    ) -> anyhow::Result<StitchResult> {
+        self.stitch_requests.lock().unwrap().push(request.clone());
+        let tmp_output = request.output_path.with_extension("tmp.mp4");
+        self.begin(&tmp_output, cancel)?;
+        progress(0.5);
+        if let Some(msg) = self.stitch_error.lock().unwrap().take() {
+            let _ = std::fs::remove_file(&tmp_output);
+            return Err(anyhow::anyhow!(msg));
+        }
+        let bytes = b"stitched-mp4-data";
+        std::fs::write(&request.output_path, bytes)?;
+        let _ = std::fs::remove_file(&tmp_output);
+        let input_durations_ms = self
+            .stitch_durations_ms
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| vec![10_000; request.inputs.len()]);
+        let duration_ms: u64 = input_durations_ms.iter().sum();
+        let tier = self
+            .stitch_tier
+            .lock()
+            .unwrap()
+            .unwrap_or(StitchTier::LosslessCopy);
+        let first = &request.inputs[0];
+        Ok(StitchResult {
+            output_path: request.output_path.clone(),
+            file_size_bytes: bytes.len() as u64,
+            duration_ms,
+            width: first.width,
+            height: first.height,
+            fps: first.fps,
+            codec: first.codec,
+            is_hdr: first.is_hdr,
+            tracks: first.tracks.clone(),
+            tier,
+            input_durations_ms,
+            tonemap_cpu_fallback: self.stitch_tonemap_fallback.load(Ordering::Relaxed),
+        })
+    }
+
+    fn remove_original_file(&self, path: &Path) -> anyhow::Result<bool> {
+        self.removed_originals.lock().unwrap().push(path.to_path_buf());
+        match self.remove_results.lock().unwrap().pop_front() {
+            Some(Ok(recycled)) => {
+                std::fs::remove_file(path)?;
+                Ok(recycled)
+            }
+            Some(Err(err)) => Err(err),
+            None => {
+                std::fs::remove_file(path)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn library_changed(&self) {
+        self.library_changes.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// LumaClip with a home of its own for one test, and without a window.
@@ -1041,4 +1113,306 @@ fn a_balloon_says_how_a_job_ended() {
     for quiet in [JobState::Waiting, JobState::Running, JobState::Cancelled] {
         assert_eq!(says(&job("save_file", quiet, None, None), true), None);
     }
+    let stitch_ok = job("stitch_clips", JobState::Done, None, copied(false));
+    assert!(says(&stitch_ok, true).unwrap().starts_with("The stitched clip is in the Library"));
+    let stitch_err = job("stitch_clips", JobState::Failed, Some("Different formats."), None);
+    assert!(says(&stitch_err, false).unwrap().starts_with("The clips were not stitched"));
+}
+
+fn stitch_req(
+    clip_ids: &[&str],
+    title: Option<&str>,
+    allow_convert: bool,
+    delete_originals: bool,
+) -> JobRequest {
+    JobRequest::StitchClips {
+        clip_ids: clip_ids.iter().map(|id| id.to_string()).collect(),
+        title: title.map(str::to_string),
+        allow_convert,
+        delete_originals,
+    }
+}
+
+fn make_stitch_clip(
+    bench: &Bench,
+    id: &str,
+    title: &str,
+    secs: u64,
+    recorded_at: &str,
+    marker_ms: u64,
+    hdr: Option<(u16, u16, u16)>,
+) -> ClipRecord {
+    let file_path = bench.clips_dir().join(format!("{id}.mp4"));
+    std::fs::write(&file_path, format!("video {id}")).unwrap();
+    let picture = bench.paths.thumbnails_dir.join(format!("{id}.webp"));
+    std::fs::write(&picture, "picture").unwrap();
+    std::fs::create_dir_all(bench.paths.previews_dir.join(id)).unwrap();
+    let (is_hdr, hdr_stats, nit_timeline) = match hdr {
+        Some((cll, fall, peak)) => (
+            true,
+            HdrLightStats { max_cll: cll, max_fall: fall },
+            vec![PerSecondNitSample { sec_offset: 1, peak_nits: peak, avg_nits: fall }],
+        ),
+        None => (false, HdrLightStats::default(), Vec::new()),
+    };
+    let track = |index, name: &str| AudioTrackMeta {
+        index,
+        name: name.into(),
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let clip = ClipRecord {
+        id: id.into(),
+        title: title.into(),
+        game_name: "Hades II".into(),
+        game_exe: "Hades2.exe".into(),
+        file_size_bytes: std::fs::metadata(&file_path).unwrap().len(),
+        file_path,
+        thumbnail_path: Some(picture),
+        created_at: Utc::now(),
+        recorded_at: Some(recorded_at.parse().unwrap()),
+        duration_ms: secs * 1000,
+        width: 320,
+        height: 180,
+        fps: 30,
+        codec: ClipCodec::Av110Bit,
+        is_hdr,
+        hdr_stats,
+        starred: false,
+        tracks: vec![track(0, "Game"), track(1, "Voice chat")],
+        markers: vec![HighlightMarker {
+            id: format!("pin-{id}"),
+            timestamp_ms: marker_ms,
+            kind: MarkerKind::ManualPin,
+            label: Some(format!("Pin {id}")),
+        }],
+        nit_timeline,
+        moment_ms: None,
+        ..Default::default()
+    };
+    bench.catalogue().insert_clip(&clip).unwrap();
+    bench.read(id)
+}
+
+#[test]
+fn a_stitch_job_keeps_originals_offsets_markers_and_sorts_by_newest() {
+    let bench = Bench::new();
+    let c1 = make_stitch_clip(
+        &bench,
+        "first",
+        "Hades II — Dec 25 19:07",
+        10,
+        "2026-12-25T19:07:00Z",
+        2_000,
+        Some((700, 150, 600)),
+    );
+    // Deliberately make the middle clip the newest recorded_at to verify max selection.
+    let c2 = make_stitch_clip(
+        &bench,
+        "second",
+        "Final boss",
+        15,
+        "2026-12-25T19:10:00Z",
+        4_000,
+        Some((1_000, 220, 950)),
+    );
+    let c3 = make_stitch_clip(
+        &bench,
+        "third",
+        "Hades II — Dec 25 19:09",
+        7,
+        "2026-12-25T19:09:00Z",
+        1_500,
+        Some((850, 180, 800)),
+    );
+    *bench.world.stitch_durations_ms.lock().unwrap() = Some(vec![10_000, 15_000, 7_000]);
+
+    let done = bench.done(stitch_req(&["first", "second", "third"], None, false, false));
+    let new = done.clip.expect("stitched clip record");
+
+    assert_eq!(new.title, "Hades II (3 clips)");
+    assert_eq!(new.game_name, "Hades II");
+    assert_eq!(new.game_exe, "Hades2.exe");
+    assert_eq!(new.origin, ClipOrigin::Edit);
+    assert_eq!(new.recorded_at, c2.recorded_at);
+    assert_eq!(new.duration_ms, 32_000);
+    assert_eq!(new.file_size_bytes, std::fs::metadata(&new.file_path).unwrap().len());
+    assert!(new.file_path.file_name().unwrap().to_string_lossy().contains("_stitch_"));
+    assert_eq!(new.hdr_stats, HdrLightStats { max_cll: 1_000, max_fall: 220 });
+    assert_eq!(new.moment_ms, None);
+    assert_eq!(new.moment(), 26_500);
+    assert_eq!(done.deleted_originals, None);
+    assert_eq!(done.failed_original_deletes, None);
+    assert!(done.notes.is_empty());
+
+    let nits: Vec<u32> = new.nit_timeline.iter().map(|s| s.sec_offset).collect();
+    assert_eq!(nits, [1, 11, 26]);
+
+    let pins: Vec<(u64, &str)> = new
+        .markers
+        .iter()
+        .filter(|m| m.kind == MarkerKind::ManualPin)
+        .map(|m| (m.timestamp_ms, m.label.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        pins,
+        [(2_000, "Pin first"), (14_000, "Pin second"), (26_500, "Pin third")]
+    );
+    let joins: Vec<(u64, &str)> = new
+        .markers
+        .iter()
+        .filter(|m| m.kind == MarkerKind::StitchJoin)
+        .map(|m| (m.timestamp_ms, m.label.as_deref().unwrap()))
+        .collect();
+    assert_eq!(joins, [(10_000, "Clip 2 — Final boss"), (25_000, "Clip 3")]);
+
+    assert_eq!(*bench.world.pictures.lock().unwrap(), [new.id.clone()]);
+    assert!(bench.world.removed_originals.lock().unwrap().is_empty());
+    for src in [c1, c2, c3] {
+        assert!(src.file_path.exists());
+        assert!(bench.catalogue().get_clip(&src.id).unwrap().is_some());
+    }
+    assert!(bench.catalogue().unread_receipt().unwrap().is_none());
+}
+
+#[test]
+fn stitch_delete_originals_runs_strictly_post_commit_without_receipt() {
+    let bench = Bench::new();
+    let c1 = make_stitch_clip(&bench, "a", "One", 10, "2026-12-25T19:00:00Z", 1_000, None);
+    let c2 = make_stitch_clip(&bench, "b", "Two", 10, "2026-12-25T19:01:00Z", 1_000, None);
+
+    let world = Arc::clone(&bench.world);
+    let db_file = bench.paths.db_file.clone();
+    let (p1, p2) = (c1.file_path.clone(), c2.file_path.clone());
+    bench.world.meanwhile.lock().unwrap().replace(Box::new(move || {
+        // Before commit, nothing may have been deleted yet even with delete_originals = true.
+        assert!(world.removed_originals.lock().unwrap().is_empty());
+        assert!(p1.exists() && p2.exists());
+        let cat = ClipCatalog::open(&db_file).unwrap();
+        assert!(cat.get_clip("a").unwrap().is_some());
+        assert!(cat.get_clip("b").unwrap().is_some());
+    }));
+
+    let done = bench.done(stitch_req(&["a", "b"], Some("Combined"), false, true));
+    let new = done.clip.expect("stitched clip committed");
+    assert_eq!(new.title, "Combined");
+    assert_eq!(done.deleted_originals, Some(2));
+    assert_eq!(done.failed_original_deletes, Some(0));
+    assert_eq!(done.notes, ["2 originals moved to Recycle Bin."]);
+    assert_eq!(
+        *bench.world.removed_originals.lock().unwrap(),
+        [c1.file_path.clone(), c2.file_path.clone()]
+    );
+    assert!(new.file_path.exists());
+    assert!(!c1.file_path.exists() && !c2.file_path.exists());
+    assert!(!bench.paths.previews_dir.join("a").exists());
+    assert!(!bench.paths.previews_dir.join("b").exists());
+    assert!(bench.catalogue().get_clip("a").unwrap().is_none());
+    assert!(bench.catalogue().get_clip("b").unwrap().is_none());
+    assert!(bench.catalogue().get_clip(&new.id).unwrap().is_some());
+    assert!(bench.catalogue().unread_receipt().unwrap().is_none());
+    assert_eq!(bench.world.library_changes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn stitch_failure_or_cancel_never_deletes_originals_and_cleans_temp() {
+    let bench = Bench::new();
+    let c1 = make_stitch_clip(&bench, "a", "One", 10, "2026-12-25T19:00:00Z", 1_000, None);
+    let c2 = make_stitch_clip(&bench, "b", "Two", 10, "2026-12-25T19:01:00Z", 1_000, None);
+
+    // Format mismatch refusal cannot be retried and never deletes originals.
+    bench.world.stitch_error.lock().unwrap().replace(
+        "These clips have different video formats and cannot be stitched losslessly. Remove the flagged clip(s) or turn on \"Convert all clips to match\"."
+            .into(),
+    );
+    let failed = bench.failed(stitch_req(&["a", "b"], None, false, true));
+    assert!(!failed.can_retry);
+    assert!(failed.error.unwrap().contains("different video formats"));
+    assert!(bench.world.removed_originals.lock().unwrap().is_empty());
+    assert!(c1.file_path.exists() && c2.file_path.exists());
+    assert_eq!(names(&bench.clips_dir()), ["a.mp4", "b.mp4"]);
+
+    // Cancellation mid-stitch never deletes originals and leaves no temp files behind.
+    bench.world.is_slow.store(true, Ordering::Relaxed);
+    let id = bench.ask(stitch_req(&["a", "b"], None, false, true)).unwrap();
+    while bench.told.recv_timeout(Duration::from_secs(10)).unwrap().stage != "Stitching clips" {}
+    std::thread::sleep(Duration::from_millis(100));
+    bench.queue.cancel(&id).unwrap();
+    assert_eq!(bench.end(&id).state, JobState::Cancelled);
+    assert!(bench.world.removed_originals.lock().unwrap().is_empty());
+    assert!(c1.file_path.exists() && c2.file_path.exists());
+    assert!(bench.catalogue().get_clip("a").unwrap().is_some());
+    assert!(bench.catalogue().get_clip("b").unwrap().is_some());
+    assert_eq!(names(&bench.clips_dir()), ["a.mp4", "b.mp4"]);
+}
+
+#[test]
+fn stitch_partial_recycle_failure_keeps_committed_clip_and_reports_warning() {
+    let bench = Bench::new();
+    let c1 = make_stitch_clip(&bench, "a", "One", 10, "2026-12-25T19:00:00Z", 1_000, None);
+    let c2 = make_stitch_clip(&bench, "b", "Two", 10, "2026-12-25T19:01:00Z", 1_000, None);
+    let c3 = make_stitch_clip(&bench, "c", "Three", 10, "2026-12-25T19:02:00Z", 1_000, None);
+
+    *bench.world.remove_results.lock().unwrap() = VecDeque::from([
+        Ok(true),
+        Err(anyhow::anyhow!("another program has the file open")),
+        Ok(true),
+    ]);
+
+    let done = bench.done(stitch_req(&["a", "b", "c"], None, false, true));
+    let new = done.clip.expect("stitched clip remains committed");
+    assert_eq!(done.deleted_originals, Some(2));
+    assert_eq!(done.failed_original_deletes, Some(1));
+    assert_eq!(
+        done.notes,
+        [
+            "2 originals moved to Recycle Bin.",
+            "1 of 3 original clips could not be deleted: another program has the file open",
+        ]
+    );
+    assert!(new.file_path.exists());
+    assert!(bench.catalogue().get_clip(&new.id).unwrap().is_some());
+    assert!(!c1.file_path.exists() && bench.catalogue().get_clip("a").unwrap().is_none());
+    assert!(c2.file_path.exists() && bench.catalogue().get_clip("b").unwrap().is_some());
+    assert!(!c3.file_path.exists() && bench.catalogue().get_clip("c").unwrap().is_none());
+    assert!(bench.catalogue().unread_receipt().unwrap().is_none());
+}
+
+#[test]
+fn stitch_rejects_fewer_than_two_distinct_or_non_video_clips() {
+    let bench = Bench::new();
+    make_stitch_clip(&bench, "a", "One", 10, "2026-12-25T19:00:00Z", 1_000, None);
+    assert_eq!(
+        bench.ask(stitch_req(&["a"], None, false, false)).unwrap_err(),
+        "Select at least 2 clips to stitch together."
+    );
+    assert_eq!(
+        bench.ask(stitch_req(&["a", "a"], None, false, false)).unwrap_err(),
+        "Select at least 2 clips to stitch together."
+    );
+    assert_eq!(
+        bench.ask(stitch_req(&["a", "missing"], None, false, false)).unwrap_err(),
+        "This clip is no longer in the Library."
+    );
+
+    let bad_path = bench.clips_dir().join("not_video.png");
+    std::fs::write(&bad_path, "png bytes").unwrap();
+    bench
+        .catalogue()
+        .insert_clip(&ClipRecord {
+            id: "bad-video".into(),
+            title: "Not a video".into(),
+            file_path: bad_path,
+            file_size_bytes: 9,
+            duration_ms: 1_000,
+            width: 0,
+            height: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    let failed = bench.failed(stitch_req(&["a", "bad-video"], None, false, true));
+    assert!(!failed.can_retry);
+    assert!(failed.error.unwrap().contains("not a valid video clip"));
+    assert!(bench.world.stitch_requests.lock().unwrap().is_empty());
+    assert!(bench.world.removed_originals.lock().unwrap().is_empty());
 }

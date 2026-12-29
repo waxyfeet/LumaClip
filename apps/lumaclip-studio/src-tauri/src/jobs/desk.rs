@@ -10,6 +10,7 @@ use crate::commands::extras::{why_away, VideoFacts};
 use lumaclip_core::{is_safe_id, AppConfig, AudioTrackMeta, ClipCatalog, ClipRecord, LumaClipPaths};
 use lumaclip_daemon::RecorderHandle;
 use lumaclip_export::shrink::{run_shrink_cancellable, ShrinkRequest, ShrinkResult};
+use lumaclip_export::stitch::{run_stitch_cancellable, StitchRequest, StitchResult};
 use lumaclip_export::{
     clipboard_number, copy_files_to_clipboard_if, resolve_ffmpeg_binary, run_export_cancellable, ExportMode,
     ExportRequest, ExportResult,
@@ -39,6 +40,15 @@ pub(crate) trait Outside: Send + Sync {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(f32),
     ) -> anyhow::Result<ShrinkResult>;
+    fn stitch(
+        &self,
+        request: &StitchRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32),
+    ) -> anyhow::Result<StitchResult>;
+    /// Moves a source clip file to the Recycle Bin (or deletes it for good if its drive has no bin).
+    /// Returns `Ok(true)` if moved to the Recycle Bin, `Ok(false)` if deleted for good.
+    fn remove_original_file(&self, path: &Path) -> anyhow::Result<bool>;
     /// What is on the clipboard has another one after every change. 0: Windows does not say.
     fn clipboard_number(&self) -> u32;
     /// Puts files there if `may` agrees, which hears the number of what is there now. Gives the
@@ -92,6 +102,20 @@ impl Outside for Program {
         progress: &mut dyn FnMut(f32),
     ) -> anyhow::Result<ShrinkResult> {
         run_shrink_cancellable(request, cancel, progress)
+    }
+
+    fn stitch(
+        &self,
+        request: &StitchRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32),
+    ) -> anyhow::Result<StitchResult> {
+        run_stitch_cancellable(request, cancel, progress)
+    }
+
+    fn remove_original_file(&self, path: &Path) -> anyhow::Result<bool> {
+        let for_good = !lumaclip_daemon::recycle::has_recycle_bin(path);
+        lumaclip_daemon::recycle::remove_as_told(path, for_good)
     }
 
     fn clipboard_number(&self) -> u32 {
@@ -337,10 +361,11 @@ pub(crate) fn no_place(e: std::io::Error) -> Failure {
     Failure::try_again("Windows did not let LumaClip put the new file into its folder. Try again.")
 }
 
+/// Note for outputs whose HDR tone-mapping fell back from GPU to CPU.
+pub(crate) const CPU_TONEMAP_NOTE: &str =
+    "The graphics card could not work out the colours, so the processor did. They can look a little different.";
+
 /// What to say about a file whose HDR colours the processor had to work out.
 pub(crate) fn colour_note(done: &ExportResult) -> Option<String> {
-    done.tonemap_cpu_fallback.then(|| {
-        "The graphics card could not work out the colours, so the processor did. They can look a little different."
-            .into()
-    })
+    done.tonemap_cpu_fallback.then(|| CPU_TONEMAP_NOTE.into())
 }
