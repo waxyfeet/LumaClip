@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { pickFolder } from "../api";
 import { Switch } from "../kit/controls";
 import { keyCap } from "../kit/keys";
 import { useHardware } from "../state/config";
@@ -9,22 +10,30 @@ import {
   LENGTHS_SECS,
   MAX_CUSTOM_BITRATE_MBPS,
   MAX_CUSTOM_CQ,
+  MAX_RAM_REPLAY_SECS,
   MAX_REPLAY_DURATION_SECS,
   MIN_CUSTOM_BITRATE_MBPS,
   MIN_CUSTOM_CQ,
+  MIN_RAM_REPLAY_SECS,
   MIN_REPLAY_DURATION_SECS,
   PICTURE_SIZES,
   QUALITY_STEPS,
   bytesAtMbps,
   chosenScreen,
   encoderModeOf,
+  evaluateRamBudget,
   lengthName,
+  ramPresetOptions,
+  ramStepDownNotice,
   recordingBitrateLimitMbps,
   recordingHeight,
+  replayFileBytes,
   roughSize,
+  safeRamDurationFor,
+  switchReplayStorageMode,
 } from "../utils/recording";
 import { exeEntriesOverlap, isExePathEntry, exeEntryFileName, programName } from "../utils/settings";
-import { Choice, NumberBox, type Option } from "./controls";
+import { Choice, NumberBox, PathField, pathProblem, type Option } from "./controls";
 import { nameBefore, useScreens } from "./devices";
 import { useField, useForm } from "./form";
 import { OwnNumber } from "./OwnNumber";
@@ -42,12 +51,50 @@ export function namesOf(entries: readonly string[], atMost = 4): string {
 
 export function RecordingPart() {
   const { draft, change, autostart } = useForm();
-  const { video } = draft;
+  const { card } = useHardware();
+  const { video, buffer } = draft;
   const screens = useScreens();
   const screen = chosenScreen(video, screens ?? []);
-  const height = recordingHeight(video, screen?.height ?? null);
+  const screenHeight = screen?.height ?? null;
+  const height = recordingHeight(video, screenHeight);
+  const totalRamBytes = card?.total_ram_bytes ?? 0;
+  const onDisk = buffer.storage_mode === "disk_circular";
   const most = (secs: number, tier = video.quality_tier) =>
     roughSize(bytesAtMbps(recordingBitrateLimitMbps(video, height, tier), secs));
+
+  const rememberedDiskSecs = useRef<number | null>(null);
+  const [placeNotice, setPlaceNotice] = useState<string | null>(null);
+  const [keepReadyNotice, setKeepReadyNotice] = useState<string | null>(null);
+
+  const ramBudget = evaluateRamBudget(draft, buffer.replay_duration_secs, screenHeight, totalRamBytes);
+  const ramPresets = ramPresetOptions(draft, screenHeight, totalRamBytes);
+  const ramCustomMax = Math.min(MAX_RAM_REPLAY_SECS, ramBudget.maxSafeSecs);
+
+  const changeVideo = (mutate: (v: AppConfig["video"]) => void) => {
+    if (!onDisk) {
+      const preview = structuredClone(draft);
+      mutate(preview.video);
+      const step = safeRamDurationFor(preview, preview.buffer.replay_duration_secs, screenHeight, totalRamBytes);
+      if (step.steppedDown) {
+        setKeepReadyNotice(
+          ramStepDownNotice(
+            preview.buffer.replay_duration_secs,
+            step.secs,
+            totalRamBytes,
+            step.noneFit,
+            step.effectiveMaxSecs
+          )
+        );
+      }
+    }
+    change((d) => {
+      mutate(d.video);
+      if (d.buffer.storage_mode === "ram_only") {
+        const step = safeRamDurationFor(d, d.buffer.replay_duration_secs, screenHeight, totalRamBytes);
+        if (step.steppedDown) d.buffer.replay_duration_secs = step.secs;
+      }
+    });
+  };
 
   const [replay, setReplay] = useField((c) => c.replay_enabled, (d, on: boolean) => (d.replay_enabled = on));
   const [mode, setMode] = useField(
@@ -62,31 +109,95 @@ export function RecordingPart() {
   const always = video.forced_game_executables ?? [];
   const [isListOpen, setListOpen] = useState(false);
 
+  const keepReadyNote = onDisk
+    ? `How far back ${keyCap(draft.hotkeys.save_replay)} reaches`
+    : `How far back ${keyCap(draft.hotkeys.save_replay)} reaches. In memory, capped at 2 minutes${
+        ramBudget.effectiveMaxSecs < MAX_RAM_REPLAY_SECS
+          ? ` (${lengthName(ramBudget.effectiveMaxSecs)} for this PC's memory)`
+          : ""
+      }`;
+  const keepReadyAdvisory = !onDisk
+    ? [keepReadyNotice, !ramBudget.hardCapNotice ? ramBudget.softWarning : null].filter(Boolean).join(" ") || undefined
+    : undefined;
+
   return (
     <Part id="recording">
       <Row id="instant-replay" note={replay ? undefined : "Off: nothing is kept, and there is nothing to save after a good moment"}>
         <Switch label="Instant Replay" on={replay} onChange={setReplay} />
       </Row>
-      <Row id="keep-ready" note={`How far back ${keyCap(draft.hotkeys.save_replay)} reaches`}>
+      <Row
+        id="keep-ready"
+        note={keepReadyNote}
+        advisory={keepReadyAdvisory}
+        warning={!onDisk ? (ramBudget.hardCapNotice ?? undefined) : undefined}
+      >
         <OwnNumber
           label="Keep ready"
-          value={draft.buffer.replay_duration_secs}
-          onChange={(secs) => change((d) => (d.buffer.replay_duration_secs = secs))}
-          options={LENGTHS_SECS.map((secs) => ({ value: secs, name: lengthName(secs), note: `Up to ${most(secs)}` }))}
-          another={{
-            name: "Another length",
-            min: MIN_REPLAY_DURATION_SECS,
-            max: MAX_REPLAY_DURATION_SECS,
-            unit: "seconds",
+          value={buffer.replay_duration_secs}
+          onChange={(secs) => {
+            setKeepReadyNotice(null);
+            setPlaceNotice(null);
+            change((d) => (d.buffer.replay_duration_secs = secs));
           }}
+          options={
+            onDisk
+              ? LENGTHS_SECS.map((secs) => ({ value: secs, name: lengthName(secs), note: `Up to ${most(secs)}` }))
+              : ramPresets.map((preset) => ({
+                  value: preset.secs,
+                  name: lengthName(preset.secs),
+                  disabled: preset.disabled,
+                  note:
+                    preset.reason ?? `Up to ${roughSize(preset.maxBytes)} (typically ~${roughSize(preset.typicalBytes)})`,
+                }))
+          }
+          another={
+            onDisk
+              ? {
+                  name: "Another length",
+                  min: MIN_REPLAY_DURATION_SECS,
+                  max: MAX_REPLAY_DURATION_SECS,
+                  unit: "seconds",
+                }
+              : ramCustomMax >= MIN_RAM_REPLAY_SECS
+                ? {
+                    name: "Another length",
+                    min: MIN_RAM_REPLAY_SECS,
+                    max: ramCustomMax,
+                    unit: "seconds",
+                  }
+                : undefined
+          }
           format={lengthName}
         />
       </Row>
+      <ReplayPlaceRow
+        screenHeight={screenHeight}
+        totalRamBytes={totalRamBytes}
+        advisory={!onDisk ? (placeNotice ?? undefined) : undefined}
+        onModeChange={(nextMode) => {
+          const result = switchReplayStorageMode({
+            fromMode: buffer.storage_mode,
+            toMode: nextMode,
+            currentDurationSecs: buffer.replay_duration_secs,
+            rememberedDiskDurationSecs: rememberedDiskSecs.current,
+            config: draft,
+            screenHeight,
+            totalRamBytes,
+          });
+          rememberedDiskSecs.current = result.rememberedDiskDurationSecs;
+          setPlaceNotice(result.notice);
+          setKeepReadyNotice(null);
+          change((d) => {
+            d.buffer.storage_mode = result.nextMode;
+            d.buffer.replay_duration_secs = result.nextDurationSecs;
+          });
+        }}
+      />
       <Row id="picture-size">
         <Choice
           label="Picture size"
           value={video.resolution}
-          onChange={(size) => change((d) => (d.video.resolution = size))}
+          onChange={(size) => changeVideo((v) => (v.resolution = size))}
           options={PICTURE_SIZES.map(({ value, name }) => ({
             value,
             name,
@@ -103,7 +214,7 @@ export function RecordingPart() {
         <Choice
           label="Frames per second"
           value={video.fps}
-          onChange={(fps) => change((d) => (d.video.fps = fps))}
+          onChange={(fps) => changeVideo((v) => (v.fps = fps))}
           options={FRAME_RATES.map((fps) => ({
             value: fps,
             name: String(fps),
@@ -114,12 +225,12 @@ export function RecordingPart() {
       <Row
         id="quality"
         note={`Up to ${most(60)} a minute at ${height}p and ${video.fps} fps. Calm scenes take less`}
-        below={video.quality_tier === "custom" && <OwnQuality height={height} />}
+        below={video.quality_tier === "custom" && <OwnQuality height={height} onChangeVideo={changeVideo} />}
       >
         <Choice
           label="Quality"
           value={video.quality_tier}
-          onChange={(tier) => change((d) => (d.video.quality_tier = tier))}
+          onChange={(tier) => changeVideo((v) => (v.quality_tier = tier))}
           options={[
             ...QUALITY_STEPS.map((step) => ({
               value: step.tier as AppConfig["video"]["quality_tier"],
@@ -200,6 +311,66 @@ export function RecordingPart() {
   );
 }
 
+function ReplayPlaceRow({
+  screenHeight,
+  totalRamBytes,
+  advisory,
+  onModeChange,
+}: {
+  screenHeight: number | null;
+  totalRamBytes: number;
+  advisory?: string;
+  onModeChange: (mode: AppConfig["buffer"]["storage_mode"]) => void;
+}) {
+  const { draft, change } = useForm();
+  const { buffer } = draft;
+  const onDisk = buffer.storage_mode === "disk_circular";
+  const file = roughSize(replayFileBytes(draft));
+  const budget = evaluateRamBudget(draft, buffer.replay_duration_secs, screenHeight, totalRamBytes);
+  const memory = roughSize(budget.estimatedMaxBytes);
+  const typical = roughSize(budget.estimatedTypicalBytes);
+  const ramNote =
+    totalRamBytes > 0
+      ? `Takes up to ${memory} of your ${roughSize(totalRamBytes)} memory (typically ~${typical}). Nothing is written to disk until you save`
+      : `Takes up to ${memory} of memory (typically ~${typical}). Nothing is written to disk until you save`;
+  return (
+    <Row
+      id="replay-place"
+      note={
+        onDisk
+          ? `In a file of ${file}, made when recording starts. Memory holds only the last few seconds`
+          : ramNote
+      }
+      advisory={advisory}
+      warning={onDisk ? pathProblem(buffer.ring_dir ?? "", true) : undefined}
+      below={
+        onDisk && (
+          <div className="row">
+            <span className="small soft">In this folder</span>
+            <PathField
+              label="Folder for the replay"
+              value={buffer.ring_dir ?? ""}
+              empty="LumaClip's own"
+              onChange={(path) => change((d) => (d.buffer.ring_dir = path || null))}
+              pick={() => pickFolder("Choose the folder for the replay")}
+            />
+          </div>
+        )
+      }
+    >
+      <Choice
+        label="Where the replay waits"
+        value={buffer.storage_mode}
+        onChange={onModeChange}
+        options={[
+          { value: "disk_circular", name: "On the disk", note: `A file of ${file}` },
+          { value: "ram_only", name: "In memory", note: `Up to ${memory}, and less work for the disk` },
+        ]}
+      />
+    </Row>
+  );
+}
+
 /** Folds a list out below its row. */
 export function ListButton({
   label,
@@ -220,7 +391,13 @@ export function ListButton({
   );
 }
 
-function OwnQuality({ height }: { height: number }) {
+function OwnQuality({
+  height,
+  onChangeVideo,
+}: {
+  height: number;
+  onChangeVideo: (mutate: (v: AppConfig["video"]) => void) => void;
+}) {
   const { draft, change } = useForm();
   const { video } = draft;
   const real = recordingBitrateLimitMbps(video, height);
@@ -239,7 +416,7 @@ function OwnQuality({ height }: { height: number }) {
           min={MIN_CUSTOM_BITRATE_MBPS}
           max={MAX_CUSTOM_BITRATE_MBPS}
           unit="Mbps"
-          onChange={(n) => change((d) => (d.video.custom_max_bitrate_mbps = n))}
+          onChange={(n) => onChangeVideo((v) => (v.custom_max_bitrate_mbps = n))}
         />
       </div>
       <div className="row">

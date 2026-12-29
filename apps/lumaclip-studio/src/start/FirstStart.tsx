@@ -18,9 +18,9 @@ import { showStart } from "../state/view";
 import type { RecorderHealth } from "../types";
 import { chosenScreen } from "../utils/recording";
 import { mergeSettings, waitsForNextGame } from "../utils/settings";
-import { Choices } from "./Choices";
 import { NoCard, NoFfmpeg, foundText, useFfmpeg } from "./Missing";
 import { Proof, type Waiting } from "./Proof";
+import { SentenceList } from "./SentenceList";
 import { sentences, type PartId } from "./sentences";
 import { useProof } from "./useProof";
 import "../settings/settings.css";
@@ -209,64 +209,19 @@ export function FirstStart() {
             {ffmpeg && !ffmpeg.found && <NoFfmpeg />}
             <h1>This is what LumaClip will do</h1>
             <p className="soft">Change any underlined part, or leave it all as it is.</p>
-            {said.map((pieces, i) => {
-              const mine = pieces.find((p) => typeof p !== "string" && p.id === open);
-              return (
-                <section key={i}>
-                  <p>
-                    {pieces.map((piece, at) =>
-                      typeof piece === "string" ? (
-                        piece
-                      ) : (
-                        <Part
-                          key={`${piece.id}${at}`}
-                          text={piece.text}
-                          isOpen={piece.id === open}
-                          onPress={() => setOpen(piece.id === open ? null : piece.id)}
-                        />
-                      )
-                    )}
-                  </p>
-                  {mine && open && (
-                    <div className="fs-choices">
-                      <Choices
-                        part={open}
-                        screenHeight={screen?.height ?? null}
-                        microphones={microphones ?? []}
-                        outlook={outlook}
-                      />
-                    </div>
-                  )}
-                </section>
-              );
-            })}
+            <SentenceList
+              said={said}
+              open={open}
+              onOpenChange={setOpen}
+              screenHeight={screen?.height ?? null}
+              microphones={microphones ?? []}
+              outlook={outlook}
+            />
           </div>
         </main>
         <Proof proof={proof} refused={refused} waiting={waiting} onDone={() => void leave()} />
       </div>
     </FormProvider>
-  );
-}
-
-/**
- * A part of a sentence that can be changed. Not a <button>: that would be a block of its own
- * as soon as it is too long for its line, and this breaks like the words around it.
- */
-function Part({ text, isOpen, onPress }: { text: string; isOpen: boolean; onPress: () => void }) {
-  return (
-    <span
-      role="button"
-      tabIndex={0}
-      aria-expanded={isOpen}
-      onClick={onPress}
-      onKeyDown={(e) => {
-        if (e.key !== "Enter" && e.key !== " ") return;
-        e.preventDefault();
-        onPress();
-      }}
-    >
-      {text}
-    </span>
   );
 }
 

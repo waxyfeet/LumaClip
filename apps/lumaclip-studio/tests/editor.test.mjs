@@ -121,6 +121,20 @@ test("the strip shows what is kept and a little around it", () => {
   eq(m.timeAt({ from: 10000, to: 20000 }, 7), 20000, "not outside");
 });
 
+test("revealing an off-screen boundary and panning by wheel preserve zoom span", () => {
+  same(m.revealView({ from: 15000, to: 35000 }, 5000, "start", 60000), { from: 3000, to: 23000 }, "start off-left");
+  same(m.revealView({ from: 10000, to: 20000 }, 5000, "start", 60000), { from: 3200, to: 13200 }, "start uses 18% margin under 2 s");
+  same(m.revealView({ from: 10000, to: 30000 }, 0, "start", 60000), { from: 0, to: 20000 }, "start clamped at 0");
+  same(m.revealView({ from: 10000, to: 30000 }, 50000, "end", 60000), { from: 32000, to: 52000 }, "end off-right");
+  same(m.revealView({ from: 10000, to: 20000 }, 40000, "end", 60000), { from: 31800, to: 41800 }, "end uses 18% margin under 2 s");
+  same(m.revealView({ from: 10000, to: 30000 }, 60000, "end", 60000), { from: 40000, to: 60000 }, "end clamped at duration");
+  same(m.panViewByWheel({ from: 10000, to: 30000 }, 100, 1000, 60000), { from: 12000, to: 32000 }, "pan right");
+  same(m.panViewByWheel({ from: 10000, to: 30000 }, -150, 1000, 60000), { from: 7000, to: 27000 }, "pan left");
+  same(m.panViewByWheel({ from: 5000, to: 25000 }, -500, 1000, 60000), { from: 0, to: 20000 }, "pan clamped at 0");
+  same(m.panViewByWheel({ from: 35000, to: 55000 }, 500, 1000, 60000), { from: 40000, to: 60000 }, "pan clamped at duration");
+  same(m.panViewByWheel({ from: 10000, to: 30000 }, 10, 0, 60000), { from: 40000, to: 60000 }, "zero width guarded");
+});
+
 test("pictures and sound stand where they belong", () => {
   const all = m.spreadOver(["a", "b", "c", "d"], 40000);
   same(all.map((p) => p.at_ms), [5000, 15000, 25000, 35000], "spread over the clip");

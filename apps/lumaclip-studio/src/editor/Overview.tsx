@@ -13,36 +13,65 @@ import { moveView } from "./stripView";
 const percent = (share: number) => `${share * 100}%`;
 
 export function Overview() {
-  const { clip, player } = useOpen();
+  const { clip, player, view } = useOpen();
+  const seen = useStore(view);
   const bar = useRef<HTMLDivElement>(null);
+  const isZoomed = seen.from > 0 || seen.to < clip.duration_ms;
+  const resetZoom = () => view.set({ from: 0, to: clip.duration_ms });
   return (
     <div className="ed-whole num">
       <span>0:00</span>
-      <div className="ed-bar" ref={bar}>
+      <div
+        className="ed-bar"
+        ref={bar}
+        title={isZoomed ? "Double-click to show all of the clip" : undefined}
+        onDoubleClick={resetZoom}
+      >
         <Kept />
         <Window bar={bar} />
         <PlayPoint />
-        {clip.markers.map((m) => (
-          <button
-            key={m.id}
-            type="button"
-            className="ed-dot"
-            style={{ left: percent(m.timestamp_ms / clip.duration_ms) }}
-            aria-label={`${markName(m)}, ${fineClock(m.timestamp_ms)}`}
-            title={`${markName(m)}, ${fineClock(m.timestamp_ms)}`}
-            onClick={() => player.seek(m.timestamp_ms)}
-          >
-            <Icon name="mark" size={12} />
-          </button>
-        ))}
+        {clip.markers.map((m) =>
+          m.kind === "stitch_join" ? (
+            <button
+              key={m.id}
+              type="button"
+              className="ed-dot join"
+              style={{ left: percent(m.timestamp_ms / clip.duration_ms) }}
+              aria-label={`${markName(m)}, ${fineClock(m.timestamp_ms)}`}
+              title={`${markName(m)}, ${fineClock(m.timestamp_ms)}`}
+              onClick={() => player.seek(m.timestamp_ms)}
+            >
+              <i aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              key={m.id}
+              type="button"
+              className="ed-dot"
+              style={{ left: percent(m.timestamp_ms / clip.duration_ms) }}
+              aria-label={`${markName(m)}, ${fineClock(m.timestamp_ms)}`}
+              title={`${markName(m)}, ${fineClock(m.timestamp_ms)}`}
+              onClick={() => player.seek(m.timestamp_ms)}
+            >
+              <Icon name="mark" size={12} />
+            </button>
+          )
+        )}
       </div>
       <span>{clock(clip.duration_ms)}</span>
+      {isZoomed && (
+        <button type="button" className="ed-reset-zoom" onClick={resetZoom}>
+          Reset zoom
+        </button>
+      )}
     </div>
   );
 }
 
-export const markName = (m: HighlightMarker): string =>
-  m.kind === "manual_pin" ? "Your mark" : "A loud moment";
+export const markName = (m: HighlightMarker): string => {
+  if (m.kind === "stitch_join") return m.label?.trim() || "Clip join";
+  return m.kind === "manual_pin" ? "Your mark" : "A loud moment";
+};
 
 function Kept() {
   const { clip, session } = useOpen();

@@ -11,10 +11,12 @@ const m = await loadWindow(`
   export { copyRecordings } from "./library/actions";
   export { Bar } from "./library/Bar";
   export { Evening } from "./library/Evening";
+  export { StitchDialog } from "./library/StitchDialog";
+  export { markName } from "./editor/Overview";
   export { blocks, goTo, leaveShots, memory, move, openPile, pick, place, settle } from "./library/place";
   export { rowsOf, shelvesOf } from "./library/shelf";
   export { useLibraryKeys } from "./library/useLibraryKeys";
-  export { begin, jobChanged, jobs, readJobs } from "./state/jobs";
+  export { begin, jobChanged, jobs, readJobs, stitchClips } from "./state/jobs";
   export { library, removeClips } from "./state/library";
   export { dismissToast, toasts } from "./state/toasts";
 `);
@@ -416,13 +418,22 @@ test("no menu asks what to copy of clips whose copy is under way", async () => {
   m.pick(["a", "b"]);
   same(copy(), [null, "Making the copy, 42 %."]);
   const bar = m.draw(m.Bar);
-  const button = () => bar.find("button").find((b) => b.props.className.includes("job")).props;
-  eq(button().children[1], "Making the copy, 42 %", "the bar goes on with it");
+  const jobButton = () => bar.find("button").find((b) => b.props.className.includes("job"));
+  eq(bar.find("button", "Stitch together").length, 1, "multi-select shows Stitch together as primary");
+  eq(bar.find("button", "Stitch together")[0].props.className, "btn main");
+  eq(jobButton().props.children[1], "Making the copy, 42 %", "the bar goes on showing the active copy");
   m.pick(["a", "c"]);
   bar.again();
-  eq(button().children[1], "Copy for Discord", "these two are not being copied");
-  button().onClick();
+  eq(jobButton(), undefined, "multi-select hides idle Copy for Discord behind More");
+  page.press("c", { ctrlKey: true });
+  bar.again();
   same(m.place.get().menu, { key: "bar", what: "copy" });
+  eq(bar.find("button", "All of each").length, 1, "Ctrl+C still mounts CopyMenu on multi-select");
+  m.move({ menu: null });
+  m.pick(["a"]);
+  bar.again();
+  eq(bar.find("button", "Stitch together").length, 0, "single-select hides Stitch together");
+  eq(jobButton().props.children[1], "Copy for Discord", "single-select keeps Copy for Discord primary");
   m.move({ menu: null, picked: new Set() });
   bar.leave();
   m.jobs.set([]);
@@ -617,4 +628,61 @@ test("the list of jobs that was open does not open by itself for the next job", 
   eq(isOpen(), null);
   eq(isOpen(job("3", "waiting")), false);
   bar.leave();
+});
+
+test("stitchClips invokes stitch_clips command, dialog defaults opt-ins off, and join markers keep readable names", async () => {
+  const c1 = clip("a", 50, 0, { codec: "av110_bit", tracks: [{ index: 0, name: "Game", sample_rate: 48000, channels: 2 }] });
+  const c2 = clip("b", 52, 0, { codec: "hevc10_bit", width: 1920, height: 1080, is_hdr: false, tracks: [{ index: 0, name: "Game", sample_rate: 48000, channels: 2 }] });
+  openLibrary(c1, c2);
+  m.jobs.set([]);
+
+  document.body.children = [];
+  let dialog;
+  try {
+    dialog = m.draw(m.StitchDialog, { clipIds: ["a", "b"], clips: [c1, c2], onClose: () => {} });
+    const checks = dialog.find("input").filter((i) => i.props.type === "checkbox");
+    eq(checks.length, 2, "Convert to match and Delete original clips after checkboxes");
+    eq(checks[0].props.checked, false, "Convert to match defaults false");
+    eq(checks[1].props.checked, false, "Delete original clips after defaults false");
+    const removeButtons = dialog.find("button").filter((b) => String(b.props["aria-label"] ?? "").includes("Remove"));
+    eq(removeButtons.every((b) => b.props.disabled === true), true, "cannot remove below 2 clips");
+  } finally {
+    dialog?.leave();
+    delete document.body.children;
+  }
+
+  page.answers.stitch_clips = () =>
+    job("77", "waiting", { kind: "stitch_clips", clip_ids: ["a", "b"], title: "My stitch" });
+  await m.stitchClips({ clipIds: ["a", "b"], title: "  My stitch  ", allowConvert: false, deleteOriginals: false });
+  same(told("stitch_clips"), [{ clipIds: ["a", "b"], title: "My stitch", allowConvert: false, deleteOriginals: false }]);
+
+  const savedClip = clip("stitched", 53, 0, { title: "My stitch", origin: "edit" });
+  m.jobChanged(
+    job("77", "done", {
+      kind: "stitch_clips",
+      clip_ids: ["a", "b"],
+      result: {
+        paths: ["D:\\Clips\\stitched.mp4"],
+        file_size_bytes: 2000,
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        copied: false,
+        link: null,
+        clip: savedClip,
+        notes: ["1 original moved to Recycle Bin.", "1 of 2 original clips could not be deleted: Locked."],
+        deleted_originals: 1,
+        failed_original_deletes: 1,
+      },
+    })
+  );
+  const toast = m.toasts.get().at(-1);
+  eq(toast.text, "Stitched clip saved: My stitch. 1 original moved to Recycle Bin. 1 of 2 original clips could not be deleted: Locked.");
+  eq(toast.bad, true, "partial delete failure highlights toast");
+  eq(toast.action?.label, "Open", "completion toast opens stitched clip");
+
+  eq(m.markName({ id: "j1", timestamp_ms: 60000, kind: "stitch_join", label: "Clip 2 — Boss" }), "Clip 2 — Boss");
+  eq(m.markName({ id: "j2", timestamp_ms: 60000, kind: "stitch_join", label: null }), "Clip join");
+  eq(m.markName({ id: "p1", timestamp_ms: 1000, kind: "manual_pin", label: null }), "Your mark");
+  eq(m.markName({ id: "a1", timestamp_ms: 2000, kind: "auto_audio_spike", label: null }), "A loud moment");
 });

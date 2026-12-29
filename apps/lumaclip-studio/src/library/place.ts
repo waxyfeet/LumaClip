@@ -42,7 +42,12 @@ export interface Place extends Filter {
   menu: { key: string; what: "copy" | "more"; at?: { x: number; y: number } } | null;
   /** The card whose name is being changed. */
   naming: string | null;
+  /** Ids of clips open in the Stitch dialog; null when closed. */
+  stitchIds: readonly string[] | null;
 }
+
+/** The key of the menu of the selection bar, next to those of the cards. */
+export const BAR = "bar";
 
 const NONE: ReadonlySet<string> = new Set();
 const EVERYTHING: Filter = { query: "", game: null, starred: false, kind: "all" };
@@ -55,6 +60,7 @@ export const place = createStore<Place>({
   current: null,
   menu: null,
   naming: null,
+  stitchIds: null,
 });
 
 export const usePlace = <S>(select: (p: Place) => S): S => useStore(place, select);

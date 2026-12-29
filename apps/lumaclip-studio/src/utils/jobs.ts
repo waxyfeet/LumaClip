@@ -73,6 +73,10 @@ export function doneMessage(job: JobInfo): string {
       return `The recording is now the edited version.${notes}`;
     case "shrink":
       return notes.trim() || "The clip takes less room now.";
+    case "stitch_clips":
+      return result?.clip?.title
+        ? `Stitched clip saved: ${result.clip.title}.${notes}`
+        : `Stitched clip saved.${notes}`;
   }
 }
 
@@ -85,6 +89,7 @@ export function failedMessage(job: JobInfo): string {
     save_as_clip: "The clip was not made",
     replace_original: "The recording is unchanged",
     shrink: "The clip is unchanged",
+    stitch_clips: "The clips were not stitched",
   };
   return `${job.unsure ? "Not sure that it arrived" : what[job.kind]}: ${job.error ?? "unknown reason"}`;
 }

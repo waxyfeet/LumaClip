@@ -13,7 +13,7 @@ import { FilmLane, LightLane, SoundLane } from "./Lanes";
 import { useStripPictures, type Material } from "./material";
 import { useOpen } from "./open";
 import { markName } from "./Overview";
-import { placeIn, timeAt, zoomView, type StripView } from "./stripView";
+import { panViewByWheel, placeIn, timeAt, zoomView, type StripView } from "./stripView";
 
 const WHEEL_STEP = 1.2;
 
@@ -64,12 +64,17 @@ export function Strip({ material }: { material: Material }) {
     // Not through React: its wheel events cannot be kept from scrolling the page.
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
-      const by = e.deltaY > 0 ? WHEEL_STEP : 1 / WHEEL_STEP;
-      view.set(zoomView(view.get(), by, timeOf(e.clientX), clip.duration_ms));
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        view.set(panViewByWheel(view.get(), delta, box.current?.clientWidth || width, clip.duration_ms));
+      } else {
+        const by = e.deltaY > 0 ? WHEEL_STEP : 1 / WHEEL_STEP;
+        view.set(zoomView(view.get(), by, timeOf(e.clientX), clip.duration_ms));
+      }
     };
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
-  }, [clip, view, timeOf]);
+  }, [clip, view, timeOf, width]);
 
   return (
     <div className={clip.is_hdr ? "ed-strip hdr" : "ed-strip"} ref={box} onPointerDown={pull}>
@@ -96,6 +101,23 @@ function Marks({ view, width }: { view: StripView; width: number }) {
     const place = places[i];
     if (place < 0 || place > 1) return null;
     const bare = places.some((p, k) => k !== i && Math.abs(p - place) * width < NAME_PX);
+    if (m.kind === "stitch_join") {
+      return (
+        <button
+          key={m.id}
+          type="button"
+          className={`ed-mark join${place > 0.85 ? " flipped" : ""}`}
+          style={{ left: `${place * 100}%` }}
+          aria-label={`${markName(m)}, ${fineClock(m.timestamp_ms)}`}
+          title={`${markName(m)}, ${fineClock(m.timestamp_ms)}. Go there ( , and . go from mark to mark)`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => player.seek(m.timestamp_ms)}
+        >
+          <span className="ed-join-line" aria-hidden="true" />
+          {!bare && <span className="ed-join-tag">{markName(m)}</span>}
+        </button>
+      );
+    }
     return (
       <button
         key={m.id}

@@ -7,6 +7,7 @@ import { laneName } from "../utils/sound";
 
 export type PartId =
   | "length"
+  | "place"
   | "size"
   | "fps"
   | "quality"
@@ -68,6 +69,8 @@ export function sentences(config: AppConfig, { microphone, startsWithWindows, fo
     [
       "While I play, always keep ",
       part("length", lastName(buffer.replay_duration_secs)),
+      " ",
+      part("place", buffer.storage_mode === "ram_only" ? "in memory" : "on the disk"),
       ", at ",
       part("size", SIZE[video.resolution] ?? "the game's own size"),
       ", ",

@@ -13,6 +13,7 @@ import { fineClock } from "../utils/format";
 import { useOpen } from "./open";
 import { LAST_CHOICES, lastChoices, type LastChoice } from "./planner";
 import { destination } from "./send/destination";
+import { viewOf } from "./stripView";
 
 export function Tools() {
   return (
@@ -105,7 +106,7 @@ const lastTitle = (secs: LastChoice, chosen: boolean): string => {
 };
 
 function KeepLast() {
-  const { clip, session, player, planner } = useOpen();
+  const { clip, session, player, planner, view } = useOpen();
   const kept = useStore(session.edit, (e) => keptLast(e, clip.duration_ms));
   const plans = useStore(planner.plans, (p) => p.last);
   const toDiscord = useStore(destination, (d) => d === "discord");
@@ -121,6 +122,7 @@ function KeepLast() {
         : keepLast(now, secs, clip.duration_ms)
     );
     player.seek(session.now.start_ms);
+    if (secs === null) view.set(viewOf(session.now, clip.duration_ms));
   };
   useKeys((key, e) => {
     const at = ["1", "2", "3", "4"].indexOf(key);

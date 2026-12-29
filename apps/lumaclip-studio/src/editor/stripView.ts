@@ -35,6 +35,29 @@ export function zoomView(view: StripView, by: number, around: number, durationMs
   return moveView({ from: 0, to: Math.round(length) }, around - share * length, durationMs);
 }
 
+/** Keeps the current zoom span and moves the view so an off-screen boundary is visible with margin. */
+export function revealView(
+  view: StripView,
+  targetMs: number,
+  edge: "start" | "end",
+  durationMs: number
+): StripView {
+  const span = view.to - view.from;
+  const margin = Math.min(span * 0.18, 2000);
+  return moveView(view, edge === "start" ? targetMs - margin : targetMs + margin - span, durationMs);
+}
+
+/** Pans the view horizontally from a wheel delta in pixels while keeping the current zoom span. */
+export function panViewByWheel(
+  view: StripView,
+  deltaPx: number,
+  stripWidthPx: number,
+  durationMs: number
+): StripView {
+  const deltaMs = (deltaPx / Math.max(1, stripWidthPx)) * (view.to - view.from);
+  return moveView(view, view.from + deltaMs, durationMs);
+}
+
 /** Where a time is, from 0 (left edge) to 1 (right edge); outside of that it is not in view. */
 export const placeIn = (view: StripView, ms: number): number =>
   (ms - view.from) / Math.max(1, view.to - view.from);

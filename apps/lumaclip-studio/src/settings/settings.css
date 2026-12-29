@@ -6,6 +6,9 @@
   height: 100%;
   overflow: hidden;
 }
+.dialog.settings:has(.set-head[data-mode="simple"]) {
+  grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
+}
 .settings > .set-head,
 .settings > footer {
   grid-column: 1 / -1;
@@ -14,17 +17,179 @@
 }
 .set-head {
   height: 62px;
+  gap: 16px;
   padding: 0 12px 0 28px;
   border-bottom: 1px solid var(--line);
 }
 .set-head strong {
-  flex: 0 0 204px;
+  flex: 0 0 auto;
   font: 600 20px/1.2 var(--display);
 }
-.set-head .search {
-  width: 400px;
-  margin-right: auto;
+.set-mode {
+  flex: none;
+}
+.set-mode .seg {
   background: var(--ground);
+}
+.set-mode .seg button {
+  min-height: 32px;
+  padding: 0 12px;
+  font-size: 13.5px;
+}
+.set-mode .seg button[aria-pressed="true"],
+.set-mode .seg button[aria-pressed="true"]:hover {
+  font-weight: 600;
+}
+.set-head-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.set-find-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--dim);
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.1s, color 0.1s, border-color 0.1s;
+}
+.set-find-trigger:hover {
+  background: var(--lifted);
+  color: var(--ink);
+  border-color: var(--line);
+}
+.set-head .search {
+  width: 340px;
+  max-width: 100%;
+  background: var(--ground);
+}
+
+/* Simple mode: Option A Story Rows + Inline Chips. */
+.set-simple-body {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 28px 18px;
+}
+.set-simple-rows {
+  display: flex;
+  flex-direction: column;
+}
+.set-simple-row {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+  padding: 13px 0;
+  border-top: 1px solid var(--line);
+}
+.set-simple-row:first-child {
+  border-top: 0;
+  padding-top: 14px;
+}
+.set-simple-rail {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.set-simple-sentence {
+  font-size: 15.5px;
+  line-height: 1.75;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.set-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 1px 1px;
+  padding: 1px 9px 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--lifted);
+  color: var(--ink);
+  font-weight: 500;
+  font-size: 14.5px;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background 0.1s, border-color 0.1s;
+}
+.set-chip:hover {
+  background: var(--hover);
+  border-color: var(--edge);
+}
+.set-chip[aria-expanded="true"] {
+  background: var(--hover);
+  border-color: var(--live);
+  color: var(--ink);
+}
+.mod-dot {
+  display: inline-block;
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--live);
+}
+.set-simple-meta {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--dim);
+}
+.set-simple-drawer {
+  max-width: 520px;
+  margin-top: 10px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--ground);
+}
+.set-simple-drawer .fs-line {
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 13.5px;
+}
+.set-simple-drawer div.fs-line {
+  min-height: 38px;
+}
+.set-simple-drawer > p:not(.set-advisory) {
+  margin-top: 8px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+.set-simple-drawer .set-advisory {
+  margin-top: 8px;
+}
+.set-simple-foot {
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--dim);
 }
 .settings > footer {
   gap: 10px;
@@ -141,6 +306,28 @@
   color: var(--bad);
 }
 .set-warning svg {
+  margin-top: 2px;
+}
+.set-advisory {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 176, 46, 0.32);
+  border-radius: 7px;
+  background: rgba(255, 176, 46, 0.08);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--light);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.set-text .set-advisory {
+  color: var(--light);
+}
+.set-advisory svg {
+  flex: none;
   margin-top: 2px;
 }
 .set-column mark {

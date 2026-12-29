@@ -62,3 +62,42 @@
   /* Stands apart from the bar below it. */
   filter: drop-shadow(0 0 0 var(--ground)) drop-shadow(1px 0 0 var(--ground)) drop-shadow(-1px 0 0 var(--ground));
 }
+.ed-dot.join {
+  width: 14px;
+  height: 22px;
+  margin: -11px 0 0 -7px;
+  color: var(--dim);
+}
+.ed-dot.join i {
+  display: block;
+  width: 1px;
+  height: 12px;
+  background: currentColor;
+  opacity: 0.72;
+}
+.ed-dot.join:hover,
+.ed-dot.join:focus-visible {
+  color: var(--soft);
+}
+.ed-dot.join:hover i,
+.ed-dot.join:focus-visible i {
+  opacity: 1;
+}
+.ed-reset-zoom {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--lifted);
+  color: var(--soft);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ed-reset-zoom:hover {
+  background: var(--hover);
+  border-color: var(--edge);
+  color: var(--ink);
+}

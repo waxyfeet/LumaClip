@@ -1,10 +1,27 @@
 // What the settings for recording mean, in words and in figures: lengths, bitrates, sizes.
-import type { AppConfig, EncoderMode, MonitorInfo, QualityTier, ResolutionPreset } from "../types";
+import type { AppConfig, EncoderMode, MonitorInfo, QualityTier, ResolutionPreset, RingStorageMode } from "../types";
 
 type Video = AppConfig["video"];
 
 export const MIN_REPLAY_DURATION_SECS = 15;
 export const MAX_REPLAY_DURATION_SECS = 1200;
+
+/** Curated lengths offered when keeping the replay in memory. */
+export const RAM_REPLAY_PRESETS = [30, 60, 120] as const;
+/** Alias matching the R5 spec name. */
+export const RAM_LENGTHS_SECS: readonly number[] = RAM_REPLAY_PRESETS;
+export const MIN_RAM_REPLAY_SECS = 30;
+export const MAX_RAM_REPLAY_SECS = 120;
+/** Share of installed RAM above which an amber soft warning is shown. */
+export const RAM_WARN_SHARE = 0.15;
+/** Share of installed RAM above which RAM replay durations are blocked (hard cap). */
+export const RAM_MAX_SHARE = 0.25;
+/** Installed RAM below which memory mode always shows a soft advisory. */
+export const MIN_RECOMMENDED_RAM_BYTES = 16 * 1024 ** 3;
+/** Typical CQ-VBR video bitrate as a fraction of the ceiling. */
+const TYPICAL_VIDEO_SHARE = 0.6;
+/** Whole-GOP alignment headroom added to memory estimates (matches `replayMemoryBytes`). */
+const RAM_GOP_HEADROOM_SECS = 4;
 
 /** The lengths that are offered; any other between the two limits can be typed. */
 export const LENGTHS_SECS: readonly number[] = [30, 60, 120, 300, 600, 1200];
@@ -172,10 +189,12 @@ export function replayFileBytes({ video, buffer }: Pick<AppConfig, "video" | "bu
   return Math.max(64 * 1024 * 1024, Math.floor((wholeLength(buffer.replay_duration_secs) * kbps * 1000 * 1.35) / 8));
 }
 
-/** The most memory the replay takes when it is kept there: what was recorded, and no more. */
-export function replayMemoryBytes(
-  { video, buffer, audio }: Pick<AppConfig, "video" | "buffer" | "audio">,
-  screenHeight: number | null
+type RamBitrateConfig = Pick<AppConfig, "video" | "audio">;
+
+function ramBitrateMbps(
+  { video, audio }: RamBitrateConfig,
+  screenHeight: number | null,
+  videoShare = 1
 ): number {
   const tracks = [
     audio.capture_game_track,
@@ -184,9 +203,258 @@ export function replayMemoryBytes(
     audio.capture_other_desktop_track,
   ].filter(Boolean).length;
   const mbps = recordingBitrateLimitMbps(video, recordingHeight(video, screenHeight));
+  return mbps * videoShare + (tracks * soundKbps(audio.aac_bitrate_kbps)) / 1000;
+}
+
+/** Worst-case memory bytes for `secs` seconds (with 4 s whole-GOP headroom). */
+export function estimateRamBytes(
+  config: RamBitrateConfig,
+  secs: number,
+  screenHeight: number | null
+): number {
+  return bytesAtMbps(ramBitrateMbps(config, screenHeight, 1), secs + RAM_GOP_HEADROOM_SECS);
+}
+
+/** Typical memory bytes (~60 % of video ceiling + full audio, with 4 s headroom). */
+export function estimateTypicalRamBytes(
+  config: RamBitrateConfig,
+  secs: number,
+  screenHeight: number | null
+): number {
+  return bytesAtMbps(ramBitrateMbps(config, screenHeight, TYPICAL_VIDEO_SHARE), secs + RAM_GOP_HEADROOM_SECS);
+}
+
+/** The most memory the replay takes when it is kept there: what was recorded, and no more. */
+export function replayMemoryBytes(
+  config: Pick<AppConfig, "video" | "buffer" | "audio">,
+  screenHeight: number | null
+): number {
   // A few seconds more than asked for: a replay starts at a whole picture.
-  const secs = wholeLength(buffer.replay_duration_secs) + 4;
-  return bytesAtMbps(mbps + (tracks * soundKbps(audio.aac_bitrate_kbps)) / 1000, secs);
+  return estimateRamBytes(config, wholeLength(config.buffer.replay_duration_secs), screenHeight);
+}
+
+/** Typical memory footprint for the current replay duration in `config.buffer`. */
+export function typicalReplayMemoryBytes(
+  config: Pick<AppConfig, "video" | "buffer" | "audio">,
+  screenHeight: number | null
+): number {
+  return estimateTypicalRamBytes(config, wholeLength(config.buffer.replay_duration_secs), screenHeight);
+}
+
+export interface RamBudget {
+  /** Total physical RAM reported by Windows; 0 when unknown. */
+  totalRamBytes: number;
+  /** Worst-case RAM bytes for the checked duration. */
+  estimatedMaxBytes: number;
+  /** Typical RAM bytes (~60 % of video ceiling + audio). */
+  estimatedTypicalBytes: number;
+  /** Fraction of total RAM used at worst case (0 when total RAM is unknown). */
+  share: number;
+  /** Maximum seconds that fit within 25 % of total RAM (not capped to 120). */
+  maxSafeSecs: number;
+  /** Effective max duration in memory mode: `Math.min(MAX_RAM_REPLAY_SECS, maxSafeSecs)`. */
+  effectiveMaxSecs: number;
+  /** True when total RAM is known and worst-case footprint exceeds 25 % of it. */
+  exceedsHardCap: boolean;
+  /** True when total RAM is known and footprint is in (15 %, 25 %] or total RAM < 16 GiB. */
+  isSoftWarning: boolean;
+  /** True when total RAM is known and below 16 GiB. */
+  isLowTotalRam: boolean;
+  /** True when total RAM is known and even 30 seconds exceeds 25 % of it. */
+  noneFit: boolean;
+  /** Amber advisory copy, or null when no soft warning applies. */
+  softWarning: string | null;
+  /** Hard-cap explanation when current duration exceeds 25 % or even 30 s does not fit. */
+  hardCapNotice: string | null;
+}
+
+/** Evaluates RAM-buffer usage and 15 % / 25 % safeguards against installed memory. */
+export function evaluateRamBudget(
+  config: RamBitrateConfig,
+  secs: number,
+  screenHeight: number | null,
+  totalRamBytes: number
+): RamBudget {
+  const estimatedMaxBytes = estimateRamBytes(config, secs, screenHeight);
+  const estimatedTypicalBytes = estimateTypicalRamBytes(config, secs, screenHeight);
+  const hasRam = totalRamBytes > 0;
+  const maxBytes = hasRam ? totalRamBytes * RAM_MAX_SHARE : Number.POSITIVE_INFINITY;
+  const bytesPerSec = ramBitrateMbps(config, screenHeight, 1) * 1_000_000 / 8;
+
+  let maxSafeSecs = MAX_RAM_REPLAY_SECS;
+  if (hasRam && bytesPerSec > 0) {
+    maxSafeSecs = Math.max(0, Math.floor(maxBytes / bytesPerSec - RAM_GOP_HEADROOM_SECS));
+    if (maxSafeSecs > 0 && estimateRamBytes(config, maxSafeSecs, screenHeight) > maxBytes) {
+      maxSafeSecs -= 1;
+    }
+  }
+  const effectiveMaxSecs = Math.min(MAX_RAM_REPLAY_SECS, maxSafeSecs);
+  const share = hasRam ? estimatedMaxBytes / totalRamBytes : 0;
+  const exceedsHardCap = hasRam && estimatedMaxBytes > maxBytes;
+  const minPresetBytes = estimateRamBytes(config, MIN_RAM_REPLAY_SECS, screenHeight);
+  const noneFit = hasRam && minPresetBytes > maxBytes;
+  const isLowTotalRam = hasRam && totalRamBytes < MIN_RECOMMENDED_RAM_BYTES;
+  const overSoftShare = hasRam && estimatedMaxBytes > totalRamBytes * RAM_WARN_SHARE;
+  const isSoftWarning = hasRam && !exceedsHardCap && !noneFit && (overSoftShare || isLowTotalRam);
+
+  let softWarning: string | null = null;
+  if (isSoftWarning) {
+    softWarning = overSoftShare
+      ? `Uses ~${roughSize(estimatedMaxBytes)} of your ${roughSize(totalRamBytes)} memory (${Math.round(share * 100)}%) — may tighten memory in heavy games. Consider a shorter length or On the disk.`
+      : `This PC has ${roughSize(totalRamBytes)} of memory. On the disk is recommended to leave more room for games.`;
+  }
+
+  let hardCapNotice: string | null = null;
+  if (noneFit) {
+    hardCapNotice = `Even 30 seconds takes up to ${roughSize(minPresetBytes)}, over 25% of your ${roughSize(totalRamBytes)} memory. Choose On the disk or lower quality.`;
+  } else if (exceedsHardCap) {
+    hardCapNotice = `${lengthName(secs)} takes up to ${roughSize(estimatedMaxBytes)}, over 25% of your ${roughSize(totalRamBytes)} memory. Maximum here is ${lengthName(effectiveMaxSecs)}.`;
+  } else if (secs > MAX_RAM_REPLAY_SECS) {
+    hardCapNotice = `In memory keeps up to 2 minutes (currently set to ${lengthName(secs)}). The recorder caps it at 2 minutes.`;
+  }
+
+  return {
+    totalRamBytes,
+    estimatedMaxBytes,
+    estimatedTypicalBytes,
+    share,
+    maxSafeSecs,
+    effectiveMaxSecs,
+    exceedsHardCap,
+    isSoftWarning,
+    isLowTotalRam,
+    noneFit,
+    softWarning,
+    hardCapNotice,
+  };
+}
+
+export interface RamPresetOption {
+  secs: number;
+  maxBytes: number;
+  typicalBytes: number;
+  disabled: boolean;
+  reason: string | null;
+}
+
+/** Curated 30 s / 1 min / 2 min RAM presets with 25 % hard-cap disable state. */
+export function ramPresetOptions(
+  config: RamBitrateConfig,
+  screenHeight: number | null,
+  totalRamBytes: number
+): RamPresetOption[] {
+  const maxBytesAllowed = totalRamBytes > 0 ? totalRamBytes * RAM_MAX_SHARE : Number.POSITIVE_INFINITY;
+  return RAM_REPLAY_PRESETS.map((secs) => {
+    const maxBytes = estimateRamBytes(config, secs, screenHeight);
+    const typicalBytes = estimateTypicalRamBytes(config, secs, screenHeight);
+    const disabled = maxBytes > maxBytesAllowed;
+    return {
+      secs,
+      maxBytes,
+      typicalBytes,
+      disabled,
+      reason: disabled ? `Too large for this PC's memory (over 25% of ${roughSize(totalRamBytes)})` : null,
+    };
+  });
+}
+
+/** Largest safe RAM duration (preferring curated presets) that does not exceed 120 s or 25 % of RAM. */
+export function safeRamDurationFor(
+  config: RamBitrateConfig,
+  currentSecs: number,
+  screenHeight: number | null,
+  totalRamBytes: number
+): { secs: number; steppedDown: boolean; noneFit: boolean; effectiveMaxSecs: number } {
+  const budget = evaluateRamBudget(config, currentSecs, screenHeight, totalRamBytes);
+  if (currentSecs <= budget.effectiveMaxSecs) {
+    return {
+      secs: currentSecs,
+      steppedDown: false,
+      noneFit: budget.noneFit,
+      effectiveMaxSecs: budget.effectiveMaxSecs,
+    };
+  }
+  const safePreset = [...RAM_REPLAY_PRESETS].reverse().find((p) => p <= budget.effectiveMaxSecs);
+  const target =
+    safePreset ?? (budget.effectiveMaxSecs >= MIN_RAM_REPLAY_SECS ? budget.effectiveMaxSecs : MIN_RAM_REPLAY_SECS);
+  const secs = Math.min(currentSecs, target);
+  return {
+    secs,
+    steppedDown: secs < currentSecs,
+    noneFit: budget.noneFit,
+    effectiveMaxSecs: budget.effectiveMaxSecs,
+  };
+}
+
+/** Human-readable advisory explaining an automatic RAM duration step-down. */
+export function ramStepDownNotice(
+  fromSecs: number,
+  toSecs: number,
+  totalRamBytes: number,
+  noneFit: boolean,
+  effectiveMaxSecs: number,
+  includeRestoreHint = false
+): string {
+  if (noneFit) {
+    return `Changed from ${lengthName(fromSecs)} to ${lengthName(toSecs)}, which still exceeds 25% of your ${roughSize(totalRamBytes)} memory. Choose On the disk or lower quality.`;
+  }
+  const capWhy =
+    effectiveMaxSecs < MAX_RAM_REPLAY_SECS
+      ? `to stay within 25% of your ${roughSize(totalRamBytes)} memory`
+      : "in memory";
+  const restore = includeRestoreHint ? ` Switch back to On the disk to restore ${lengthName(fromSecs)}.` : "";
+  return `Changed from ${lengthName(fromSecs)} to ${lengthName(toSecs)} ${capWhy}.${restore}`;
+}
+
+export interface StorageModeSwitchResult {
+  nextMode: RingStorageMode;
+  nextDurationSecs: number;
+  rememberedDiskDurationSecs: number | null;
+  notice: string | null;
+}
+
+/**
+ * Pure transition helper for switching replay storage between disk and memory:
+ * - disk → memory: remembers the prior disk duration, auto-steps down if needed, and returns a notice.
+ * - memory → disk: restores the remembered disk duration (if any) and clears the notice.
+ */
+export function switchReplayStorageMode(params: {
+  fromMode: RingStorageMode;
+  toMode: RingStorageMode;
+  currentDurationSecs: number;
+  rememberedDiskDurationSecs: number | null;
+  config: RamBitrateConfig;
+  screenHeight: number | null;
+  totalRamBytes: number;
+}): StorageModeSwitchResult {
+  const { fromMode, toMode, currentDurationSecs, rememberedDiskDurationSecs, config, screenHeight, totalRamBytes } =
+    params;
+  if (fromMode === toMode) {
+    return {
+      nextMode: toMode,
+      nextDurationSecs: currentDurationSecs,
+      rememberedDiskDurationSecs,
+      notice: null,
+    };
+  }
+  if (toMode === "ram_only") {
+    const step = safeRamDurationFor(config, currentDurationSecs, screenHeight, totalRamBytes);
+    const notice = step.steppedDown
+      ? ramStepDownNotice(currentDurationSecs, step.secs, totalRamBytes, step.noneFit, step.effectiveMaxSecs, true)
+      : null;
+    return {
+      nextMode: "ram_only",
+      nextDurationSecs: step.secs,
+      rememberedDiskDurationSecs: currentDurationSecs,
+      notice,
+    };
+  }
+  return {
+    nextMode: "disk_circular",
+    nextDurationSecs: rememberedDiskDurationSecs ?? currentDurationSecs,
+    rememberedDiskDurationSecs: null,
+    notice: null,
+  };
 }
 
 /** The bitrates of a sound track that Windows' encoder can really do. */

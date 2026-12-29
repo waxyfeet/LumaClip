@@ -161,3 +161,135 @@ test("what the recording gives way to is the game unless it was chosen otherwise
     eq(m.encoderModeOf(saved), mode, JSON.stringify(saved));
   }
 });
+
+test("RAM replay presets, typical estimate, and 120 second cap", () => {
+  const GiB = 1024 ** 3;
+  same([...m.RAM_REPLAY_PRESETS], [30, 60, 120]);
+  same([...m.RAM_LENGTHS_SECS], [30, 60, 120]);
+  eq(m.MAX_RAM_REPLAY_SECS, 120);
+
+  const cfg = config();
+  eq(Math.round(m.estimateRamBytes(cfg, 120, 1440)), Math.round(m.replayMemoryBytes(cfg, 1440)));
+  // Typical = 60% of 20 Mbps + 3 * 192 kbps audio over 124 seconds.
+  eq(Math.round(m.typicalReplayMemoryBytes(cfg, 1440)), 194_928_000);
+
+  const roomy = m.evaluateRamBudget(cfg, 120, 1440, 64 * GiB);
+  eq(roomy.effectiveMaxSecs, 120, "never exceeds 120 s even on 64 GiB");
+  eq(roomy.isSoftWarning, false);
+  eq(roomy.exceedsHardCap, false);
+  eq(roomy.softWarning, null);
+  eq(roomy.hardCapNotice, null);
+
+  const handEdited = m.evaluateRamBudget(cfg, 300, 1440, 64 * GiB);
+  eq(handEdited.effectiveMaxSecs, 120);
+  assert.match(handEdited.hardCapNotice, /2 minutes/);
+});
+
+test("RAM safeguards enforce 15% soft warning and 25% hard cap", () => {
+  const GiB = 1024 ** 3;
+  const heavy = config({ resolution: "p2160", fps: 120, quality_tier: "maximum", codec: "hevc10_bit" });
+
+  // 16 GiB with 4K120 Max HEVC (182 Mbps) at 120 s = ~2.83 GB (~16.5%): soft warning, not blocked.
+  const warn16 = m.evaluateRamBudget(heavy, 120, 2160, 16 * GiB);
+  eq(warn16.exceedsHardCap, false);
+  eq(warn16.isSoftWarning, true);
+  assert.match(warn16.softWarning, /Uses ~.*16 GB/);
+  same(m.ramPresetOptions(heavy, 2160, 16 * GiB).map((p) => p.disabled), [false, false, false]);
+
+  // 8 GiB with 1440p60 Balanced: < 15% usage, but < 16 GiB triggers low-RAM soft advisory.
+  const lowRam = m.evaluateRamBudget(config(), 120, 1440, 8 * GiB);
+  eq(lowRam.isLowTotalRam, true);
+  eq(lowRam.isSoftWarning, true);
+  eq(lowRam.exceedsHardCap, false);
+  assert.match(lowRam.softWarning, /On the disk is recommended/);
+
+  // 8 GiB with 4K120 Max HEVC: 120 s exceeds 25% (2 GiB), so 120 s is disabled and max is 90 s.
+  const cap8 = m.evaluateRamBudget(heavy, 120, 2160, 8 * GiB);
+  eq(cap8.exceedsHardCap, true);
+  eq(cap8.effectiveMaxSecs, 90);
+  assert.match(cap8.hardCapNotice, /over 25%/);
+  same(m.ramPresetOptions(heavy, 2160, 8 * GiB).map((p) => p.disabled), [false, false, true]);
+
+  // 4 GiB with Custom 200 Mbps + HEVC (260 Mbps): even 30 s exceeds 25% (1 GiB).
+  const extreme = config({ quality_tier: "custom", custom_max_bitrate_mbps: 200, codec: "hevc10_bit" });
+  const none4 = m.evaluateRamBudget(extreme, 30, 2160, 4 * GiB);
+  eq(none4.noneFit, true);
+  same(m.ramPresetOptions(extreme, 2160, 4 * GiB).map((p) => p.disabled), [true, true, true]);
+  assert.match(none4.hardCapNotice, /Even 30 seconds/);
+
+  // Unknown RAM (0 bytes) does not disable presets or emit false warnings.
+  const unknown = m.evaluateRamBudget(extreme, 120, 2160, 0);
+  eq(unknown.effectiveMaxSecs, 120);
+  eq(unknown.isSoftWarning, false);
+  eq(unknown.exceedsHardCap, false);
+  same(m.ramPresetOptions(extreme, 2160, 0).map((p) => p.disabled), [false, false, false]);
+});
+
+test("switching disk and RAM auto-steps down and restores the prior disk duration", () => {
+  const GiB = 1024 ** 3;
+  const normalCfg = config();
+
+  // Disk 5 min -> RAM on 64 GiB steps down to 2 min and remembers 300 s.
+  const toRam = m.switchReplayStorageMode({
+    fromMode: "disk_circular",
+    toMode: "ram_only",
+    currentDurationSecs: 300,
+    rememberedDiskDurationSecs: null,
+    config: normalCfg,
+    screenHeight: 1440,
+    totalRamBytes: 64 * GiB,
+  });
+  eq(toRam.nextMode, "ram_only");
+  eq(toRam.nextDurationSecs, 120);
+  eq(toRam.rememberedDiskDurationSecs, 300);
+  assert.match(toRam.notice, /5 minutes.*2 minutes/);
+
+  // Switching back RAM -> disk restores 300 s and clears state/notice.
+  const toDisk = m.switchReplayStorageMode({
+    fromMode: "ram_only",
+    toMode: "disk_circular",
+    currentDurationSecs: toRam.nextDurationSecs,
+    rememberedDiskDurationSecs: toRam.rememberedDiskDurationSecs,
+    config: normalCfg,
+    screenHeight: 1440,
+    totalRamBytes: 64 * GiB,
+  });
+  eq(toDisk.nextMode, "disk_circular");
+  eq(toDisk.nextDurationSecs, 300);
+  eq(toDisk.rememberedDiskDurationSecs, null);
+  eq(toDisk.notice, null);
+
+  // Disk 2 min -> RAM on 8 GiB with 4K120 Max HEVC steps down to highest safe preset (60 s).
+  const heavy = config({ resolution: "p2160", fps: 120, quality_tier: "maximum", codec: "hevc10_bit" });
+  const capped = m.switchReplayStorageMode({
+    fromMode: "disk_circular",
+    toMode: "ram_only",
+    currentDurationSecs: 120,
+    rememberedDiskDurationSecs: null,
+    config: heavy,
+    screenHeight: 2160,
+    totalRamBytes: 8 * GiB,
+  });
+  eq(capped.nextDurationSecs, 60);
+  eq(capped.rememberedDiskDurationSecs, 120);
+  assert.match(capped.notice, /25% of your 8 GB/);
+
+  // Disk 60 s -> RAM on 64 GiB needs no step-down.
+  const fits = m.switchReplayStorageMode({
+    fromMode: "disk_circular",
+    toMode: "ram_only",
+    currentDurationSecs: 60,
+    rememberedDiskDurationSecs: null,
+    config: normalCfg,
+    screenHeight: 1440,
+    totalRamBytes: 64 * GiB,
+  });
+  eq(fits.nextDurationSecs, 60);
+  eq(fits.rememberedDiskDurationSecs, 60);
+  eq(fits.notice, null);
+
+  // Already-short 15 s RAM duration never steps up.
+  const shortStay = m.safeRamDurationFor(normalCfg, 15, 1440, 64 * GiB);
+  eq(shortStay.secs, 15);
+  eq(shortStay.steppedDown, false);
+});

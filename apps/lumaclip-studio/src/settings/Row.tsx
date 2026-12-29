@@ -94,6 +94,8 @@ interface RowProps {
   name?: string;
   /** Where the settings say more than the table does; null: nothing to say. */
   note?: ReactNode;
+  /** Non-blocking amber guidance (e.g., RAM usage advisory or automatic step-down). */
+  advisory?: ReactNode;
   /** Something about it does not work as it is. */
   warning?: ReactNode;
   /** False: there is nothing to choose here, so it is only shown when it is asked for. */
@@ -104,7 +106,7 @@ interface RowProps {
   below?: ReactNode;
 }
 
-export function Row({ id, name, note, warning, when = true, children, below }: RowProps) {
+export function Row({ id, name, note, advisory, warning, when = true, children, below }: RowProps) {
   const row = rowOf(id);
   const { found, asked, isMarked, problem } = useRows();
   const isShown = useIsShown();
@@ -123,6 +125,12 @@ export function Row({ id, name, note, warning, when = true, children, below }: R
           <Hits text={name ?? row.name} />
         </h3>
         {text && <p>{typeof text === "string" ? <Hits text={text} /> : text}</p>}
+        {advisory && (
+          <p className="set-advisory" role="status">
+            <Icon name="warning" size={15} />
+            <span>{advisory}</span>
+          </p>
+        )}
         {(failed ?? warning) && (
           <p className="set-warning">
             <Icon name="warning" size={15} />
