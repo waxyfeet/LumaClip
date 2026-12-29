@@ -1,0 +1,1702 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LumaClip — Simple Settings Visual Variations</title>
+  <style>
+    /* Exact LumaClip design tokens from apps/lumaclip-studio/src/styles/base.css */
+    :root {
+      --ground: #0b0c0e;
+      --raised: #14161a;
+      --lifted: #1e2127;
+      --hover: #282c34;
+      --line: #292d34;
+      --edge: #3a3f47;
+      --ink: #f3f4f5;
+      --soft: #b6bbc2;
+      --dim: #8a9099;
+      --act: #f5f4f0;
+      --act-ink: #0b0c0e;
+      --live: #00cffc;
+      --live-ink: #002430;
+      --light: #ffb02e;
+      --bad: #ff7466;
+      --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+      --num: Bahnschrift, "Segoe UI Variable Text", system-ui, sans-serif;
+      color-scheme: dark;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      min-width: 0;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    html, body {
+      height: 100%;
+    }
+    body {
+      background: var(--ground);
+      color: var(--ink);
+      font: 14px/1.45 var(--sans);
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
+    button {
+      background: none;
+      border: 0;
+      padding: 0;
+      text-align: inherit;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+    :focus-visible {
+      outline: 2px solid var(--live);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
+    h1, h2, h3 {
+      font-family: var(--display);
+      font-weight: 600;
+    }
+    h2 { font-size: 19px; line-height: 1.25; }
+    h3 { font: 600 14px/1.4 var(--sans); }
+    kbd {
+      font: 11px/1 var(--num);
+      color: var(--dim);
+      border: 1px solid var(--edge);
+      border-radius: 4px;
+      padding: 3px 5px 2px;
+      white-space: nowrap;
+    }
+    svg.i {
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex: none;
+    }
+
+    .soft { color: var(--soft); }
+    .dim { color: var(--dim); }
+    .bad { color: var(--bad); }
+    .amber { color: var(--light); }
+    .small { font-size: 13px; }
+    .xs { font-size: 12px; }
+    .num { font-family: var(--num); font-variant-numeric: tabular-nums; }
+    .row { display: flex; align-items: center; gap: 10px; }
+    .grow { flex: 1; }
+    .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .link {
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: var(--dim);
+      text-underline-offset: 3px;
+    }
+    .link:hover { text-decoration-color: currentColor; }
+
+    /* Shared kit controls */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 8px;
+      background: var(--lifted);
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 0.1s;
+    }
+    .btn:hover:enabled { background: var(--hover); }
+    .btn.plain { background: none; }
+    .btn.plain:hover:enabled { background: var(--lifted); }
+    .btn.main {
+      background: var(--act);
+      color: var(--act-ink);
+      font-weight: 600;
+    }
+    .btn.main:hover:enabled { background: #fff; }
+    .btn.square { width: 34px; height: 34px; padding: 0; }
+    .btn.small { height: 30px; padding: 0 10px; font-size: 13px; border-radius: 7px; }
+
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--ground);
+      flex: none;
+    }
+    .seg button {
+      min-height: 32px;
+      padding: 0 12px;
+      text-align: center;
+      color: var(--soft);
+      font-size: 13.5px;
+      white-space: nowrap;
+      transition: background 0.1s, color 0.1s;
+    }
+    .seg button + button { border-left: 1px solid var(--line); }
+    .seg button:hover:enabled { background: var(--lifted); color: var(--ink); }
+    .seg button[aria-pressed="true"],
+    .seg button[aria-pressed="true"]:hover {
+      background: #dfe3e6;
+      color: var(--act-ink);
+      font-weight: 600;
+    }
+
+    .switch {
+      flex: none;
+      width: 38px;
+      height: 22px;
+      border-radius: 11px;
+      background: var(--edge);
+      position: relative;
+      transition: background 0.12s;
+    }
+    .switch::after {
+      content: "";
+      position: absolute;
+      left: 3px;
+      top: 3px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #aab0b8;
+      transition: left 0.12s, background 0.12s;
+    }
+    .switch[aria-checked="true"] { background: var(--live); }
+    .switch[aria-checked="true"]::after { left: 19px; background: #fff; }
+
+    /* Showcase Shell */
+    .shell-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--ground);
+      border-bottom: 1px solid var(--line);
+    }
+    .shell-top {
+      max-width: 1024px;
+      margin: 0 auto;
+      padding: 12px 24px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--live);
+    }
+    .brand strong { font: 600 15px/1.2 var(--display); }
+    .brand span { font-size: 13px; color: var(--dim); }
+    .shell-tabs {
+      max-width: 1024px;
+      margin: 0 auto;
+      padding: 8px 24px 0;
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+    }
+    .shell-tab {
+      padding: 9px 14px 11px;
+      border-bottom: 2px solid transparent;
+      color: var(--soft);
+      font-weight: 500;
+      font-size: 13.5px;
+      white-space: nowrap;
+      transition: color 0.1s, border-color 0.1s;
+    }
+    .shell-tab:hover { color: var(--ink); }
+    .shell-tab[aria-selected="true"] {
+      color: var(--ink);
+      border-bottom-color: var(--live);
+    }
+    .shell-tab .badge {
+      display: inline-block;
+      margin-right: 7px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font: 600 11px/1.35 var(--num);
+      background: var(--lifted);
+      color: var(--soft);
+    }
+    .shell-tab[aria-selected="true"] .badge {
+      background: rgba(0, 207, 252, 0.15);
+      color: var(--live);
+    }
+
+    main.stage {
+      max-width: 1024px;
+      margin: 0 auto;
+      padding: 18px 24px 48px;
+    }
+    .rationale {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 14px;
+      padding: 9px 14px;
+      border-radius: 9px;
+      background: var(--raised);
+      border: 1px solid var(--line);
+      font-size: 13px;
+      color: var(--soft);
+    }
+    .rationale strong { color: var(--ink); font-weight: 600; }
+
+    /* Fixed Realistic LumaClip Settings Modal (960px × 580px) */
+    .settings-dialog {
+      display: grid;
+      grid-template: 60px minmax(0, 1fr) 64px / minmax(0, 1fr);
+      width: 100%;
+      max-width: 960px;
+      height: 580px;
+      margin: 0 auto;
+      border-radius: 14px;
+      background: var(--raised);
+      border: 1px solid var(--edge);
+      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.72);
+      overflow: hidden;
+      position: relative;
+    }
+    .settings-dialog.advanced-mode {
+      grid-template: 60px minmax(0, 1fr) 64px / 200px minmax(0, 1fr);
+    }
+
+    /* Fixed Settings Header */
+    .set-head {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 0 14px 0 24px;
+      border-bottom: 1px solid var(--line);
+    }
+    .set-head strong {
+      font: 600 20px/1.2 var(--display);
+      flex: 0 0 auto;
+    }
+    .head-right {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .find-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 8px;
+      color: var(--dim);
+      font-size: 13px;
+      border: 1px solid transparent;
+      transition: background 0.1s, color 0.1s, border-color 0.1s;
+    }
+    .find-trigger:hover {
+      background: var(--lifted);
+      color: var(--ink);
+      border-color: var(--line);
+    }
+    .search-box {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      height: 34px;
+      width: 300px;
+      padding: 0 11px;
+      border-radius: 8px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+      color: var(--dim);
+    }
+    .search-box:focus-within { border-color: var(--dim); }
+    .search-box input {
+      flex: 1;
+      background: none;
+      border: 0;
+      outline: 0;
+      font-size: 13.5px;
+      color: var(--ink);
+    }
+    .search-box input::placeholder { color: var(--dim); }
+
+    /* Footer */
+    .settings-dialog > footer {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 18px 0 24px;
+      border-top: 1px solid var(--line);
+      background: var(--raised);
+    }
+
+    /* Modified dot */
+    .mod-dot {
+      display: inline-block;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--live);
+      flex: none;
+      vertical-align: middle;
+    }
+    .mod-sup {
+      display: inline-block;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--live);
+      margin-left: 4px;
+      vertical-align: super;
+    }
+
+    /* Shared Choice Rows */
+    .choice-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .fs-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      width: 100%;
+      min-height: 34px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      font-size: 13.5px;
+      transition: background 0.08s;
+    }
+    .fs-line .num { color: var(--soft); white-space: nowrap; font-size: 13px; }
+    button.fs-line:hover:enabled { background: var(--lifted); }
+    button.fs-line[aria-pressed="true"] {
+      background: var(--hover);
+      font-weight: 600;
+      color: var(--ink);
+    }
+    button.fs-line[aria-pressed="true"] .num { color: var(--ink); }
+    div.fs-line { min-height: 38px; }
+    .choice-note {
+      margin-top: 8px;
+      padding: 0 10px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--dim);
+    }
+
+    /* Inline Tactile Chip (Variations A, B, D) */
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 1px 9px 2px;
+      margin: 1px 1px;
+      border-radius: 6px;
+      background: var(--lifted);
+      border: 1px solid var(--line);
+      color: var(--ink);
+      font-weight: 500;
+      font-size: 14.5px;
+      line-height: 1.45;
+      vertical-align: baseline;
+      transition: background 0.1s, border-color 0.1s;
+    }
+    .chip:hover {
+      background: var(--hover);
+      border-color: var(--edge);
+    }
+    .chip[aria-expanded="true"] {
+      background: var(--hover);
+      border-color: var(--live);
+      color: var(--ink);
+    }
+    .chip.b-active {
+      background: rgba(0, 207, 252, 0.14);
+      border-color: rgba(0, 207, 252, 0.55);
+      color: var(--ink);
+    }
+
+    /* Shared Body container */
+    .set-body {
+      min-height: 0;
+      overflow-y: auto;
+      position: relative;
+    }
+
+    /* ============ VARIATION A: Story Rows + Inline Chips ============ */
+    .var-a-wrap {
+      padding: 10px 28px 18px;
+      display: flex;
+      flex-direction: column;
+      min-height: 100%;
+    }
+    .var-a-row {
+      display: grid;
+      grid-template-columns: 124px minmax(0, 1fr);
+      gap: 18px;
+      padding: 13px 0;
+      border-top: 1px solid var(--line);
+      align-items: start;
+    }
+    .var-a-row:first-child { border-top: 0; padding-top: 14px; }
+    .var-a-rail {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-top: 4px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--dim);
+      white-space: nowrap;
+    }
+    .var-a-sentence {
+      font-size: 15.5px;
+      line-height: 1.75;
+      color: var(--soft);
+    }
+    .var-a-meta {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+    .var-a-drawer {
+      margin-top: 10px;
+      padding: 8px;
+      max-width: 480px;
+      border-radius: 10px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+    }
+    .var-a-foot {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--dim);
+    }
+
+    /* ============ VARIATION B: Master-Detail Inspector ============ */
+    .var-b-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.22fr) minmax(0, 0.92fr);
+      height: 100%;
+      overflow: hidden;
+    }
+    .var-b-left {
+      padding: 14px 24px 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+    .var-b-block {
+      padding: 11px 0;
+      border-top: 1px solid var(--line);
+    }
+    .var-b-block:first-child { border-top: 0; padding-top: 6px; }
+    .var-b-eyebrow {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--dim);
+      margin-bottom: 5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .var-b-sentence {
+      font-size: 15px;
+      line-height: 1.65;
+      color: var(--soft);
+    }
+    .var-b-sentence .chip {
+      font-size: 14px;
+      padding: 0 8px 1px;
+    }
+    .var-b-right {
+      background: var(--ground);
+      border-left: 1px solid var(--line);
+      padding: 20px 22px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+    .glance-list {
+      margin-top: 16px;
+      border-top: 1px solid var(--line);
+    }
+    .glance-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--line);
+      font-size: 13.5px;
+    }
+    .glance-item span { color: var(--dim); }
+    .glance-item strong { color: var(--ink); font-weight: 500; text-align: right; }
+    .inspector-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid var(--line);
+    }
+    .inspector-head h3 {
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .test-card {
+      margin-top: auto;
+      padding: 14px;
+      border-radius: 10px;
+      background: var(--raised);
+      border: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    /* ============ VARIATION C: Editorial Contract + Floating Popovers ============ */
+    .var-c-wrap {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 16px 28px 18px;
+      display: flex;
+      flex-direction: column;
+      min-height: 100%;
+    }
+    .var-c-head {
+      padding-bottom: 12px;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .var-c-row {
+      display: grid;
+      grid-template-columns: 34px minmax(0, 1fr);
+      gap: 12px;
+      padding: 14px 0;
+      border-top: 1px solid var(--line);
+      align-items: start;
+    }
+    .var-c-idx {
+      font: 500 12px/1 var(--num);
+      font-variant-numeric: tabular-nums;
+      color: var(--dim);
+      padding-top: 7px;
+    }
+    .var-c-prose {
+      font-size: 16.5px;
+      line-height: 1.8;
+      color: var(--soft);
+    }
+    .ed-token {
+      display: inline;
+      color: var(--ink);
+      font-weight: 500;
+      border-bottom: 1.5px dashed var(--edge);
+      padding: 1px 3px 2px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background 0.1s, border-color 0.1s;
+    }
+    .ed-token:hover {
+      background: var(--lifted);
+      border-bottom: 1.5px solid var(--soft);
+    }
+    .ed-token[aria-expanded="true"] {
+      background: var(--hover);
+      border-bottom: 1.5px solid var(--live);
+    }
+    .var-c-foot {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      color: var(--dim);
+    }
+
+    /* ============ VARIATION D: Compact Bento Storyboard ============ */
+    .var-d-grid {
+      padding: 16px 22px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      align-content: start;
+      min-height: 100%;
+    }
+    .bento-tile {
+      background: var(--ground);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.12s;
+    }
+    .bento-tile:hover { border-color: var(--edge); }
+    .bento-tile.wide { grid-column: 1 / -1; }
+    .bento-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .bento-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--soft);
+    }
+    .bento-badge {
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--lifted);
+      border: 1px solid var(--line);
+      font: 500 12px/1.35 var(--num);
+      font-variant-numeric: tabular-nums;
+      color: var(--soft);
+      white-space: nowrap;
+    }
+    .bento-prose {
+      font-size: 15px;
+      line-height: 1.72;
+      color: var(--soft);
+    }
+    .bento-prose .chip {
+      font-size: 14px;
+      padding: 1px 8px 2px;
+    }
+
+    /* Floating Popover (Variations C & D) */
+    .popover {
+      position: fixed;
+      z-index: 90;
+      min-width: 280px;
+      max-width: 390px;
+      padding: 10px;
+      border-radius: 12px;
+      background: var(--raised);
+      border: 1px solid var(--edge);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.72);
+    }
+    .popover-title {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--dim);
+      padding: 2px 10px 8px;
+    }
+
+    /* Advanced Mode inside the same dialog */
+    .adv-nav {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 14px 10px 16px 14px;
+      border-right: 1px solid var(--line);
+      overflow-y: auto;
+    }
+    .adv-nav button {
+      display: block;
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: 8px;
+      color: var(--soft);
+      font-size: 13.5px;
+    }
+    .adv-nav button:hover { background: var(--lifted); color: var(--ink); }
+    .adv-nav button[aria-current="true"] {
+      background: var(--hover);
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .adv-col {
+      padding: 10px 20px 24px;
+      overflow-y: auto;
+    }
+    .adv-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: 12px;
+      min-height: 54px;
+      padding: 8px 10px;
+      border-top: 1px solid var(--line);
+    }
+    .adv-row.first { border-top: 0; }
+    .adv-row.changed {
+      background: rgba(0, 207, 252, 0.05);
+      border-radius: 8px;
+    }
+    .adv-row h3 { font-size: 14.5px; font-weight: 500; }
+    .adv-row p { font-size: 12.5px; color: var(--dim); margin-top: 2px; }
+    .set-select {
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 8px;
+      background: var(--lifted);
+      border: 1px solid transparent;
+      font-size: 13.5px;
+      cursor: pointer;
+    }
+    .set-select:hover { background: var(--hover); }
+    .adv-part-title {
+      padding: 18px 10px 6px;
+      font: 600 17px/1.2 var(--display);
+    }
+    .adv-part-title:first-child { padding-top: 8px; }
+    mark {
+      padding: 0 1px;
+      border-radius: 3px;
+      background: var(--edge);
+      color: var(--ink);
+    }
+
+    /* Toast */
+    .toast-bar {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 9px 16px;
+      border-radius: 9px;
+      background: var(--act);
+      color: var(--act-ink);
+      font-weight: 600;
+      font-size: 13.5px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+      z-index: 120;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s;
+    }
+    .toast-bar.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <header class="shell-header">
+    <div class="shell-top">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <strong>LumaClip</strong>
+        <span>Simple Settings Visual Variations · 960×580 realistic modal</span>
+      </div>
+      <a class="btn small" href="./mockups.html#r3">← Back to full mockups</a>
+    </div>
+    <nav class="shell-tabs" role="tablist" aria-label="Simple Settings visual variations">
+      <button class="shell-tab" role="tab" data-var="a" aria-selected="true">
+        <span class="badge">A</span>Story Rows + Inline Chips
+      </button>
+      <button class="shell-tab" role="tab" data-var="b" aria-selected="false">
+        <span class="badge">B</span>Master-Detail Inspector
+      </button>
+      <button class="shell-tab" role="tab" data-var="c" aria-selected="false">
+        <span class="badge">C</span>Editorial + Floating Popovers
+      </button>
+      <button class="shell-tab" role="tab" data-var="d" aria-selected="false">
+        <span class="badge">D</span>Compact Bento Storyboard
+      </button>
+    </nav>
+  </header>
+
+  <main class="stage">
+    <div class="rationale" id="rationale"></div>
+
+    <div class="settings-dialog" id="dialog" role="dialog" aria-label="Settings">
+      <div class="set-head">
+        <strong>Settings</strong>
+        <div class="seg" role="group" aria-label="Settings mode">
+          <button type="button" data-mode="simple" aria-pressed="true">Simple</button>
+          <button type="button" data-mode="advanced" aria-pressed="false">Advanced</button>
+        </div>
+        <div class="head-right" id="head-right"></div>
+      </div>
+
+      <div id="adv-nav" class="adv-nav" hidden></div>
+      <div id="set-body" class="set-body"></div>
+
+      <footer>
+        <div class="grow" id="foot-msg"></div>
+        <button type="button" class="btn" id="btn-cancel">Cancel</button>
+        <button type="button" class="btn main" id="btn-save" disabled>Save</button>
+      </footer>
+    </div>
+  </main>
+
+  <div class="popover" id="popover" hidden role="dialog" aria-label="Change setting"></div>
+  <div class="toast-bar" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    "use strict";
+
+    // ==================== Monochrome Inline SVG Icons (15-16px) ====================
+    const ICONS = {
+      replay: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>`,
+      sound: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>`,
+      storage: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+      privacy: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 8-7 9-4-1-7-4.5-7-9V6z"/></svg>`,
+      app: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>`,
+      search: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`,
+      close: `<svg class="i" width="17" height="17" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>`,
+      check: `<svg class="i" width="14" height="14" viewBox="0 0 24 24"><path d="M5 12.5 9.5 17 19 7"/></svg>`,
+    };
+
+    const RATIONALES = {
+      a: `<span><strong>Variation A · Story Rows + Inline Chips:</strong> Fixes the double-underline smudge and oversized 23px font by pairing a quiet icon+category rail on the left with 15.5px prose and tactile inline chips.</span><span class="xs dim">Zero scroll at rest</span>`,
+      b: `<span><strong>Variation B · Master-Detail Studio Inspector:</strong> Calm prose stays fixed on the left while a persistent inspector panel on the right shows "At a glance" or the active setting's controls.</span><span class="xs dim">Zero jump while editing</span>`,
+      c: `<span><strong>Variation C · Editorial Contract + Floating Popovers:</strong> Ultra-clean numbered contract (01–05) with subtle dashed underlines that open native floating popovers right over the clicked phrase.</span><span class="xs dim">Zero layout reflow</span>`,
+      d: `<span><strong>Variation D · Compact Bento Storyboard:</strong> Modular dark tiles give instant scanability with live right-aligned telemetry pills (<em>~178 clips</em>, <em>3 tracks</em>, <em>Disk ring</em>) and floating popover editing.</span><span class="xs dim">All 5 visible at once</span>`,
+    };
+
+    // ==================== Shared Live Draft State ====================
+    const DEFAULT_DRAFT = {
+      secs: 120,
+      prevDiskSecs: 120,
+      storage_mode: "disk_circular",
+      resolution: "p1440",
+      fps: 60,
+      quality: "balanced",
+      game_sound: true,
+      voice_sound: true,
+      mic_sound: true,
+      other_sound: false,
+      clips_dir: "C:\\Users\\fergo\\Videos\\LumaClip",
+      limit_gb: 50,
+      desktop: false,
+      private_guard: true,
+      autostart: true,
+      save_sound: true,
+      save_toast: true,
+    };
+
+    const QUALITY_LIMITS_MBPS = {
+      compact:  [[8, 12],  [14, 21],  [22, 33]],
+      balanced: [[12, 18], [20, 30],  [32, 48]],
+      archival: [[22, 33], [35, 52],  [55, 82]],
+      maximum:  [[45, 65], [70, 100], [100, 140]],
+    };
+    const QUALITY_NAMES = { compact: "Small files", balanced: "Balanced", archival: "High", maximum: "Highest" };
+    const QUALITY_SENT = { compact: "small files", balanced: "balanced quality", archival: "high quality", maximum: "the highest quality" };
+    const SIZE_NAMES = { native: "Same as the game", p1080: "1080p", p1440: "1440p", p2160: "2160p" };
+    const SIZE_SENT = { native: "the game's size", p1080: "1080p", p1440: "1440p", p2160: "2160p" };
+    const DISK_LENGTHS = [30, 60, 120, 300, 600, 1200];
+    const RAM_LENGTHS = [30, 60, 120];
+    const TOTAL_RAM_GB = 64;
+
+    const state = {
+      variation: "a",
+      mode: "simple",
+      activePart: null, // used by A (drawer), B (inspector), C/D (popover)
+      advQuery: "",
+      advNav: "recording",
+      rareOpen: false,
+      saved: { ...DEFAULT_DRAFT },
+      draft: { ...DEFAULT_DRAFT },
+    };
+
+    const FIELDS = [
+      { keys: ["secs"], label: "Keep ready" },
+      { keys: ["storage_mode"], label: "Where the replay waits" },
+      { keys: ["resolution"], label: "Picture size" },
+      { keys: ["fps"], label: "Frames per second" },
+      { keys: ["quality"], label: "Quality" },
+      { keys: ["game_sound", "voice_sound", "mic_sound", "other_sound"], label: "Sound tracks" },
+      { keys: ["limit_gb"], label: "Storage cap" },
+      { keys: ["desktop"], label: "Desktop recording" },
+      { keys: ["private_guard"], label: "Privacy guard" },
+      { keys: ["autostart"], label: "Start with Windows" },
+      { keys: ["save_sound", "save_toast"], label: "Save alerts" },
+    ];
+
+    const PART_TITLES = {
+      length: "How much is kept",
+      place: "Where the replay waits",
+      size: "Picture size",
+      fps: "Frames per second",
+      quality: "Quality",
+      sound: "Sound tracks",
+      folder: "Clips folder",
+      limit: "Storage limit",
+      desktop: "What is recorded",
+      private: "Private windows",
+      autostart: "Start with Windows",
+      tell: "When a clip is safe",
+    };
+
+    const PART_KEYS = {
+      length: ["secs"],
+      place: ["storage_mode"],
+      size: ["resolution"],
+      fps: ["fps"],
+      quality: ["quality"],
+      sound: ["game_sound", "voice_sound", "mic_sound", "other_sound"],
+      folder: ["clips_dir"],
+      limit: ["limit_gb"],
+      desktop: ["desktop"],
+      private: ["private_guard"],
+      autostart: ["autostart"],
+      tell: ["save_sound", "save_toast"],
+    };
+
+    function isPartChanged(partId) {
+      return (PART_KEYS[partId] || []).some((k) => state.draft[k] !== state.saved[k]);
+    }
+    function changedLabels() {
+      return FIELDS.filter((f) => f.keys.some((k) => state.draft[k] !== state.saved[k])).map((f) => f.label);
+    }
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+    function lengthName(secs) {
+      const m = Math.floor(secs / 60);
+      const s = secs % 60;
+      return [m > 0 ? `${m} minute${m === 1 ? "" : "s"}` : "", s > 0 ? `${s} second${s === 1 ? "" : "s"}` : ""].filter(Boolean).join(" ");
+    }
+    function shortLength(secs) {
+      return secs >= 60 ? `${secs / 60} min` : `${secs} s`;
+    }
+    function lastName(secs) {
+      return `the last ${lengthName(secs).replace(/^1 (?=minute$)/, "")}`;
+    }
+    function roughSize(bytes) {
+      const mb = bytes / (1024 * 1024);
+      if (mb < 999.5) return `${bytes > 0 ? Math.max(1, Math.round(mb)) : 0} MB`;
+      const gb = mb / 1024;
+      return `${gb < 9.95 ? gb.toFixed(1).replace(/\.0$/, "") : Math.round(gb).toLocaleString("en")} GB`;
+    }
+    function bitrateMbps(d = state.draft) {
+      const h = d.resolution === "p1080" ? 1080 : d.resolution === "p1440" ? 1440 : 2160;
+      const r = h >= 2000 ? 2 : h >= 1350 ? 1 : 0;
+      const c = d.fps >= 100 ? 1 : 0;
+      return QUALITY_LIMITS_MBPS[d.quality][r][c];
+    }
+    function trackCount(d = state.draft) {
+      return [d.game_sound, d.voice_sound, d.mic_sound, d.other_sound].filter(Boolean).length;
+    }
+    function ramMaxBytes(d = state.draft, secs = d.secs) {
+      const mbps = bitrateMbps(d) + (trackCount(d) * 192) / 1000;
+      return (mbps * 1_000_000 * (secs + 4)) / 8;
+    }
+    function ramTypBytes(d = state.draft, secs = d.secs) {
+      const mbps = bitrateMbps(d) * 0.6 + (trackCount(d) * 192) / 1000;
+      return (mbps * 1_000_000 * (secs + 4)) / 8;
+    }
+    function clipCountFor(gb, d = state.draft) {
+      const clipBytes = (bitrateMbps(d) * 1_000_000 * d.secs) / 8;
+      return Math.floor((gb * 1024 ** 3) / clipBytes).toLocaleString("en");
+    }
+    function listJoin(arr) {
+      if (arr.length === 0) return "";
+      if (arr.length === 1) return arr[0];
+      return `${arr.slice(0, -1).join(", ")} and ${arr[arr.length - 1]}`;
+    }
+    function soundSummary(d = state.draft, short = false) {
+      const t = [
+        d.game_sound && "the game",
+        d.voice_sound && "voice chat",
+        d.mic_sound && (short ? "my mic" : "my microphone"),
+        d.other_sound && (short ? "other audio" : "all other sound"),
+      ].filter(Boolean);
+      if (t.length === 0) return "no sound";
+      if (t.length === 1) return `${t[0]} only`;
+      return short ? listJoin(t) : `${listJoin(t)}, each on its own track`;
+    }
+    function tellSummary(d = state.draft, short = false) {
+      const w = [d.save_sound && (short ? "sound" : "play a sound"), d.save_toast && (short ? "notice" : "show a notice")].filter(Boolean);
+      if (w.length === 0) return short ? "stay silent" : "say nothing";
+      return short ? listJoin(w) : `${listJoin(w)} when a clip is safe`;
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    function applyChange(key, val) {
+      const d = state.draft;
+      if (key === "storage_mode" && val === "ram_only" && d.storage_mode !== "ram_only") {
+        d.prevDiskSecs = d.secs;
+        if (d.secs > 120) {
+          d.secs = 120;
+          showToast(`In memory keeps up to 2 minutes (changed from ${lengthName(d.prevDiskSecs)})`);
+        }
+      } else if (key === "storage_mode" && val === "disk_circular" && d.storage_mode === "ram_only") {
+        d.secs = d.prevDiskSecs;
+      } else if (key === "secs" && d.storage_mode === "disk_circular") {
+        d.prevDiskSecs = val;
+      }
+      d[key] = val;
+      renderAll();
+    }
+
+    // ==================== Shared Choice List Renderer ====================
+    function renderChoicesHtml(partId) {
+      const d = state.draft;
+      const line = (key, val, label, worth = "") => {
+        const active = d[key] === val;
+        return `<button type="button" class="fs-line" data-k="${key}" data-v="${val}" aria-pressed="${active}">
+          <span class="cut">${esc(label)}</span>
+          ${worth ? `<span class="num">${esc(worth)}</span>` : ""}
+        </button>`;
+      };
+      const sw = (key, label) =>
+        `<div class="fs-line"><span>${esc(label)}</span><button type="button" class="switch" role="switch" aria-checked="${d[key]}" data-k="${key}" data-v="${!d[key]}" aria-label="${esc(label)}"></button></div>`;
+
+      switch (partId) {
+        case "length": {
+          const list = d.storage_mode === "ram_only" ? RAM_LENGTHS : DISK_LENGTHS;
+          const rows = list.map((s) => line("secs", s, lengthName(s), roughSize(ramMaxBytes(d, s)))).join("");
+          const note = d.storage_mode === "ram_only"
+            ? "In memory offers 30 s, 1 min, or 2 min so games always have plenty of RAM."
+            : "Longer is safe: you choose later how much of the clip to send.";
+          return `<div class="choice-list">${rows}</div><p class="choice-note">${note}</p>`;
+        }
+        case "place": {
+          const ramTxt = `Up to ${roughSize(ramMaxBytes(d, Math.min(d.secs, 120)))} of ${TOTAL_RAM_GB} GB`;
+          return `<div class="choice-list">
+            ${line("storage_mode", "disk_circular", "On the disk", "Up to 20 min")}
+            ${line("storage_mode", "ram_only", "In memory", ramTxt)}
+          </div>
+          <p class="choice-note">In memory avoids continuous SSD writes until you save a clip, and keeps up to 2 minutes.</p>`;
+        }
+        case "size":
+          return `<div class="choice-list">${Object.entries(SIZE_NAMES).map(([v, n]) => line("resolution", v, n)).join("")}</div>
+          <p class="choice-note">The game's own size costs the least, because nothing is scaled.</p>`;
+        case "fps":
+          return `<div class="choice-list">${[60, 120].map((f) => line("fps", f, `${f} fps`)).join("")}</div>
+          <p class="choice-note">More than 60 is for slow motion. Discord and most sites show 60.</p>`;
+        case "quality":
+          return `<div class="choice-list">${["compact", "balanced", "archival", "maximum"].map((q) => line("quality", q, QUALITY_NAMES[q])).join("")}</div>
+          <p class="choice-note">Max bitrate at ${SIZE_SENT[d.resolution]} and ${d.fps} fps is ${bitrateMbps(d)} Mbps. Calm scenes use less.</p>`;
+        case "sound":
+          return `<div class="choice-list">
+            ${sw("game_sound", "The game")}
+            ${sw("voice_sound", "Voice chat (Discord, TeamSpeak)")}
+            ${sw("mic_sound", "My microphone")}
+            ${sw("other_sound", "All other sound (music, browser)")}
+          </div>
+          <p class="choice-note">Each track can still be muted clip by clip in the editor.</p>`;
+        case "limit": {
+          const tiers = [25, 50, 100, 200, 500].map((gb) => line("limit_gb", gb, `${gb} GB`, `~${clipCountFor(gb, d)} clips`)).join("");
+          return `<div class="choice-list">${tiers}${line("limit_gb", 0, "No limit", "until drive is full")}</div>
+          <p class="choice-note">Estimated for ${lengthName(d.secs)} clips (calm scenes fit more). Starred clips never count.</p>`;
+        }
+        case "desktop":
+          return `<div class="choice-list">
+            ${line("desktop", false, "Games only")}
+            ${line("desktop", true, "Games, and the desktop when no game runs")}
+          </div>`;
+        case "private":
+          return `<div class="choice-list">
+            ${line("private_guard", true, "Keep them out of my clips")}
+            ${line("private_guard", false, "Treat them like all others")}
+          </div>
+          <p class="choice-note">Blocks password managers and private browser windows.</p>`;
+        case "autostart":
+          return `<div class="choice-list">
+            ${line("autostart", true, "With Windows", "quietly, in the tray")}
+            ${line("autostart", false, "Only when I open it")}
+          </div>`;
+        case "tell":
+          return `<div class="choice-list">
+            ${sw("save_sound", "A sound when a clip is safe")}
+            ${sw("save_toast", "A notice from Windows")}
+          </div>`;
+        default:
+          return "";
+      }
+    }
+
+    function wireChoiceEvents(container) {
+      container.querySelectorAll("[data-k]").forEach((el) => {
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const k = el.dataset.k;
+          const raw = el.dataset.v;
+          const v = raw === "true" ? true : raw === "false" ? false : isNaN(Number(raw)) ? raw : Number(raw);
+          applyChange(k, v);
+        });
+      });
+    }
+
+    // ==================== Token Helpers ====================
+    function chipToken(partId, text, extraClass = "") {
+      const active = state.activePart === partId;
+      const mod = isPartChanged(partId) ? `<span class="mod-dot" aria-label="Changed"></span>` : "";
+      const cls = ["chip", extraClass, state.variation === "b" && active ? "b-active" : ""].filter(Boolean).join(" ");
+      return `<button type="button" class="${cls}" data-part="${partId}" aria-expanded="${active}">${mod}${esc(text)}</button>`;
+    }
+    function edToken(partId, text) {
+      const active = state.activePart === partId;
+      const mod = isPartChanged(partId) ? `<span class="mod-sup" aria-label="Changed"></span>` : "";
+      return `<button type="button" class="ed-token" data-part="${partId}" aria-expanded="${active}">${esc(text)}${mod}</button>`;
+    }
+    function folderChip() {
+      return `<button type="button" class="chip" data-folder="1" title="${esc(state.draft.clips_dir)}">LumaClip folder</button>`;
+    }
+    function folderEd() {
+      return `<button type="button" class="ed-token" data-folder="1">${esc(state.draft.clips_dir)}</button>`;
+    }
+
+    // ==================== Floating Popover Engine (Variations C & D) ====================
+    let lastAnchorEl = null;
+    function hidePopover() {
+      const pop = document.getElementById("popover");
+      pop.hidden = true;
+      pop.innerHTML = "";
+      lastAnchorEl = null;
+    }
+    function openPopover(anchorEl, partId) {
+      const pop = document.getElementById("popover");
+      pop.innerHTML = `<div class="popover-title">${esc(PART_TITLES[partId] || "Setting")}</div>${renderChoicesHtml(partId)}`;
+      pop.hidden = false;
+      wireChoiceEvents(pop);
+
+      const r = anchorEl.getBoundingClientRect();
+      const pw = Math.min(390, Math.max(280, pop.offsetWidth || 300));
+      const ph = pop.offsetHeight || 240;
+      const margin = 12;
+      let left = r.left;
+      if (left + pw > window.innerWidth - margin) left = window.innerWidth - pw - margin;
+      if (left < margin) left = margin;
+      let top = r.bottom + 8;
+      if (top + ph > window.innerHeight - margin) {
+        top = Math.max(margin, r.top - ph - 8);
+      }
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+      lastAnchorEl = anchorEl;
+    }
+
+    // ==================== Variation A Renderer ====================
+    function renderVarA(body) {
+      const d = state.draft;
+      const rows = [
+        {
+          id: "replay",
+          icon: ICONS.replay,
+          label: "Replay",
+          parts: ["length", "place", "size", "fps", "quality"],
+          html: `Keep ${chipToken("length", lastName(d.secs))} ${chipToken("place", d.storage_mode === "ram_only" ? "in memory" : "on the disk")}, at ${chipToken("size", SIZE_SENT[d.resolution])}, ${chipToken("fps", `${d.fps} fps`)} and ${chipToken("quality", QUALITY_SENT[d.quality])}.`,
+          meta: d.storage_mode === "ram_only"
+            ? `Up to ${roughSize(ramMaxBytes(d))} of ${TOTAL_RAM_GB} GB memory · typically ~${roughSize(ramTypBytes(d))}`
+            : `Fixed file on disk · minimal RAM`,
+        },
+        {
+          id: "sound",
+          icon: ICONS.sound,
+          label: "Sound",
+          parts: ["sound"],
+          html: `Record ${trackCount(d) ? "the sound of " : ""}${chipToken("sound", soundSummary(d))}.`,
+        },
+        {
+          id: "storage",
+          icon: ICONS.storage,
+          label: "Storage",
+          parts: ["limit"],
+          html: `Put clips in ${folderChip()}. ${chipToken("limit", d.limit_gb > 0 ? `Above ${d.limit_gb} GB → Recycle Bin (~${clipCountFor(d.limit_gb, d)} clips)` : "No storage limit")}.`,
+        },
+        {
+          id: "privacy",
+          icon: ICONS.privacy,
+          label: "Privacy",
+          parts: ["desktop", "private"],
+          html: `Record ${chipToken("desktop", d.desktop ? "games and desktop" : "games only")}, and ${chipToken("private", d.private_guard ? "keep private windows out" : "treat private windows like others")}.`,
+        },
+        {
+          id: "app",
+          icon: ICONS.app,
+          label: "App",
+          parts: ["autostart", "tell"],
+          html: `Start ${chipToken("autostart", d.autostart ? "with Windows" : "only when I open it")}, and ${chipToken("tell", tellSummary(d))}.`,
+        },
+      ];
+
+      let html = `<div class="var-a-wrap">`;
+      for (const r of rows) {
+        const showDrawer = r.parts.includes(state.activePart);
+        html += `<div class="var-a-row">
+          <div class="var-a-rail">${r.icon}<span>${r.label}</span></div>
+          <div>
+            <p class="var-a-sentence">${r.html}</p>
+            ${r.meta ? `<p class="var-a-meta num">${esc(r.meta)}</p>` : ""}
+            ${showDrawer ? `<div class="var-a-drawer">${renderChoicesHtml(state.activePart)}</div>` : ""}
+          </div>
+        </div>`;
+      }
+      html += `<div class="var-a-foot">
+        <span>Want to test your mic and save a sample clip?</span>
+        <button type="button" class="link small" id="run-test">Run setup test</button>
+      </div></div>`;
+      body.innerHTML = html;
+      wirePartButtons(body);
+      wireChoiceEvents(body);
+    }
+
+    // ==================== Variation B Renderer ====================
+    function renderVarB(body) {
+      const d = state.draft;
+      const blocks = [
+        {
+          eyebrow: "Replay",
+          html: `Keep ${chipToken("length", lastName(d.secs))} ${chipToken("place", d.storage_mode === "ram_only" ? "in memory" : "on the disk")}, at ${chipToken("size", SIZE_SENT[d.resolution])}, ${chipToken("fps", `${d.fps} fps`)} and ${chipToken("quality", QUALITY_SENT[d.quality])}.`,
+        },
+        {
+          eyebrow: "Sound",
+          html: `Record ${trackCount(d) ? "the sound of " : ""}${chipToken("sound", soundSummary(d, true))}${trackCount(d) > 1 ? ", each on its own track" : ""}.`,
+        },
+        {
+          eyebrow: "Storage",
+          html: `Put clips in ${folderChip()}. ${chipToken("limit", d.limit_gb > 0 ? `Above ${d.limit_gb} GB → Recycle Bin` : "No limit")}.`,
+        },
+        {
+          eyebrow: "Privacy",
+          html: `Record ${chipToken("desktop", d.desktop ? "games and desktop" : "games only")}, and ${chipToken("private", d.private_guard ? "keep private windows out" : "treat all windows equally")}.`,
+        },
+        {
+          eyebrow: "Windows & Alerts",
+          html: `Start ${chipToken("autostart", d.autostart ? "with Windows" : "manually")}, and ${chipToken("tell", tellSummary(d))}.`,
+        },
+      ];
+
+      let leftHtml = `<div class="var-b-left">`;
+      for (const b of blocks) {
+        leftHtml += `<div class="var-b-block">
+          <div class="var-b-eyebrow">${b.eyebrow}</div>
+          <p class="var-b-sentence">${b.html}</p>
+        </div>`;
+      }
+      leftHtml += `</div>`;
+
+      let rightHtml = `<div class="var-b-right">`;
+      if (!state.activePart) {
+        const bufVal = d.storage_mode === "ram_only"
+          ? `${shortLength(d.secs)} · ~${roughSize(ramTypBytes(d))} RAM`
+          : `${shortLength(d.secs)} · Disk`;
+        const capVal = d.limit_gb > 0 ? `${d.limit_gb} GB · ~${clipCountFor(d.limit_gb, d)} clips` : "No limit";
+        rightHtml += `
+          <h3>Your setup at a glance</h3>
+          <p class="small dim" style="margin-top:4px">Click any highlighted setting on the left to adjust it here without scrolling.</p>
+          <div class="glance-list">
+            <div class="glance-item"><span>Replay buffer</span><strong class="num">${esc(bufVal)}</strong></div>
+            <div class="glance-item"><span>Picture</span><strong class="num">${esc(SIZE_SENT[d.resolution])} · ${d.fps} fps</strong></div>
+            <div class="glance-item"><span>Audio tracks</span><strong>${trackCount(d)} ${trackCount(d) === 1 ? "track" : "separate tracks"}</strong></div>
+            <div class="glance-item"><span>Storage cap</span><strong class="num">${esc(capVal)}</strong></div>
+            <div class="glance-item"><span>Privacy guard</span><strong>${d.private_guard ? "On" : "Off"}</strong></div>
+          </div>
+          <div class="test-card">
+            <div>
+              <div class="small" style="font-weight:500">Test your setup</div>
+              <div class="xs dim">Check mic &amp; save a sample clip</div>
+            </div>
+            <button type="button" class="btn small" id="run-test">Run test</button>
+          </div>`;
+      } else {
+        rightHtml += `
+          <div class="inspector-head">
+            <h3>${esc(PART_TITLES[state.activePart])}</h3>
+            <button type="button" class="link small" id="b-done">Done</button>
+          </div>
+          ${renderChoicesHtml(state.activePart)}
+          <div style="margin-top:auto;padding-top:16px;font-size:12px;color:var(--dim)">Changes apply to your draft and commit when you press Save.</div>`;
+      }
+      rightHtml += `</div>`;
+
+      body.innerHTML = `<div class="var-b-grid">${leftHtml}${rightHtml}</div>`;
+      wirePartButtons(body);
+      wireChoiceEvents(body);
+      body.querySelector("#b-done")?.addEventListener("click", () => {
+        state.activePart = null;
+        renderBody();
+      });
+    }
+
+    // ==================== Variation C Renderer ====================
+    function renderVarC(body) {
+      const d = state.draft;
+      const rows = [
+        `While I play, keep ${edToken("length", lastName(d.secs))} ${edToken("place", d.storage_mode === "ram_only" ? "in memory" : "on the disk")}, at ${edToken("size", SIZE_SENT[d.resolution])}, ${edToken("fps", `${d.fps} fps`)} and ${edToken("quality", QUALITY_SENT[d.quality])}.`,
+        `Record ${trackCount(d) ? "the sound of " : ""}${edToken("sound", soundSummary(d))}.`,
+        `Put clips in ${folderEd()}. ${edToken("limit", d.limit_gb > 0 ? `Above ${d.limit_gb} GB, recycle the oldest unstarred clips (~${clipCountFor(d.limit_gb, d)})` : "Let them take as much room as they need")}.`,
+        `Record ${edToken("desktop", d.desktop ? "games and the desktop" : "games only")}, and ${edToken("private", d.private_guard ? "keep private windows out of my clips" : "treat private windows like all others")}.`,
+        `Start ${edToken("autostart", d.autostart ? "with Windows" : "only when I open it")}, and ${edToken("tell", tellSummary(d))}.`,
+      ];
+
+      let html = `<div class="var-c-wrap">`;
+      rows.forEach((prose, i) => {
+        html += `<div class="var-c-row">
+          <div class="var-c-idx">0${i + 1}</div>
+          <p class="var-c-prose">${prose}</p>
+        </div>`;
+      });
+      html += `<div class="var-c-foot">
+        <span>Click any dashed phrase to open its options in place.</span>
+        <button type="button" class="link small" id="run-test">Run the setup test</button>
+      </div></div>`;
+      body.innerHTML = html;
+      wirePartButtons(body, true);
+    }
+
+    // ==================== Variation D Renderer ====================
+    function renderVarD(body) {
+      const d = state.draft;
+      const replayBadge = d.storage_mode === "ram_only"
+        ? `~${roughSize(ramTypBytes(d))} RAM · ${roughSize(ramMaxBytes(d))} max`
+        : `Disk ring · ${shortLength(d.secs)}`;
+      const capBadge = d.limit_gb > 0 ? `~${clipCountFor(d.limit_gb, d)} clips` : "No limit";
+
+      body.innerHTML = `<div class="var-d-grid">
+        <div class="bento-tile wide">
+          <div class="bento-head">
+            <span class="bento-title">${ICONS.replay}Replay &amp; Quality</span>
+            <span class="bento-badge">${esc(replayBadge)}</span>
+          </div>
+          <p class="bento-prose">
+            While I play, keep ${chipToken("length", lastName(d.secs))} ${chipToken("place", d.storage_mode === "ram_only" ? "in memory" : "on the disk")}, at ${chipToken("size", SIZE_SENT[d.resolution])}, ${chipToken("fps", `${d.fps} fps`)} and ${chipToken("quality", QUALITY_SENT[d.quality])}.
+          </p>
+        </div>
+
+        <div class="bento-tile">
+          <div class="bento-head">
+            <span class="bento-title">${ICONS.sound}Sound</span>
+            <span class="bento-badge">${trackCount(d)} ${trackCount(d) === 1 ? "track" : "tracks"}</span>
+          </div>
+          <p class="bento-prose">
+            Record ${trackCount(d) ? "" : ""}${chipToken("sound", soundSummary(d, true))}${trackCount(d) > 1 ? ", each on its own track" : ""}.
+          </p>
+        </div>
+
+        <div class="bento-tile">
+          <div class="bento-head">
+            <span class="bento-title">${ICONS.storage}Storage</span>
+            <span class="bento-badge">${esc(capBadge)}</span>
+          </div>
+          <p class="bento-prose">
+            Put clips in ${folderChip()}. ${chipToken("limit", d.limit_gb > 0 ? `Above ${d.limit_gb} GB → Recycle Bin` : "No limit")}.
+          </p>
+        </div>
+
+        <div class="bento-tile">
+          <div class="bento-head">
+            <span class="bento-title">${ICONS.privacy}Privacy &amp; Capture</span>
+            <span class="bento-badge">${d.private_guard ? "Guard on" : "Guard off"}</span>
+          </div>
+          <p class="bento-prose">
+            Record ${chipToken("desktop", d.desktop ? "games & desktop" : "games only")}, and ${chipToken("private", d.private_guard ? "hide private windows" : "treat all equally")}.
+          </p>
+        </div>
+
+        <div class="bento-tile">
+          <div class="bento-head">
+            <span class="bento-title">${ICONS.app}Windows &amp; Alerts</span>
+            <button type="button" class="link xs" id="run-test">Setup test</button>
+          </div>
+          <p class="bento-prose">
+            Start ${chipToken("autostart", d.autostart ? "with Windows" : "manually")}, and ${chipToken("tell", tellSummary(d, true))}.
+          </p>
+        </div>
+      </div>`;
+      wirePartButtons(body, true);
+    }
+
+    function wirePartButtons(body, usePopover = false) {
+      body.querySelectorAll("[data-part]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const pid = btn.dataset.part;
+          if (state.activePart === pid) {
+            state.activePart = null;
+            hidePopover();
+            renderBody();
+            return;
+          }
+          state.activePart = pid;
+          if (!usePopover) hidePopover();
+          renderBody();
+        });
+      });
+      body.querySelectorAll("[data-folder]").forEach((btn) => {
+        btn.addEventListener("click", () => showToast("Opens Windows folder picker"));
+      });
+      body.querySelector("#run-test")?.addEventListener("click", () => showToast("Opens FirstStart setup test (asks first if unsaved changes exist)"));
+    }
+
+    // ==================== Shared Advanced Mode Renderer ====================
+    function renderAdvanced(body) {
+      const nav = document.getElementById("adv-nav");
+      const parts = [
+        ["recording", "Recording"],
+        ["sound", "Sound"],
+        ["storage", "Storage"],
+        ["privacy", "Privacy"],
+        ["rare", "Rarely needed"],
+      ];
+      nav.innerHTML = `<nav aria-label="Parts of settings">${parts.map(([id, name]) =>
+        `<button type="button" data-adv-nav="${id}" aria-current="${state.advNav === id}">${name}</button>`
+      ).join("")}</nav><p class="xs dim" style="padding-left:12px">LumaClip 1.2.0<br>Shared live draft</p>`;
+      nav.querySelectorAll("[data-adv-nav]").forEach((b) => b.addEventListener("click", () => {
+        state.advNav = b.dataset.advNav;
+        if (b.dataset.advNav === "rare") state.rareOpen = true;
+        renderAdvanced(body);
+        document.getElementById(`adv-sec-${b.dataset.advNav}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }));
+
+      const d = state.draft;
+      const q = state.advQuery.trim().toLowerCase();
+      const hl = (t) => {
+        if (!q) return esc(t);
+        const safe = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return esc(t).replace(new RegExp(`(${safe})`, "gi"), "<mark>$1</mark>");
+      };
+      const rows = [
+        { part: "recording", name: "Keep ready", note: d.storage_mode === "ram_only" ? "In memory keeps up to 2 minutes" : "How far back Alt+F10 reaches", words: "buffer length duration time", changed: d.secs !== state.saved.secs, ctrl: `<select class="set-select" data-sel="secs">${(d.storage_mode === "ram_only" ? RAM_LENGTHS : DISK_LENGTHS).map((s) => `<option value="${s}" ${d.secs === s ? "selected" : ""}>${lengthName(s)}</option>`).join("")}</select>` },
+        { part: "recording", name: "Where the replay waits", note: d.storage_mode === "ram_only" ? `Up to ${roughSize(ramMaxBytes(d))} of ${TOTAL_RAM_GB} GB memory (typically ~${roughSize(ramTypBytes(d))})` : "Fixed file on disk; memory holds only the last few seconds", words: "ram memory disk ssd wear", changed: d.storage_mode !== state.saved.storage_mode, ctrl: `<select class="set-select" data-sel="storage_mode"><option value="disk_circular" ${d.storage_mode === "disk_circular" ? "selected" : ""}>On the disk</option><option value="ram_only" ${d.storage_mode === "ram_only" ? "selected" : ""}>In memory</option></select>` },
+        { part: "recording", name: "Picture size", note: "The game's own size costs the least", words: "resolution 4k 1440p 1080p native", changed: d.resolution !== state.saved.resolution, ctrl: `<select class="set-select" data-sel="resolution">${Object.entries(SIZE_NAMES).map(([v, n]) => `<option value="${v}" ${d.resolution === v ? "selected" : ""}>${n}</option>`).join("")}</select>` },
+        { part: "recording", name: "Frames per second", note: "More than 60 is for slow motion", words: "fps 60 120", changed: d.fps !== state.saved.fps, ctrl: `<select class="set-select" data-sel="fps"><option value="60" ${d.fps === 60 ? "selected" : ""}>60</option><option value="120" ${d.fps === 120 ? "selected" : ""}>120</option></select>` },
+        { part: "recording", name: "Quality", note: `Up to ${bitrateMbps(d)} Mbps at current size/fps`, words: "bitrate cq sharp", changed: d.quality !== state.saved.quality, ctrl: `<select class="set-select" data-sel="quality">${Object.entries(QUALITY_NAMES).map(([v, n]) => `<option value="${v}" ${d.quality === v ? "selected" : ""}>${n}</option>`).join("")}</select>` },
+        { part: "sound", name: "Record the game", note: "Main game audio track", words: "audio", changed: d.game_sound !== state.saved.game_sound, ctrl: `<button type="button" class="switch" role="switch" aria-checked="${d.game_sound}" data-tog="game_sound"></button>` },
+        { part: "sound", name: "Record voice chat", note: "Discord, TeamSpeak on a separate track", words: "audio discord friends", changed: d.voice_sound !== state.saved.voice_sound, ctrl: `<button type="button" class="switch" role="switch" aria-checked="${d.voice_sound}" data-tog="voice_sound"></button>` },
+        { part: "sound", name: "Record my microphone", note: "On a track of its own", words: "audio mic voice", changed: d.mic_sound !== state.saved.mic_sound, ctrl: `<button type="button" class="switch" role="switch" aria-checked="${d.mic_sound}" data-tog="mic_sound"></button>` },
+        { part: "storage", name: "Use at most", note: d.limit_gb > 0 ? `Above ${d.limit_gb} GB (~${clipCountFor(d.limit_gb, d)} clips), oldest unstarred go to Recycle Bin` : "Nothing is deleted by itself", words: "gb cap limit room", changed: d.limit_gb !== state.saved.limit_gb, ctrl: `<select class="set-select" data-sel="limit_gb">${[25, 50, 100, 200, 500, 0].map((g) => `<option value="${g}" ${d.limit_gb === g ? "selected" : ""}>${g === 0 ? "No limit" : `${g} GB`}</option>`).join("")}</select>` },
+        { part: "privacy", name: "Keep private windows out of clips", note: "Blocks password managers and private browser windows", words: "incognito password bank", changed: d.private_guard !== state.saved.private_guard, ctrl: `<button type="button" class="switch" role="switch" aria-checked="${d.private_guard}" data-tog="private_guard"></button>` },
+        { part: "rare", name: "Show the first start again", note: "With the test that saves a clip", words: "wizard setup onboarding", changed: false, ctrl: `<button type="button" class="btn small" onclick="showToast('Opens FirstStart setup screen')">Show it</button>` },
+      ];
+
+      const visible = q ? rows.filter((r) => `${r.name} ${r.note} ${r.words}`.toLowerCase().includes(q)) : rows;
+      let html = `<div class="adv-col">`;
+      if (visible.length === 0) {
+        html += `<p class="soft" style="padding:26px 10px">Nothing matches "${esc(state.advQuery)}".</p>`;
+      } else {
+        for (const [pid, title] of parts) {
+          const group = visible.filter((r) => r.part === pid);
+          if (!group.length) continue;
+          const collapsed = pid === "rare" && !q && !state.rareOpen;
+          html += `<div class="row" id="adv-sec-${pid}"><h2 class="adv-part-title">${title}</h2>${pid === "rare" && !q ? `<button type="button" class="link xs" id="adv-rare">${state.rareOpen ? "Hide" : "Show"}</button>` : ""}</div>`;
+          if (collapsed) continue;
+          group.forEach((r, i) => {
+            html += `<div class="adv-row ${i === 0 ? "first" : ""} ${r.changed ? "changed" : ""}">
+              <div><h3>${hl(r.name)}</h3><p>${hl(r.note)}</p></div>
+              ${r.changed ? `<span class="mod-dot" title="Unsaved change"></span>` : `<span></span>`}
+              <div>${r.ctrl}</div>
+            </div>`;
+          });
+        }
+      }
+      html += `</div>`;
+      body.innerHTML = html;
+
+      body.querySelectorAll("[data-sel]").forEach((sel) => sel.addEventListener("change", () => {
+        const raw = sel.value;
+        applyChange(sel.dataset.sel, isNaN(Number(raw)) ? raw : Number(raw));
+      }));
+      body.querySelectorAll("[data-tog]").forEach((btn) => btn.addEventListener("click", () => applyChange(btn.dataset.tog, !state.draft[btn.dataset.tog])));
+      body.querySelector("#adv-rare")?.addEventListener("click", () => { state.rareOpen = !state.rareOpen; renderAdvanced(body); });
+    }
+
+    // ==================== Main Render Orchestrator ====================
+    function renderHeaderRight() {
+      const box = document.getElementById("head-right");
+      if (state.mode === "simple") {
+        box.innerHTML = `
+          <button type="button" class="find-trigger" id="find-btn" title="Switch to Advanced search (Ctrl+F)">
+            ${ICONS.search}<span>Find a setting</span><kbd>Ctrl F</kbd>
+          </button>
+          <button type="button" class="btn plain square" aria-label="Close" title="Close" id="close-btn">${ICONS.close}</button>`;
+        box.querySelector("#find-btn").addEventListener("click", () => switchToAdvanced(true));
+      } else {
+        box.innerHTML = `
+          <label class="search-box">
+            ${ICONS.search}
+            <input id="adv-search" type="search" placeholder="Find a setting, like mic or ram" value="${esc(state.advQuery)}">
+            <kbd>Ctrl F</kbd>
+          </label>
+          <button type="button" class="btn plain square" aria-label="Close" title="Close" id="close-btn">${ICONS.close}</button>`;
+        const inp = box.querySelector("#adv-search");
+        inp.addEventListener("input", (e) => {
+          state.advQuery = e.target.value;
+          renderAdvanced(document.getElementById("set-body"));
+        });
+      }
+      box.querySelector("#close-btn").addEventListener("click", () => showToast("Closes Settings dialog"));
+    }
+
+    function renderBody() {
+      const body = document.getElementById("set-body");
+      if (state.mode === "advanced") {
+        renderAdvanced(body);
+        return;
+      }
+      if (state.variation === "a") renderVarA(body);
+      else if (state.variation === "b") renderVarB(body);
+      else if (state.variation === "c") renderVarC(body);
+      else renderVarD(body);
+
+      // Re-open floating popover if active in C or D after state update
+      if ((state.variation === "c" || state.variation === "d") && state.activePart) {
+        const fresh = document.querySelector(`#set-body [data-part="${state.activePart}"]`);
+        if (fresh) openPopover(fresh, state.activePart);
+      }
+    }
+
+    function renderFooter() {
+      const labels = changedLabels();
+      const msg = document.getElementById("foot-msg");
+      const save = document.getElementById("btn-save");
+      if (labels.length === 0) {
+        msg.innerHTML = `<span class="xs dim">Draft shared across all 4 variations &amp; Advanced mode</span>`;
+        save.disabled = true;
+      } else {
+        const shown = labels.length > 3 ? `${labels.slice(0, 2).join(", ")} and ${labels.length - 2} more` : labels.join(", ");
+        msg.innerHTML = `<span class="small">${labels.length} change${labels.length === 1 ? "" : "s"}: ${esc(shown)}</span>`;
+        save.disabled = false;
+      }
+    }
+
+    function renderAll() {
+      const dialog = document.getElementById("dialog");
+      dialog.classList.toggle("advanced-mode", state.mode === "advanced");
+      document.getElementById("adv-nav").hidden = state.mode !== "advanced";
+      document.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === state.mode)));
+      document.getElementById("rationale").innerHTML = RATIONALES[state.variation];
+      renderHeaderRight();
+      renderBody();
+      renderFooter();
+    }
+
+    function switchVariation(v) {
+      if (!["a", "b", "c", "d"].includes(v)) v = "a";
+      state.variation = v;
+      state.activePart = null;
+      state.mode = "simple";
+      hidePopover();
+      document.querySelectorAll("[data-var]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.var === v)));
+      renderAll();
+      try {
+        if (typeof location !== "undefined" && location.hash !== `#${v}`) {
+          history.replaceState(null, "", `#${v}`);
+        }
+      } catch {}
+    }
+
+    function switchToAdvanced(focusSearch = false) {
+      state.mode = "advanced";
+      state.activePart = null;
+      hidePopover();
+      renderAll();
+      if (focusSearch) {
+        const inp = document.getElementById("adv-search");
+        inp?.focus();
+        inp?.select();
+      }
+    }
+
+    // ==================== Event Wiring ====================
+    document.querySelectorAll("[data-var]").forEach((b) => b.addEventListener("click", () => switchVariation(b.dataset.var)));
+    document.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => {
+      if (b.dataset.mode === "advanced") switchToAdvanced(false);
+      else { state.mode = "simple"; state.activePart = null; hidePopover(); renderAll(); }
+    }));
+    document.getElementById("btn-save").addEventListener("click", () => {
+      state.saved = { ...state.draft };
+      state.activePart = null;
+      hidePopover();
+      showToast("Settings saved");
+      renderAll();
+    });
+    document.getElementById("btn-cancel").addEventListener("click", () => {
+      state.draft = { ...state.saved };
+      state.activePart = null;
+      hidePopover();
+      showToast("Reverted unsaved changes");
+      renderAll();
+    });
+    document.addEventListener("click", (e) => {
+      const pop = document.getElementById("popover");
+      if (!pop.hidden && !pop.contains(e.target) && !e.target.closest("[data-part]")) {
+        state.activePart = null;
+        hidePopover();
+        renderBody();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.activePart) {
+        state.activePart = null;
+        hidePopover();
+        renderBody();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        switchToAdvanced(true);
+      }
+    });
+    window.addEventListener("resize", () => {
+      if ((state.variation === "c" || state.variation === "d") && state.activePart && !document.getElementById("popover").hidden) {
+        const fresh = document.querySelector(`#set-body [data-part="${state.activePart}"]`);
+        if (fresh) openPopover(fresh, state.activePart);
+      }
+    });
+    window.addEventListener("hashchange", () => switchVariation(location.hash.slice(1)));
+
+    // ==================== Init ====================
+    const hashVar = (typeof location !== "undefined" && location.hash) ? location.hash.slice(1) : "";
+    const initialVar = ["a", "b", "c", "d"].includes(hashVar) ? hashVar : "a";
+    switchVariation(initialVar);
+  </script>
+</body>
+</html>
