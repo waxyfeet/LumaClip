@@ -395,6 +395,18 @@ enum Footage {
     InMemory(Arc<GopChunk>),
 }
 
+fn piece_memory_bytes(footage: &Footage) -> u64 {
+    match footage {
+        Footage::InFile { .. } => 0,
+        Footage::InMemory(gop) => {
+            let seq = gop.sequence_header.len() as u64;
+            let video: u64 = gop.video_packets.iter().map(|p| p.data.len() as u64).sum();
+            let audio: u64 = gop.audio_packets.iter().map(|p| p.data.len() as u64).sum();
+            seq.saturating_add(video).saturating_add(audio)
+        }
+    }
+}
+
 /// The list of pieces. Its lock is held for microseconds: never while the disk is busy, and
 /// never while footage is copied or freed.
 #[derive(Default)]
@@ -403,6 +415,8 @@ struct RingIndex {
     pieces: VecDeque<StoredPiece>,
     /// How much footage they have together.
     footage_us: i64,
+    /// Bytes held by in-memory pieces currently in the ring.
+    footage_bytes: u64,
     /// The newest piece that was stored and the newest that could not be. Known even when
     /// the pieces themselves are gone.
     stored_id: Option<u64>,
@@ -426,17 +440,24 @@ struct Order {
 impl RingIndex {
     fn add(&mut self, piece: StoredPiece) {
         self.footage_us += piece.info.footage_us();
+        self.footage_bytes = self.footage_bytes.saturating_add(piece_memory_bytes(&piece.footage));
         self.pieces.push_back(piece);
     }
 
     fn drop_oldest(&mut self) -> Option<StoredPiece> {
         let oldest = self.pieces.pop_front()?;
         self.footage_us -= oldest.info.footage_us();
+        self.footage_bytes = self.footage_bytes.saturating_sub(piece_memory_bytes(&oldest.footage));
         Some(oldest)
     }
 
-    /// Takes out what a replay of `replay_us` no longer reaches, with a little to spare.
-    fn drop_surplus(&mut self, replay_us: i64) -> Vec<StoredPiece> {
+    /// Takes out what a replay of `replay_us` no longer reaches, with a little to spare, and
+    /// enforces `max_ram_bytes` while always keeping at least the newest piece.
+    fn drop_surplus(
+        &mut self,
+        replay_us: i64,
+        max_ram_bytes: Option<u64>,
+    ) -> (Vec<StoredPiece>, bool) {
         let mut surplus = Vec::new();
         while let Some(oldest) = self.pieces.front() {
             if self.footage_us - oldest.info.footage_us() < replay_us + SPARE_FOOTAGE_US {
@@ -444,7 +465,12 @@ impl RingIndex {
             }
             surplus.extend(self.drop_oldest());
         }
-        surplus
+        let mut evicted_for_ram = false;
+        while max_ram_bytes.is_some_and(|cap| self.footage_bytes > cap) && self.pieces.len() > 1 {
+            surplus.extend(self.drop_oldest());
+            evicted_for_ram = true;
+        }
+        (surplus, evicted_for_ram)
     }
 
     /// See [`clips_of_a_replay`].
@@ -489,8 +515,13 @@ struct RingShared {
     changed: Condvar,
     /// The length of a full replay.
     replay_us: i64,
-    /// Less than the length asked for when the drive has no room for all of it.
-    limited_to_secs: Option<u32>,
+    /// Optional byte ceiling for in-memory rings.
+    max_ram_bytes: Option<u64>,
+    /// Disk-space limit determined when opening the ring.
+    static_limited_to_secs: Option<u32>,
+    /// Less than the length asked for when the drive or memory ceiling cannot hold all of it.
+    /// `u32::MAX` means no active limit.
+    limited_to_secs: AtomicU32,
     // Shown while recording. The thread that captures the frames asks for these, and it must
     // not have to wait for a lock.
     saveable_secs: AtomicU32,
@@ -607,8 +638,20 @@ pub fn open_split(
     max_duration_secs: u32,
     max_bitrate_kbps: u32,
 ) -> Result<(RingWriter, RingSnapshotter)> {
+    open_split_with_ram_limit(mode, ring_path, max_duration_secs, max_bitrate_kbps, None)
+}
+
+/// Like [`open_split`], but applies an optional `max_ram_bytes` ceiling when `mode` is
+/// [`RingStorageMode::RamOnly`]. Ignored for disk-backed rings.
+pub fn open_split_with_ram_limit(
+    mode: RingStorageMode,
+    ring_path: &Path,
+    max_duration_secs: u32,
+    max_bitrate_kbps: u32,
+    max_ram_bytes: Option<u64>,
+) -> Result<(RingWriter, RingSnapshotter)> {
     if mode == RingStorageMode::RamOnly {
-        return Ok(ring_of(mode, max_duration_secs, None, None));
+        return Ok(ring_of(mode, max_duration_secs, None, max_ram_bytes, None));
     }
     let folder = match ring_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
@@ -640,16 +683,20 @@ pub fn open_split(
         capacity_bytes / (1024 * 1024),
         max_duration_secs
     );
-    Ok(ring_of(mode, max_duration_secs, limited_to_secs, Some(file)))
+    Ok(ring_of(mode, max_duration_secs, limited_to_secs, None, Some(file)))
 }
 
 fn ring_of(
     mode: RingStorageMode,
     max_duration_secs: u32,
     limited_to_secs: Option<u32>,
+    max_ram_bytes: Option<u64>,
     file: Option<(RingFile, File)>,
 ) -> (RingWriter, RingSnapshotter) {
     let (file, reader) = file.unzip();
+    let effective_ram_limit = (mode == RingStorageMode::RamOnly)
+        .then_some(max_ram_bytes)
+        .flatten();
     let shared = Arc::new(RingShared {
         index: Mutex::new(RingIndex {
             file: reader.map(Arc::new),
@@ -657,7 +704,9 @@ fn ring_of(
         }),
         changed: Condvar::new(),
         replay_us: i64::from(max_duration_secs) * 1_000_000,
-        limited_to_secs,
+        max_ram_bytes: effective_ram_limit,
+        static_limited_to_secs: limited_to_secs,
+        limited_to_secs: AtomicU32::new(limited_to_secs.unwrap_or(u32::MAX)),
         saveable_secs: AtomicU32::new(0),
         failed_writes: AtomicU32::new(0),
         file_bytes: AtomicU64::new(file.as_ref().map_or(0, |f| f.capacity_bytes)),
@@ -777,12 +826,14 @@ impl RingWriter {
 
         let shared = &*self.shared;
         let mut surplus = Vec::new();
+        let mut evicted_for_ram = false;
         let result = {
             let mut index = shared.index.lock();
             let result = match stored {
                 Ok(footage) => {
                     index.add(StoredPiece { info, footage });
-                    surplus = index.drop_surplus(shared.replay_us);
+                    (surplus, evicted_for_ram) =
+                        index.drop_surplus(shared.replay_us, shared.max_ram_bytes);
                     index.stored_id = Some(info.gop_id);
                     index.lost_us = 0;
                     index.failure = None;
@@ -799,6 +850,23 @@ impl RingWriter {
             };
             index.serve_orders(false);
             shared.recount(&index);
+            if result.is_ok() {
+                let target = (shared.replay_us / 1_000_000) as u32;
+                let secs = shared.saveable_secs.load(Ordering::Relaxed);
+                if evicted_for_ram {
+                    let limit = if secs < target {
+                        secs
+                    } else {
+                        shared.static_limited_to_secs.unwrap_or(u32::MAX)
+                    };
+                    shared.limited_to_secs.store(limit, Ordering::Relaxed);
+                } else if shared.max_ram_bytes.is_some() && secs >= target {
+                    shared.limited_to_secs.store(
+                        shared.static_limited_to_secs.unwrap_or(u32::MAX),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
             result
         };
         shared.changed.notify_all();
@@ -820,8 +888,13 @@ impl RingWriter {
         let mut index = self.shared.index.lock();
         index.serve_orders(true);
         index.footage_us = 0;
+        index.footage_bytes = 0;
         index.lost_us = 0;
         let pieces = std::mem::take(&mut index.pieces);
+        self.shared.limited_to_secs.store(
+            self.shared.static_limited_to_secs.unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
         self.shared.recount(&index);
         drop(index);
         self.shared.changed.notify_all();
@@ -863,10 +936,13 @@ impl RingSnapshotter {
         self.shared.index.lock().failure.clone()
     }
 
-    /// How many seconds fit for certain, when the drive has too little free space for the
-    /// length that was asked for.
+    /// How many seconds fit for certain, when the drive has too little free space or an
+    /// in-memory ring hits its byte ceiling before reaching the length that was asked for.
     pub fn limited_to_secs(&self) -> Option<u32> {
-        self.shared.limited_to_secs
+        match self.shared.limited_to_secs.load(Ordering::Relaxed) {
+            u32::MAX => None,
+            secs => Some(secs),
+        }
     }
 
     /// Size of the ring file. Never waits.
@@ -1513,7 +1589,7 @@ pub(crate) mod tests {
     fn small_ring(path: &Path, capacity_bytes: u64, secs: u32) -> (RingWriter, RingSnapshotter) {
         let (path, file) = create_ring_file(path).unwrap();
         let file = prepare_ring_file(path, file, capacity_bytes).unwrap();
-        ring_of(RingStorageMode::DiskCircular, secs, None, Some(file))
+        ring_of(RingStorageMode::DiskCircular, secs, None, None, Some(file))
     }
 
     /// A ring in memory, then one on the disk: where the footage is makes no difference.
@@ -2411,5 +2487,91 @@ pub(crate) mod tests {
         let records = vec![Ok(make_gop(0, false)), Err(anyhow!("Corrupt LGOP magic")), Ok(make_gop(2, false))];
         assert_eq!(count_readable(records.into_iter()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ram_limit_evicts_oldest_gops_and_keeps_newest() {
+        let (mut writer, snapshotter) = open_split_with_ram_limit(
+            RingStorageMode::RamOnly,
+            Path::new("unused"),
+            60,
+            20_000,
+            Some(25_000),
+        )
+        .unwrap();
+        // Each GOP holds 5 + 10_000 + 256 = 10_261 bytes.
+        for id in 0..5 {
+            writer
+                .push_gop(make_gop_with(
+                    id,
+                    1920,
+                    1080,
+                    60,
+                    VideoCodec::Av110Bit,
+                    false,
+                    10_000,
+                ))
+                .unwrap();
+        }
+        assert_eq!(ids(&snapshotter.snapshot(60)), [3, 4]);
+        assert!(writer.shared.index.lock().footage_bytes <= 25_000);
+        assert_eq!(snapshotter.limited_to_secs(), Some(2));
+    }
+
+    #[test]
+    fn ram_limit_never_evicts_the_only_gop() {
+        let (mut writer, snapshotter) = open_split_with_ram_limit(
+            RingStorageMode::RamOnly,
+            Path::new("unused"),
+            60,
+            20_000,
+            Some(1_000),
+        )
+        .unwrap();
+        writer
+            .push_gop(make_gop_with(
+                0,
+                1920,
+                1080,
+                60,
+                VideoCodec::Av110Bit,
+                false,
+                10_000,
+            ))
+            .unwrap();
+        assert_eq!(ids(&snapshotter.snapshot(60)), [0]);
+        assert_eq!(writer.shared.index.lock().footage_bytes, 10_261);
+        assert_eq!(snapshotter.limited_to_secs(), None);
+    }
+
+    #[test]
+    fn clear_resets_footage_bytes_and_ram_limit() {
+        let (mut writer, snapshotter) = open_split_with_ram_limit(
+            RingStorageMode::RamOnly,
+            Path::new("unused"),
+            60,
+            20_000,
+            Some(25_000),
+        )
+        .unwrap();
+        for id in 0..4 {
+            writer
+                .push_gop(make_gop_with(
+                    id,
+                    1920,
+                    1080,
+                    60,
+                    VideoCodec::Av110Bit,
+                    false,
+                    10_000,
+                ))
+                .unwrap();
+        }
+        assert_eq!(snapshotter.limited_to_secs(), Some(2));
+        assert!(writer.shared.index.lock().footage_bytes > 0);
+        writer.clear();
+        assert_eq!(writer.shared.index.lock().footage_bytes, 0);
+        assert_eq!(snapshotter.limited_to_secs(), None);
+        assert_eq!(snapshotter.saveable_secs(), 0);
     }
 }

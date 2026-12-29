@@ -10,7 +10,8 @@ pub use mp4_muxer::{
 pub use replay::{ClipGap, LeftOut, LeftOutWhy, ReplayNotes};
 pub use ring::{
     count_readable_spill_gops, crc32_ieee, delete_ring_files, drive_name, free_space_bytes,
-    open_split, scan_spill_gops, why_not_written, GopChunk, GopSpillFile, GopSpillIter,
+    open_split, open_split_with_ram_limit, scan_spill_gops, why_not_written, GopChunk,
+    GopSpillFile, GopSpillIter,
     ReplayOrder, ReplayPieces, ReplaySnapshot, RingSnapshotter, RingWriter, SpillPart,
     SpillReadFailure, SpillScan, StoredAudioPacket, StoredVideoPacket,
 };

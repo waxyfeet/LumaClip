@@ -60,11 +60,26 @@ pub struct MonitorCapabilityInfo {
 pub struct HardwareCapabilities {
     pub gpu_name: String,
     pub dedicated_vram_mb: u64,
+    #[serde(default)]
+    pub total_ram_bytes: u64,
     pub is_rtx_40_plus: bool,
     pub supports_av1_10bit: bool,
     pub supports_hevc_10bit: bool,
     pub supports_split_frame: bool,
     pub monitors: Vec<MonitorCapabilityInfo>,
+}
+
+fn query_total_ram_bytes() -> u64 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
+        status.ullTotalPhys
+    } else {
+        0
+    }
 }
 
 /// Probes the NVIDIA DXGI adapter, RTX 40-series+ capabilities, and all connected monitors.
@@ -112,6 +127,7 @@ pub fn probe_system_hardware() -> Result<HardwareCapabilities> {
     Ok(HardwareCapabilities {
         gpu_name: adapter_info.name,
         dedicated_vram_mb: adapter_info.dedicated_vram_mb,
+        total_ram_bytes: query_total_ram_bytes(),
         is_rtx_40_plus,
         supports_av1_10bit,
         supports_hevc_10bit,
@@ -959,5 +975,10 @@ mod tests {
         // Pre-24H2 (None) falls back to DXGI ColorSpace
         assert!(resolve_hdr_active(None, true));
         assert!(!resolve_hdr_active(None, false));
+    }
+
+    #[test]
+    fn total_ram_bytes_is_nonzero() {
+        assert!(query_total_ram_bytes() > 0);
     }
 }

@@ -4,6 +4,7 @@
 //! drive of the replay is gone, hangs or was never there, the replay goes on in memory.
 
 use super::*;
+use lumaclip_buffer::open_split_with_ram_limit;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
@@ -22,34 +23,56 @@ const RING_CLOSES_WITHIN: Duration = Duration::from_secs(3);
 /// A replay that has to move into memory gets at most this part of what is free there.
 const MEMORY_SHARE: u64 = 4;
 const SHORTEST_IN_MEMORY_SECS: u32 = 30;
+const MAX_IN_MEMORY_SECS: u32 = 120;
+const MIN_RAM_CEILING_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Where the replay of one game is kept, and how much of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RingPlan {
     pub(super) mode: RingStorageMode,
     pub(super) path: PathBuf,
+    pub(super) requested_secs: u32,
     pub(super) secs: u32,
     pub(super) kbps: u32,
+    pub(super) max_ram_bytes: Option<u64>,
 }
 
 impl RingPlan {
     /// `monitor_height`: the height of the monitor that is recorded, or that the game is on.
     pub(super) fn of(cfg: &AppConfig, paths: &LumaClipPaths, monitor_height: u32) -> Self {
-        Self {
+        let base = Self {
             mode: cfg.buffer.storage_mode,
             path: resolve_ring_path(cfg, paths),
+            requested_secs: cfg.buffer.replay_duration_secs,
             secs: cfg.buffer.replay_duration_secs,
             kbps: highest_bitrate_kbps(cfg, monitor_height),
+            max_ram_bytes: None,
+        };
+        if cfg.buffer.storage_mode == RingStorageMode::RamOnly {
+            base.in_memory(free_memory_bytes())
+        } else {
+            base
         }
     }
 
-    /// The same in memory, as far back as `free_bytes` of it allow.
+    /// The same in memory, capped to 2 minutes and as far back as `free_bytes` of it allow.
     fn in_memory(&self, free_bytes: Option<u64>) -> Self {
+        let capped = self.secs.min(MAX_IN_MEMORY_SECS);
         let bytes_per_sec = (u64::from(self.kbps) + 1024) * 1000 / 8;
-        let fits = free_bytes.map_or(u64::from(self.secs), |free| free / MEMORY_SHARE / bytes_per_sec);
+        let fits = free_bytes.map_or(u64::from(capped), |free| {
+            (free / MEMORY_SHARE / bytes_per_sec).min(u64::from(capped))
+        });
+        let secs = capped.min((fits as u32).max(SHORTEST_IN_MEMORY_SECS));
+        let planned_bytes = (u64::from(secs) + 4).saturating_mul(bytes_per_sec);
+        let max_ram_bytes = Some(match free_bytes {
+            Some(free) => planned_bytes.min((free / MEMORY_SHARE).max(MIN_RAM_CEILING_BYTES)),
+            None => planned_bytes,
+        });
         Self {
             mode: RingStorageMode::RamOnly,
-            secs: self.secs.min((fits as u32).max(SHORTEST_IN_MEMORY_SECS)),
+            requested_secs: self.requested_secs,
+            secs,
+            max_ram_bytes,
             ..self.clone()
         }
     }
@@ -174,7 +197,13 @@ fn write_ring(plan: &RingPlan, orders: &Receiver<RingOrder>, shared: &RingShared
         tracing::error!("The replay cannot be kept on the drive: {e:#}");
         let _ = shared.failure.set(why_not_written(&e, &plan.path));
     };
-    let (mut writer, reader) = match open_split(plan.mode, &plan.path, plan.secs, plan.kbps) {
+    let (mut writer, reader) = match open_split_with_ram_limit(
+        plan.mode,
+        &plan.path,
+        plan.secs,
+        plan.kbps,
+        plan.max_ram_bytes,
+    ) {
         Ok(ring) => ring,
         Err(e) => return fail(e),
     };
@@ -374,8 +403,15 @@ impl Store {
     /// chose.
     pub(super) fn room_for_secs(&self) -> Option<u32> {
         let ring = self.ring.as_ref()?;
-        let chosen = self.plan.as_ref().map_or(ring.plan.secs, |plan| plan.secs);
-        let fits = self.reader().and_then(RingSnapshotter::limited_to_secs).unwrap_or(ring.plan.secs);
+        let chosen = self
+            .plan
+            .as_ref()
+            .map_or(ring.plan.requested_secs, |plan| plan.requested_secs);
+        let fits = self
+            .reader()
+            .and_then(RingSnapshotter::limited_to_secs)
+            .unwrap_or(ring.plan.secs)
+            .min(ring.plan.secs);
         (fits < chosen).then_some(fits)
     }
 
@@ -753,8 +789,10 @@ mod tests {
             RingPlan {
                 mode: RingStorageMode::DiskCircular,
                 path: self.0.join("ring.luma"),
+                requested_secs: 60,
                 secs: 60,
                 kbps: 8_000,
+                max_ram_bytes: None,
             }
         }
 
@@ -934,7 +972,14 @@ mod tests {
     fn reel(is_watched: bool) -> Reel {
         let mut reel = Reel::new(store());
         let mode = RingStorageMode::RamOnly;
-        reel.store.begin(RingPlan { mode, path: PathBuf::new(), secs: 60, kbps: 8_000 });
+        reel.store.begin(RingPlan {
+            mode,
+            path: PathBuf::new(),
+            requested_secs: 60,
+            secs: 60,
+            kbps: 8_000,
+            max_ram_bytes: None,
+        });
         reel.is_watched = is_watched;
         reel
     }
@@ -1148,5 +1193,72 @@ mod tests {
         reel.keep_only_clean(HdrLightStats::default());
         assert_eq!(kept(&mut reel).len(), 2);
         reel.store.close();
+    }
+
+    #[test]
+    fn ram_only_clamps_hand_edited_600s_config_to_120s_and_reports_room() {
+        let (root, paths, mut cfg) = super::super::tests::temp_paths("ram_clamp_600");
+        cfg.buffer.storage_mode = RingStorageMode::RamOnly;
+        cfg.buffer.replay_duration_secs = 600;
+        let plan = RingPlan::of(&cfg, &paths, 1440);
+        assert_eq!(plan.mode, RingStorageMode::RamOnly);
+        assert_eq!(plan.requested_secs, 600);
+        assert!(plan.secs <= MAX_IN_MEMORY_SECS);
+        assert!(plan.secs >= SHORTEST_IN_MEMORY_SECS);
+        assert!(plan.max_ram_bytes.is_some());
+
+        let mut store = store();
+        store.begin(plan);
+        wait_for("the replay did not open", || store.is_open());
+        assert!(store.room_for_secs().is_some_and(|secs| secs <= MAX_IN_MEMORY_SECS));
+        store.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ram_only_respects_low_free_ram_and_sets_ceiling() {
+        let plan = RingPlan {
+            mode: RingStorageMode::RamOnly,
+            path: PathBuf::new(),
+            requested_secs: 600,
+            secs: 600,
+            kbps: 55_000,
+            max_ram_bytes: None,
+        };
+        let tight = plan.in_memory(Some(400 * 1024 * 1024));
+        assert_eq!(tight.requested_secs, 600);
+        assert_eq!(tight.secs, SHORTEST_IN_MEMORY_SECS);
+        assert_eq!(tight.max_ram_bytes, Some(100 * 1024 * 1024));
+
+        let mid = plan.in_memory(Some(1_600 * 1024 * 1024));
+        assert_eq!(mid.secs, 59);
+        assert_eq!(mid.max_ram_bytes, Some(400 * 1024 * 1024));
+
+        let none_free = plan.in_memory(Some(0));
+        assert_eq!(none_free.secs, SHORTEST_IN_MEMORY_SECS);
+        assert_eq!(none_free.max_ram_bytes, Some(MIN_RAM_CEILING_BYTES));
+
+        let unknown = plan.in_memory(None);
+        assert_eq!(unknown.secs, MAX_IN_MEMORY_SECS);
+        assert_eq!(unknown.max_ram_bytes, Some((120 + 4) * 7_003_000));
+    }
+
+    #[test]
+    fn ram_only_store_evicts_oldest_gops_under_max_ram_bytes() {
+        let mut store = store();
+        // Each `piece(s)` carries 3 + 10*100 + 10*10 = 1_103 bytes in memory.
+        store.begin(RingPlan {
+            mode: RingStorageMode::RamOnly,
+            path: PathBuf::new(),
+            requested_secs: 60,
+            secs: 60,
+            kbps: 8_000,
+            max_ram_bytes: Some(3_000),
+        });
+        (0..5).for_each(|s| store.take(piece(s)));
+        wait_until_stored(&mut store);
+        assert_eq!(replay(&store), [3, 4]);
+        assert_eq!(store.room_for_secs(), Some(2));
+        store.close();
     }
 }

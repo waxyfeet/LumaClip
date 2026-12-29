@@ -50,10 +50,12 @@ use chrono::{DateTime, Utc};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use lumaclip_audio::{AudioCaptureManager, EncodedAudioPacket, LaneStatus};
 use lumaclip_buffer::{
-    drive_name, free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4, open_split,
+    drive_name, free_space_bytes, mux_gop_reader_to_mp4, mux_replay_to_mp4,
     why_not_written, FinishedSpill, GopChunk, GopSpillIter, ReplayOrder, ReplaySnapshot,
     RingSnapshotter, SpillReadFailure, SpillWriter, StoredAudioPacket, StoredVideoPacket,
 };
+#[cfg(test)]
+use lumaclip_buffer::open_split;
 use crate::game_detect::{still_looks_like_a_game, GameQualifier};
 use lumaclip_capture::{
     qpc_now_us, CfrFramePacer, ColorConvertPipeline, DxgiOutputCapturer, GpuDeviceContext,
