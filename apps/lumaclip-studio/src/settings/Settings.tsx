@@ -43,15 +43,19 @@ import "./settings.css";
 /** A row that was asked for stays marked at least this long, and then until the next move. */
 const NOTICED_MS = 1500;
 
-export const SETTINGS_MODE_KEY = "lumaclip.settingsMode";
+export const SETTINGS_MODE_KEY = "lumaclip.settings.mode";
 export type SettingsMode = "simple" | "advanced";
 
+/**
+ * Advanced unless Simple was chosen: it is the page that was there before there were two, and
+ * who knows it finds it again after an update.
+ */
 export function readSettingsMode(): SettingsMode {
   try {
     const saved = typeof window !== "undefined" ? window.localStorage?.getItem(SETTINGS_MODE_KEY) : null;
-    return saved === "advanced" ? "advanced" : "simple";
+    return saved === "simple" ? "simple" : "advanced";
   } catch {
-    return "simple";
+    return "advanced";
   }
 }
 

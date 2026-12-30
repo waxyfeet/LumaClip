@@ -508,12 +508,23 @@ async function openSettingsDialog({ part = null, row = null, storage, configEdit
   return { ...drawn, leave, page, win, local, settle };
 }
 
-test("Settings defaults to simple mode and persists mode toggle to localStorage", async () => {
+/** Simple was chosen before: without a choice, Settings opens in Advanced. */
+const choseSimple = () => createMemoryStorage({ "lumaclip.settings.mode": "simple" });
+
+test("Settings opens in Advanced without a saved choice and persists the mode toggle to localStorage", async () => {
   const local = createMemoryStorage();
   const s = await openSettingsDialog({ storage: local });
   const modeAttr = () => s.find("div").find((d) => d.props.className === "set-head")?.props["data-mode"];
-  eq(s.win.readSettingsMode(), "simple");
-  eq(modeAttr(), "simple", "defaults to Simple mode");
+  eq(s.win.SETTINGS_MODE_KEY, "lumaclip.settings.mode");
+  eq(s.win.readSettingsMode(), "advanced");
+  eq(modeAttr(), "advanced", "who updates finds the page that was there before");
+  eq(local.getItem(s.win.SETTINGS_MODE_KEY), null, "nothing is saved before a choice");
+  eq(s.find("input").filter((i) => i.props.type === "search").length, 1, "Advanced search input mounted");
+
+  s.find("button", "Simple")[0].props.onClick();
+  await s.settle();
+  eq(modeAttr(), "simple");
+  eq(local.getItem(s.win.SETTINGS_MODE_KEY), "simple");
   eq(s.find("button", "Find a setting").length, 1, "Find trigger shown in Simple mode");
   eq(s.find("div").filter((d) => d.props.className === "set-simple-row").length, 5, "5 Option A story rows");
   assert.ok(s.find("p").some((p) => p.props.className === "set-simple-meta num"), "live Replay telemetry shown");
@@ -522,24 +533,18 @@ test("Settings defaults to simple mode and persists mode toggle to localStorage"
   await s.settle();
   eq(modeAttr(), "advanced");
   eq(local.getItem(s.win.SETTINGS_MODE_KEY), "advanced");
-  eq(s.find("input").filter((i) => i.props.type === "search").length, 1, "Advanced search input mounted");
-
-  s.find("button", "Simple")[0].props.onClick();
-  await s.settle();
-  eq(modeAttr(), "simple");
-  eq(local.getItem(s.win.SETTINGS_MODE_KEY), "simple");
   s.leave();
 
-  // Re-opening after persisting "advanced" starts in Advanced mode.
-  local.setItem("lumaclip.settingsMode", "advanced");
+  // Re-opening after choosing Simple starts in Simple mode.
+  local.setItem("lumaclip.settings.mode", "simple");
   const reopened = await openSettingsDialog({ storage: local });
-  eq(reopened.find("div").find((d) => d.props.className === "set-head")?.props["data-mode"], "advanced");
+  eq(reopened.find("div").find((d) => d.props.className === "set-head")?.props["data-mode"], "simple");
   reopened.leave();
 
-  // Missing or throwing localStorage falls back cleanly to "simple".
+  // Missing or throwing localStorage falls back cleanly to "advanced".
   Object.assign(window, { localStorage: undefined });
-  eq(reopened.win.readSettingsMode(), "simple");
-  reopened.win.writeSettingsMode("advanced");
+  eq(reopened.win.readSettingsMode(), "advanced");
+  reopened.win.writeSettingsMode("simple");
   Object.assign(window, {
     localStorage: {
       getItem() {
@@ -550,23 +555,23 @@ test("Settings defaults to simple mode and persists mode toggle to localStorage"
       },
     },
   });
-  eq(reopened.win.readSettingsMode(), "simple");
-  reopened.win.writeSettingsMode("advanced");
+  eq(reopened.win.readSettingsMode(), "advanced");
+  reopened.win.writeSettingsMode("simple");
 });
 
 test("Find trigger and Ctrl+F auto-switch from Simple to Advanced and focus search", async () => {
-  const s1 = await openSettingsDialog();
+  const s1 = await openSettingsDialog({ storage: choseSimple() });
   const modeAttr = (view) => view.find("div").find((d) => d.props.className === "set-head")?.props["data-mode"];
   eq(modeAttr(s1), "simple");
   s1.find("button", "Find a setting")[0].props.onClick();
   await s1.settle();
   eq(modeAttr(s1), "advanced", "clicking Find a setting switches to Advanced");
-  eq(s1.local.getItem(s1.win.SETTINGS_MODE_KEY), null, "auto-switch does not overwrite saved preference");
+  eq(s1.local.getItem(s1.win.SETTINGS_MODE_KEY), "simple", "auto-switch does not overwrite saved preference");
   const searchInput1 = s1.find("input").find((i) => i.props.type === "search");
   assert.ok(searchInput1, "search input mounted after clicking Find a setting");
   s1.leave();
 
-  const s2 = await openSettingsDialog();
+  const s2 = await openSettingsDialog({ storage: choseSimple() });
   eq(modeAttr(s2), "simple");
   // Trigger Ctrl+F via the window key dispatcher registered by `useKeys`.
   const prevented = s2.page.press("f", { ctrlKey: true });
@@ -588,6 +593,7 @@ test("Find trigger and Ctrl+F auto-switch from Simple to Advanced and focus sear
 
   // Switching to RAM mode displays live RAM telemetry line in Simple mode.
   const ram = await openSettingsDialog({
+    storage: choseSimple(),
     configEdit: (c) => {
       c.buffer.storage_mode = "ram_only";
       c.buffer.replay_duration_secs = 120;
@@ -602,10 +608,10 @@ test("Find trigger and Ctrl+F auto-switch from Simple to Advanced and focus sear
 });
 
 test("deep-link and Advanced-only validation error auto-switch to Advanced", async () => {
-  const local = createMemoryStorage({ "lumaclip.settingsMode": "simple" });
+  const local = choseSimple();
   const deep = await openSettingsDialog({ part: "sharing", row: "discord-size", storage: local });
   eq(deep.find("div").find((d) => d.props.className === "set-head")?.props["data-mode"], "advanced");
-  eq(local.getItem("lumaclip.settingsMode"), "simple", "deep-link does not overwrite user mode preference");
+  eq(local.getItem("lumaclip.settings.mode"), "simple", "deep-link does not overwrite user mode preference");
   deep.leave();
 
   // Saving in Simple mode when an Advanced-only field (`ring_dir`) is invalid switches to Advanced.
