@@ -1,0 +1,1501 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LumaClip — Share a Link (BYO Dropbox) Mockup</title>
+  <style>
+    /* Exact LumaClip design tokens from apps/lumaclip-studio/src/styles/base.css */
+    :root {
+      --ground: #0b0c0e;
+      --raised: #14161a;
+      --lifted: #1e2127;
+      --hover: #282c34;
+      --line: #292d34;
+      --edge: #3a3f47;
+      --ink: #f3f4f5;
+      --soft: #b6bbc2;
+      --dim: #8a9099;
+      --act: #f5f4f0;
+      --act-ink: #0b0c0e;
+      --live: #00cffc;
+      --live-ink: #002430;
+      --light: #ffb02e;
+      --bad: #ff7466;
+      --bad-ink: #160403;
+      --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+      --num: Bahnschrift, "Segoe UI Variable Text", system-ui, sans-serif;
+      color-scheme: dark;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      min-width: 0;
+    }
+    [hidden] { display: none !important; }
+    html, body { height: 100%; }
+    body {
+      background: #07080a;
+      color: var(--ink);
+      font: 14px/1.45 var(--sans);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
+    button {
+      background: none;
+      border: 0;
+      padding: 0;
+      text-align: inherit;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
+    :focus-visible {
+      outline: 2px solid var(--live);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
+    kbd {
+      font: 11px/1 var(--num);
+      color: var(--dim);
+      border: 1px solid var(--edge);
+      border-radius: 4px;
+      padding: 3px 5px 2px;
+      white-space: nowrap;
+    }
+    svg.i {
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex: none;
+    }
+
+    .soft { color: var(--soft); }
+    .dim { color: var(--dim); }
+    .bad { color: var(--bad); }
+    .amber { color: var(--light); }
+    .small { font-size: 13px; }
+    .xs { font-size: 12px; }
+    .num { font-family: var(--num); font-variant-numeric: tabular-nums; }
+    .row { display: flex; align-items: center; gap: 10px; }
+    .grow { flex: 1; }
+    .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* Scenario switcher bar (mockup chrome only) */
+    .scenario-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 16px;
+      background: #0d0f13;
+      border-bottom: 1px solid var(--line);
+      flex: none;
+      overflow-x: auto;
+    }
+    .scenario-tag {
+      font: 600 11px/1 var(--num);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--live);
+      background: rgba(0, 207, 252, 0.1);
+      border: 1px solid rgba(0, 207, 252, 0.25);
+      border-radius: 999px;
+      padding: 5px 10px;
+      white-space: nowrap;
+      margin-right: 4px;
+    }
+    .scenario-btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 7px;
+      font-size: 13px;
+      color: var(--soft);
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .scenario-btn:hover { background: var(--lifted); color: var(--ink); }
+    .scenario-btn[aria-pressed="true"] {
+      background: var(--lifted);
+      border-color: var(--edge);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 8px;
+      background: var(--lifted);
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 0.1s;
+    }
+    .btn:hover:enabled { background: var(--hover); }
+    .btn.plain { background: none; color: var(--soft); }
+    .btn.plain:hover:enabled { background: var(--lifted); color: var(--ink); }
+    .btn.main {
+      background: var(--act);
+      color: var(--act-ink);
+      font-weight: 600;
+    }
+    .btn.main:hover:enabled { background: #fff; }
+    .btn.big {
+      height: 48px;
+      font-size: 15px;
+      border-radius: 10px;
+    }
+    .btn.danger {
+      color: var(--bad);
+    }
+    .btn.danger:hover:enabled {
+      background: rgba(255, 116, 102, 0.12);
+    }
+    .btn.job {
+      position: relative;
+      overflow: hidden;
+    }
+    .btn.job .fill {
+      position: absolute;
+      inset: 0 auto 0 0;
+      background: rgba(0, 207, 252, 0.25);
+      pointer-events: none;
+      transition: width 0.18s linear;
+    }
+    .btn.job.working {
+      background: var(--lifted);
+      color: var(--ink);
+      border: 1px solid var(--edge);
+    }
+    .btn.job.done {
+      background: rgba(0, 207, 252, 0.16);
+      color: var(--live);
+      border: 1px solid rgba(0, 207, 252, 0.35);
+    }
+    .btn.job > span, .btn.job > svg, .btn.job > kbd {
+      position: relative;
+      z-index: 1;
+    }
+    .link {
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: var(--edge);
+      text-underline-offset: 3px;
+      font-size: inherit;
+    }
+    .link:hover { text-decoration-color: var(--ink); }
+
+    /* Segmented control matching kit/controls.tsx */
+    .seg {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+    }
+    .seg button {
+      height: 30px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--soft);
+      text-align: center;
+      white-space: nowrap;
+    }
+    .seg button:hover:enabled { color: var(--ink); }
+    .seg button[aria-pressed="true"] {
+      background: var(--hover);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    /* Main workspace stage */
+    .stage {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      overflow: auto;
+    }
+
+    /* Editor frame */
+    .editor-frame {
+      width: min(1080px, 100%);
+      height: min(760px, calc(100vh - 88px));
+      background: var(--ground);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      display: grid;
+      grid-template-columns: 1fr 330px;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .ed-left {
+      display: grid;
+      grid-template-rows: 46px 1fr 142px;
+      min-height: 0;
+    }
+    .ed-top {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    .ed-top .title { font-weight: 600; }
+    .badge-hdr {
+      font: 600 11px/1 var(--num);
+      padding: 4px 6px;
+      border-radius: 4px;
+      background: var(--lifted);
+      color: var(--light);
+      border: 1px solid rgba(255, 176, 46, 0.25);
+    }
+    .ed-preview {
+      position: relative;
+      display: grid;
+      place-items: center;
+      padding: 18px;
+      background: #060709;
+    }
+    .preview-box {
+      width: 100%;
+      height: 100%;
+      max-height: 490px;
+      border-radius: 8px;
+      background:
+        radial-gradient(circle at 68% 36%, rgba(176, 152, 96, 0.34), transparent 44%),
+        linear-gradient(180deg, #3c4338 0%, #585b42 42%, #7f6d4c 58%, #3c3a2b 76%, #1f1f18 100%);
+      position: relative;
+      overflow: hidden;
+      border: 1px solid var(--line);
+    }
+    .preview-hud {
+      position: absolute;
+      inset: auto 14px 12px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: rgba(255,255,255,0.82);
+      text-shadow: 0 1px 4px rgba(0,0,0,0.8);
+    }
+    .ed-timeline {
+      padding: 12px 16px 10px;
+      border-top: 1px solid var(--line);
+      background: var(--ground);
+      display: grid;
+      gap: 10px;
+    }
+    .overview-bar {
+      height: 6px;
+      border-radius: 99px;
+      background: var(--lifted);
+      position: relative;
+    }
+    .overview-fill {
+      position: absolute;
+      inset: 0 0 0 0;
+      border-radius: 99px;
+      background: #d8dade;
+    }
+    .overview-head {
+      position: absolute;
+      top: -4px;
+      left: 78%;
+      width: 2px;
+      height: 14px;
+      background: var(--live);
+      border-radius: 1px;
+    }
+    .filmstrip {
+      height: 54px;
+      border-radius: 7px;
+      border: 2px solid var(--ink);
+      background:
+        repeating-linear-gradient(90deg, rgba(255,255,255,0.06) 0 1px, transparent 1px 92px),
+        linear-gradient(90deg, #2b3224 0%, #5a5239 30%, #6b6144 55%, #3f3d2b 80%, #2b3224 100%);
+      position: relative;
+    }
+    .playhead {
+      position: absolute;
+      top: -6px;
+      bottom: -6px;
+      left: 78%;
+      width: 2px;
+      background: var(--live);
+    }
+    .playhead::before {
+      content: "";
+      position: absolute;
+      top: -2px;
+      left: -5px;
+      border-left: 6px solid transparent;
+      border-right: 6px solid transparent;
+      border-top: 7px solid var(--live);
+    }
+
+    /* Right column: exact match to src/editor/send.css */
+    .ed-send {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--raised);
+      border-left: 1px solid var(--line);
+    }
+    .ed-send > h2 {
+      padding: 16px 18px 6px;
+      font: 600 14px/1.45 var(--sans);
+    }
+    .ed-places {
+      display: grid;
+      gap: 2px;
+      padding: 0 10px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+    .ed-places button {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      height: 38px;
+      padding: 0 10px;
+      border-radius: 8px;
+    }
+    .ed-places button:hover { background: var(--lifted); }
+    .ed-places button[aria-pressed="true"] {
+      background: var(--hover);
+      font-weight: 600;
+    }
+    .ed-places small {
+      margin-left: auto;
+      padding-left: 6px;
+      font-size: 12.5px;
+      font-weight: 400;
+      color: var(--soft);
+      white-space: nowrap;
+    }
+    .ed-scroll {
+      flex: 1;
+      overflow: auto;
+      padding: 16px 18px;
+    }
+    .ed-foot {
+      display: grid;
+      gap: 8px;
+      padding: 12px 18px 12px;
+      border-top: 1px solid rgba(41,45,52,0.55);
+    }
+    .ed-foot .btn.big { width: 100%; }
+    .ed-foot > p:last-child { text-align: center; }
+    .ed-pair {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .ed-pair.ed-replace { grid-template-columns: 1fr auto; }
+
+    .ed-result {
+      display: grid;
+      gap: 11px;
+      justify-items: start;
+    }
+    .ed-result > * { width: 100%; }
+    .ed-big {
+      font-size: 28px;
+      font-weight: 600;
+      line-height: 1.1;
+    }
+    .ed-big small {
+      margin-left: 6px;
+      font: 14px/1.4 var(--sans);
+      color: var(--soft);
+      font-weight: 400;
+    }
+    .ed-facts {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .ed-ladder {
+      position: relative;
+      margin-top: 4px;
+      font-size: 12px;
+      line-height: 24px;
+    }
+    .ed-ladder ol {
+      display: flex;
+      gap: 2px;
+      list-style: none;
+    }
+    .ed-ladder li {
+      position: relative;
+      flex: 1 1 auto;
+      height: 24px;
+      margin-bottom: 18px;
+      background: var(--lifted);
+      color: var(--soft);
+      text-align: center;
+      white-space: nowrap;
+      padding: 0 4px;
+    }
+    .ed-ladder li:first-child { border-radius: 5px 0 0 5px; }
+    .ed-ladder li:last-child { border-radius: 0 5px 5px 0; }
+    .ed-ladder li.on {
+      background: var(--soft);
+      color: var(--act-ink);
+      font-weight: 600;
+    }
+    .ed-ladder li span {
+      position: absolute;
+      right: -1px;
+      top: 24px;
+      transform: translateX(50%);
+      font-weight: 400;
+      line-height: 18px;
+      color: var(--soft);
+    }
+    .ed-ladder u {
+      position: absolute;
+      z-index: 1;
+      top: -8px;
+      right: 4px;
+      border: 6px solid transparent;
+      border-top: 7px solid var(--act);
+      border-bottom: 0;
+    }
+
+    /* New: subtle Discord overflow nudge */
+    .ed-overflow-nudge {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: rgba(0, 207, 252, 0.06);
+      border: 1px solid rgba(0, 207, 252, 0.2);
+      font-size: 13px;
+      color: var(--soft);
+      line-height: 1.35;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .ed-overflow-nudge:hover {
+      background: rgba(0, 207, 252, 0.11);
+      border-color: rgba(0, 207, 252, 0.38);
+      color: var(--ink);
+    }
+    .ed-overflow-nudge strong { color: var(--live); font-weight: 600; }
+
+    .ed-choice {
+      display: grid;
+      gap: 5px;
+    }
+    .ed-note-box {
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: var(--lifted);
+      border: 1px solid var(--line);
+      font-size: 12.5px;
+      line-height: 1.4;
+      color: var(--soft);
+    }
+    .ed-note-box.amber-box {
+      background: rgba(255, 176, 46, 0.08);
+      border-color: rgba(255, 176, 46, 0.28);
+      color: #f3d293;
+    }
+
+    /* Connect Dropbox empty card */
+    .ed-connect {
+      display: grid;
+      gap: 14px;
+    }
+    .ed-connect-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .provider-badge {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      background: var(--lifted);
+      border: 1px solid var(--edge);
+      display: grid;
+      place-items: center;
+      color: var(--ink);
+      flex: none;
+    }
+    .ed-connect ul {
+      list-style: none;
+      display: grid;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--soft);
+    }
+    .ed-connect li {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .ed-connect li svg {
+      color: var(--live);
+      margin-top: 2px;
+    }
+
+    /* Active link card */
+    .ed-link-card {
+      padding: 11px 12px;
+      border-radius: 9px;
+      background: var(--ground);
+      border: 1px solid rgba(0, 207, 252, 0.3);
+      display: grid;
+      gap: 8px;
+    }
+    .ed-link-card .url {
+      font: 12px/1.3 var(--num);
+      color: var(--live);
+      background: var(--raised);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 6px 8px;
+    }
+    .ed-link-card .actions {
+      display: flex;
+      gap: 6px;
+    }
+    .ed-link-card .actions .btn {
+      height: 30px;
+      padding: 0 10px;
+      font-size: 12.5px;
+      flex: 1;
+    }
+
+    /* Looks section */
+    .ed-looks {
+      margin-top: 14px;
+      padding-top: 10px;
+      border-top: 1px solid var(--line);
+    }
+    .ed-looks h3 { font: 600 13.5px/1.3 var(--sans); }
+    .ed-looklist {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 9px;
+      margin-top: 8px;
+    }
+    .ed-looklist button {
+      font-size: 12.5px;
+      color: var(--soft);
+    }
+    .ed-looklist button > span {
+      display: block;
+      height: 46px;
+      margin-bottom: 5px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #5d5540, #a38e61 48%, #474a39);
+    }
+    .ed-looklist button.bright > span {
+      background: linear-gradient(135deg, #746a4e, #c1a974 48%, #5b5f49);
+    }
+    .ed-looklist button.vivid > span {
+      background: linear-gradient(135deg, #5f532c, #c5a147 48%, #465d2d);
+    }
+    .ed-looklist button[aria-pressed="true"] {
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .ed-looklist button[aria-pressed="true"] > span {
+      outline: 2px solid var(--live);
+      outline-offset: 2px;
+    }
+
+    /* Settings view */
+    .settings-dialog {
+      width: min(860px, 100%);
+      height: min(690px, calc(100vh - 88px));
+      background: var(--raised);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      display: grid;
+      grid-template-rows: 58px 1fr;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .set-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--line);
+    }
+    .set-body {
+      display: grid;
+      grid-template-columns: 196px 1fr;
+      min-height: 0;
+    }
+    .set-nav {
+      padding: 12px 10px;
+      border-right: 1px solid var(--line);
+      display: grid;
+      align-content: start;
+      gap: 2px;
+    }
+    .set-nav button {
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      color: var(--soft);
+      font-size: 13.5px;
+    }
+    .set-nav button[aria-current="page"] {
+      background: var(--hover);
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .set-content {
+      padding: 22px 26px;
+      overflow: auto;
+      display: grid;
+      align-content: start;
+      gap: 18px;
+    }
+    .set-row {
+      display: grid;
+      grid-template-columns: 180px 1fr;
+      gap: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--line);
+      align-items: start;
+    }
+    .set-row:last-child { border-bottom: 0; }
+    .set-row-label { font-weight: 600; font-size: 14px; padding-top: 6px; }
+    .set-row-body { display: grid; gap: 10px; }
+    .quota-bar {
+      height: 6px;
+      border-radius: 99px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+      overflow: hidden;
+    }
+    .quota-bar > i {
+      display: block;
+      height: 100%;
+      width: 70%;
+      background: var(--live);
+    }
+    .set-entries {
+      list-style: none;
+      display: grid;
+      gap: 6px;
+    }
+    .set-entries li {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+    }
+    .set-entries li .meta { font-size: 12px; color: var(--dim); }
+    .set-entries li .btn { height: 28px; padding: 0 9px; font-size: 12px; }
+    .set-panel {
+      display: grid;
+      gap: 10px;
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--lifted);
+      border: 1px solid var(--line);
+    }
+    .set-kv {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .set-kv .seg { width: 280px; }
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--live);
+      margin-right: 6px;
+    }
+    .status-dot.off { background: var(--dim); }
+    .conn-pill {
+      margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--raised);
+      border: 1px solid var(--line);
+      font-size: 12px;
+      color: var(--soft);
+      white-space: nowrap;
+    }
+    .paste-box {
+      display: grid;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--ground);
+      border: 1px solid var(--edge);
+    }
+    .paste-box input {
+      width: 100%;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 6px;
+      background: var(--raised);
+      border: 1px solid var(--edge);
+      font: 12.5px var(--num);
+    }
+    .disconnect-box {
+      display: grid;
+      gap: 10px;
+      padding: 12px;
+      border-radius: 9px;
+      background: rgba(255, 116, 102, 0.08);
+      border: 1px solid rgba(255, 116, 102, 0.3);
+      font-size: 13px;
+    }
+    .disconnect-box label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--soft);
+      cursor: pointer;
+    }
+    /* Simulated browser OAuth PKCE consent overlay */
+    .oauth-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 6, 8, 0.72);
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      z-index: 40;
+      backdrop-filter: blur(4px);
+    }
+    .oauth-browser {
+      width: min(440px, 100%);
+      border-radius: 12px;
+      overflow: hidden;
+      background: #f8f9fb;
+      color: #1a1d24;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+    }
+    .oauth-chrome {
+      background: #e6e9ef;
+      padding: 9px 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font: 12px var(--num);
+      color: #4f5666;
+      border-bottom: 1px solid #d4d8e1;
+    }
+    .oauth-body {
+      padding: 22px 24px 20px;
+      display: grid;
+      gap: 14px;
+    }
+    .oauth-body h3 {
+      font: 600 18px/1.25 var(--display);
+      color: #0b0c0e;
+    }
+    .oauth-scope {
+      background: #eef1f6;
+      border: 1px solid #dce1eb;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+      color: #2f3542;
+      display: grid;
+      gap: 4px;
+    }
+    .oauth-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .oauth-actions button {
+      height: 36px;
+      padding: 0 16px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 13.5px;
+      text-align: center;
+    }
+    .oauth-cancel {
+      background: #e6e9ef;
+      color: #2f3542;
+    }
+    .oauth-allow {
+      background: #0061ff;
+      color: #fff;
+    }
+    .oauth-allow:hover { background: #0052d6; }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--lifted);
+      border: 1px solid var(--edge);
+      color: var(--ink);
+      padding: 9px 16px;
+      border-radius: 9px;
+      font-size: 13px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      z-index: 50;
+    }
+  </style>
+</head>
+<body>
+  <header class="scenario-bar" role="toolbar" aria-label="Mockup scenarios">
+    <span class="scenario-tag">Round 2 Mockup</span>
+    <button class="scenario-btn" data-scene="discord" aria-pressed="true">1. Discord Crushed (2:01)</button>
+    <button class="scenario-btn" data-scene="connect" aria-pressed="false">2. Share Link — Not Connected</button>
+    <button class="scenario-btn" data-scene="ready" aria-pressed="false">3. Share Link — Ready</button>
+    <button class="scenario-btn" data-scene="active" aria-pressed="false">4. Already Shared (Dedup)</button>
+    <button class="scenario-btn" data-scene="settings" aria-pressed="false">5. Settings → Sharing</button>
+    <span class="conn-pill" id="conn-pill"><span class="status-dot off" id="conn-dot"></span><span id="conn-text">Dropbox: Not connected</span></span>
+  </header>
+
+  <main class="stage">
+    <!-- EDITOR VIEW (Scenarios 1–4) -->
+    <section class="editor-frame" id="editor-view" aria-label="Editor mockup">
+      <div class="ed-left">
+        <div class="ed-top">
+          <span class="title cut">Squad — Road ambush</span>
+          <span class="badge-hdr">HDR</span>
+          <span class="small dim num">2560 × 1440 · 60 fps · 412 MB</span>
+        </div>
+        <div class="ed-preview">
+          <div class="preview-box">
+            <div class="preview-hud">
+              <span>Preview: normal colours (Natural)</span>
+              <span class="num">1:34.2 / 2:01.3</span>
+            </div>
+          </div>
+        </div>
+        <div class="ed-timeline">
+          <div class="overview-bar"><div class="overview-fill"></div><div class="overview-head"></div></div>
+          <div class="filmstrip"><div class="playhead"></div></div>
+          <div class="row xs soft num"><span>0:00.0</span><span class="grow"></span><span>2:01.3</span></div>
+        </div>
+      </div>
+
+      <aside class="ed-send" aria-label="Send it to">
+        <h2>Send it to</h2>
+        <div class="ed-places" role="group" aria-label="Where to">
+          <button type="button" data-dest="discord" aria-pressed="true">
+            <svg class="i" width="16" height="16" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span class="cut">Discord</span>
+            <small>20 MB</small>
+          </button>
+          <button type="button" data-dest="share_link" aria-pressed="false">
+            <svg class="i" width="16" height="16" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <span class="cut">Share link</span>
+            <small id="place-share-note">Dropbox · 2 days</small>
+          </button>
+          <button type="button" data-dest="shorts" aria-pressed="false" disabled title="Unchanged in Round 2">
+            <svg class="i" width="16" height="16" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/></svg>
+            <span class="cut">Shorts, TikTok, Reels</span>
+            <small>tall, 1080p</small>
+          </button>
+          <button type="button" data-dest="youtube" aria-pressed="false" disabled title="Unchanged in Round 2">
+            <svg class="i" width="16" height="16" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <span class="cut">YouTube</span>
+            <small>stays HDR</small>
+          </button>
+          <button type="button" data-dest="file" aria-pressed="false" disabled title="Unchanged in Round 2">
+            <svg class="i" width="16" height="16" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+            <span class="cut">A file</span>
+            <small>your choice</small>
+          </button>
+        </div>
+
+        <div class="ed-scroll" id="ed-scroll-body">
+          <!-- Panel: Discord Crushed -->
+          <div id="panel-discord" class="ed-result">
+            <p class="ed-big num">720p <small>30 fps, less smooth</small></p>
+            <p class="ed-facts small">
+              <span class="soft num">2:01.3, 18.3 MB</span>
+              <span class="link">Free Discord, 20 MB</span>
+            </p>
+            <div class="ed-ladder num">
+              <ol>
+                <li>1440p<span>16 s</span></li>
+                <li>1080p<span>28 s</span></li>
+                <li>720p<span>62 s</span></li>
+                <li class="on"><u></u>720p 30</li>
+              </ol>
+            </div>
+            <p class="small soft"><b>Take 58.8 s off</b> and it goes out at 60 fps.</p>
+            <button type="button" class="ed-overflow-nudge" id="nudge-to-share">
+              <svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              <span>Or share at <strong>1080p 60</strong> via a Dropbox link</span>
+            </button>
+            <div class="ed-looks">
+              <div class="row">
+                <h3 class="grow">Look on normal screens</h3>
+                <span class="small soft">Adjust</span>
+              </div>
+              <div class="ed-looklist">
+                <button type="button" aria-pressed="true"><span></span>Natural</button>
+                <button type="button" class="bright" aria-pressed="false"><span></span>Brighter</button>
+                <button type="button" class="vivid" aria-pressed="false"><span></span>Vivid</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel: Share link (Not connected) -->
+          <div id="panel-connect" class="ed-connect" hidden>
+            <div class="ed-connect-head">
+              <div class="provider-badge">
+                <svg class="i" width="18" height="18" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              </div>
+              <div>
+                <p style="font-weight:600">Share a temporary link</p>
+                <p class="xs soft">Powered by your own Dropbox</p>
+              </div>
+            </div>
+            <ul>
+              <li><svg class="i" width="15" height="15" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg><span>Uploads only into <span class="num">/Apps/LumaClip/Shared</span>. LumaClip cannot see your other files.</span></li>
+              <li><svg class="i" width="15" height="15" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg><span>Links auto-delete after <b>2 days</b> (like Steam) to keep your space clear.</span></li>
+              <li><svg class="i" width="15" height="15" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg><span>Friends watch in their browser with no sign-in.</span></li>
+            </ul>
+            <div class="ed-note-box">
+              Opens in the browser — no Dropbox account needed. Clicking it in Discord opens a browser tab rather than playing inside chat.
+            </div>
+            <div class="paste-box" id="paste-code-box" hidden>
+              <span class="xs soft">Paste the code Dropbox showed in your browser:</span>
+              <div class="row">
+                <input type="text" id="paste-code-input" placeholder="Paste authorization code" autocomplete="off" spellcheck="false">
+                <button type="button" class="btn main" id="btn-submit-code">Connect</button>
+              </div>
+              <p class="xs dim">Fallback only — used when local redirect ports 47621–47623 are blocked.</p>
+            </div>
+          </div>
+
+          <!-- Panel: Share link (Connected) -->
+          <div id="panel-share" class="ed-result" hidden>
+            <p class="ed-big num"><span id="share-res">1080p</span> <small id="share-fps">60 fps, Web-ready</small></p>
+            <p class="ed-facts small">
+              <span class="soft num" id="share-facts">2:01.3, about 68 MB</span>
+              <button type="button" class="link" id="goto-sharing-settings">Dropbox</button>
+            </p>
+
+            <div class="ed-link-card" id="active-link-card" hidden>
+              <div class="row xs">
+                <span class="grow" style="color:var(--live);font-weight:600">Link active · <span id="active-exp">expires in 1d 19h</span></span>
+              </div>
+              <div class="url cut" id="active-url">https://www.dropbox.com/scl/fi/a8f2k9/Squad_road_ambush.mp4?rlkey=demo&dl=0</div>
+              <div class="actions">
+                <button type="button" class="btn" id="btn-copy-existing">Copy link</button>
+                <button type="button" class="btn" id="btn-open-existing">Open</button>
+                <button type="button" class="btn danger" id="btn-delete-existing">Delete link</button>
+              </div>
+            </div>
+
+            <div class="ed-choice">
+              <span class="xs soft">Quality</span>
+              <div class="seg" role="group" aria-label="Quality">
+                <button type="button" data-preset="web_ready" aria-pressed="true">Web-ready</button>
+                <button type="button" data-preset="sharp" aria-pressed="false">Sharp</button>
+                <button type="button" data-preset="original" aria-pressed="false">Original</button>
+              </div>
+            </div>
+
+            <div class="ed-choice">
+              <span class="xs soft">Keep link for</span>
+              <div class="seg" role="group" aria-label="Keep link for">
+                <button type="button" data-ret="2d" aria-pressed="true">2 days</button>
+                <button type="button" data-ret="7d" aria-pressed="false">7 days</button>
+                <button type="button" data-ret="30d" aria-pressed="false">30 days</button>
+                <button type="button" data-ret="keep" aria-pressed="false">Keep</button>
+              </div>
+            </div>
+
+            <div class="ed-note-box" id="share-honesty">
+              Opens in the browser — no Dropbox account needed. Clicking it in Discord opens a browser tab rather than playing inside chat.
+            </div>
+
+            <div class="ed-note-box amber-box" id="share-original-warn" hidden>
+              <b>HDR original:</b> Browsers may look washed out or wait for Dropbox to transcode. Up to 3 s from before your start mark can stay inside a copied file.
+            </div>
+
+            <div class="ed-looks" id="share-looks">
+              <div class="row">
+                <h3 class="grow">Look on normal screens</h3>
+                <span class="small soft">Adjust</span>
+              </div>
+              <div class="ed-looklist">
+                <button type="button" aria-pressed="true"><span></span>Natural</button>
+                <button type="button" class="bright" aria-pressed="false"><span></span>Brighter</button>
+                <button type="button" class="vivid" aria-pressed="false"><span></span>Vivid</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="ed-foot" id="ed-foot">
+          <!-- Footer dynamically switched per panel -->
+          <button type="button" class="btn main big job" id="main-action-btn">
+            <span class="fill" id="main-fill" style="width:0%"></span>
+            <svg class="i" width="16" height="16" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span id="main-btn-label">Copy for Discord</span>
+            <kbd id="main-btn-kbd">Ctrl C</kbd>
+          </button>
+          <div class="ed-pair" id="ed-pair">
+            <button type="button" class="btn" id="sec-left">Add a channel</button>
+            <button type="button" class="btn" id="sec-right">More ▾</button>
+          </div>
+          <p class="xs soft" id="foot-note">The recording itself is never changed.</p>
+        </div>
+      </aside>
+    </section>
+
+    <!-- SETTINGS VIEW (Scenario 5) -->
+    <section class="settings-dialog" id="settings-view" hidden aria-label="Settings mockup">
+      <div class="set-head">
+        <div class="row">
+          <h2 style="font:600 16px/1 var(--display)">Settings</h2>
+          <span class="xs soft" style="padding-left:8px">Advanced</span>
+        </div>
+        <button type="button" class="btn plain" id="close-settings-demo">Back to Editor</button>
+      </div>
+      <div class="set-body">
+        <nav class="set-nav" aria-label="Sections">
+          <button type="button">Recording</button>
+          <button type="button">Sound</button>
+          <button type="button">Storage</button>
+          <button type="button" aria-current="page">Sharing</button>
+          <button type="button">Hotkeys</button>
+          <button type="button">Rare</button>
+        </nav>
+        <div class="set-content">
+          <div class="set-row">
+            <div class="set-row-label">My Discord takes</div>
+            <div class="set-row-body">
+              <div><button type="button" class="btn">20 MB ▾</button></div>
+              <p class="xs dim">Free Discord allows 20 MB. LumaClip shrinks clips to fit automatically.</p>
+            </div>
+          </div>
+
+          <div class="set-row">
+            <div class="set-row-label">Channels</div>
+            <div class="set-row-body">
+              <div><button type="button" class="btn">Add a channel</button></div>
+              <p class="xs dim">None yet. Clips go there only when you press Post.</p>
+            </div>
+          </div>
+
+          <div class="set-row">
+            <div class="set-row-label">Cloud share</div>
+            <div class="set-row-body">
+              <!-- Settings disconnected state -->
+              <div class="set-panel" id="set-cloud-disconnected" hidden>
+                <div class="row">
+                  <div class="grow">
+                    <p style="font-weight:600"><span class="status-dot off"></span>Dropbox — not connected</p>
+                    <p class="xs soft" style="margin-top:2px">Uses your own Dropbox (<span class="num">/Apps/LumaClip/Shared</span>). Zero LumaClip server, auto-deletes after 2 days.</p>
+                  </div>
+                  <button type="button" class="btn main" id="btn-connect-settings">Connect Dropbox</button>
+                </div>
+                <p class="xs dim">Sign in opens your browser using OAuth PKCE — no API keys or manual setup. Your refresh token is stored in Windows Credential Manager.</p>
+              </div>
+
+              <!-- Settings connected state -->
+              <div class="set-panel" id="set-cloud-connected">
+                <div class="row">
+                  <div class="grow">
+                    <p style="font-weight:600"><span class="status-dot"></span>Dropbox · squiggle@example.com</p>
+                    <p class="xs soft num" style="margin-top:2px">1.4 TB of 2.0 TB used · Folder: /Apps/LumaClip/Shared</p>
+                  </div>
+                  <button type="button" class="btn danger" id="btn-disconnect-demo">Disconnect</button>
+                </div>
+                <div class="quota-bar"><i></i></div>
+                <div class="disconnect-box" id="disconnect-confirm" hidden>
+                  <p><b>Disconnect Dropbox?</b> LumaClip removes the token from Windows Credential Manager.</p>
+                  <label><input type="checkbox" id="chk-delete-remote"> Also delete files in <span class="num">/Apps/LumaClip/Shared</span></label>
+                  <div class="row">
+                    <button type="button" class="btn danger" id="btn-disconnect-confirm">Disconnect</button>
+                    <button type="button" class="btn plain" id="btn-disconnect-cancel">Cancel</button>
+                  </div>
+                </div>
+                <div class="set-kv small">
+                  <span class="soft">Default quality</span>
+                  <div class="seg" role="group" aria-label="Default quality">
+                    <button type="button" data-preset="web_ready" aria-pressed="true">Web-ready</button>
+                    <button type="button" data-preset="sharp" aria-pressed="false">Sharp</button>
+                    <button type="button" data-preset="original" aria-pressed="false">Original</button>
+                  </div>
+                </div>
+                <div class="set-kv small">
+                  <span class="soft">Keep links for</span>
+                  <div class="seg" role="group" aria-label="Default retention">
+                    <button type="button" data-ret="2d" aria-pressed="true">2 days</button>
+                    <button type="button" data-ret="7d" aria-pressed="false">7 days</button>
+                    <button type="button" data-ret="30d" aria-pressed="false">30 days</button>
+                    <button type="button" data-ret="keep" aria-pressed="false">Keep</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="row" style="margin-top:4px">
+                <span class="small" style="font-weight:600" id="links-heading">Active shared links (3)</span>
+                <span class="grow"></span>
+                <button type="button" class="btn plain small" id="btn-sweep-demo">Clean up expired</button>
+              </div>
+              <ul class="set-entries" id="settings-links-list">
+                <li data-expired="false">
+                  <div class="grow cut">
+                    <div class="small cut">Squad — Road ambush</div>
+                    <div class="meta num">Web-ready · 68 MB · expires in 1d 19h</div>
+                  </div>
+                  <button type="button" class="btn" data-copy="1">Copy</button>
+                  <button type="button" class="btn danger" data-del="1">Delete</button>
+                </li>
+                <li data-expired="false">
+                  <div class="grow cut">
+                    <div class="small cut">Hades II — Chronos phase 2</div>
+                    <div class="meta num">Sharp · 142 MB · expires in 6d 04h</div>
+                  </div>
+                  <button type="button" class="btn" data-copy="1">Copy</button>
+                  <button type="button" class="btn danger" data-del="1">Delete</button>
+                </li>
+                <li data-expired="true">
+                  <div class="grow cut">
+                    <div class="small cut">Arc Raiders — Extraction</div>
+                    <div class="meta num amber">Expired 3h ago · waiting for cleanup</div>
+                  </div>
+                  <button type="button" class="btn danger" data-del="1">Delete</button>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Simulated browser OAuth PKCE consent dialog -->
+  <div class="oauth-backdrop" id="oauth-modal" hidden role="dialog" aria-modal="true" aria-label="Dropbox sign-in preview">
+    <div class="oauth-browser">
+      <div class="oauth-chrome">
+        <span>dropbox.com/oauth2/authorize?response_type=code&amp;code_challenge_method=S256…</span>
+      </div>
+      <div class="oauth-body">
+        <h3>LumaClip would like to access its own folder in your Dropbox</h3>
+        <div class="oauth-scope">
+          <strong>Folder: /Apps/LumaClip</strong>
+          <span>• Upload temporary clips and create share links</span>
+          <span>• Delete expired links to free your space</span>
+          <span>• Cannot see or touch any other Dropbox files</span>
+        </div>
+        <p style="font-size:12.5px;color:#5c6475">Signed in as <strong>squiggle@example.com</strong> · Redirects back to <span class="num">127.0.0.1:47621</span></p>
+        <div class="oauth-actions">
+          <button type="button" class="oauth-cancel" id="oauth-cancel">Cancel</button>
+          <button type="button" class="oauth-allow" id="oauth-allow">Allow</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden role="status"></div>
+
+  <script>
+    const PRESETS = {
+      web_ready: { res: "1080p", fps: "60 fps, Web-ready", mb: 68, looks: true, orig: false },
+      sharp: { res: "1440p", fps: "60 fps, Sharp", mb: 138, looks: true, orig: false },
+      original: { res: "1440p", fps: "60 fps, HDR original", mb: 412, looks: false, orig: true },
+    };
+    const RET_LABELS = { "2d": "2 days", "7d": "7 days", "30d": "30 days", keep: "Kept" };
+
+    let scene = "discord";
+    let preset = "web_ready";
+    let retention = "2d";
+    let isConnected = true;
+    let connectReturnScene = "ready";
+    let uploadTimer = null;
+    let toastTimer = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const t = $("toast");
+      t.textContent = msg;
+      t.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { t.hidden = true; }, 2400);
+    }
+
+    function stopUpload() {
+      if (uploadTimer) { clearInterval(uploadTimer); uploadTimer = null; }
+      $("main-fill").style.width = "0%";
+      $("main-action-btn").classList.remove("working", "done");
+    }
+
+    function renderConnection() {
+      $("conn-dot").classList.toggle("off", !isConnected);
+      $("conn-text").textContent = isConnected ? "Dropbox: squiggle@example.com" : "Dropbox: Not connected";
+      $("set-cloud-connected").hidden = !isConnected;
+      $("set-cloud-disconnected").hidden = isConnected;
+      $("disconnect-confirm").hidden = true;
+      $("place-share-note").textContent =
+        !isConnected ? "Dropbox" : `Dropbox · ${RET_LABELS[retention]}`;
+    }
+
+    function renderShareMeta() {
+      const p = PRESETS[preset];
+      $("share-res").textContent = p.res;
+      $("share-fps").textContent = p.fps;
+      $("share-facts").textContent = `2:01.3, about ${p.mb} MB`;
+      $("share-looks").hidden = !p.looks;
+      $("share-original-warn").hidden = !p.orig;
+      $("share-honesty").hidden = p.orig;
+      renderConnection();
+      document.querySelectorAll("[data-preset]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.preset === preset));
+      });
+      document.querySelectorAll("[data-ret]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.ret === retention));
+      });
+    }
+
+    function setScene(next) {
+      stopUpload();
+      if (next === "connect") isConnected = false;
+      if (next === "ready" || next === "active") isConnected = true;
+      scene = next;
+      document.querySelectorAll(".scenario-btn").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.scene === next));
+      });
+
+      const isSettings = next === "settings";
+      $("editor-view").hidden = isSettings;
+      $("settings-view").hidden = !isSettings;
+      if (isSettings) { renderShareMeta(); return; }
+
+      document.querySelectorAll("[data-dest]").forEach((b) => {
+        const active = (next === "discord" && b.dataset.dest === "discord") ||
+          (next !== "discord" && b.dataset.dest === "share_link");
+        b.setAttribute("aria-pressed", String(active));
+      });
+
+      $("panel-discord").hidden = next !== "discord";
+      $("panel-connect").hidden = next !== "connect";
+      $("paste-code-box").hidden = true;
+      $("panel-share").hidden = next !== "ready" && next !== "active";
+      $("active-link-card").hidden = next !== "active";
+
+      const mainBtn = $("main-action-btn");
+      const label = $("main-btn-label");
+      const kbd = $("main-btn-kbd");
+      const pair = $("ed-pair");
+      const left = $("sec-left");
+      const right = $("sec-right");
+      const note = $("foot-note");
+
+      mainBtn.disabled = false;
+      pair.classList.remove("ed-replace");
+
+      if (next === "discord") {
+        label.textContent = "Copy for Discord";
+        kbd.hidden = false;
+        left.textContent = "Add a channel";
+        right.textContent = "More ▾";
+        note.textContent = "The recording itself is never changed.";
+      } else if (next === "connect") {
+        label.textContent = "Connect Dropbox";
+        kbd.hidden = true;
+        left.textContent = "Paste code instead";
+        right.textContent = "More ▾";
+        note.textContent = "No LumaClip server. Connects straight to your Dropbox.";
+      } else if (next === "ready") {
+        label.textContent = "Share link";
+        kbd.hidden = true;
+        pair.classList.add("ed-replace");
+        left.textContent = "Replace the original";
+        right.textContent = "More ▾";
+        note.textContent = "Staged copy is deleted locally once uploaded.";
+      } else if (next === "active") {
+        label.textContent = "Copy link";
+        kbd.hidden = true;
+        pair.classList.add("ed-replace");
+        left.textContent = "Replace the original";
+        right.textContent = "More ▾";
+        note.textContent = "Already uploaded — instant copy, no re-encode.";
+      }
+      renderShareMeta();
+    }
+
+    function simulateShare() {
+      const btn = $("main-action-btn");
+      const fill = $("main-fill");
+      const label = $("main-btn-label");
+      const totalMb = PRESETS[preset].mb;
+      if (btn.classList.contains("working")) {
+        stopUpload();
+        label.textContent = "Share link";
+        showToast("Upload cancelled. Staged copy kept for retry.");
+        return;
+      }
+      let pct = 0;
+      btn.classList.remove("done");
+      btn.classList.add("working");
+      uploadTimer = setInterval(() => {
+        pct += 4;
+        fill.style.width = `${Math.min(100, pct)}%`;
+        if (pct < 42) {
+          label.textContent = `Making the copy ${Math.round((pct / 42) * 100)}%`;
+        } else if (pct < 100) {
+          const upFrac = (pct - 42) / 58;
+          const sentMb = Math.max(1, Math.round(upFrac * totalMb));
+          label.textContent = `Uploading ${sentMb} of ${totalMb} MB`;
+        } else {
+          clearInterval(uploadTimer);
+          uploadTimer = null;
+          btn.classList.remove("working");
+          btn.classList.add("done");
+          label.textContent = "Link copied";
+          $("active-exp").textContent = retention === "keep"
+            ? "kept until deleted"
+            : `expires in ${RET_LABELS[retention]}`;
+          $("active-link-card").hidden = false;
+          scene = "active";
+          showToast("Dropbox link copied to clipboard.");
+        }
+      }, 95);
+    }
+
+    function openOAuth(returnScene) {
+      connectReturnScene = returnScene;
+      $("oauth-modal").hidden = false;
+    }
+
+    $("oauth-cancel").addEventListener("click", () => {
+      $("oauth-modal").hidden = true;
+      showToast("Dropbox connection cancelled.");
+    });
+    $("oauth-allow").addEventListener("click", () => {
+      $("oauth-modal").hidden = true;
+      isConnected = true;
+      if (connectReturnScene === "settings") renderShareMeta();
+      else setScene("ready");
+      showToast("Connected to Dropbox (squiggle@example.com).");
+    });
+
+    document.querySelectorAll(".scenario-btn").forEach((b) => {
+      b.addEventListener("click", () => setScene(b.dataset.scene));
+    });
+    document.querySelectorAll("[data-dest]").forEach((b) => {
+      b.addEventListener("click", () => {
+        if (b.dataset.dest === "discord") setScene("discord");
+        if (b.dataset.dest === "share_link") setScene(isConnected ? "ready" : "connect");
+      });
+    });
+    $("nudge-to-share").addEventListener("click", () => setScene(isConnected ? "ready" : "connect"));
+    $("goto-sharing-settings").addEventListener("click", () => setScene("settings"));
+    $("close-settings-demo").addEventListener("click", () => setScene(isConnected ? "ready" : "connect"));
+
+    document.querySelectorAll("[data-preset]").forEach((b) => {
+      b.addEventListener("click", () => { preset = b.dataset.preset; renderShareMeta(); });
+    });
+    document.querySelectorAll("[data-ret]").forEach((b) => {
+      b.addEventListener("click", () => { retention = b.dataset.ret; renderShareMeta(); });
+    });
+
+    $("main-action-btn").addEventListener("click", () => {
+      if (scene === "discord") showToast("Copied for Discord (18.3 MB, 720p 30).");
+      else if (scene === "connect") openOAuth("ready");
+      else if (scene === "ready") simulateShare();
+      else if (scene === "active") showToast("Existing Dropbox link copied (no re-encode).");
+    });
+    $("sec-left").addEventListener("click", () => {
+      if (scene === "connect") {
+        const box = $("paste-code-box");
+        box.hidden = !box.hidden;
+        if (!box.hidden) $("paste-code-input").focus();
+      }
+    });
+    $("btn-submit-code").addEventListener("click", () => {
+      isConnected = true;
+      setScene("ready");
+      showToast("Connected to Dropbox via pasted code.");
+    });
+    $("btn-copy-existing").addEventListener("click", () => showToast("Link copied to clipboard."));
+    $("btn-open-existing").addEventListener("click", () => showToast("Opens in default browser (no login required)."));
+    $("btn-delete-existing").addEventListener("click", () => {
+      $("active-link-card").hidden = true;
+      setScene("ready");
+      showToast("Deleted from Dropbox. Link stopped working immediately.");
+    });
+
+    // Settings list & account interactions
+    function refreshCount() {
+      const n = document.querySelectorAll("#settings-links-list li").length;
+      $("links-heading").textContent = `Active shared links (${n})`;
+    }
+    $("settings-links-list").addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      if (btn.dataset.copy) showToast("Link copied to clipboard.");
+      if (btn.dataset.del) {
+        btn.closest("li").remove();
+        refreshCount();
+        showToast("Deleted file from /Apps/LumaClip/Shared.");
+      }
+    });
+    $("btn-sweep-demo").addEventListener("click", () => {
+      const expired = document.querySelectorAll('#settings-links-list li[data-expired="true"]');
+      expired.forEach((el) => el.remove());
+      refreshCount();
+      showToast(expired.length ? `Removed ${expired.length} expired link.` : "No expired links to clean up.");
+    });
+    $("btn-disconnect-demo").addEventListener("click", () => {
+      $("disconnect-confirm").hidden = !$("disconnect-confirm").hidden;
+    });
+    $("btn-disconnect-cancel").addEventListener("click", () => {
+      $("disconnect-confirm").hidden = true;
+    });
+    $("btn-disconnect-confirm").addEventListener("click", () => {
+      const delRemote = $("chk-delete-remote").checked;
+      $("chk-delete-remote").checked = false;
+      isConnected = false;
+      renderShareMeta();
+      showToast(delRemote
+        ? "Disconnected and deleted /Apps/LumaClip/Shared."
+        : "Disconnected Dropbox and cleared token from Credential Manager.");
+    });
+    $("btn-connect-settings").addEventListener("click", () => openOAuth("settings"));
+
+    setScene("discord");
+  </script>
+</body>
+</html>

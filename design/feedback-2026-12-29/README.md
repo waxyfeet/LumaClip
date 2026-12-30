@@ -29,7 +29,7 @@
 | **R3** | Re-access plain-language clickable settings after onboarding | **In Scope (Build)** | Add `Simple | Advanced` segmented toggle inside Settings header; **Option A (Story Rows + Inline Chips)** locked in ([variations](./simple-settings-variations.html#a)). |
 | **R4** | Stitch multiple clips together into a new clip (new feature) | **In Scope (Build)** | 3-tier concat/silence-pad/opt-in LCD convert, majority-anchor check, opt-in delete originals (off by default), automatic join-point markers, and `recorded_at = newest.happened_at()`. See [stitch-clips.md](./stitch-clips.md) & [stitch-mockup.html](./stitch-mockup.html). |
 | **R5** | Promote RAM replay buffer (`ram_only`) out of *Rarely needed* with guardrails | **In Scope (Build)** | Move *Where the replay waits* into **Recording**, limit RAM mode to `30 s` / `1 min` / `2 min`, expose installed RAM, and enforce 3-layer UI + daemon safeguards. |
-| **D1** | Discord per-clip override to force `720p, 30 fps` (formerly `#3`) | **Deferred (Backlog)** | See Section 6. |
+| **D1** | Discord per-clip override to force `720p, 30 fps` (formerly `#3`) | **Dropped (Won't Do)** | Redundant with Auto-Fit, `A file`, and R6 (`Share link`). See Section 6. |
 | **D2** | AMD GPU hardware encoding support (formerly `R6`) | **Deferred (Future Spike)** | See Section 6. |
 
 ---
@@ -333,12 +333,11 @@ Calculated from LumaClip's real CQ-VBR tables (`crates/lumaclip-core/src/config.
 ### D1 — Discord Per-Clip Resolution / FPS Override (Formerly `#3`)
 
 - **Request:** *"Is there a way to force it to 720 anyway? If I wanted to on this clip screen to make it say, 720, 30fps?"*
-- **Verdict:** **Defer to Backlog.**
+- **Verdict:** **Dropped (Won't Do) — decided `2026-12-30`.**
 - **Rationale:**
-  1. **Exploratory question, not observed pain:** Immediately before and after asking, MrSquiggle praised Auto-Fit (*"I fucking LOVE that it just auto changes"*, *"it just does the thing … peak mate"*). No clip actually looked bad or oversized.
-  2. **High cross-layer cost (6 layers):** Touches `discord_fit.rs` (plus resolution-scaled bitrate ceilings so forcing `720p 30` on a 15 s clip actually shrinks the file instead of wasting 19 MB), `ExportMode::DiscordAutoFit`, `plan_discord_lengths` binary search, `CopyForDiscord` / `PostToChannel` + `made_of` cache key, `KeepLast` badges, and `Ladder` / advice copy.
-  3. **Duplicate mental model:** The **`A file`** destination (`apps/lumaclip-studio/src/editor/send/Files.tsx`) already provides explicit Size, FPS, Quality, and Format controls.
-- **Trigger to Revisit:** Reopen only if testers report specific high-motion clips where Discord Auto-Fit looks soft near the `0.068` BPP floor, or repeatedly want smaller-than-cap Discord files without changing their global `20 MB` Discord limit setting.
+  1. **Doesn't unlock longer playback:** `DiscordAutoFit` already steps down to `720p 30 fps` automatically whenever duration requires it, so forcing `720p 30 fps` cannot fit more duration into the same MB cap.
+  2. **Already exists in `A file`:** Explicit Size, FPS, Quality, and Format controls already live in `apps/lumaclip-studio/src/editor/send/Files.tsx`.
+  3. **Covered by R6 (`Share link` via BYO Dropbox):** Long/high-quality clips are handled cleanly by [cloud-share.md](../feedback-2026-12-30/cloud-share.md), keeping **`Discord`** focused on zero-click Auto-Fit.
 
 ### D2 — AMD GPU Hardware Encoding Support (Formerly `R6`)
 
