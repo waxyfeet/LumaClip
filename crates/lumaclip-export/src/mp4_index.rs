@@ -87,6 +87,11 @@ impl Track {
         self.frames.first().map_or(0.0, |f| (self.from - f.at).max(0.0))
     }
 
+    /// How much of the recording lies hidden after the end.
+    pub fn hidden_tail_secs(&self) -> f64 {
+        self.frames.last().map_or(0.0, |f| (f.at + f.secs - self.to).max(0.0))
+    }
+
     /// What the frames take up that are in the file but not shown.
     pub fn hidden_bytes(&self) -> u64 {
         let bytes = |frames: &[Frame]| frames.iter().map(|f| f.bytes as u64).sum::<u64>();

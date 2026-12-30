@@ -1,11 +1,13 @@
 // Work that goes on after the click: copies for Discord, posts, files. It belongs to the
 // program, not to this window: this is only the list of it.
+import { invoke } from "@tauri-apps/api/core";
 import { cancelJob, copyExportedFiles, dismissJob, listJobs, retryJob, showInFolder, startJob } from "../api";
 import type { JobInfo, JobRequest } from "../types";
 import { copyNowText, doneMessage, failedMessage, isToCopy, withJob, withUnknownJob } from "../utils/jobs";
 import { putClip, refreshLibrary } from "./library";
 import { createStore, useStore } from "./store";
 import { dismissKey, toast, toastError } from "./toasts";
+import { openClip } from "./view";
 
 export const jobs = createStore<JobInfo[]>([]);
 
@@ -47,6 +49,55 @@ async function start(request: JobRequest): Promise<JobInfo | null> {
   } catch (e) {
     toastError("That did not start", e);
     return null;
+  }
+}
+
+export interface StitchClipsOptions {
+  clipIds: string[];
+  title?: string | null;
+  allowConvert?: boolean;
+  deleteOriginals?: boolean;
+}
+
+/** Starts a `stitch_clips` job through the backend `stitch_clips` command. Null when refused. */
+export function stitchClips(options: StitchClipsOptions): Promise<JobInfo | null> {
+  const started = before.then(() => startStitch(options));
+  before = started;
+  return started;
+}
+
+async function startStitch({
+  clipIds,
+  title = null,
+  allowConvert = false,
+  deleteOriginals = false,
+}: StitchClipsOptions): Promise<JobInfo | null> {
+  try {
+    const job = await invoke<JobInfo>("stitch_clips", {
+      clipIds,
+      title: title?.trim() ? title.trim() : null,
+      allowConvert,
+      deleteOriginals,
+    });
+    jobs.set((now) => withUnknownJob(now, job));
+    return job;
+  } catch (e) {
+    toastError("That did not start", e);
+    return null;
+  }
+}
+
+/**
+ * Which of these clips can only be stitched by converting: those trimmed without re-encoding.
+ * That is in their files, and not in the Library's list. None when it could not be found out:
+ * the job then says it for itself.
+ */
+export async function stitchPreflight(clipIds: readonly string[]): Promise<string[]> {
+  try {
+    const ids = await invoke<string[] | null>("stitch_preflight", { clipIds });
+    return Array.isArray(ids) ? ids : [];
+  } catch {
+    return [];
   }
 }
 
@@ -119,13 +170,17 @@ export function jobChanged(job: JobInfo) {
   if (watched.has(job.id) && !hasMoreToSay(job)) return;
   if (job.state === "done") {
     const file = job.kind === "save_file" ? job.result?.paths[0] : undefined;
+    const stitched = job.kind === "stitch_clips" ? job.result?.clip : null;
     toast(doneMessage(job), {
       key: job.id,
+      bad: job.kind === "stitch_clips" && (job.result?.failed_original_deletes ?? 0) > 0,
       action: file
         ? { label: "Show in folder", run: () => void showInFolder(file).catch((e) => toastError("Not shown", e)) }
-        : isToCopy(job)
-          ? { label: copyNowText(job), run: () => void copyNow(job) }
-          : undefined,
+        : stitched
+          ? { label: "Open", run: () => openClip(stitched.id) }
+          : isToCopy(job)
+            ? { label: copyNowText(job), run: () => void copyNow(job) }
+            : undefined,
     });
   } else if (job.state === "failed") {
     toast(failedMessage(job), {

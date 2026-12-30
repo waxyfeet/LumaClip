@@ -43,6 +43,11 @@ const ICONS = {
   warning: <path d="M9 3 16 15H2zM9 7.5v3.4M9 13v.01" />,
   speed: <path d="M3.4 13.4a6.7 6.7 0 1 1 11.2 0M9 10.5l3-4" />,
   loop: <path d="M4 8V7a2.5 2.5 0 0 1 2.5-2.5H14m0 0L12 2.5m2 2-2 2M14 10v1a2.5 2.5 0 0 1-2.5 2.5H4m0 0 2 2m-2-2 2-2" />,
+  replay: <><path d="M2.5 9a6.5 6.5 0 1 0 2.2-4.8L2.5 6" /><path d="M2.5 2.5V6H6" /><path d="M9 5.5v3.8l2.5 1.5" /></>,
+  shield: <path d="M9 2.2 14.5 4.5v4.4c0 3.4-2.3 6.1-5.5 7-3.2-.9-5.5-3.6-5.5-7V4.5z" />,
+  monitor: <><rect x="2.2" y="3" width="13.6" height="10" rx="1.5" /><path d="M6 15.8h6M9 13v2.8" /></>,
+  stitch: <><path d="M2.8 5h4.7v8H2.8zM10.5 5h4.7v8h-4.7z" /><path d="M7.5 9h3" /></>,
+  grip: <><circle cx="6.5" cy="4.5" r="1" fill="currentColor" stroke="none" /><circle cx="11.5" cy="4.5" r="1" fill="currentColor" stroke="none" /><circle cx="6.5" cy="9" r="1" fill="currentColor" stroke="none" /><circle cx="11.5" cy="9" r="1" fill="currentColor" stroke="none" /><circle cx="6.5" cy="13.5" r="1" fill="currentColor" stroke="none" /><circle cx="11.5" cy="13.5" r="1" fill="currentColor" stroke="none" /></>,
   external: <path d="M8 4H4.5A1.5 1.5 0 0 0 3 5.5v8A1.5 1.5 0 0 0 4.5 15h8a1.5 1.5 0 0 0 1.5-1.5V10M11 3h4v4M15 3 8.5 9.5" />,
 } satisfies Record<string, ReactNode>;
 

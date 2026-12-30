@@ -111,6 +111,16 @@ pub(crate) enum JobRequest {
         clip_ids: Vec<String>,
         strength: ShrinkStrength,
     },
+    /// Two or more clips joined into a new clip in the Library, in the order given.
+    StitchClips {
+        clip_ids: Vec<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        allow_convert: bool,
+        #[serde(default)]
+        delete_originals: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -138,6 +148,12 @@ pub(crate) struct JobResult {
     pub(crate) clip: Option<ClipRecord>,
     /// What the user should know about it, in their words.
     pub(crate) notes: Vec<String>,
+    /// For `stitch_clips` with `delete_originals`: how many originals were removed post-commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) deleted_originals: Option<u32>,
+    /// For `stitch_clips` with `delete_originals`: how many originals could not be removed post-commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_original_deletes: Option<u32>,
 }
 
 /// One job as the window shows it. Sent whole with every `job-changed` event.
@@ -311,7 +327,7 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
             (std::slice::from_ref(clip_id), edit.as_ref(), None)
         }
         ReplaceOriginal { clip_id, edit, .. } => (std::slice::from_ref(clip_id), Some(edit), None),
-        Shrink { clip_ids, .. } => (clip_ids, None, None),
+        Shrink { clip_ids, .. } | StitchClips { clip_ids, .. } => (clip_ids, None, None),
     };
     let (mut asked, mut clips): (Vec<Asked>, Vec<ClipRecord>) = Default::default();
     for id in ids {
@@ -324,6 +340,9 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
     }
     let clip_ids: Vec<String> = asked.iter().map(|asked| asked.id.clone()).collect();
     let first = asked.first().cloned().ok_or("No clip is chosen.")?;
+    if matches!(request, StitchClips { .. }) && asked.len() < 2 {
+        return Err("Select at least 2 clips to stitch together.".into());
+    }
     // With several clips the others go on, and this one is told about at the end.
     if let (1, Err(why), false) = (asked.len(), &first.part, matches!(request, Shrink { .. })) {
         return Err(why.clone());
@@ -346,9 +365,12 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
     let kind = as_json["kind"].as_str().unwrap_or_default().to_string();
     let webhook_id = as_json["webhook_id"].as_str().map(str::to_string);
     // What is kept with a clip and what is chosen in Settings can have changed since the same
-    // was asked for.
+    // was asked for. Stitching ignores saved edits and Discord size limits.
     let parts: Vec<Option<&ClipEdit>> = asked.iter().map(|asked| asked.part.as_ref().ok()).collect();
-    let as_text = serde_json::json!([as_json, parts, upload.default_discord_limit_mb]).to_string();
+    let as_text = match &request {
+        StitchClips { .. } => as_json.to_string(),
+        _ => serde_json::json!([as_json, parts, upload.default_discord_limit_mb]).to_string(),
+    };
 
     let desk = Arc::clone(desk);
     let limit = |limit_mb: Option<u32>| limit_mb.unwrap_or(upload.default_discord_limit_mb);
@@ -362,6 +384,15 @@ fn new_job(desk: &Arc<Desk>, request: JobRequest) -> Result<NewJob, String> {
         SaveAsClip { keep_hdr, .. } => Box::new(saving::SaveAsClip { desk, clip: first, keep_hdr }),
         ReplaceOriginal { .. } => Box::new(saving::ReplaceOriginal { desk, clip: first }),
         Shrink { strength, .. } => Box::new(saving::Shrink { desk, clip_ids: clip_ids.clone(), strength }),
+        StitchClips { title: custom_title, allow_convert, delete_originals, .. } => {
+            Box::new(saving::StitchClips {
+                desk,
+                clip_ids: clip_ids.clone(),
+                title: custom_title,
+                allow_convert,
+                delete_originals,
+            })
+        }
     };
     Ok(NewJob { kind, clip_ids, webhook_id, title, request: as_text, work })
 }
@@ -378,6 +409,7 @@ fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
         (JobState::Failed, "post_to_channel") => "It was not posted",
         (JobState::Failed, "save_file") => "The file was not made",
         (JobState::Failed, "save_as_clip") => "The clip was not made",
+        (JobState::Failed, "stitch_clips") => "The clips were not stitched",
         (JobState::Failed, _) => "The recording is unchanged",
         (JobState::Done, "copy_for_discord") if result.is_some_and(|result| result.copied) => {
             "Copied. Press Ctrl+V in Discord"
@@ -388,6 +420,7 @@ fn told_by_balloon(job: &JobInfo, good_news: bool) -> Option<(String, String)> {
         (JobState::Done, "post_to_channel") => "Posted",
         (JobState::Done, "save_file") => "The file is ready",
         (JobState::Done, "save_as_clip") => "The new clip is in the Library",
+        (JobState::Done, "stitch_clips") => "The stitched clip is in the Library",
         (JobState::Done, "replace_original") => "The recording is now the edited version",
         (JobState::Done, _) => "Done",
         _ => return None,

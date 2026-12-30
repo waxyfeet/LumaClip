@@ -14,6 +14,7 @@ import { watchPreview } from "./preview";
 import { CARD_GAP, look, useGrid } from "./sight";
 import { mainOf } from "./shelf";
 import { Side } from "./Side";
+import { StitchDialog } from "./StitchDialog";
 import { useLibraryKeys } from "./useLibraryKeys";
 import { useMinute } from "./useMinute";
 import { useShelves, type Shown } from "./useShelves";
@@ -31,9 +32,11 @@ export function Library() {
   const { shelves, query, game, starred, kind } = shown;
   const grid = useGrid(list);
   const pile = usePlace((p) => p.pile);
+  const stitchIds = usePlace((p) => p.stitchIds);
   const picking = usePlace((p) => p.picked.size > 0);
+  const allClips = useLibrary((l) => l.clips);
   const loaded = useLibrary((l) => l.loaded);
-  const noClips = useLibrary((l) => l.clips.length === 0);
+  const noClips = allClips.length === 0;
   const noShots = useLibrary((l) => l.screenshots.length === 0);
   const shotsLoaded = useLibrary((l) => l.shotsLoaded);
   /** All clips are shown, with or without the screenshots. */
@@ -101,6 +104,13 @@ export function Library() {
         <Bar />
       </div>
       {keys && <KeysDialog onClose={() => setKeys(false)} />}
+      {stitchIds && (
+        <StitchDialog
+          clipIds={stitchIds}
+          clips={allClips}
+          onClose={() => move({ stitchIds: null })}
+        />
+      )}
     </div>
   );
 }

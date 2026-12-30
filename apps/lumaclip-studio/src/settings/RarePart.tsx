@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { checkFfmpeg, pickFfmpeg, pickFolder, saveProblemReport } from "../api";
+import { checkFfmpeg, pickFfmpeg, saveProblemReport } from "../api";
 import { Switch } from "../kit/controls";
 import { useHardware } from "../state/config";
 import { sentence } from "../state/toasts";
@@ -10,9 +10,8 @@ import {
   captureOf,
   chosenScreen,
   encoderModeOf,
-  replayFileBytes,
-  replayMemoryBytes,
-  roughSize,
+  ramStepDownNotice,
+  safeRamDurationFor,
   setCapture,
   soundKbps,
 } from "../utils/recording";
@@ -50,7 +49,6 @@ export function RarePart({ onShowStart }: { onShowStart: () => void }) {
   return (
     <Part id="rare">
       <FormatRow />
-      <ReplayPlaceRow />
       <Row id="capture" note={CAPTURES.find((c) => c.capture === capture)?.meaning}>
         <Choice
           label="Capture"
@@ -119,18 +117,55 @@ export function RarePart({ onShowStart }: { onShowStart: () => void }) {
 function FormatRow() {
   const { draft, change } = useForm();
   const { card } = useHardware();
+  const screens = useScreens();
+  const screenHeight = chosenScreen(draft.video, screens ?? [])?.height ?? null;
+  const totalRamBytes = card?.total_ram_bytes ?? 0;
   const { codec } = draft.video;
+  const onDisk = draft.buffer.storage_mode === "disk_circular";
+  const [stepDownNote, setStepDownNote] = useState<string | null>(null);
   const noAv1 = card !== null && !card.supports_av1_10bit;
   return (
     <Row
       id="format"
       note={codec === "av110_bit" ? "The smallest files for the same picture" : "Files are up to 30 % larger than in AV1"}
+      advisory={!onDisk ? (stepDownNote ?? undefined) : undefined}
       warning={codec === "av110_bit" && noAv1 ? "This card cannot record AV1, so LumaClip records HEVC" : undefined}
     >
       <Choice
         label="Video format"
         value={codec}
-        onChange={(chosen) => change((d) => (d.video.codec = chosen))}
+        onChange={(chosen) => {
+          if (!onDisk) {
+            const preview = structuredClone(draft);
+            preview.video.codec = chosen;
+            const step = safeRamDurationFor(
+              preview,
+              preview.buffer.replay_duration_secs,
+              screenHeight,
+              totalRamBytes
+            );
+            setStepDownNote(
+              step.steppedDown
+                ? ramStepDownNotice(
+                    preview.buffer.replay_duration_secs,
+                    step.secs,
+                    totalRamBytes,
+                    step.noneFit,
+                    step.effectiveMaxSecs
+                  )
+                : null
+            );
+          } else {
+            setStepDownNote(null);
+          }
+          change((d) => {
+            d.video.codec = chosen;
+            if (d.buffer.storage_mode === "ram_only") {
+              const step = safeRamDurationFor(d, d.buffer.replay_duration_secs, screenHeight, totalRamBytes);
+              if (step.steppedDown) d.buffer.replay_duration_secs = step.secs;
+            }
+          });
+        }}
         options={[
           {
             value: "av110_bit",
@@ -139,50 +174,6 @@ function FormatRow() {
             disabled: noAv1,
           },
           { value: "hevc10_bit", name: "HEVC", note: "For video programs that cannot open AV1. Up to 30 % larger" },
-        ]}
-      />
-    </Row>
-  );
-}
-
-function ReplayPlaceRow() {
-  const { draft, change } = useForm();
-  const { buffer, video } = draft;
-  const screen = chosenScreen(video, useScreens() ?? []);
-  const onDisk = buffer.storage_mode === "disk_circular";
-  const file = roughSize(replayFileBytes(draft));
-  const memory = roughSize(replayMemoryBytes(draft, screen?.height ?? null));
-  return (
-    <Row
-      id="replay-place"
-      note={
-        onDisk
-          ? `In a file of ${file}, made when recording starts. Memory holds only the last few seconds`
-          : `Takes up to ${memory} of memory. The disk is only written to when you save`
-      }
-      warning={onDisk ? pathProblem(buffer.ring_dir ?? "", true) : undefined}
-      below={
-        onDisk && (
-          <div className="row">
-            <span className="small soft">In this folder</span>
-            <PathField
-              label="Folder for the replay"
-              value={buffer.ring_dir ?? ""}
-              empty="LumaClip's own"
-              onChange={(path) => change((d) => (d.buffer.ring_dir = path || null))}
-              pick={() => pickFolder("Choose the folder for the replay")}
-            />
-          </div>
-        )
-      }
-    >
-      <Choice
-        label="Where the replay waits"
-        value={buffer.storage_mode}
-        onChange={(mode) => change((d) => (d.buffer.storage_mode = mode))}
-        options={[
-          { value: "disk_circular", name: "On the disk", note: `A file of ${file}` },
-          { value: "ram_only", name: "In memory", note: `Up to ${memory}, and less work for the disk` },
         ]}
       />
     </Row>

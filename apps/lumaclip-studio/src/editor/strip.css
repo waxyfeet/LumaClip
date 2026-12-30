@@ -118,6 +118,19 @@
   border-width: 2px 0;
   pointer-events: none;
 }
+.ed-kept.off-left {
+  border-left: 0;
+  box-shadow: inset 18px 0 18px -12px rgba(245, 244, 240, 0.35);
+  mask-image: linear-gradient(to right, rgba(0, 0, 0, 0.45), #000 32px);
+}
+.ed-kept.off-right {
+  border-right: 0;
+  box-shadow: inset -18px 0 18px -12px rgba(245, 244, 240, 0.35);
+  mask-image: linear-gradient(to left, rgba(0, 0, 0, 0.45), #000 32px);
+}
+.ed-kept.off-left.off-right {
+  mask-image: linear-gradient(to right, rgba(0, 0, 0, 0.45), #000 32px, #000 calc(100% - 32px), rgba(0, 0, 0, 0.45));
+}
 .ed-along {
   position: absolute;
   left: 0;
@@ -166,6 +179,34 @@
 }
 .ed-handle.end::before {
   left: 0;
+}
+.ed-handle.offscreen {
+  z-index: 3;
+  width: 22px;
+  background: rgba(245, 244, 240, 0.16);
+  border: 1.5px solid var(--act);
+  backdrop-filter: blur(4px);
+  display: grid;
+  place-items: center;
+  color: var(--act);
+  font: 700 16px/1 var(--sans);
+  transition: background 0.1s;
+}
+.ed-handle.offscreen::after {
+  display: none;
+}
+.ed-handle.offscreen:hover {
+  background: rgba(245, 244, 240, 0.28);
+}
+.ed-handle.offscreen.start {
+  margin-left: -14px;
+  border-radius: 7px 0 0 7px;
+  border-right-style: dashed;
+}
+.ed-handle.offscreen.end {
+  margin-left: -8px;
+  border-radius: 0 7px 7px 0;
+  border-left-style: dashed;
 }
 .ed-handle:focus-visible {
   outline-offset: 1px;
@@ -267,6 +308,65 @@
   padding: 0 6px 0 8px;
   transform: translateX(-100%);
 }
+/* Subtle vertical seam hairline for stitch_join markers: distinct from highlight pins. */
+.ed-mark.join {
+  z-index: 0;
+  top: var(--light-px);
+  bottom: 0;
+  display: block;
+  width: 12px;
+  min-height: 0;
+  margin-left: -6px;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--dim);
+}
+.ed-mark.join::before {
+  inset: 0 -2px;
+}
+.ed-mark.join.flipped {
+  margin-left: -6px;
+  padding: 0;
+  transform: none;
+}
+.ed-join-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  margin-left: -0.5px;
+  border-left: 1px dashed color-mix(in srgb, var(--soft) 45%, transparent);
+  pointer-events: none;
+}
+.ed-join-tag {
+  position: absolute;
+  left: 9px;
+  bottom: 3px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(8, 9, 11, 0.72);
+  color: var(--dim);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  opacity: 0.78;
+  pointer-events: none;
+}
+.ed-mark.join.flipped .ed-join-tag {
+  left: auto;
+  right: 9px;
+}
+.ed-mark.join:hover .ed-join-line,
+.ed-mark.join:focus-visible .ed-join-line {
+  border-left-color: var(--soft);
+}
+.ed-mark.join:hover .ed-join-tag,
+.ed-mark.join:focus-visible .ed-join-tag {
+  color: var(--soft);
+  opacity: 1;
+}
 .ed-playline {
   position: absolute;
   top: 0;
@@ -323,6 +423,10 @@
   transform: translateX(-100%);
   margin-left: 14px;
   color: var(--soft);
+}
+.ed-times .off {
+  color: var(--live);
+  font-weight: 600;
 }
 
 @media (max-height: 760px) {

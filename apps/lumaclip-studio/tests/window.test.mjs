@@ -11,10 +11,13 @@ const m = await loadWindow(`
   export { copyRecordings } from "./library/actions";
   export { Bar } from "./library/Bar";
   export { Evening } from "./library/Evening";
+  export { StitchDialog } from "./library/StitchDialog";
+  export { markName } from "./editor/Overview";
   export { blocks, goTo, leaveShots, memory, move, openPile, pick, place, settle } from "./library/place";
   export { rowsOf, shelvesOf } from "./library/shelf";
   export { useLibraryKeys } from "./library/useLibraryKeys";
-  export { begin, jobChanged, jobs, readJobs } from "./state/jobs";
+  export { hardware } from "./state/config";
+  export { begin, jobChanged, jobs, readJobs, stitchClips } from "./state/jobs";
   export { library, removeClips } from "./state/library";
   export { dismissToast, toasts } from "./state/toasts";
 `);
@@ -416,13 +419,22 @@ test("no menu asks what to copy of clips whose copy is under way", async () => {
   m.pick(["a", "b"]);
   same(copy(), [null, "Making the copy, 42 %."]);
   const bar = m.draw(m.Bar);
-  const button = () => bar.find("button").find((b) => b.props.className.includes("job")).props;
-  eq(button().children[1], "Making the copy, 42 %", "the bar goes on with it");
+  const jobButton = () => bar.find("button").find((b) => b.props.className.includes("job"));
+  eq(bar.find("button", "Stitch together").length, 1, "multi-select shows Stitch together as primary");
+  eq(bar.find("button", "Stitch together")[0].props.className, "btn main");
+  eq(jobButton().props.children[1], "Making the copy, 42 %", "the bar goes on showing the active copy");
   m.pick(["a", "c"]);
   bar.again();
-  eq(button().children[1], "Copy for Discord", "these two are not being copied");
-  button().onClick();
+  eq(jobButton(), undefined, "multi-select hides idle Copy for Discord behind More");
+  page.press("c", { ctrlKey: true });
+  bar.again();
   same(m.place.get().menu, { key: "bar", what: "copy" });
+  eq(bar.find("button", "All of each").length, 1, "Ctrl+C still mounts CopyMenu on multi-select");
+  m.move({ menu: null });
+  m.pick(["a"]);
+  bar.again();
+  eq(bar.find("button", "Stitch together").length, 0, "single-select hides Stitch together");
+  eq(jobButton().props.children[1], "Copy for Discord", "single-select keeps Copy for Discord primary");
   m.move({ menu: null, picked: new Set() });
   bar.leave();
   m.jobs.set([]);
@@ -617,4 +629,125 @@ test("the list of jobs that was open does not open by itself for the next job", 
   eq(isOpen(), null);
   eq(isOpen(job("3", "waiting")), false);
   bar.leave();
+});
+
+test("stitchClips invokes stitch_clips command, dialog defaults opt-ins off, and join markers keep readable names", async () => {
+  const c1 = clip("a", 50, 0, { codec: "av110_bit", tracks: [{ index: 0, name: "Game", sample_rate: 48000, channels: 2 }] });
+  const c2 = clip("b", 52, 0, { codec: "hevc10_bit", width: 1920, height: 1080, is_hdr: false, tracks: [{ index: 0, name: "Game", sample_rate: 48000, channels: 2 }] });
+  openLibrary(c1, c2);
+  m.jobs.set([]);
+
+  document.body.children = [];
+  let dialog;
+  try {
+    dialog = m.draw(m.StitchDialog, { clipIds: ["a", "b"], clips: [c1, c2], onClose: () => {} });
+    const checks = dialog.find("input").filter((i) => i.props.type === "checkbox");
+    eq(checks.length, 2, "Convert to match and Delete original clips after checkboxes");
+    eq(checks[0].props.checked, false, "Convert to match defaults false");
+    eq(checks[1].props.checked, false, "Delete original clips after defaults false");
+    const removeButtons = dialog.find("button").filter((b) => String(b.props["aria-label"] ?? "").includes("Remove"));
+    eq(removeButtons.every((b) => b.props.disabled === true), true, "cannot remove below 2 clips");
+  } finally {
+    dialog?.leave();
+    delete document.body.children;
+  }
+
+  page.answers.stitch_clips = () =>
+    job("77", "waiting", { kind: "stitch_clips", clip_ids: ["a", "b"], title: "My stitch" });
+  await m.stitchClips({ clipIds: ["a", "b"], title: "  My stitch  ", allowConvert: false, deleteOriginals: false });
+  same(told("stitch_clips"), [{ clipIds: ["a", "b"], title: "My stitch", allowConvert: false, deleteOriginals: false }]);
+
+  const savedClip = clip("stitched", 53, 0, { title: "My stitch", origin: "edit" });
+  m.jobChanged(
+    job("77", "done", {
+      kind: "stitch_clips",
+      clip_ids: ["a", "b"],
+      result: {
+        paths: ["D:\\Clips\\stitched.mp4"],
+        file_size_bytes: 2000,
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        copied: false,
+        link: null,
+        clip: savedClip,
+        notes: ["1 original moved to Recycle Bin.", "1 of 2 original clips could not be deleted: Locked."],
+        deleted_originals: 1,
+        failed_original_deletes: 1,
+      },
+    })
+  );
+  const toast = m.toasts.get().at(-1);
+  eq(toast.text, "Stitched clip saved: My stitch. 1 original moved to Recycle Bin. 1 of 2 original clips could not be deleted: Locked.");
+  eq(toast.bad, true, "partial delete failure highlights toast");
+  eq(toast.action?.label, "Open", "completion toast opens stitched clip");
+
+  eq(m.markName({ id: "j1", timestamp_ms: 60000, kind: "stitch_join", label: "Clip 2 — Boss" }), "Clip 2 — Boss");
+  eq(m.markName({ id: "j2", timestamp_ms: 60000, kind: "stitch_join", label: null }), "Clip join");
+  eq(m.markName({ id: "p1", timestamp_ms: 1000, kind: "manual_pin", label: null }), "Your mark");
+  eq(m.markName({ id: "a1", timestamp_ms: 2000, kind: "auto_audio_spike", label: null }), "A loud moment");
+});
+
+test("the stitch dialog asks which clips need converting, starts nothing before the answer, and offers the conversion", async () => {
+  const tracks = [{ index: 0, name: "Game", sample_rate: 48000, channels: 2 }];
+  const c1 = clip("a", 50, 0, { codec: "av110_bit", tracks });
+  const c2 = clip("b", 52, 0, { codec: "av110_bit", tracks });
+  openLibrary(c1, c2);
+  m.jobs.set([]);
+  // b was trimmed without re-encoding: the same format as a, and its file hides footage.
+  page.answers.stitch_preflight = () => ["b"];
+  page.answers.stitch_clips = () => job("78", "waiting", { kind: "stitch_clips", clip_ids: ["a", "b"] });
+
+  document.body.children = [];
+  let dialog;
+  try {
+    dialog = m.draw(m.StitchDialog, { clipIds: ["a", "b"], clips: [c1, c2], onClose: () => {} });
+    const checks = () => dialog.find("input").filter((i) => i.props.type === "checkbox");
+    const start = (name) => dialog.find("button", name)[0];
+    same(told("stitch_preflight"), [{ clipIds: ["a", "b"] }]);
+    eq(checks().length, 1, "by the Library's list these two can be copied: only Delete original clips after");
+    eq(start("Stitch together").props.disabled, true, "nothing starts before the answer");
+
+    await new Promise((go) => setImmediate(go));
+    dialog.again();
+    eq(checks().length, 2, "Convert to match is offered for the trimmed clip");
+    eq(checks()[0].props.checked, false, "and is not chosen for the user");
+    eq(start("Stitch together").props.disabled, true, "not without the opt-in");
+    eq(dialog.find("span", "Cannot stitch losslessly: 1 clip was trimmed without re-encoding.").length > 0, true);
+    eq(dialog.find("span", "Trimmed without re-encoding — can only be joined by converting").length > 0, true, "the row says why");
+
+    checks()[0].props.onChange({ target: { checked: true } });
+    dialog.again();
+    eq(start("Convert & stitch").props.disabled, false);
+    eq(dialog.find("span", "Convert target: 1440p · 60 fps · SDR · HEVC · 1 track").length > 0, true, "no card with AV1 is known here");
+    eq(dialog.find("span", "Will convert: 1440p SDR AV1 → 1440p SDR HEVC").length, 2, "both rows change format then");
+    m.hardware.set({ card: { supports_av1_10bit: true }, problem: null });
+    dialog.again();
+    eq(dialog.find("span", "Convert target: 1440p · 60 fps · SDR · AV1 · 1 track").length > 0, true, "the format the job will write");
+    eq(dialog.find("span", "Will convert: trimmed without re-encoding").length, 1, "only the trimmed clip is the reason");
+    start("Convert & stitch").props.onClick();
+    await new Promise((go) => setImmediate(go));
+    same(told("stitch_clips"), [{ clipIds: ["a", "b"], title: null, allowConvert: true, deleteOriginals: false }]);
+  } finally {
+    m.hardware.set({ card: null, problem: null });
+    dialog?.leave();
+    delete document.body.children;
+  }
+
+  // When the program cannot say, the dialog is as it was: the job then refuses for itself.
+  page.asked.length = 0;
+  page.answers.stitch_preflight = () => {
+    throw new Error("The catalogue is busy");
+  };
+  document.body.children = [];
+  try {
+    dialog = m.draw(m.StitchDialog, { clipIds: ["a", "b"], clips: [c1, c2], onClose: () => {} });
+    await new Promise((go) => setImmediate(go));
+    dialog.again();
+    eq(dialog.find("button", "Stitch together")[0].props.disabled, false, "it can still be started");
+    eq(dialog.find("input").filter((i) => i.props.type === "checkbox").length, 1);
+  } finally {
+    dialog?.leave();
+    delete document.body.children;
+  }
 });

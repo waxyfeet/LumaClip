@@ -4,8 +4,8 @@ import { refreshByHand } from "../state/library";
 import type { ClipRecord, UnreachablePlace } from "../types";
 import { formatBytes } from "../utils/format";
 import { pictureSize } from "../utils/jobs";
-import { askWhatToCopy, copyRecordings, open, pickedClips, remove, showFile, shrink, takeOut, toggleStar } from "./actions";
-import { move, openPile } from "./place";
+import { askWhatToCopy, copyRecordings, idsOf, open, pickedClips, remove, showFile, shrink, takeOut, toggleStar, toSend } from "./actions";
+import { BAR, move, openPile } from "./place";
 import { clipsOf, type ClipCell } from "./shelf";
 import { sizeText } from "./words";
 
@@ -71,29 +71,52 @@ export function MoreMenu({ cell, card, away, anchor, at, onClose }: MoreProps) {
 /** The same for several clips that are selected. */
 export function pickedItems(clips: readonly ClipRecord[]): (MenuItem | null)[] {
   const bytes = clips.reduce((sum, c) => sum + c.file_size_bytes, 0);
-  return [
+  const items: (MenuItem | null)[] = [];
+  if (clips.length >= 2) {
+    items.push(
+      {
+        label: "Copy for Discord",
+        note: "Separate files, up to 10 clips",
+        icon: "copy",
+        keys: "Ctrl C",
+        run: () => askWhatToCopy(toSend([...clips]), { key: BAR }),
+      },
+      null
+    );
+  }
+  items.push(
     { label: "Copy the recordings themselves", note: sizeText(bytes), icon: "file", run: () => void copyRecordings(clips) },
     null,
     { label: "Make them smaller by a third", note: "Hardly any difference to see", run: () => void shrink(clips, "light") },
-    { label: "Make them half the size", note: "Fast scenes get softer", run: () => void shrink(clips, "strong") },
-  ];
+    { label: "Make them half the size", note: "Fast scenes get softer", run: () => void shrink(clips, "strong") }
+  );
+  return items;
 }
 
 /** The right mouse button on a card that is selected with others: the menu is for all of them. */
 export function PickedMenu({ anchor, at, onClose }: Omit<MoreProps, "cell" | "card" | "away">) {
   const clips = pickedClips();
+  const items: (MenuItem | null)[] = [];
+  if (clips.length >= 2) {
+    items.push({
+      label: "Stitch together",
+      icon: "stitch",
+      run: () => move({ stitchIds: idsOf(clips) }),
+    });
+  }
+  items.push(
+    starItem(clips),
+    ...pickedItems(clips),
+    null,
+    { label: `Delete ${clips.length} clips`, icon: "bin", keys: "Del", run: () => void remove(clips) }
+  );
   return (
     <Menu
       anchor={anchor}
       at={at}
       label={`${clips.length} clips`}
       onClose={onClose}
-      items={[
-        starItem(clips),
-        ...pickedItems(clips),
-        null,
-        { label: `Delete ${clips.length} clips`, icon: "bin", keys: "Del", run: () => void remove(clips) },
-      ]}
+      items={items}
     />
   );
 }

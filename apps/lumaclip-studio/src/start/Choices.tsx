@@ -1,8 +1,9 @@
 // What stands below a sentence while one of its parts is open.
-import type { ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { pickClipsFolder, playSound } from "../api";
 import { Switch } from "../kit/controls";
 import { Icon } from "../kit/icons";
+import { useHardware } from "../state/config";
 import { toastError } from "../state/toasts";
 import { useForm } from "../settings/form";
 import { namesOf } from "../settings/RecordingPart";
@@ -14,10 +15,16 @@ import {
   PICTURE_SIZES,
   QUALITY_STEPS,
   bytesAtMbps,
+  evaluateRamBudget,
   lengthName,
+  ramPresetOptions,
+  ramStepDownNotice,
   recordingBitrateLimitMbps,
   recordingHeight,
+  replayFileBytes,
   roughSize,
+  safeRamDurationFor,
+  switchReplayStorageMode,
 } from "../utils/recording";
 import type { PartId } from "./sentences";
 
@@ -26,6 +33,8 @@ interface Line<T> {
   name: string;
   /** What it costs or means, at the right. */
   worth?: string;
+  disabled?: boolean;
+  title?: string;
 }
 
 interface LinesProps<T> {
@@ -35,10 +44,19 @@ interface LinesProps<T> {
   onChange: (value: T) => void;
   disabled?: boolean;
   note?: ReactNode;
+  advisory?: ReactNode;
 }
 
 /** One of several, each with what it means. */
-function Lines<T extends string | number | boolean | null>({ label, lines, value, onChange, disabled, note }: LinesProps<T>) {
+function Lines<T extends string | number | boolean | null>({
+  label,
+  lines,
+  value,
+  onChange,
+  disabled,
+  note,
+  advisory,
+}: LinesProps<T>) {
   return (
     <>
       <div role="group" aria-label={label}>
@@ -48,7 +66,8 @@ function Lines<T extends string | number | boolean | null>({ label, lines, value
             type="button"
             className="fs-line"
             aria-pressed={line.value === value}
-            disabled={disabled}
+            disabled={disabled || line.disabled}
+            title={line.title}
             onClick={() => onChange(line.value)}
           >
             <span className="cut">{line.name}</span>
@@ -57,6 +76,12 @@ function Lines<T extends string | number | boolean | null>({ label, lines, value
         ))}
       </div>
       {note && <p className="small soft">{note}</p>}
+      {advisory && (
+        <p className="set-advisory" role="status">
+          <Icon name="warning" size={15} />
+          <span>{advisory}</span>
+        </p>
+      )}
     </>
   );
 }
@@ -75,6 +100,20 @@ function Toggle({ name, on, onChange, children }: { name: string; on: boolean; o
 const withOwn = (usual: readonly number[], own: number): number[] =>
   usual.includes(own) ? [...usual] : [...usual, own].sort((a, b) => a - b);
 
+/** Approximate unstarred clip count for a storage cap in GiB. */
+export function storageCapClipsText(gb: number, clipBytes: number): string {
+  return `~${Math.floor((gb * 1024 ** 3) / clipBytes).toLocaleString("en")} clips`;
+}
+
+/** Footnote explaining how storage cap clip estimates are calculated. */
+export function storageCapFootnote(secs: number): string {
+  const length = lengthName(secs);
+  const estimate = /^\d+ (minute|second)s?$/.test(length)
+    ? `Estimated for ${length.replace(/^(\d+) (minute|second)s?$/, "$1-$2")} clips`
+    : `Estimated with clips of ${length}`;
+  return `${estimate} (calm scenes fit more). A clip with a star is never touched and does not count.`;
+}
+
 interface ChoicesProps {
   part: PartId;
   /** Lines of the screen that is recorded; null while it is not known. */
@@ -86,9 +125,51 @@ interface ChoicesProps {
 
 export function Choices({ part, screenHeight, microphones, outlook }: ChoicesProps) {
   const { draft, change, autostart } = useForm();
+  const { card } = useHardware();
   const { video, audio, buffer, privacy } = draft;
   const secs = buffer.replay_duration_secs;
+  const onDisk = buffer.storage_mode === "disk_circular";
   const height = recordingHeight(video, screenHeight);
+  const totalRamBytes = card?.total_ram_bytes ?? 0;
+  const rememberedDiskSecs = useRef<number | null>(null);
+  const [stepDownNotice, setStepDownNotice] = useState<{ text: string; showsOn: PartId[] } | null>(null);
+  const ramBudget = evaluateRamBudget(draft, secs, screenHeight, totalRamBytes);
+  const ramAdvisory = !onDisk ? (ramBudget.hardCapNotice ?? ramBudget.softWarning) : null;
+  const visibleStepDown =
+    !onDisk && stepDownNotice && stepDownNotice.showsOn.includes(part) ? stepDownNotice.text : null;
+  const combinedAdvisory = [visibleStepDown, ramAdvisory].filter(Boolean).join(" ") || undefined;
+
+  const changeVideo = (mutate: (v: AppConfig["video"]) => void) => {
+    if (!onDisk) {
+      const preview = structuredClone(draft);
+      mutate(preview.video);
+      const step = safeRamDurationFor(preview, preview.buffer.replay_duration_secs, screenHeight, totalRamBytes);
+      setStepDownNotice(
+        step.steppedDown
+          ? {
+              text: ramStepDownNotice(
+                preview.buffer.replay_duration_secs,
+                step.secs,
+                totalRamBytes,
+                step.noneFit,
+                step.effectiveMaxSecs
+              ),
+              showsOn: [part, "length"],
+            }
+          : null
+      );
+    } else {
+      setStepDownNotice(null);
+    }
+    change((d) => {
+      mutate(d.video);
+      if (d.buffer.storage_mode === "ram_only") {
+        const step = safeRamDurationFor(d, d.buffer.replay_duration_secs, screenHeight, totalRamBytes);
+        if (step.steppedDown) d.buffer.replay_duration_secs = step.secs;
+      }
+    });
+  };
+
   /** The most that is written in this time, with another video setting than the chosen one. */
   const bytes = (seconds: number, other: Partial<AppConfig["video"]> = {}) => {
     const like = { ...video, ...other };
@@ -98,6 +179,34 @@ export function Choices({ part, screenHeight, microphones, outlook }: ChoicesPro
 
   switch (part) {
     case "length":
+      if (!onDisk) {
+        const presets = ramPresetOptions(draft, screenHeight, totalRamBytes);
+        return (
+          <Lines
+            label="How much is kept"
+            value={secs}
+            onChange={(chosen) => {
+              setStepDownNotice(null);
+              change((d) => (d.buffer.replay_duration_secs = chosen));
+            }}
+            lines={presets.map((preset) => ({
+              value: preset.secs,
+              name: lengthName(preset.secs),
+              disabled: preset.disabled,
+              title: preset.reason ?? undefined,
+              worth:
+                preset.reason ??
+                `${roughSize(preset.maxBytes)} (typically ~${roughSize(preset.typicalBytes)})`,
+            }))}
+            note={
+              totalRamBytes > 0
+                ? `In memory, capped at 2 minutes. Up to ${roughSize(ramBudget.estimatedMaxBytes)} of your ${roughSize(totalRamBytes)} memory.`
+                : "In memory, capped at 2 minutes. Longer replays can be kept on the disk."
+            }
+            advisory={combinedAdvisory}
+          />
+        );
+      }
       return (
         <Lines
           label="How much is kept"
@@ -107,14 +216,62 @@ export function Choices({ part, screenHeight, microphones, outlook }: ChoicesPro
           note="The size is the most a clip of all of it can have. Longer is safe: you choose later how much of it to send."
         />
       );
+    case "place": {
+      const file = roughSize(replayFileBytes(draft));
+      const memory = roughSize(ramBudget.estimatedMaxBytes);
+      const typical = roughSize(ramBudget.estimatedTypicalBytes);
+      return (
+        <Lines
+          label="Where the replay waits"
+          value={buffer.storage_mode}
+          onChange={(mode) => {
+            const result = switchReplayStorageMode({
+              fromMode: buffer.storage_mode,
+              toMode: mode,
+              currentDurationSecs: secs,
+              rememberedDiskDurationSecs: rememberedDiskSecs.current,
+              config: draft,
+              screenHeight,
+              totalRamBytes,
+            });
+            rememberedDiskSecs.current = result.rememberedDiskDurationSecs;
+            setStepDownNotice(result.notice ? { text: result.notice, showsOn: ["place", "length"] } : null);
+            change((d) => {
+              d.buffer.storage_mode = result.nextMode;
+              d.buffer.replay_duration_secs = result.nextDurationSecs;
+            });
+          }}
+          lines={[
+            { value: "disk_circular", name: "On the disk", worth: `a file of ${file}` },
+            {
+              value: "ram_only",
+              name: "In memory",
+              worth:
+                totalRamBytes > 0
+                  ? `up to ${memory} of ${roughSize(totalRamBytes)}`
+                  : `up to ${memory}`,
+            },
+          ]}
+          note={
+            onDisk
+              ? `Made when recording starts. Memory holds only the last few seconds.`
+              : totalRamBytes > 0
+                ? `Takes up to ${memory} of your ${roughSize(totalRamBytes)} memory (typically ~${typical}). Nothing is written to disk until you save.`
+                : `Takes up to ${memory} of memory (typically ~${typical}). Nothing is written to disk until you save.`
+          }
+          advisory={combinedAdvisory}
+        />
+      );
+    }
     case "size":
       return (
         <Lines
           label="Picture size"
           value={video.resolution}
-          onChange={(size) => change((d) => (d.video.resolution = size))}
+          onChange={(size) => changeVideo((v) => (v.resolution = size))}
           lines={PICTURE_SIZES.map(({ value, name }) => ({ value, name, worth: aMinute({ resolution: value }) }))}
           note="The game's own size costs the least, because nothing is scaled."
+          advisory={visibleStepDown ?? undefined}
         />
       );
     case "fps":
@@ -122,9 +279,10 @@ export function Choices({ part, screenHeight, microphones, outlook }: ChoicesPro
         <Lines
           label="Frames per second"
           value={video.fps}
-          onChange={(fps) => change((d) => (d.video.fps = fps))}
+          onChange={(fps) => changeVideo((v) => (v.fps = fps))}
           lines={withOwn(FRAME_RATES, video.fps).map((fps) => ({ value: fps, name: `${fps} fps`, worth: aMinute({ fps }) }))}
           note="More than 60 is for slow motion. Discord and most other places show 60."
+          advisory={visibleStepDown ?? undefined}
         />
       );
     case "quality":
@@ -132,7 +290,7 @@ export function Choices({ part, screenHeight, microphones, outlook }: ChoicesPro
         <Lines
           label="Quality"
           value={video.quality_tier}
-          onChange={(tier) => change((d) => (d.video.quality_tier = tier))}
+          onChange={(tier) => changeVideo((v) => (v.quality_tier = tier))}
           lines={[
             ...QUALITY_STEPS.map(({ tier, name }) => ({
               value: tier as AppConfig["video"]["quality_tier"],
@@ -144,6 +302,7 @@ export function Choices({ part, screenHeight, microphones, outlook }: ChoicesPro
               : []),
           ]}
           note={`The most it can be at ${height}p and ${video.fps} fps. Calm scenes take less.`}
+          advisory={visibleStepDown ?? undefined}
         />
       );
     case "sound":
@@ -192,14 +351,10 @@ export function Choices({ part, screenHeight, microphones, outlook }: ChoicesPro
             .map((gb) => ({
               value: gb,
               name: `${gb.toLocaleString("en")} GB`,
-              worth: `${Math.floor((gb * 1024 ** 3) / bytes(secs)).toLocaleString("en")} clips or more`,
+              worth: storageCapClipsText(gb, bytes(secs)),
             }))
             .concat({ value: 0, name: "No limit", worth: "until the drive is full" })}
-          note={
-            outlook && outlook.over_count > 0
-              ? `${limitText(outlook)}.`
-              : `Counted with clips of ${lengthName(secs)}. A clip with a star is never touched and does not count.`
-          }
+          note={outlook && outlook.over_count > 0 ? `${limitText(outlook)}.` : storageCapFootnote(secs)}
         />
       );
     case "desktop":

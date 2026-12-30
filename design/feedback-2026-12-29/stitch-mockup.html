@@ -1,0 +1,1389 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LumaClip — Stitch Clips Together Mockup</title>
+  <style>
+    /* Exact LumaClip design tokens from apps/lumaclip-studio/src/styles/base.css */
+    :root {
+      --ground: #0b0c0e;
+      --raised: #14161a;
+      --lifted: #1e2127;
+      --hover: #282c34;
+      --line: #292d34;
+      --edge: #3a3f47;
+      --ink: #f3f4f5;
+      --soft: #b6bbc2;
+      --dim: #8a9099;
+      --act: #f5f4f0;
+      --act-ink: #0b0c0e;
+      --live: #00cffc;
+      --live-ink: #002430;
+      --light: #ffb02e;
+      --bad: #ff7466;
+      --bad-ink: #160403;
+      --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+      --num: Bahnschrift, "Segoe UI Variable Text", system-ui, sans-serif;
+      color-scheme: dark;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      min-width: 0;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    html, body {
+      height: 100%;
+    }
+    body {
+      background: var(--ground);
+      color: var(--ink);
+      font: 14px/1.45 var(--sans);
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input {
+      font: inherit;
+      color: inherit;
+    }
+    button {
+      background: none;
+      border: 0;
+      padding: 0;
+      text-align: inherit;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+    :focus-visible {
+      outline: 2px solid var(--live);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
+    kbd {
+      font: 11px/1 var(--num);
+      color: var(--dim);
+      border: 1px solid var(--edge);
+      border-radius: 4px;
+      padding: 3px 5px 2px;
+      white-space: nowrap;
+    }
+    svg.i {
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex: none;
+    }
+    svg.i.solid { fill: currentColor; stroke: none; }
+
+    .soft { color: var(--soft); }
+    .dim { color: var(--dim); }
+    .bad { color: var(--bad); }
+    .amber { color: var(--light); }
+    .small { font-size: 13px; }
+    .xs { font-size: 12px; }
+    .num { font-family: var(--num); font-variant-numeric: tabular-nums; }
+    .row { display: flex; align-items: center; gap: 10px; }
+    .grow { flex: 1; }
+    .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 8px;
+      background: var(--lifted);
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 0.1s;
+    }
+    .btn:hover:enabled { background: var(--hover); }
+    .btn.plain { background: none; }
+    .btn.plain:hover:enabled { background: var(--lifted); }
+    .btn.main {
+      background: var(--act);
+      color: var(--act-ink);
+      font-weight: 600;
+    }
+    .btn.main:hover:enabled { background: #fff; }
+    .btn.square { width: 34px; height: 34px; padding: 0; }
+    .btn.small { height: 30px; padding: 0 10px; font-size: 13px; border-radius: 7px; }
+    .btn.stitch {
+      background: var(--lifted);
+      box-shadow: inset 0 0 0 1px var(--edge);
+    }
+    .btn.stitch:hover:enabled {
+      background: var(--hover);
+      box-shadow: inset 0 0 0 1px var(--live);
+    }
+
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--ground);
+    }
+    .seg button {
+      min-height: 28px;
+      padding: 0 10px;
+      font-size: 12.5px;
+      color: var(--soft);
+    }
+    .seg button + button { border-left: 1px solid var(--line); }
+    .seg button[aria-pressed="true"] {
+      background: #dfe3e6;
+      color: var(--act-ink);
+      font-weight: 600;
+    }
+
+    .switch {
+      flex: none;
+      width: 38px;
+      height: 22px;
+      border-radius: 11px;
+      background: var(--edge);
+      position: relative;
+      transition: background 0.12s;
+    }
+    .switch::after {
+      content: "";
+      position: absolute;
+      left: 3px; top: 3px;
+      width: 16px; height: 16px;
+      border-radius: 50%;
+      background: #aab0b8;
+      transition: left 0.12s, background 0.12s;
+    }
+    .switch[aria-checked="true"] { background: var(--live); }
+    .switch[aria-checked="true"]::after { left: 19px; background: #fff; }
+
+    /* Mockup Shell Bar */
+    .shell {
+      display: grid;
+      grid-template-rows: 42px 54px minmax(0, 1fr);
+      height: 100%;
+    }
+    .demo-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 16px;
+      background: #07080a;
+      border-bottom: 1px solid var(--line);
+      font-size: 12.5px;
+    }
+    .demo-dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: var(--live);
+    }
+    .demo-bar .btn.small {
+      height: 26px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+
+    /* Authentic LumaClip Top Bar */
+    .top {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--line);
+      background: var(--ground);
+    }
+    .lamp-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      white-space: nowrap;
+    }
+    .lamp-ring {
+      width: 16px; height: 16px;
+      border-radius: 50%;
+      border: 3px solid var(--live);
+    }
+    .top-search {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      height: 34px;
+      width: min(400px, 38vw);
+      margin: 0 auto;
+      padding: 0 11px;
+      border-radius: 8px;
+      background: var(--raised);
+      border: 1px solid var(--line);
+      color: var(--dim);
+      font-size: 13px;
+    }
+
+    /* Library Layout (library.css & side.css) */
+    .lib-body {
+      display: grid;
+      grid-template: minmax(0, 1fr) auto / 220px minmax(0, 1fr);
+      min-height: 0;
+    }
+    .lib-side {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      padding: 16px 14px;
+      border-right: 1px solid var(--line);
+      overflow-y: auto;
+    }
+    .lib-part {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--soft);
+    }
+    .lib-part span { color: var(--dim); font-weight: 400; font-size: 12px; }
+    .cal-grid {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 3px;
+    }
+    .cal-grid i {
+      height: 15px;
+      border-radius: 3px;
+      background: #171a1f;
+    }
+    .cal-grid i.hot { background: var(--live); }
+    .cal-grid i.mid { background: color-mix(in srgb, var(--live) 45%, #171a1f); }
+    .game-list button {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      height: 30px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--soft);
+    }
+    .game-list button:hover { background: var(--raised); color: var(--ink); }
+    .game-list button .cnt { margin-left: auto; color: var(--dim); font-family: var(--num); font-size: 12.5px; }
+
+    .lib-list {
+      overflow-y: auto;
+      padding: 18px 24px 32px;
+    }
+    .evening {
+      margin-bottom: 26px;
+    }
+    .evening > header {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .evening h1 { font: 600 26px/1.2 var(--display); }
+    .evening h2 { font: 600 18px/1.2 var(--display); }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
+      gap: 20px 14px;
+    }
+    .clip-card {
+      position: relative;
+      cursor: pointer;
+    }
+    .clip-frame {
+      position: relative;
+      aspect-ratio: 16 / 9;
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--raised);
+      border: 2px solid transparent;
+      transition: border-color 0.1s;
+    }
+    .clip-card:hover .clip-frame { border-color: var(--edge); }
+    .clip-card.picked .clip-frame { border-color: var(--live); }
+    .clip-card.is-new .clip-frame {
+      border-color: var(--live);
+      box-shadow: 0 0 0 1px rgba(0, 207, 252, 0.35);
+    }
+    .clip-thumb {
+      width: 100%; height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      padding: 8px;
+      position: relative;
+    }
+    .clip-tick {
+      position: absolute;
+      left: 7px; top: 7px;
+      width: 22px; height: 22px;
+      border-radius: 50%;
+      background: rgba(5, 6, 8, 0.72);
+      border: 1.5px solid var(--ink);
+      display: grid;
+      place-items: center;
+      color: transparent;
+      transition: background 0.1s, border-color 0.1s, color 0.1s;
+    }
+    .clip-card.picked .clip-tick {
+      background: var(--live);
+      border-color: var(--live);
+      color: var(--live-ink);
+    }
+    .clip-len {
+      position: absolute;
+      right: 7px; bottom: 7px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font: 500 12px/18px var(--num);
+      background: rgba(5, 6, 8, 0.84);
+    }
+    .clip-tag {
+      position: absolute;
+      right: 7px; top: 7px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font: 600 11px/18px var(--sans);
+      background: rgba(5, 6, 8, 0.84);
+      color: var(--soft);
+    }
+    .clip-tag.stitched {
+      background: rgba(0, 207, 252, 0.9);
+      color: var(--live-ink);
+    }
+    .clip-tag.sdr {
+      color: var(--light);
+    }
+    .clip-strip-mini {
+      display: flex;
+      gap: 2px;
+      height: 5px;
+      margin-top: 6px;
+    }
+    .clip-strip-mini i {
+      flex: 1;
+      border-radius: 1px;
+      background: var(--line);
+    }
+    .clip-strip-mini i.lit { background: var(--light); }
+    .clip-strip-mini i.mid { background: #646a72; }
+    .clip-meta {
+      margin-top: 5px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .clip-sub {
+      font-size: 12.5px;
+      color: var(--dim);
+      margin-top: 1px;
+    }
+
+    /* Bottom Selection Bar (.lib-bar) */
+    .lib-bar {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      height: 64px;
+      padding: 0 20px;
+      background: var(--raised);
+      border-top: 1px solid var(--line);
+    }
+    .lib-bar p {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      white-space: nowrap;
+    }
+
+    /* Stitch Modal */
+    .cover {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: rgba(5, 6, 8, 0.74);
+    }
+    .dialog {
+      width: min(640px, 100%);
+      max-height: min(680px, 92vh);
+      display: flex;
+      flex-direction: column;
+      border-radius: 14px;
+      background: var(--raised);
+      border: 1px solid var(--edge);
+      box-shadow: 0 30px 90px #000;
+      overflow: hidden;
+    }
+    .dialog > header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 18px 14px 12px 22px;
+      border-bottom: 1px solid var(--line);
+    }
+    .dialog > header h2 { font: 600 19px/1.2 var(--display); }
+    .dialog-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 22px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .summary-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: 9px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+      font-size: 13px;
+    }
+    .summary-pill.ok { border-color: rgba(0, 207, 252, 0.35); }
+    .summary-pill.bad { border-color: rgba(255, 116, 102, 0.55); background: rgba(255, 116, 102, 0.08); }
+    .note-box {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background: rgba(255, 176, 46, 0.08);
+      border: 1px solid rgba(255, 176, 46, 0.28);
+      color: var(--soft);
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .note-box.info {
+      background: var(--ground);
+      border-color: var(--line);
+      color: var(--soft);
+    }
+    .stitch-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .stitch-row {
+      display: grid;
+      grid-template-columns: 22px 24px 86px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+      transition: border-color 0.1s, background 0.1s;
+    }
+    .stitch-row:hover { border-color: var(--edge); }
+    .stitch-row.dragging { opacity: 0.45; }
+    .stitch-row.drag-over { border-color: var(--live); background: rgba(0, 207, 252, 0.06); }
+    .stitch-row.mismatch {
+      border-color: rgba(255, 116, 102, 0.6);
+      box-shadow: inset 3px 0 0 var(--bad);
+      background: rgba(255, 116, 102, 0.05);
+    }
+    .stitch-row.convert {
+      border-color: rgba(255, 176, 46, 0.4);
+      box-shadow: inset 3px 0 0 var(--light);
+      background: rgba(255, 176, 46, 0.04);
+    }
+    .summary-pill.amber {
+      border-color: rgba(255, 176, 46, 0.48);
+      background: rgba(255, 176, 46, 0.07);
+    }
+    .drag-grip {
+      cursor: grab;
+      color: var(--dim);
+      display: grid;
+      place-items: center;
+      height: 28px;
+    }
+    .drag-grip:hover { color: var(--ink); }
+    .stitch-idx {
+      font: 600 13px/1 var(--num);
+      color: var(--soft);
+      text-align: center;
+    }
+    .stitch-mini-thumb {
+      width: 86px;
+      aspect-ratio: 16 / 9;
+      border-radius: 5px;
+      position: relative;
+      overflow: hidden;
+    }
+    .stitch-mini-thumb span {
+      position: absolute;
+      right: 4px; bottom: 3px;
+      font: 500 10.5px/1.3 var(--num);
+      padding: 0 4px;
+      border-radius: 3px;
+      background: rgba(5, 6, 8, 0.85);
+    }
+    .stitch-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .icon-btn {
+      width: 28px; height: 28px;
+      border-radius: 6px;
+      display: grid;
+      place-items: center;
+      color: var(--soft);
+    }
+    .icon-btn:hover:enabled { background: var(--lifted); color: var(--ink); }
+    .field-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 14px;
+      align-items: end;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+    }
+    .opt-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+    }
+    .opt-row.danger-on {
+      border-color: rgba(255, 176, 46, 0.42);
+      background: rgba(255, 176, 46, 0.06);
+    }
+    .field-row label {
+      display: grid;
+      gap: 5px;
+      font-size: 12.5px;
+      color: var(--soft);
+    }
+    .field-row input[type="text"] {
+      height: 36px;
+      padding: 0 11px;
+      border-radius: 8px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+      color: var(--ink);
+    }
+    .field-row input[type="text"]:focus {
+      border-color: var(--live);
+      outline: none;
+    }
+    .dialog > footer {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 22px 14px;
+      border-top: 1px solid var(--line);
+      background: var(--raised);
+    }
+    .progress-bar {
+      height: 6px;
+      border-radius: 3px;
+      background: var(--lifted);
+      overflow: hidden;
+      width: 100%;
+    }
+    .progress-bar i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      background: var(--live);
+      transition: width 0.55s ease;
+    }
+
+    /* Toast */
+    .toast-bar {
+      position: fixed;
+      bottom: 80px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 10px 14px 10px 16px;
+      border-radius: 9px;
+      background: var(--act);
+      color: var(--act-ink);
+      font-weight: 500;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+      z-index: 90;
+    }
+    .toast-bar button {
+      font-weight: 700;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    /* More Popover Menu above .lib-bar */
+    .more-menu {
+      position: fixed;
+      z-index: 70;
+      min-width: 260px;
+      padding: 6px;
+      border-radius: 11px;
+      background: var(--raised);
+      border: 1px solid var(--edge);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.72);
+    }
+    .more-menu button {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 7px;
+      font-size: 13.5px;
+    }
+    .more-menu button:hover {
+      background: var(--hover);
+    }
+    .more-menu button small {
+      display: block;
+      font-size: 12px;
+      color: var(--dim);
+    }
+    .more-menu hr {
+      border: 0;
+      border-top: 1px solid var(--line);
+      margin: 5px 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- Demo Control Strip -->
+    <div class="demo-bar">
+      <span class="demo-dot"></span>
+      <strong>Stitch Together Mockup</strong>
+      <span class="dim">· Interactive Library + Modal</span>
+      <span class="grow"></span>
+      <button type="button" class="btn small" id="demo-open">Open Stitch dialog</button>
+      <button type="button" class="btn small" id="demo-audio-pad">Test audio-only pad</button>
+      <button type="button" class="btn small" id="demo-mismatch">Test format mismatch</button>
+      <button type="button" class="btn small plain" id="demo-reset">Reset</button>
+    </div>
+
+    <!-- Authentic LumaClip Top Bar -->
+    <header class="top">
+      <div class="lamp-row">
+        <span class="lamp-ring"></span>
+        <strong style="font-weight:600">vodka has closed</strong>
+        <span class="soft small">the last 2:00 can still be saved</span>
+      </div>
+      <div class="top-search">
+        <svg class="i" width="14" height="14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span class="grow">Find a clip, a game or a setting</span>
+        <kbd>Ctrl F</kbd>
+      </div>
+      <button type="button" class="btn small">Save last 2:00</button>
+    </header>
+
+    <!-- Library Body -->
+    <div class="lib-body">
+      <aside class="lib-side">
+        <div class="seg" role="group" aria-label="Filter">
+          <button type="button" aria-pressed="true">All</button>
+          <button type="button" aria-pressed="false">Clips</button>
+          <button type="button" aria-pressed="false">Shots</button>
+        </div>
+        <div>
+          <div class="lib-part">Nights <span>4 with clips</span></div>
+          <div class="cal-grid" aria-hidden="true">
+            <i class="mid"></i><i class="mid"></i><i></i><i></i><i></i><i class="hot"></i><i class="hot"></i>
+            <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+            <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+            <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+          </div>
+        </div>
+        <div class="game-list">
+          <div class="lib-part">Games <span>last played first</span></div>
+          <button type="button">Starred <span class="cnt">0</span></button>
+          <button type="button">vodka <span class="cnt" id="cnt-vodka">5</span></button>
+          <button type="button">Americas <span class="cnt">1</span></button>
+        </div>
+      </aside>
+
+      <main class="lib-list" id="lib-list"></main>
+
+      <div class="lib-bar" id="lib-bar" hidden role="region" aria-label="Selected clips"></div>
+    </div>
+  </div>
+
+  <!-- Stitch Modal -->
+  <div class="cover" id="stitch-cover" hidden>
+    <div class="dialog" role="dialog" aria-labelledby="stitch-title">
+      <header>
+        <h2 id="stitch-title">Stitch clips together</h2>
+        <button type="button" class="btn plain square" id="stitch-close" aria-label="Close">
+          <svg class="i" width="18" height="18" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="dialog-body" id="stitch-body"></div>
+      <footer id="stitch-foot"></footer>
+    </div>
+  </div>
+
+  <div class="more-menu" id="more-menu" hidden role="menu" aria-label="More actions"></div>
+  <div class="toast-bar" id="toast" hidden role="status" aria-live="polite"></div>
+
+  <script>
+    "use strict";
+
+    // ==================== Monochrome Icons ====================
+    const ICONS = {
+      check: `<svg class="i" width="13" height="13" viewBox="0 0 24 24" style="stroke-width:2.6"><path d="M5 12.5 9.5 17 19 7"/></svg>`,
+      copy: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+      stitch: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M4 7h6v10H4zM14 7h6v10h-6z"/><path d="M10 12h4"/></svg>`,
+      star: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9z"/></svg>`,
+      bin: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>`,
+      close: `<svg class="i" width="16" height="16" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>`,
+      up: `<svg class="i" width="14" height="14" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg>`,
+      down: `<svg class="i" width="14" height="14" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>`,
+      grip: `<svg class="i" width="14" height="14" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></svg>`,
+      warn: `<svg class="i" width="14" height="14" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>`,
+    };
+
+    // ==================== Sample Library Data (modeled on Waxxy's screenshot) ====================
+    function makeInitialClips() {
+      return [
+        {
+          id: "c1", evening: "Tonight", game: "vodka", title: "", time: "19:10",
+          playedMs: Date.parse("2026-12-29T19:10:00"), durationMs: 121_000, sizeMb: 318,
+          w: 2560, h: 1440, fps: 60, codec: "AV1", hdr: true, tracks: 3, hasTrim: false, offline: false,
+          bg: "linear-gradient(155deg,#334857 0%,#263038 55%,#182026 100%)",
+        },
+        {
+          id: "c2", evening: "Tonight", game: "vodka", title: "", time: "19:09",
+          playedMs: Date.parse("2026-12-29T19:09:00"), durationMs: 122_000, sizeMb: 324,
+          w: 2560, h: 1440, fps: 60, codec: "AV1", hdr: true, tracks: 3, hasTrim: false, offline: false,
+          bg: "linear-gradient(160deg,#252220 0%,#141212 65%,#0f1013 100%)",
+        },
+        {
+          id: "c3", evening: "Tonight", game: "vodka", title: "", time: "19:07",
+          playedMs: Date.parse("2026-12-29T19:07:00"), durationMs: 120_000, sizeMb: 303,
+          w: 2560, h: 1440, fps: 60, codec: "AV1", hdr: true, tracks: 3, hasTrim: false, offline: false,
+          bg: "linear-gradient(145deg,#2a352a 0%,#141814 60%,#0f1110 100%)",
+        },
+        {
+          id: "c4", evening: "Tonight", game: "vodka", title: "", time: "19:03",
+          playedMs: Date.parse("2026-12-29T19:03:00"), durationMs: 34_000, sizeMb: 91,
+          w: 2560, h: 1440, fps: 60, codec: "AV1", hdr: true, tracks: 3, hasTrim: false, offline: false,
+          bg: "linear-gradient(150deg,#4d2a1b 0%,#261d1c 55%,#14161a 100%)",
+        },
+        {
+          id: "c5", evening: "Last night", game: "vodka", title: "", time: "20:20",
+          playedMs: Date.parse("2026-12-28T20:20:00"), durationMs: 121_000, sizeMb: 310,
+          w: 2560, h: 1440, fps: 60, codec: "AV1", hdr: true, tracks: 3, hasTrim: true, trimLabel: "1:12 of 2:01", offline: false,
+          bg: "linear-gradient(150deg,#2c3650 0%,#181b26 60%,#11131a 100%)",
+        },
+        {
+          id: "c6", evening: "Last night", game: "Americas", title: "Squad wipe", time: "20:18",
+          playedMs: Date.parse("2026-12-28T20:18:00"), durationMs: 105_000, sizeMb: 148,
+          w: 1920, h: 1080, fps: 60, codec: "HEVC", hdr: false, tracks: 2, hasTrim: false, offline: false,
+          bg: "linear-gradient(145deg,#3b2e26 0%,#1c191a 60%,#121317 100%)",
+        },
+      ];
+    }
+
+    const state = {
+      clips: makeInitialClips(),
+      picked: new Set(["c1", "c2", "c3"]),
+      stitchOrder: [],
+      stitchName: "",
+      openAfter: true,
+      deleteOriginals: false,
+      convertToMatch: false,
+      stitching: false,
+      dragIndex: null,
+      lastCreatedId: null,
+    };
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+    function clock(ms) {
+      const s = Math.max(0, Math.round(ms / 1000));
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    }
+    function sizeText(mb) {
+      return mb >= 1000 ? `${(mb / 1024).toFixed(2)} GB` : `${Math.round(mb)} MB`;
+    }
+    function fmtLabel(c) {
+      return `${c.h}p ${c.fps} ${c.hdr ? "HDR" : "SDR"} · ${c.codec} · ${c.tracks} tracks`;
+    }
+    function sameVideoFormat(a, b) {
+      return a.w === b.w && a.h === b.h && a.fps === b.fps && a.codec === b.codec && a.hdr === b.hdr;
+    }
+    function sameFormat(a, b) {
+      return sameVideoFormat(a, b) && a.tracks === b.tracks;
+    }
+    function videoKey(c) {
+      return `${c.w}x${c.h}@${c.fps}|${c.codec}|${c.hdr ? 1 : 0}`;
+    }
+    function majorityAnchor(items) {
+      if (!items.length) return null;
+      const groups = new Map();
+      for (const c of items) {
+        if (c.offline) continue;
+        const k = videoKey(c);
+        const g = groups.get(k) || { count: 0, totalMs: 0, first: c };
+        g.count += 1;
+        g.totalMs += c.durationMs;
+        groups.set(k, g);
+      }
+      let best = null;
+      for (const g of groups.values()) {
+        if (!best || g.count > best.count || (g.count === best.count && g.totalMs > best.totalMs)) {
+          best = g;
+        }
+      }
+      return best ? best.first : items[0];
+    }
+    function computeLcd(items) {
+      const online = items.filter((c) => !c.offline);
+      const minH = Math.min(...online.map((c) => c.h));
+      const refW = online.find((c) => c.h === minH);
+      return {
+        w: refW ? refW.w : 1920,
+        h: minH,
+        fps: Math.min(...online.map((c) => c.fps)),
+        hdr: online.every((c) => c.hdr),
+        codec: "AV1",
+        tracks: Math.max(...online.map((c) => c.tracks)),
+      };
+    }
+    function mismatchReason(anchor, c) {
+      const diffs = [];
+      if (c.w !== anchor.w || c.h !== anchor.h) diffs.push(`${c.h}p (vs ${anchor.h}p)`);
+      if (c.fps !== anchor.fps) diffs.push(`${c.fps} fps (vs ${anchor.fps} fps)`);
+      if (c.hdr !== anchor.hdr) diffs.push(`${c.hdr ? "HDR" : "SDR"} (vs ${anchor.hdr ? "HDR" : "SDR"})`);
+      if (c.codec !== anchor.codec) diffs.push(`${c.codec} (vs ${anchor.codec})`);
+      if (c.tracks !== anchor.tracks) diffs.push(`${c.tracks} audio tracks (vs ${anchor.tracks})`);
+      return diffs.join(", ");
+    }
+
+    let toastTimer = null;
+    function showToast(text, actionLabel = null, onAction = null) {
+      const el = document.getElementById("toast");
+      el.innerHTML = `<span>${esc(text)}</span>${actionLabel ? `<button type="button" id="toast-act">${esc(actionLabel)}</button>` : ""}`;
+      el.hidden = false;
+      if (actionLabel && onAction) {
+        el.querySelector("#toast-act").addEventListener("click", () => {
+          el.hidden = true;
+          onAction();
+        });
+      }
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.hidden = true; }, actionLabel ? 5500 : 2600);
+    }
+
+    // ==================== Render Library ====================
+    function renderLibrary() {
+      const list = document.getElementById("lib-list");
+      const tonight = state.clips.filter((c) => c.evening === "Tonight");
+      const lastNight = state.clips.filter((c) => c.evening === "Last night");
+      document.getElementById("cnt-vodka").textContent = String(state.clips.filter((c) => c.game === "vodka").length);
+
+      const renderSection = (title, sub, arr, isMain) => {
+        const cards = arr.map((c) => {
+          const picked = state.picked.has(c.id);
+          const isNew = c.id === state.lastCreatedId;
+          const strip = Array.from({ length: 18 }, (_, i) => {
+            const cls = c.hdr ? ((i + c.id.length) % 4 === 0 ? "lit" : (i % 2 === 0 ? "mid" : "")) : "mid";
+            return `<i class="${cls}"></i>`;
+          }).join("");
+          return `<article class="clip-card ${picked ? "picked" : ""} ${isNew ? "is-new" : ""}" data-clip="${c.id}">
+            <div class="clip-frame">
+              <div class="clip-thumb" style="background:${c.bg}">
+                <div class="clip-tick" aria-label="${picked ? "Selected" : "Select"}">${ICONS.check}</div>
+                ${c.stitchedCount ? `<span class="clip-tag stitched">Stitched · ${c.stitchedCount} clips</span>` : (!c.hdr ? `<span class="clip-tag sdr">${c.h}p SDR · ${c.tracks} tracks</span>` : "")}
+                <span class="clip-len">${c.hasTrim ? esc(c.trimLabel) : clock(c.durationMs)}</span>
+              </div>
+            </div>
+            <div class="clip-strip-mini">${strip}</div>
+            <div class="clip-meta">
+              <span class="cut">${esc(c.game)}</span>
+              <span class="num dim">${esc(c.time)}</span>
+            </div>
+            <div class="clip-sub cut">${esc(c.title || "No name yet")}</div>
+          </article>`;
+        }).join("");
+        return `<section class="evening">
+          <header>
+            ${isMain ? `<h1>${title}</h1>` : `<h2>${title}</h2>`}
+            <span class="soft small">${esc(sub)}, ${arr.length} clip${arr.length === 1 ? "" : "s"}</span>
+          </header>
+          <div class="card-grid">${cards}</div>
+        </section>`;
+      };
+
+      list.innerHTML =
+        renderSection("Tonight", "Tuesday 29 December", tonight, true) +
+        renderSection("Last night", "Monday 28 December", lastNight, false);
+
+      list.querySelectorAll("[data-clip]").forEach((card) => {
+        card.addEventListener("click", () => {
+          const id = card.dataset.clip;
+          if (state.picked.has(id)) state.picked.delete(id);
+          else state.picked.add(id);
+          state.lastCreatedId = null;
+          renderLibrary();
+          renderBar();
+        });
+      });
+    }
+
+    function closeMoreMenu() {
+      const menu = document.getElementById("more-menu");
+      menu.hidden = true;
+      menu.innerHTML = "";
+    }
+
+    function openMoreMenu(anchorEl, picked) {
+      const menu = document.getElementById("more-menu");
+      const totalMb = picked.reduce((s, c) => s + c.sizeMb, 0);
+      const multi = picked.length >= 2;
+      menu.innerHTML = `
+        ${multi ? `<button type="button" role="menuitem" id="mm-discord">${ICONS.copy}<span>Copy for Discord<small>Separate files, up to 10 clips</small></span></button>` : ""}
+        <button type="button" role="menuitem" id="mm-files">${ICONS.grip}<span>Copy the recordings themselves<small>${sizeText(totalMb)}</small></span></button>
+        <hr>
+        <button type="button" role="menuitem" id="mm-shrink1"><span>Make them smaller by a third<small>Hardly any difference to see</small></span></button>
+        <button type="button" role="menuitem" id="mm-shrink2"><span>Make them half the size<small>Fast scenes get softer</small></span></button>
+      `;
+      menu.hidden = false;
+      const r = anchorEl.getBoundingClientRect ? anchorEl.getBoundingClientRect() : { right: 800, top: 600 };
+      const w = menu.offsetWidth || 260;
+      const h = menu.offsetHeight || 190;
+      const left = Math.max(12, Math.min((r.right || 800) - w, (window.innerWidth || 1280) - w - 12));
+      const top = Math.max(12, (r.top || 600) - h - 8);
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+
+      menu.querySelector("#mm-discord")?.addEventListener("click", () => { closeMoreMenu(); showToast(`Copying ${picked.length} separate clips for Discord`); });
+      menu.querySelector("#mm-files").addEventListener("click", () => { closeMoreMenu(); showToast(`Copied ${picked.length} original recording(s) to clipboard`); });
+      menu.querySelector("#mm-shrink1").addEventListener("click", () => { closeMoreMenu(); showToast(`Shrinking ${picked.length} clip(s) by a third`); });
+      menu.querySelector("#mm-shrink2").addEventListener("click", () => { closeMoreMenu(); showToast(`Shrinking ${picked.length} clip(s) to half size`); });
+    }
+
+    function renderBar() {
+      closeMoreMenu();
+      const bar = document.getElementById("lib-bar");
+      const picked = state.clips.filter((c) => state.picked.has(c.id));
+      if (picked.length === 0) {
+        bar.hidden = true;
+        return;
+      }
+      const totalMs = picked.reduce((s, c) => s + c.durationMs, 0);
+      const totalMb = picked.reduce((s, c) => s + c.sizeMb, 0);
+      const multi = picked.length >= 2;
+      bar.hidden = false;
+      bar.innerHTML = `
+        <p role="status">
+          <b>${picked.length} clip${picked.length === 1 ? "" : "s"}</b>
+          <span class="num soft">${clock(totalMs)}, ${sizeText(totalMb)}</span>
+        </p>
+        <span class="grow"></span>
+        ${multi
+          ? `<button type="button" class="btn main" id="bar-stitch">${ICONS.stitch}Stitch together</button>`
+          : `<button type="button" class="btn main" id="bar-copy">${ICONS.copy}Copy for Discord</button>`}
+        <button type="button" class="btn" id="bar-star">${ICONS.star}Star</button>
+        <button type="button" class="btn" id="bar-del">${ICONS.bin}Delete</button>
+        <button type="button" class="btn" id="bar-more" aria-haspopup="menu" aria-expanded="false">More ${ICONS.down}</button>
+        <button type="button" class="btn plain square" id="bar-clear" aria-label="Select nothing" title="Select nothing">${ICONS.close}</button>
+      `;
+      bar.querySelector("#bar-copy")?.addEventListener("click", () => showToast(`Copying clip for Discord`));
+      bar.querySelector("#bar-stitch")?.addEventListener("click", openStitchDialog);
+      bar.querySelector("#bar-star").addEventListener("click", () => showToast(`Starred ${picked.length} clip(s)`));
+      bar.querySelector("#bar-del").addEventListener("click", () => showToast("Would delete selected clips (with Undo)"));
+      bar.querySelector("#bar-more").addEventListener("click", (e) => {
+        e.stopPropagation();
+        const menu = document.getElementById("more-menu");
+        if (!menu.hidden) { closeMoreMenu(); e.currentTarget.setAttribute("aria-expanded", "false"); }
+        else { openMoreMenu(e.currentTarget, picked); e.currentTarget.setAttribute("aria-expanded", "true"); }
+      });
+      bar.querySelector("#bar-clear").addEventListener("click", () => { state.picked.clear(); renderLibrary(); renderBar(); });
+    }
+
+    // ==================== Stitch Modal ====================
+    function openStitchDialog() {
+      const picked = state.clips.filter((c) => state.picked.has(c.id));
+      if (picked.length < 2) {
+        showToast("Select at least 2 clips to stitch together");
+        return;
+      }
+      // Pre-sort oldest first so consecutive replays play forward naturally
+      state.stitchOrder = [...picked].sort((a, b) => a.playedMs - b.playedMs).map((c) => c.id);
+      const games = [...new Set(picked.map((c) => c.game))];
+      state.stitchName = "";
+      state.stitchDefaultName = games.length === 1 ? `${games[0]} (${picked.length} clips)` : `Stitched (${picked.length} clips)`;
+      state.deleteOriginals = false;
+      state.convertToMatch = false;
+      state.stitching = false;
+      document.getElementById("stitch-cover").hidden = false;
+      renderStitchDialog();
+    }
+
+    function closeStitchDialog() {
+      if (state.stitching) return;
+      document.getElementById("stitch-cover").hidden = true;
+    }
+
+    function renderStitchDialog() {
+      const items = state.stitchOrder.map((id) => state.clips.find((c) => c.id === id)).filter(Boolean);
+      const body = document.getElementById("stitch-body");
+      const foot = document.getElementById("stitch-foot");
+
+      if (state.stitching) {
+        const lcd = computeLcd(items);
+        body.innerHTML = `
+          <div style="padding:26px 4px;display:grid;gap:12px">
+            <h3>${state.convertToMatch ? `Converting &amp; stitching ${items.length} clips to ${lcd.h}p ${lcd.hdr ? "HDR" : "SDR"} on GPU…` : `Stitching ${items.length} clips losslessly…`}</h3>
+            <p class="small soft">${state.convertToMatch ? `Single-pass GPU encode (av1_nvenc CQ 24, ${lcd.tracks} separate audio tracks). Original clips stay untouched.` : "Copying original video streams with FFmpeg (nothing re-encoded). Original clips stay untouched."}</p>
+            <div class="progress-bar"><i id="stitch-prog"></i></div>
+          </div>`;
+        foot.innerHTML = `<span class="grow small dim">Writing new MP4 into your Clips folder</span>`;
+        setTimeout(() => { const p = document.getElementById("stitch-prog"); if (p) p.style.width = "100%"; }, 30);
+        return;
+      }
+
+      const anchor = majorityAnchor(items);
+      const videoMismatches = anchor ? items.filter((c) => c.offline || !sameVideoFormat(anchor, c)) : [];
+      const audioOnlyDiff = anchor && videoMismatches.length === 0 && items.some((c) => c.tracks !== anchor.tracks);
+      const hasOffline = items.some((c) => c.offline);
+      const hasTrimmed = items.some((c) => c.hasTrim);
+      const lcd = items.length ? computeLcd(items) : null;
+      const tier = videoMismatches.length > 0 ? 3 : audioOnlyDiff ? 2 : 1;
+      const willConvert = tier === 3 && state.convertToMatch && !hasOffline;
+
+      const overlaps = [];
+      for (let i = 0; i < items.length - 1; i++) {
+        const a = items[i];
+        const b = items[i + 1];
+        if (a.game === b.game && b.playedMs > a.playedMs) {
+          const bStart = b.playedMs - b.durationMs;
+          const overlapMs = a.playedMs - bStart;
+          if (overlapMs > 5000) {
+            overlaps.push(`Clips ${i + 1} and ${i + 2} overlap by about ${clock(overlapMs)} — you can cut out the repeated part in the editor afterwards.`);
+          }
+        }
+      }
+
+      const totalMs = items.reduce((s, c) => s + c.durationMs, 0);
+      const totalMb = items.reduce((s, c) => s + c.sizeMb, 0);
+      const tooFew = items.length < 2;
+      const canStitch = !tooFew && !hasOffline && (tier !== 3 || state.convertToMatch);
+
+      let html = "";
+      if (tooFew) {
+        html += `<div class="summary-pill bad"><span class="bad">Select at least 2 clips to stitch together.</span></div>`;
+      } else if (tier === 1 && anchor) {
+        html += `<div class="summary-pill ok">
+          <span class="num"><strong>${clock(totalMs)}</strong> · ${sizeText(totalMb)} · ${anchor.h}p ${anchor.fps} ${anchor.hdr ? "HDR" : "SDR"} · ${anchor.tracks} tracks</span>
+          <span class="small" style="color:var(--live)">Lossless — nothing re-encoded</span>
+        </div>`;
+      } else if (tier === 2 && anchor && lcd) {
+        const minTracks = Math.min(...items.map((c) => c.tracks));
+        html += `<div class="summary-pill ok">
+          <span class="num"><strong>${clock(totalMs)}</strong> · ${sizeText(totalMb)} · ${anchor.h}p ${anchor.fps} ${anchor.hdr ? "HDR" : "SDR"} · ${lcd.tracks} tracks</span>
+          <span class="small" style="color:var(--live)">Lossless video · silent audio pad</span>
+        </div>
+        <div class="note-box info"><span>All video matches — video stays 100% lossless. Clips with ${minTracks} tracks will have silent padding on the missing track so separate voice/mic controls keep working.</span></div>`;
+      } else if (tier === 3 && willConvert && lcd) {
+        const changes = [];
+        if (items.some((c) => c.h > lcd.h)) changes.push(`Downscales to ${lcd.h}p`);
+        if (!lcd.hdr && items.some((c) => c.hdr)) changes.push("Converts HDR clips to SDR");
+        changes.push(`GPU re-encode (~${Math.max(10, Math.round(totalMs / 1000 / 9))} s)`);
+        html += `<div class="summary-pill amber">
+          <div style="display:grid;gap:3px;flex:1">
+            <span class="amber" style="font-weight:600">Convert target: ${lcd.h}p · ${lcd.fps} fps · ${lcd.hdr ? "HDR" : "SDR"} · ${lcd.codec} · ${lcd.tracks} tracks</span>
+            <span class="xs soft">${changes.join(" · ")}</span>
+          </div>
+          <div class="row" style="gap:8px">
+            <span class="xs soft">Convert</span>
+            <button type="button" class="switch" role="switch" id="stitch-convert-tog" aria-checked="true" aria-label="Convert all clips to match"></button>
+          </div>
+        </div>`;
+      } else if (tier === 3 && anchor) {
+        html += `<div class="summary-pill bad">
+          <div style="display:grid;gap:3px;flex:1">
+            <span class="bad" style="display:flex;align-items:center;gap:6px">${ICONS.warn} Cannot stitch losslessly: ${videoMismatches.length} outlier${videoMismatches.length === 1 ? "" : "s"} don't match ${anchor.h}p ${anchor.hdr ? "HDR" : "SDR"}, ${anchor.codec}.</span>
+            <span class="xs soft">Remove the flagged clip(s) below for instant lossless, or convert all ${items.length} clips to match.</span>
+          </div>
+          <div class="row" style="gap:8px">
+            <span class="xs soft">Convert</span>
+            <button type="button" class="switch" role="switch" id="stitch-convert-tog" aria-checked="false" aria-label="Convert all clips to match"></button>
+          </div>
+        </div>`;
+      }
+
+      html += `<p class="xs dim">Ordered oldest first so replays play forward. Drag rows or use ↑/↓ to reorder.</p>`;
+      html += `<div class="stitch-list">`;
+      items.forEach((c, idx) => {
+        const isOutlier = tier === 3 && anchor && (c.offline || !sameVideoFormat(anchor, c));
+        const isAudioPad = tier === 2 && lcd && c.tracks < lcd.tracks;
+        const reason = isOutlier ? mismatchReason(anchor, c) : "";
+        let rowClass = "stitch-row";
+        let subHtml = `${esc(fmtLabel(c))} · ${sizeText(c.sizeMb)}`;
+        if (isOutlier && !willConvert) {
+          rowClass += " mismatch";
+          subHtml = `<span class="bad">Outlier: ${esc(reason)}</span>`;
+        } else if (willConvert && lcd) {
+          const needsConv = c.h !== lcd.h || c.fps !== lcd.fps || c.hdr !== lcd.hdr || c.codec !== lcd.codec || c.tracks !== lcd.tracks;
+          if (needsConv) {
+            rowClass += " convert";
+            const bits = [];
+            if (c.h !== lcd.h || c.hdr !== lcd.hdr || c.codec !== lcd.codec || c.fps !== lcd.fps) {
+              bits.push(`${c.h}p ${c.hdr ? "HDR" : "SDR"} ${c.codec} → ${lcd.h}p ${lcd.hdr ? "HDR" : "SDR"} ${lcd.codec}`);
+            }
+            if (c.tracks < lcd.tracks) bits.push(`missing track silent`);
+            subHtml = `<span class="amber">Will convert: ${esc(bits.join(" · "))}</span>`;
+          }
+        } else if (isAudioPad && lcd) {
+          subHtml = `${esc(fmtLabel(c))} · <span style="color:var(--live)">pads ${lcd.tracks - c.tracks} silent track</span>`;
+        }
+
+        html += `<div class="${rowClass}" draggable="true" data-idx="${idx}">
+          <span class="drag-grip" title="Drag to reorder">${ICONS.grip}</span>
+          <span class="stitch-idx">${idx + 1}</span>
+          <div class="stitch-mini-thumb" style="background:${c.bg}"><span>${clock(c.durationMs)}</span></div>
+          <div>
+            <div class="row" style="gap:8px">
+              <strong class="cut" style="font-weight:500">${esc(c.title || c.game)}</strong>
+              <span class="num xs dim">${esc(c.time)}</span>
+              ${c.hasTrim ? `<span class="xs" style="color:var(--light)">trimmed in editor</span>` : ""}
+            </div>
+            <div class="xs dim">${subHtml}</div>
+          </div>
+          <div class="stitch-actions">
+            ${isOutlier && !willConvert
+              ? `<button type="button" class="btn small" data-remove="${idx}" style="color:var(--bad)">Remove</button>`
+              : `<button type="button" class="icon-btn" data-up="${idx}" ${idx === 0 ? "disabled" : ""} title="Move up">${ICONS.up}</button>
+                 <button type="button" class="icon-btn" data-down="${idx}" ${idx === items.length - 1 ? "disabled" : ""} title="Move down">${ICONS.down}</button>
+                 <button type="button" class="icon-btn" data-remove="${idx}" title="Remove from stitch">${ICONS.close}</button>`}
+          </div>
+        </div>`;
+      });
+      html += `</div>`;
+
+      if (overlaps.length > 0 && canStitch) {
+        html += `<div class="note-box">${ICONS.warn}<span>${esc(overlaps[0])}${overlaps.length > 1 ? ` (+${overlaps.length - 1} more overlap)` : ""}</span></div>`;
+      }
+      if (hasTrimmed && canStitch) {
+        html += `<div class="note-box info"><span>Uses the full original recordings so nothing extra is lost.</span></div>`;
+      }
+
+      html += `<div class="field-row">
+        <label>Name <input type="text" id="stitch-name" placeholder="${esc(state.stitchDefaultName)}" value="${esc(state.stitchName)}"></label>
+        <div class="row" style="height:36px">
+          <span class="small soft">Open in editor</span>
+          <button type="button" class="switch" role="switch" id="stitch-open-after" aria-checked="${state.openAfter}" aria-label="Open in editor when done"></button>
+        </div>
+      </div>
+      <div class="opt-row ${state.deleteOriginals ? "danger-on" : ""}">
+        <div>
+          <div class="small" style="font-weight:500">Delete original clips after</div>
+          <div class="xs ${state.deleteOriginals ? "amber" : "dim"}">${state.deleteOriginals
+            ? `Moves the ${items.length} original clips to the Recycle Bin once the new clip is safely saved.`
+            : "Off by default. Moves them to the Recycle Bin once the new clip is saved."}</div>
+        </div>
+        <button type="button" class="switch" role="switch" id="stitch-delete-orig" aria-checked="${state.deleteOriginals}" aria-label="Delete original clips after stitching"></button>
+      </div>`;
+
+      body.innerHTML = html;
+      foot.innerHTML = `
+        <span class="xs ${state.deleteOriginals ? "amber" : "dim"} grow">${state.deleteOriginals
+          ? `Moves the ${items.length} original clips to the Recycle Bin once saved.`
+          : "Original clips are never changed or deleted."}</span>
+        <button type="button" class="btn" id="stitch-cancel">Cancel</button>
+        <button type="button" class="btn main" id="stitch-go" ${canStitch ? "" : "disabled"}>${ICONS.stitch}${willConvert ? "Convert &amp; stitch" : "Stitch together"}</button>
+      `;
+
+      // Wire controls
+      body.querySelector("#stitch-convert-tog")?.addEventListener("click", () => { state.convertToMatch = !state.convertToMatch; renderStitchDialog(); });
+      body.querySelector("#stitch-name").addEventListener("input", (e) => { state.stitchName = e.target.value; });
+      body.querySelector("#stitch-open-after").addEventListener("click", () => { state.openAfter = !state.openAfter; renderStitchDialog(); });
+      body.querySelector("#stitch-delete-orig").addEventListener("click", () => { state.deleteOriginals = !state.deleteOriginals; renderStitchDialog(); });
+      body.querySelectorAll("[data-up]").forEach((b) => b.addEventListener("click", () => moveItem(Number(b.dataset.up), -1)));
+      body.querySelectorAll("[data-down]").forEach((b) => b.addEventListener("click", () => moveItem(Number(b.dataset.down), 1)));
+      body.querySelectorAll("[data-remove]").forEach((b) => b.addEventListener("click", () => {
+        state.stitchOrder.splice(Number(b.dataset.remove), 1);
+        renderStitchDialog();
+      }));
+
+      // HTML5 drag-and-drop reordering
+      body.querySelectorAll(".stitch-row").forEach((row) => {
+        row.addEventListener("dragstart", (e) => {
+          state.dragIndex = Number(row.dataset.idx);
+          row.classList.add("dragging");
+          if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+        });
+        row.addEventListener("dragend", () => {
+          state.dragIndex = null;
+          row.classList.remove("dragging");
+          body.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+        });
+        row.addEventListener("dragover", (e) => {
+          e.preventDefault();
+          if (state.dragIndex !== null && Number(row.dataset.idx) !== state.dragIndex) {
+            row.classList.add("drag-over");
+          }
+        });
+        row.addEventListener("dragleave", () => row.classList.remove("drag-over"));
+        row.addEventListener("drop", (e) => {
+          e.preventDefault();
+          row.classList.remove("drag-over");
+          const to = Number(row.dataset.idx);
+          if (state.dragIndex === null || state.dragIndex === to) return;
+          const [moved] = state.stitchOrder.splice(state.dragIndex, 1);
+          state.stitchOrder.splice(to, 0, moved);
+          state.dragIndex = null;
+          renderStitchDialog();
+        });
+      });
+
+      foot.querySelector("#stitch-cancel").addEventListener("click", closeStitchDialog);
+      foot.querySelector("#stitch-go").addEventListener("click", runStitch);
+    }
+
+    function moveItem(index, delta) {
+      const target = index + delta;
+      if (target < 0 || target >= state.stitchOrder.length) return;
+      const [moved] = state.stitchOrder.splice(index, 1);
+      state.stitchOrder.splice(target, 0, moved);
+      renderStitchDialog();
+    }
+
+    function runStitch() {
+      const items = state.stitchOrder.map((id) => state.clips.find((c) => c.id === id)).filter(Boolean);
+      if (items.length < 2) return;
+      state.stitching = true;
+      renderStitchDialog();
+
+      setTimeout(() => {
+        const newest = items.reduce((a, b) => (b.playedMs > a.playedMs ? b : a));
+        const anchor = majorityAnchor(items);
+        const hasVideoDiff = anchor && items.some((c) => !sameVideoFormat(anchor, c));
+        const lcd = hasVideoDiff && state.convertToMatch ? computeLcd(items) : {
+          w: anchor.w, h: anchor.h, fps: anchor.fps, codec: anchor.codec, hdr: anchor.hdr,
+          tracks: Math.max(...items.map((c) => c.tracks)),
+        };
+        const totalMs = items.reduce((s, c) => s + c.durationMs, 0);
+        const totalMb = items.reduce((s, c) => s + c.sizeMb, 0);
+        const newId = `st_${Date.now()}`;
+        const title = state.stitchName.trim() || state.stitchDefaultName;
+        const deletedCount = state.deleteOriginals ? items.length : 0;
+        const sourceIds = new Set(items.map((c) => c.id));
+        state.clips.unshift({
+          id: newId,
+          evening: newest.evening,
+          game: newest.game,
+          title,
+          time: newest.time,
+          playedMs: newest.playedMs + 1,
+          durationMs: totalMs,
+          sizeMb: totalMb,
+          w: lcd.w, h: lcd.h, fps: lcd.fps, codec: lcd.codec, hdr: lcd.hdr, tracks: lcd.tracks,
+          hasTrim: false, offline: false, stitchedCount: items.length,
+          bg: "linear-gradient(145deg,#1d3d4a 0%,#141f26 55%,#0e1217 100%)",
+        });
+        // Strict safety order: only remove originals AFTER the stitched clip is created
+        if (deletedCount > 0) {
+          state.clips = state.clips.filter((c) => !sourceIds.has(c.id));
+        }
+        state.lastCreatedId = newId;
+        state.picked.clear();
+        state.convertToMatch = false;
+        state.stitching = false;
+        document.getElementById("stitch-cover").hidden = true;
+        renderLibrary();
+        renderBar();
+        const suffix = deletedCount > 0 ? ` · ${deletedCount} originals moved to Recycle Bin` : "";
+        showToast(
+          (state.openAfter ? `"${title}" ready — would open in Editor now` : `New clip "${title}" is in the Library`) + suffix,
+          "Open in Editor",
+          () => showToast(`Opening "${title}" in Editor (${lcd.h}p ${lcd.hdr ? "HDR" : "SDR"} · ${clock(totalMs)})`)
+        );
+      }, 650);
+    }
+
+    // ==================== Demo Control Strip ====================
+    document.getElementById("stitch-close").addEventListener("click", closeStitchDialog);
+    document.getElementById("stitch-cover").addEventListener("click", (e) => {
+      if (e.target.id === "stitch-cover") closeStitchDialog();
+    });
+    document.addEventListener("click", (e) => {
+      const menu = document.getElementById("more-menu");
+      if (!menu.hidden && (!menu.contains || !menu.contains(e.target)) && (!e.target.closest || !e.target.closest("#bar-more"))) {
+        closeMoreMenu();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!document.getElementById("more-menu").hidden) closeMoreMenu();
+        else if (!document.getElementById("stitch-cover").hidden) closeStitchDialog();
+      }
+    });
+    document.getElementById("demo-open").addEventListener("click", openStitchDialog);
+    document.getElementById("demo-audio-pad").addEventListener("click", () => {
+      state.clips = makeInitialClips();
+      // Simulate Discord not running for clip c3 (same 1440p HDR video, 2 tracks vs 3)
+      const c3 = state.clips.find((c) => c.id === "c3");
+      if (c3) c3.tracks = 2;
+      state.picked = new Set(["c1", "c2", "c3"]);
+      renderLibrary();
+      renderBar();
+      openStitchDialog();
+    });
+    document.getElementById("demo-mismatch").addEventListener("click", () => {
+      state.clips = makeInitialClips();
+      state.picked = new Set(["c1", "c2", "c5", "c6"]);
+      renderLibrary();
+      renderBar();
+      openStitchDialog();
+    });
+    document.getElementById("demo-reset").addEventListener("click", () => {
+      state.clips = makeInitialClips();
+      state.picked = new Set(["c1", "c2", "c3"]);
+      state.lastCreatedId = null;
+      state.stitching = false;
+      document.getElementById("stitch-cover").hidden = true;
+      renderLibrary();
+      renderBar();
+      showToast("Demo reset");
+    });
+
+    // ==================== Init ====================
+    renderLibrary();
+    renderBar();
+  </script>
+</body>
+</html>

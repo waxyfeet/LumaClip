@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub enum MarkerKind {
     ManualPin,
     AutoAudioSpike,
+    StitchJoin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -656,6 +657,8 @@ enum By<'a> {
     Batch(&'a str),
     /// The storage rule. What it did is noted for the user.
     TheRule,
+    /// Removed immediately without an Undo window or storage-rule receipt.
+    Immediate,
 }
 
 /// What became of a clip whose file was to be removed.
@@ -1971,7 +1974,7 @@ impl ClipCatalog {
         let _one_at_a_time = one_removal_at_a_time();
         let batch = match by {
             By::Batch(batch) => Some(batch),
-            By::TheRule => None,
+            By::TheRule | By::Immediate => None,
         };
         // Two entries can name the same file (a copy of the catalogue was put back after the
         // file had been added again). Then only this entry goes: the file belongs to the
@@ -2038,6 +2041,34 @@ impl ClipCatalog {
             }
         }
         Ok(taken)
+    }
+
+    /// Removes a clip's file immediately (no Undo window, no storage-rule TidyReceipt).
+    /// Returns `Ok(Some(recycled))` if removed (`true` = Recycle Bin, `false` = deleted for good),
+    /// `Ok(None)` if already gone or unchanged, or `Err(e)` if the file could not be removed
+    /// (in which case the clip is restored in the Library).
+    pub fn delete_clip_immediately(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+        remove: &mut dyn FnMut(&Path) -> Result<bool>,
+    ) -> Result<Option<bool>> {
+        let file: Option<String> = self
+            .conn
+            .query_row(
+                &format!("SELECT file_path FROM clips WHERE id = ?1 AND {}", Self::IN_LIBRARY),
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(file) = file else {
+            return Ok(None);
+        };
+        match self.take_file_away(id, Path::new(&file), By::Immediate, now, remove)? {
+            Taken::Removed { recycled } => Ok(Some(recycled)),
+            Taken::GoneAlready | Taken::Changed => Ok(None),
+            Taken::Kept(e) => Err(e),
+        }
     }
 
     /// What the storage rule has removed since the user last read about it
@@ -2315,6 +2346,30 @@ impl ClipCatalog {
         })
     }
 
+    fn parse_markers_json(clip_id: &str, raw: &str) -> rusqlite::Result<Vec<HighlightMarker>> {
+        if raw.trim().is_empty() {
+            tracing::warn!(
+                clip_id = %clip_id,
+                field = "markers_json",
+                "Empty legacy JSON column in clips table; using empty list"
+            );
+            return Ok(Vec::new());
+        }
+        let values: Vec<serde_json::Value> = serde_json::from_str(raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(19, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let mut markers = Vec::with_capacity(values.len());
+        for value in values {
+            match serde_json::from_value::<HighlightMarker>(value) {
+                Ok(marker) => markers.push(marker),
+                Err(e) => {
+                    tracing::warn!(clip_id = %clip_id, "Skipping unrecognized marker entry: {e}");
+                }
+            }
+        }
+        Ok(markers)
+    }
+
     fn parse_codec(clip_id: &str, raw: &str) -> rusqlite::Result<ClipCodec> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -2428,7 +2483,7 @@ impl ClipCatalog {
             file_size_bytes: r.get::<_, i64>(16)? as u64,
             starred: r.get::<_, i32>(17)? != 0,
             tracks: Self::parse_json_vec_or_legacy_empty(&id, "tracks_json", 18, &tracks_json)?,
-            markers: Self::parse_json_vec_or_legacy_empty(&id, "markers_json", 19, &markers_json)?,
+            markers: Self::parse_markers_json(&id, &markers_json)?,
             nit_timeline: Self::parse_json_vec_or_legacy_empty(
                 &id,
                 "nit_timeline_json",
@@ -3367,6 +3422,125 @@ mod tests {
             )
             .unwrap();
         assert!(db.get_clip("j1").is_err());
+    }
+
+    #[test]
+    fn stitch_join_marker_round_trips_and_does_not_override_moment() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let mut clip = make_test_clip("sj1", "Stitched", "Game", PathBuf::from("C:\\sj1.mp4"));
+        clip.origin = ClipOrigin::Edit;
+        clip.duration_ms = 90_000;
+        clip.moment_ms = None;
+        clip.markers = vec![
+            HighlightMarker {
+                id: "pin-1".into(),
+                timestamp_ms: 12_000,
+                kind: MarkerKind::ManualPin,
+                label: Some("Goal".into()),
+            },
+            HighlightMarker {
+                id: "join-1".into(),
+                timestamp_ms: 60_000,
+                kind: MarkerKind::StitchJoin,
+                label: Some("Clip 2".into()),
+            },
+        ];
+        db.insert_clip(&clip).unwrap();
+
+        let fetched = db.get_clip("sj1").unwrap().unwrap();
+        assert_eq!(fetched.markers.len(), 2);
+        assert_eq!(fetched.markers[1].kind, MarkerKind::StitchJoin);
+        assert_eq!(fetched.markers[1].timestamp_ms, 60_000);
+        assert_eq!(fetched.markers[1].label.as_deref(), Some("Clip 2"));
+        assert_eq!(
+            serde_json::to_string(&MarkerKind::StitchJoin).unwrap(),
+            "\"stitch_join\""
+        );
+        // ManualPin wins over later StitchJoin.
+        assert_eq!(fetched.moment(), 12_000);
+
+        // With only StitchJoin markers, Edit falls back to the midpoint instead of the join.
+        let mut join_only = clip;
+        join_only.id = "sj2".into();
+        join_only.file_path = PathBuf::from("C:\\sj2.mp4");
+        join_only.markers.remove(0);
+        db.insert_clip(&join_only).unwrap();
+        assert_eq!(db.get_clip("sj2").unwrap().unwrap().moment(), 45_000);
+    }
+
+    #[test]
+    fn parse_markers_json_skips_unknown_future_kind_and_rejects_corrupt_json() {
+        let db = ClipCatalog::open_in_memory().unwrap();
+        let clip = make_test_clip("pm1", "Future", "Game", PathBuf::from("C:\\pm1.mp4"));
+        db.insert_clip(&clip).unwrap();
+
+        db.conn
+            .execute(
+                "UPDATE clips SET markers_json = ?1 WHERE id = 'pm1'",
+                params![r#"[
+                    {"id":"m-ok","timestamp_ms":1000,"kind":"manual_pin","label":"Keep"},
+                    {"id":"m-future","timestamp_ms":2000,"kind":"some_future_kind","label":"Skip"},
+                    {"id":"m-join","timestamp_ms":3000,"kind":"stitch_join","label":"Join"}
+                ]"#],
+            )
+            .unwrap();
+        let fetched = db.get_clip("pm1").unwrap().unwrap();
+        let ids: Vec<&str> = fetched.markers.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m-ok", "m-join"]);
+
+        // Empty legacy JSON still resolves cleanly to an empty list.
+        db.conn
+            .execute("UPDATE clips SET markers_json = '   ' WHERE id = 'pm1'", [])
+            .unwrap();
+        assert!(db.get_clip("pm1").unwrap().unwrap().markers.is_empty());
+
+        // Malformed JSON and non-array JSON are still errors.
+        for bad in ["{corrupt", r#"{"kind":"manual_pin"}"#] {
+            db.conn
+                .execute("UPDATE clips SET markers_json = ?1 WHERE id = 'pm1'", params![bad])
+                .unwrap();
+            assert!(db.get_clip("pm1").is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn delete_clip_immediately_removes_without_receipt_and_restores_on_failure() {
+        let dir = TestDir::new("del_immediate");
+        let db = dir.catalog();
+        dir.add_clip(&db, "fail", 1, 1000);
+        dir.add_clip(&db, "ok", 1, 1000);
+        let now = Utc::now();
+
+        // Removal failure returns Err and restores the clip in the Library without a receipt.
+        let err = db
+            .delete_clip_immediately("fail", now, &mut |_| anyhow::bail!("file locked"))
+            .unwrap_err();
+        assert!(err.to_string().contains("file locked"));
+        assert!(db.get_clip("fail").unwrap().is_some());
+        assert!(dir.file("fail").exists());
+        assert!(db.unread_receipt().unwrap().is_none());
+
+        // Successful removal moves the file, removes the row from the Library, and leaves no receipt.
+        let recycled = db
+            .delete_clip_immediately("ok", now, &mut |path| dir.recycle(path))
+            .unwrap();
+        assert_eq!(recycled, Some(true));
+        assert!(db.get_clip("ok").unwrap().is_none());
+        assert!(!dir.file("ok").exists());
+        assert!(dir.in_bin("ok").exists());
+        assert!(db.unread_receipt().unwrap().is_none());
+
+        // Removing again or removing an unknown id returns Ok(None).
+        assert_eq!(
+            db.delete_clip_immediately("ok", now, &mut |path| dir.recycle(path))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.delete_clip_immediately("missing", now, &mut |path| dir.recycle(path))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

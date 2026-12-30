@@ -42,10 +42,12 @@ export interface PerSecondNitSample {
   avg_nits: number;
 }
 
+export type MarkerKind = "manual_pin" | "auto_audio_spike" | "stitch_join";
+
 export interface HighlightMarker {
   id: string;
   timestamp_ms: number;
-  kind: "manual_pin" | "auto_audio_spike";
+  kind: MarkerKind;
   label?: string | null;
 }
 
@@ -512,7 +514,15 @@ export type JobRequest =
   /** The edit becomes the recording. */
   | { kind: "replace_original"; clip_id: string; edit: ClipEdit; keep_hdr: boolean }
   /** The same clip in a smaller file. */
-  | { kind: "shrink"; clip_ids: string[]; strength: ShrinkStrength };
+  | { kind: "shrink"; clip_ids: string[]; strength: ShrinkStrength }
+  /** Two or more clips joined into a new clip in the Library, in the order given. */
+  | {
+      kind: "stitch_clips";
+      clip_ids: string[];
+      title?: string | null;
+      allow_convert?: boolean;
+      delete_originals?: boolean;
+    };
 
 export type JobKind = JobRequest["kind"];
 export type JobState = "waiting" | "running" | "done" | "failed" | "cancelled";
@@ -531,6 +541,10 @@ export interface JobResult {
   clip: ClipRecord | null;
   /** What the user should know about it. */
   notes: string[];
+  /** For `stitch_clips` with `delete_originals`: how many originals were removed post-commit. */
+  deleted_originals?: number;
+  /** For `stitch_clips` with `delete_originals`: how many originals could not be removed post-commit. */
+  failed_original_deletes?: number;
 }
 
 /** One job. Sent whole with every `job-changed` event. */
@@ -659,6 +673,7 @@ export interface MonitorCapabilityInfo {
 export interface HardwareCapabilities {
   gpu_name: string;
   dedicated_vram_mb: number;
+  total_ram_bytes: number;
   is_rtx_40_plus: boolean;
   supports_av1_10bit: boolean;
   supports_hevc_10bit: boolean;

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type RefObject } from "react";
 import { jobIcon, jobReason, jobText } from "../kit/controls";
 import { Icon } from "../kit/icons";
 import { Menu } from "../kit/Popover";
@@ -8,12 +8,11 @@ import { clock, count } from "../utils/format";
 import { askWhatToCopy, idsOf, remove, toggleStar, toSend } from "./actions";
 import { CopyMenu } from "./CopyMenu";
 import { pickedItems } from "./MoreMenu";
-import { move, pickNone, usePlace } from "./place";
+import { BAR, move, pickNone, usePlace } from "./place";
 import { useCopy } from "./useCopy";
 import { sizeText } from "./words";
 
-/** The key of the menu of the selection, next to those of the cards. */
-export const BAR = "bar";
+export { BAR };
 
 /** What can be done with the clips that are selected. */
 export function Bar() {
@@ -31,6 +30,7 @@ function Selected({ clips }: { clips: ClipRecord[] }) {
   const long = clips.reduce((sum, c) => sum + c.duration_ms, 0);
   const bytes = clips.reduce((sum, c) => sum + c.file_size_bytes, 0);
   const starred = clips.every((c) => c.starred);
+  const multi = clips.length >= 2;
   return (
     <div className="lib-bar" role="region" aria-label="Selected clips">
       <p role="status">
@@ -40,7 +40,23 @@ function Selected({ clips }: { clips: ClipRecord[] }) {
         </span>
       </p>
       <span className="grow" />
-      <CopySelected key={idsOf(best).join()} clips={best} skipped={clips.length - best.length} />
+      <CopySelected
+        key={idsOf(best).join()}
+        clips={best}
+        skipped={clips.length - best.length}
+        primary={!multi}
+        fallbackAnchor={moreButton}
+      />
+      {multi && (
+        <button
+          type="button"
+          className="btn main"
+          onClick={() => move({ stitchIds: idsOf(clips) })}
+        >
+          <Icon name="stitch" />
+          Stitch together
+        </button>
+      )}
       <button type="button" className="btn" aria-pressed={starred} onClick={() => toggleStar(clips)}>
         <Icon name="star" solid={starred} />
         Star
@@ -75,35 +91,55 @@ function Selected({ clips }: { clips: ClipRecord[] }) {
   );
 }
 
-/** Copies these clips. For others there is another one: they can be copied, too, while this copy is being made. */
-function CopySelected({ clips, skipped }: { clips: ClipRecord[]; skipped: number }) {
+/** Copies these clips. On multi-select it only shows once a copy is active, keeping CopyMenu mounted for Ctrl+C. */
+function CopySelected({
+  clips,
+  skipped,
+  primary,
+  fallbackAnchor,
+}: {
+  clips: ClipRecord[];
+  skipped: number;
+  primary: boolean;
+  fallbackAnchor: RefObject<HTMLElement | null>;
+}) {
   const button = useRef<HTMLButtonElement>(null);
   const menu = usePlace((p) => p.menu?.key === BAR);
   const copy = useCopy(clips);
   const { phase, job } = copy;
   const close = () => move({ menu: null });
+  const showButton = primary || phase !== "idle";
   return (
     <>
-      <button
-        ref={button}
-        type="button"
-        className={`btn main job ${phase}`}
-        style={{ "--fill": `${(phase === "working" ? (job?.progress ?? 0) : 0) * 100}%` } as React.CSSProperties}
-        aria-haspopup="menu"
-        aria-expanded={menu}
-        aria-busy={phase === "working"}
-        title={jobReason(copy)}
-        onClick={() => {
-          if (phase === "failed" || phase === "ready") copy.again();
-          else if (menu) close();
-          else if (phase !== "working") askWhatToCopy(clips, { key: BAR });
-        }}
-      >
-        <Icon name={jobIcon(copy, "copy")} />
-        {jobText(copy, "Copied. Press Ctrl+V in Discord") ?? "Copy for Discord"}
-      </button>
+      {showButton && (
+        <button
+          ref={button}
+          type="button"
+          className={`btn ${primary ? "main " : ""}job ${phase}`}
+          style={{ "--fill": `${(phase === "working" ? (job?.progress ?? 0) : 0) * 100}%` } as React.CSSProperties}
+          aria-haspopup="menu"
+          aria-expanded={menu}
+          aria-busy={phase === "working"}
+          title={jobReason(copy)}
+          onClick={() => {
+            if (phase === "failed" || phase === "ready") copy.again();
+            else if (menu) close();
+            else if (phase !== "working") askWhatToCopy(clips, { key: BAR });
+          }}
+        >
+          <Icon name={jobIcon(copy, "copy")} />
+          {jobText(copy, "Copied. Press Ctrl+V in Discord") ?? "Copy for Discord"}
+        </button>
+      )}
       {menu && (
-        <CopyMenu clips={clips} skipped={skipped} anchor={button} align="right" onClose={close} onChoose={copy.start} />
+        <CopyMenu
+          clips={clips}
+          skipped={skipped}
+          anchor={showButton ? button : fallbackAnchor}
+          align="right"
+          onClose={close}
+          onChoose={copy.start}
+        />
       )}
     </>
   );

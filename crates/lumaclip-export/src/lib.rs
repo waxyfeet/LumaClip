@@ -15,6 +15,7 @@ mod screenshots;
 mod screenshot_tests;
 pub mod shrink;
 pub mod still;
+pub mod stitch;
 pub mod tonemap;
 
 pub use clipboard::{
@@ -848,7 +849,7 @@ fn clock(secs: f64) -> String {
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
-fn file_len(path: &Path) -> Result<u64> {
+pub(crate) fn file_len(path: &Path) -> Result<u64> {
     let len = std::fs::metadata(path)
         .with_context(|| format!("The new file is missing: {}", path.display()))?
         .len();
@@ -858,7 +859,7 @@ fn file_len(path: &Path) -> Result<u64> {
     Ok(len)
 }
 
-fn temp_mp4_path(dest: &Path) -> PathBuf {
+pub(crate) fn temp_mp4_path(dest: &Path) -> PathBuf {
     let stem = dest
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1100,7 +1101,7 @@ fn sdr_video_plan(
     }
 }
 
-fn sdr_maxrate_cap_kbps(src_height: u32, src_fps: u32, use_av1: bool) -> u32 {
+pub(crate) fn sdr_maxrate_cap_kbps(src_height: u32, src_fps: u32, use_av1: bool) -> u32 {
     let high_fps = src_fps >= 100;
     let base_av1_kbps = if src_height >= 2000 {
         if high_fps { 70_000 } else { 45_000 }
@@ -1146,7 +1147,7 @@ pub(crate) fn build_export_args(
 
 /// Seconds between two key frames in a file that stays in the Library: as in a recording, so
 /// that the next trim of it hides no more than a trim of a recording does.
-const GOP_SECS: u32 = 3;
+pub(crate) const GOP_SECS: u32 = 3;
 
 fn speed_changed(req: &ExportRequest) -> bool {
     (req.edits.speed.clamp(0.5, 2.0) - 1.0).abs() > 0.01

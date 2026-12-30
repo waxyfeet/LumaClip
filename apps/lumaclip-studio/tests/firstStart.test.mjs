@@ -9,8 +9,10 @@ const m = await loadWindow(`
   export { useSettingsForm } from "./settings/form";
   export { NORMAL } from "./settings/normal";
   export { waitingText } from "./settings/words";
+  export { storageCapClipsText, storageCapFootnote } from "./start/Choices";
   export { FirstStart, useSavedAtOnce } from "./start/FirstStart";
   export { config, hardware } from "./state/config";
+  export { bytesAtMbps } from "./utils/recording";
   export { question } from "./state/question";
   export { telemetry } from "./state/recorder";
   export { toasts } from "./state/toasts";
@@ -350,4 +352,28 @@ test("what waits is said in the words of Settings, until this game is over", asy
   same(said(), null, "the game is gone");
   await now(GAME);
   same(said(), null, "started again, it is recorded with the new length");
+});
+
+test("storage cap copy shows approximate clip counts and neutral footnote", () => {
+  const clipBytes = m.bytesAtMbps(20, 120);
+  same(
+    [25, 50, 100, 200, 500].map((gb) => m.storageCapClipsText(gb, clipBytes)),
+    ["~89 clips", "~178 clips", "~357 clips", "~715 clips", "~1,789 clips"]
+  );
+  same(
+    m.storageCapFootnote(30),
+    "Estimated for 30-second clips (calm scenes fit more). A clip with a star is never touched and does not count."
+  );
+  same(
+    m.storageCapFootnote(60),
+    "Estimated for 1-minute clips (calm scenes fit more). A clip with a star is never touched and does not count."
+  );
+  same(
+    m.storageCapFootnote(90),
+    "Estimated with clips of 1 minute 30 seconds (calm scenes fit more). A clip with a star is never touched and does not count."
+  );
+  same(
+    m.storageCapFootnote(120),
+    "Estimated for 2-minute clips (calm scenes fit more). A clip with a star is never touched and does not count."
+  );
 });

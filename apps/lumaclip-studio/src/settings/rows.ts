@@ -47,6 +47,14 @@ export const ROWS = [
     normal: "2 minutes",
   },
   {
+    id: "replay-place",
+    part: "recording",
+    name: "Where the replay waits",
+    words: "buffer ram memory disk ssd wear ring folder drive",
+    fields: ["buffer.storage_mode", "buffer.ring_dir"],
+    normal: "on the disk",
+  },
+  {
     id: "picture-size",
     part: "recording",
     name: "Picture size",
@@ -310,14 +318,6 @@ export const ROWS = [
     words: "codec av1 hevc h265 encoder compatible",
     fields: ["video.codec"],
     normal: "the best this card can record",
-  },
-  {
-    id: "replay-place",
-    part: "rare",
-    name: "Where the replay waits",
-    words: "buffer ram memory disk ssd wear ring folder drive",
-    fields: ["buffer.storage_mode", "buffer.ring_dir"],
-    normal: "on the disk",
   },
   {
     id: "capture",

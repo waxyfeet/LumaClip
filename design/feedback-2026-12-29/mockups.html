@@ -1,0 +1,2511 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LumaClip — Feedback Round 1 Interactive Mockups</title>
+  <style>
+    /* Exact design tokens from apps/lumaclip-studio/src/styles/base.css */
+    :root {
+      --ground: #0b0c0e;
+      --raised: #14161a;
+      --lifted: #1e2127;
+      --hover: #282c34;
+      --line: #292d34;
+      --edge: #3a3f47;
+      --ink: #f3f4f5;
+      --soft: #b6bbc2;
+      --dim: #8a9099;
+      --act: #f5f4f0;
+      --act-ink: #0b0c0e;
+      --live: #00cffc;
+      --live-ink: #002430;
+      --light: #ffb02e;
+      --bad: #ff7466;
+      --bad-ink: #160403;
+      --unlit: #3a4149;
+      --strip: #646a72;
+      --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+      --num: Bahnschrift, "Segoe UI Variable Text", system-ui, sans-serif;
+      color-scheme: dark;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      min-width: 0;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    html, body {
+      height: 100%;
+    }
+    body {
+      background: var(--ground);
+      color: var(--ink);
+      font: 14px/1.45 var(--sans);
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
+    button {
+      background: none;
+      border: 0;
+      padding: 0;
+      text-align: inherit;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+    :focus-visible {
+      outline: 2px solid var(--live);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
+    h1, h2, h3 {
+      font-family: var(--display);
+      font-weight: 600;
+    }
+    h1 { font-size: 26px; line-height: 1.15; }
+    h2 { font-size: 19px; line-height: 1.25; }
+    h3 { font: 600 14px/1.4 var(--sans); }
+    ul, ol { list-style: none; padding: 0; }
+    kbd {
+      font: 12px/1 var(--num);
+      color: var(--soft);
+      border: 1px solid var(--edge);
+      border-radius: 4px;
+      padding: 3px 5px 2px;
+      white-space: nowrap;
+    }
+    svg.i {
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex: none;
+    }
+    svg.i.solid { fill: currentColor; stroke: none; }
+
+    .soft { color: var(--soft); }
+    .dim { color: var(--dim); }
+    .bad { color: var(--bad); }
+    .amber { color: var(--light); }
+    .small { font-size: 13px; }
+    .num { font-family: var(--num); font-variant-numeric: tabular-nums; }
+    .row { display: flex; align-items: center; gap: 10px; }
+    .grow { flex: 1; }
+    .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .link {
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: var(--dim);
+      text-underline-offset: 3px;
+    }
+    .link:hover { text-decoration-color: currentColor; }
+
+    /* Shared kit.css controls */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 8px;
+      background: var(--lifted);
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 0.1s;
+    }
+    .btn:hover:enabled { background: var(--hover); }
+    .btn.plain { background: none; }
+    .btn.plain:hover:enabled { background: var(--lifted); }
+    .btn.main {
+      background: var(--act);
+      color: var(--act-ink);
+      font-weight: 600;
+    }
+    .btn.main:hover:enabled { background: #fff; }
+    .btn.square { width: 36px; padding: 0; }
+    .btn.small { height: 30px; padding: 0 10px; font-size: 13px; border-radius: 7px; }
+
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--ground);
+    }
+    .seg button {
+      flex: 1;
+      min-height: 34px;
+      padding: 0 13px;
+      text-align: center;
+      color: var(--soft);
+      white-space: nowrap;
+      transition: background 0.1s, color 0.1s;
+    }
+    .seg button + button { border-left: 1px solid var(--line); }
+    .seg button:hover:enabled { background: var(--lifted); color: var(--ink); }
+    .seg button[aria-pressed="true"],
+    .seg button[aria-pressed="true"]:hover {
+      background: #dfe3e6;
+      color: var(--act-ink);
+      font-weight: 600;
+    }
+
+    .switch {
+      flex: none;
+      width: 38px;
+      height: 22px;
+      border-radius: 11px;
+      background: var(--edge);
+      position: relative;
+      transition: background 0.12s;
+    }
+    .switch::after {
+      content: "";
+      position: absolute;
+      left: 3px;
+      top: 3px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #aab0b8;
+      transition: left 0.12s, background 0.12s;
+    }
+    .switch[aria-checked="true"] { background: var(--live); }
+    .switch[aria-checked="true"]::after { left: 19px; background: #fff; }
+
+    /* Showcase Shell */
+    .shell-header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(11, 12, 14, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--line);
+    }
+    .shell-top {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 12px 24px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--live);
+      box-shadow: 0 0 12px rgba(0, 207, 252, 0.6);
+    }
+    .brand strong { font: 600 15px/1.2 var(--display); }
+    .brand span { font-size: 13px; color: var(--dim); }
+    .shell-tabs {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 10px 24px 0;
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+    }
+    .shell-tab {
+      padding: 9px 14px 11px;
+      border-bottom: 2px solid transparent;
+      color: var(--soft);
+      font-weight: 500;
+      white-space: nowrap;
+      transition: color 0.1s, border-color 0.1s;
+    }
+    .shell-tab:hover { color: var(--ink); }
+    .shell-tab[aria-selected="true"] {
+      color: var(--ink);
+      border-bottom-color: var(--live);
+    }
+    .shell-tab .badge {
+      display: inline-block;
+      margin-right: 6px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font: 600 11px/1.4 var(--num);
+      background: var(--lifted);
+      color: var(--soft);
+    }
+    .shell-tab[aria-selected="true"] .badge {
+      background: rgba(0, 207, 252, 0.16);
+      color: var(--live);
+    }
+
+    main.stage {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 24px 24px 64px;
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .intro-bar {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+    .intro-bar p {
+      color: var(--soft);
+      max-width: 680px;
+      margin-top: 4px;
+    }
+    .control-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      border-radius: 10px;
+      background: var(--raised);
+      border: 1px solid var(--line);
+    }
+    .control-strip .label {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--dim);
+    }
+
+    /* Authentic FirstStart / Simple Sentence styling (start.css) */
+    .frame-box {
+      border-radius: 14px;
+      background: var(--ground);
+      border: 1px solid var(--edge);
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+      overflow: hidden;
+    }
+    .fs-section {
+      padding: 18px 26px;
+      border-top: 1px solid var(--line);
+    }
+    .fs-section:first-child { border-top: 0; }
+    .fs-sentence {
+      font: 350 clamp(18px, 1.8vw, 23px) / 1.55 var(--display);
+      color: var(--soft);
+      overflow-wrap: anywhere;
+    }
+    .fs-part {
+      display: inline;
+      cursor: pointer;
+      color: var(--ink);
+      font-weight: 600;
+      text-decoration: underline;
+      text-decoration-color: var(--dim);
+      text-decoration-thickness: 2px;
+      text-underline-offset: 5px;
+      border-radius: 4px;
+      transition: background 0.1s;
+    }
+    .fs-part:hover { text-decoration-color: var(--ink); }
+    .fs-part[aria-expanded="true"] {
+      padding: 2px 5px;
+      margin: 0 -5px;
+      border-radius: 6px;
+      background: var(--hover);
+      text-decoration: none;
+      -webkit-box-decoration-break: clone;
+      box-decoration-break: clone;
+    }
+    .fs-choices {
+      width: 560px;
+      max-width: 100%;
+      padding: 14px 0 4px;
+    }
+    .fs-choices > p {
+      padding: 8px 12px 0;
+    }
+    .fs-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      width: 100%;
+      min-height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      transition: background 0.08s;
+    }
+    .fs-line .num { color: var(--soft); white-space: nowrap; }
+    button.fs-line:hover:enabled { background: var(--lifted); }
+    button.fs-line[aria-pressed="true"] {
+      background: var(--hover);
+      font-weight: 600;
+    }
+    button.fs-line[aria-pressed="true"] .num { color: var(--ink); }
+    div.fs-line { min-height: 42px; }
+
+    /* Compare Grid for R1 */
+    .r1-card {
+      background: var(--raised);
+      border: 1px solid var(--edge);
+      border-radius: 14px;
+      padding: 22px 26px 26px;
+      max-width: 820px;
+    }
+    .tag-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font: 600 12px/1.3 var(--sans);
+      background: var(--lifted);
+      color: var(--soft);
+    }
+    .tag-pill.bad { background: rgba(255, 116, 102, 0.14); color: var(--bad); }
+    .tag-pill.good { background: rgba(0, 207, 252, 0.14); color: var(--live); }
+    .tag-pill.amber { background: rgba(255, 176, 46, 0.14); color: var(--light); }
+
+    /* Settings Dialog (settings.css) */
+    .settings-dialog {
+      display: grid;
+      grid-template: auto minmax(430px, 560px) auto / 204px minmax(0, 1fr);
+      width: 100%;
+      max-width: 960px;
+      border-radius: 14px;
+      background: var(--raised);
+      border: 1px solid var(--edge);
+      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.72);
+      overflow: hidden;
+    }
+    .settings-dialog.simple-mode {
+      grid-template: auto minmax(430px, 560px) auto / minmax(0, 1fr);
+    }
+    .set-head {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      height: 62px;
+      padding: 0 12px 0 28px;
+      border-bottom: 1px solid var(--line);
+    }
+    .set-head strong {
+      font: 600 20px/1.2 var(--display);
+      flex: 0 0 auto;
+    }
+    .set-head-right {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 0 1 auto;
+      min-width: 0;
+    }
+    .search-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      height: 36px;
+      padding: 0 12px;
+      width: 340px;
+      max-width: 100%;
+      border-radius: 8px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+      color: var(--dim);
+    }
+    .search-box:focus-within { border-color: var(--dim); }
+    .search-box input {
+      flex: 1;
+      background: none;
+      border: 0;
+      outline: 0;
+      color: var(--ink);
+    }
+    .search-box input::placeholder { color: var(--dim); }
+    .set-nav {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 14px 12px 18px 14px;
+      overflow: auto;
+    }
+    .set-nav button {
+      display: block;
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 8px;
+      color: var(--soft);
+    }
+    .set-nav button:hover { background: var(--lifted); color: var(--ink); }
+    .set-nav button[aria-current="true"] {
+      background: var(--hover);
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .set-column {
+      position: relative;
+      overflow-y: auto;
+      padding: 0 16px 24px 20px;
+      border-left: 1px solid var(--line);
+    }
+    .settings-dialog.simple-mode .set-column {
+      border-left: 0;
+      padding: 0;
+      width: 100%;
+    }
+    .find-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 8px;
+      color: var(--dim);
+      font-size: 13px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+      transition: background 0.1s, color 0.1s, border-color 0.1s;
+    }
+    .find-trigger:hover {
+      background: var(--lifted);
+      color: var(--ink);
+      border-color: var(--line);
+    }
+    .find-trigger kbd {
+      font-size: 11px;
+      color: var(--dim);
+    }
+    .mod-dot {
+      display: inline-block;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--live);
+      flex: none;
+      vertical-align: middle;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 1px 9px 2px;
+      margin: 1px 1px;
+      border-radius: 6px;
+      background: var(--lifted);
+      border: 1px solid var(--line);
+      color: var(--ink);
+      font-weight: 500;
+      font-size: 14.5px;
+      line-height: 1.45;
+      vertical-align: baseline;
+      transition: background 0.1s, border-color 0.1s;
+    }
+    .chip:hover {
+      background: var(--hover);
+      border-color: var(--edge);
+    }
+    .chip[aria-expanded="true"] {
+      background: var(--hover);
+      border-color: var(--live);
+      color: var(--ink);
+    }
+    .choice-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .choice-note {
+      margin-top: 8px;
+      padding: 0 10px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--dim);
+    }
+    .var-a-wrap {
+      padding: 10px 28px 18px;
+      display: flex;
+      flex-direction: column;
+      min-height: 100%;
+    }
+    .var-a-row {
+      display: grid;
+      grid-template-columns: 124px minmax(0, 1fr);
+      gap: 18px;
+      padding: 13px 0;
+      border-top: 1px solid var(--line);
+      align-items: start;
+    }
+    .var-a-row:first-child { border-top: 0; padding-top: 14px; }
+    .var-a-rail {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-top: 4px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--dim);
+      white-space: nowrap;
+    }
+    .var-a-sentence {
+      font-size: 15.5px;
+      line-height: 1.75;
+      color: var(--soft);
+    }
+    .var-a-meta {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+    .var-a-drawer {
+      margin-top: 10px;
+      padding: 8px;
+      max-width: 480px;
+      border-radius: 10px;
+      background: var(--ground);
+      border: 1px solid var(--line);
+    }
+    .var-a-drawer .fs-line {
+      min-height: 34px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      font-size: 13.5px;
+      gap: 14px;
+    }
+    .var-a-drawer .fs-line .num {
+      font-size: 13px;
+    }
+    .var-a-drawer div.fs-line { min-height: 38px; }
+    .var-a-foot {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--dim);
+    }
+    .set-summary {
+      padding: 18px 12px 6px;
+      font: 350 18px/1.5 var(--display);
+      color: var(--soft);
+    }
+    .set-summary b { color: var(--ink); font-weight: 600; }
+    .set-section-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 22px 12px 8px;
+    }
+    .set-row {
+      position: relative;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      align-items: center;
+      column-gap: 12px;
+      min-height: 58px;
+      padding: 9px 12px;
+      border-radius: 8px;
+    }
+    .set-row::before {
+      content: "";
+      position: absolute;
+      inset: 0 12px auto;
+      border-top: 1px solid var(--line);
+    }
+    .set-row.changed {
+      background: rgba(0, 207, 252, 0.05);
+    }
+    .set-row h3 { font-size: 15px; font-weight: 500; }
+    .set-text p {
+      font-size: 13px;
+      color: var(--dim);
+      margin-top: 2px;
+    }
+    .set-text p.warn-amber {
+      color: var(--light);
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+    }
+    .set-text p.warn-bad {
+      color: var(--bad);
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+    }
+    .set-text p.note-info { color: var(--soft); }
+    .set-control {
+      grid-column: 3;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .set-select {
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      background: var(--lifted);
+      border: 1px solid transparent;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .set-select:hover:enabled { background: var(--hover); }
+    .set-select:focus-visible { border-color: var(--live); outline: none; }
+    .set-back {
+      display: grid;
+      place-items: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      color: var(--dim);
+    }
+    .set-back:hover { background: var(--hover); color: var(--ink); }
+    .settings-dialog > footer {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 66px;
+      padding: 12px 20px 12px 28px;
+      border-top: 1px solid var(--line);
+      background: var(--raised);
+    }
+    .simple-foot-link {
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    mark {
+      padding: 0 1px;
+      border-radius: 3px;
+      background: var(--edge);
+      color: var(--ink);
+    }
+
+    /* R5 RAM Gauge */
+    .r5-card {
+      background: var(--raised);
+      border: 1px solid var(--edge);
+      border-radius: 14px;
+      overflow: hidden;
+      max-width: 820px;
+    }
+    .r5-meter-wrap {
+      padding: 16px 24px 18px;
+      background: var(--ground);
+      border-bottom: 1px solid var(--line);
+    }
+    .r5-meter-track {
+      position: relative;
+      height: 12px;
+      border-radius: 6px;
+      background: var(--lifted);
+      overflow: visible;
+      margin: 10px 0 8px;
+    }
+    .r5-meter-max {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      border-radius: 6px;
+      background: rgba(0, 207, 252, 0.35);
+      transition: width 0.2s, background 0.2s;
+    }
+    .r5-meter-max.amber { background: rgba(255, 176, 46, 0.45); }
+    .r5-meter-max.bad { background: rgba(255, 116, 102, 0.65); }
+    .r5-meter-typ {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      border-radius: 6px;
+      background: var(--live);
+      transition: width 0.2s, background 0.2s;
+    }
+    .r5-meter-typ.amber { background: var(--light); }
+    .r5-meter-typ.bad { background: var(--bad); }
+    .r5-tick {
+      position: absolute;
+      top: -4px;
+      bottom: -4px;
+      width: 2px;
+      background: var(--dim);
+    }
+    .r5-tick.warn { left: 50%; background: var(--light); } /* representing 15% of 30% scale */
+    .r5-tick.cap { left: 83.33%; background: var(--bad); } /* representing 25% of 30% scale */
+    .r5-daemon-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 24px;
+      border-top: 1px solid var(--line);
+      background: rgba(11, 12, 14, 0.6);
+      font-size: 13px;
+    }
+    .preset-pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .preset-pill {
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: var(--lifted);
+      color: var(--soft);
+      font-size: 13px;
+      transition: background 0.1s;
+    }
+    .preset-pill:hover { background: var(--hover); color: var(--ink); }
+    .preset-pill.active {
+      background: var(--hover);
+      color: var(--ink);
+      box-shadow: inset 0 0 0 1px var(--live);
+    }
+
+    /* R2 Editor Strip & Overview (tools.css, overview.css, strip.css) */
+    .ed-mock {
+      background: var(--ground);
+      border: 1px solid var(--edge);
+      border-radius: 14px;
+      padding: 14px 20px 18px;
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+    }
+    .ed-preview {
+      height: 170px;
+      border-radius: 10px;
+      background:
+        radial-gradient(ellipse at 65% 42%, rgba(0, 207, 252, 0.16), transparent 55%),
+        radial-gradient(ellipse at 25% 70%, rgba(255, 176, 46, 0.10), transparent 50%),
+        linear-gradient(160deg, #161b22 0%, #0d1015 65%, #12151a 100%);
+      border: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      margin-bottom: 8px;
+      position: relative;
+      overflow: hidden;
+    }
+    .ed-preview .tc {
+      font: 600 34px/1 var(--num);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.02em;
+    }
+    .ed-preview .sub {
+      font-size: 13px;
+      color: var(--soft);
+    }
+    .ed-tools {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 54px;
+      flex-wrap: wrap;
+    }
+    .ed-play {
+      display: grid;
+      place-items: center;
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      background: var(--act);
+      color: var(--act-ink);
+    }
+    .ed-time {
+      min-width: 118px;
+      padding-left: 4px;
+      font-size: 15px;
+      white-space: nowrap;
+    }
+    .ed-keep {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-left: 6px;
+    }
+    .ed-keep .seg button {
+      min-height: 38px;
+      min-width: 54px;
+      padding: 0 10px;
+      line-height: 1.2;
+    }
+    .ed-whole {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      height: 26px;
+      font-size: 13px;
+      color: var(--dim);
+      margin-top: 2px;
+    }
+    .ed-bar {
+      position: relative;
+      flex: 1;
+      height: 6px;
+      border-radius: 3px;
+      background: var(--line);
+      cursor: pointer;
+    }
+    .ed-bar > i {
+      position: absolute;
+      top: 0; bottom: 0;
+      min-width: 2px;
+      border-radius: 2px;
+      background: var(--ink);
+    }
+    .ed-bar > b {
+      position: absolute;
+      top: -4px; bottom: -4px;
+      width: 2px;
+      margin-left: -1px;
+      background: var(--live);
+      pointer-events: none;
+    }
+    .ed-window-u {
+      position: absolute;
+      top: -5px; bottom: -5px;
+      min-width: 14px;
+      border: 1px solid var(--soft);
+      border-radius: 5px;
+      background: rgba(243, 244, 245, 0.06);
+      cursor: grab;
+      touch-action: none;
+    }
+    .ed-strip {
+      position: relative;
+      height: 100px;
+      margin: 12px 14px 0;
+      cursor: crosshair;
+      touch-action: none;
+      user-select: none;
+    }
+    .ed-filmlane {
+      position: absolute;
+      inset: 0 0 auto;
+      height: 66px;
+      display: flex;
+      overflow: hidden;
+      background: var(--raised);
+      border-radius: 3px;
+    }
+    .ed-filmlane i {
+      flex: 1 1 0;
+      border-right: 1px solid rgba(0, 0, 0, 0.35);
+      position: relative;
+    }
+    .ed-filmlane i span {
+      position: absolute;
+      bottom: 4px;
+      left: 5px;
+      font: 500 10px/1 var(--num);
+      color: rgba(255, 255, 255, 0.45);
+      pointer-events: none;
+    }
+    .ed-soundlane {
+      position: absolute;
+      inset: auto 0 0;
+      height: 32px;
+      overflow: hidden;
+    }
+    .ed-soundlane svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .ed-shade {
+      position: absolute;
+      top: 0; bottom: 0;
+      background: color-mix(in srgb, var(--ground) 74%, transparent);
+      pointer-events: none;
+    }
+    .ed-kept {
+      position: absolute;
+      top: -2px; bottom: -2px;
+      border: 2px solid var(--act);
+      border-width: 2px 0;
+      pointer-events: none;
+    }
+    .ed-kept.off-left {
+      border-left: 0;
+      box-shadow: inset 18px 0 18px -12px rgba(245, 244, 240, 0.35);
+      mask-image: linear-gradient(to right, rgba(0,0,0,0.45), #000 32px);
+    }
+    .ed-kept.off-right {
+      border-right: 0;
+      box-shadow: inset -18px 0 18px -12px rgba(245, 244, 240, 0.35);
+    }
+    .ed-kept.off-left.off-right {
+      mask-image: linear-gradient(to right, rgba(0,0,0,0.45), #000 32px, #000 calc(100% - 32px), rgba(0,0,0,0.45));
+    }
+    .ed-handle {
+      position: absolute;
+      top: -2px; bottom: -2px;
+      width: 14px;
+      background: var(--act);
+      cursor: ew-resize;
+      touch-action: none;
+      z-index: 3;
+    }
+    .ed-handle::after {
+      content: "";
+      position: absolute;
+      left: 6px; top: 50%;
+      width: 2px; height: 24px;
+      margin-top: -12px;
+      border-radius: 1px;
+      background: var(--strip);
+    }
+    .ed-handle.start {
+      margin-left: -14px;
+      border-radius: 7px 0 0 7px;
+    }
+    .ed-handle.end {
+      border-radius: 0 7px 7px 0;
+    }
+    /* Proposed docked off-screen handle pill */
+    .ed-handle.offscreen {
+      width: 22px;
+      background: rgba(245, 244, 240, 0.16);
+      border: 1.5px solid var(--act);
+      backdrop-filter: blur(4px);
+      display: grid;
+      place-items: center;
+      color: var(--act);
+      font: 700 16px/1 var(--sans);
+      transition: background 0.1s;
+    }
+    .ed-handle.offscreen::after { display: none; }
+    .ed-handle.offscreen:hover {
+      background: rgba(245, 244, 240, 0.28);
+    }
+    .ed-handle.offscreen.start {
+      margin-left: -14px;
+      border-radius: 7px 0 0 7px;
+      border-right-style: dashed;
+    }
+    .ed-handle.offscreen.end {
+      margin-left: -8px;
+      border-radius: 0 7px 7px 0;
+      border-left-style: dashed;
+    }
+    .ed-playline {
+      position: absolute;
+      top: 0; bottom: -4px;
+      width: 2px;
+      margin-left: -1px;
+      background: var(--live);
+      pointer-events: none;
+      z-index: 4;
+    }
+    .ed-playline::before {
+      content: "";
+      position: absolute;
+      top: -5px; left: -5px;
+      border: 6px solid transparent;
+      border-top: 7px solid var(--live);
+      border-bottom: 0;
+    }
+    .ed-times {
+      position: relative;
+      height: 22px;
+      margin: 7px 14px 0;
+      font-size: 13px;
+      line-height: 20px;
+      white-space: nowrap;
+    }
+    .ed-times > * { position: absolute; }
+    .ed-times > b { transform: translateX(-50%); font-weight: 600; }
+    .ed-times .start { margin-left: -14px; color: var(--soft); }
+    .ed-times .end { transform: translateX(-100%); margin-left: 14px; color: var(--soft); }
+    .ed-times .off { color: var(--live); font-weight: 600; }
+    .ed-status {
+      margin-top: 14px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: var(--raised);
+      border: 1px solid var(--line);
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .ed-status.bug { border-color: rgba(255, 116, 102, 0.45); background: rgba(255, 116, 102, 0.08); }
+    .ed-status.ok { border-color: rgba(0, 207, 252, 0.35); background: rgba(0, 207, 252, 0.06); }
+    .toast-bar {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 10px 18px;
+      border-radius: 9px;
+      background: var(--act);
+      color: var(--act-ink);
+      font-weight: 600;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+      z-index: 100;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s;
+    }
+    .toast-bar.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <header class="shell-header">
+    <div class="shell-top">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <strong>LumaClip</strong>
+        <span>Feedback Round 1 · Interactive UI Mockups · 2026-12-29</span>
+      </div>
+      <span class="small dim">Exact design tokens · Offline prototype</span>
+    </div>
+    <nav class="shell-tabs" role="tablist" aria-label="Mockup screens">
+      <button class="shell-tab" role="tab" data-tab="r1" aria-selected="true">
+        <span class="badge">R1</span>Storage Cap Copy
+      </button>
+      <button class="shell-tab" role="tab" data-tab="r3" aria-selected="false">
+        <span class="badge">R3</span>Settings Simple ↔ Advanced
+      </button>
+      <button class="shell-tab" role="tab" data-tab="r5" aria-selected="false">
+        <span class="badge">R5</span>RAM Buffer &amp; Safeguards
+      </button>
+      <button class="shell-tab" role="tab" data-tab="r2" aria-selected="false">
+        <span class="badge">R2</span>Editor Trim Handle &amp; Zoom Fix
+      </button>
+    </nav>
+  </header>
+
+  <main class="stage">
+    <!-- ==================== R1 ==================== -->
+    <section id="tab-r1" class="panel active" role="tabpanel">
+      <div class="intro-bar">
+        <div>
+          <h1>R1 · Neutral Storage Cap Copy</h1>
+          <p>
+            Replaces <span class="bad">"89 clips or more"</span> with <strong style="color:var(--ink)">"~89 clips"</strong>
+            so the estimate reads naturally next to a maximum storage limit. Toggle Before / After and change the clip length to inspect live calculations.
+          </p>
+        </div>
+      </div>
+
+      <div class="control-strip">
+        <span class="label">Version</span>
+        <div class="seg" role="group" aria-label="R1 version">
+          <button type="button" data-r1-ver="before" aria-pressed="false">Before (Current)</button>
+          <button type="button" data-r1-ver="after" aria-pressed="true">After (Proposed)</button>
+        </div>
+        <span class="label" style="margin-left:10px">Clip length</span>
+        <div class="seg" role="group" aria-label="Clip length">
+          <button type="button" data-r1-len="30" aria-pressed="false">30 s</button>
+          <button type="button" data-r1-len="60" aria-pressed="false">1 min</button>
+          <button type="button" data-r1-len="120" aria-pressed="true">2 min</button>
+          <button type="button" data-r1-len="300" aria-pressed="false">5 min</button>
+        </div>
+        <span id="r1-ver-pill" class="tag-pill good" style="margin-left:auto">Proposed neutral copy</span>
+      </div>
+
+      <div class="r1-card">
+        <p class="fs-sentence">
+          Put clips in <span class="fs-part" aria-expanded="false">C:\Users\fergo\Videos\LumaClip</span>.
+          <span class="fs-part" id="r1-limit-phrase" aria-expanded="true">Above 50 GB, move the oldest ones without a star to the Recycle Bin</span>.
+        </p>
+        <div class="fs-choices" id="r1-choices"></div>
+      </div>
+    </section>
+
+    <!-- ==================== R3 ==================== -->
+    <section id="tab-r3" class="panel" role="tabpanel">
+      <div class="intro-bar">
+        <div>
+          <h1>R3 · Settings Simple ↔ Advanced Mode</h1>
+          <p>
+            Brings the praised clickable plain-language sentences straight into Settings as <strong>Simple</strong> mode, while keeping the full Discord-like layout as <strong>Advanced</strong>. Both views edit the exact same draft and share the Save footer. Try pressing <kbd>Ctrl+F</kbd> while in Simple mode.
+          </p>
+        </div>
+        <a class="btn small" href="./simple-settings-variations.html">Option A locked in · View all 4 variations →</a>
+      </div>
+
+      <div id="r3-dialog" class="settings-dialog" role="dialog" aria-label="Settings mockup">
+        <div class="set-head">
+          <strong>Settings</strong>
+          <div class="seg" role="group" aria-label="Settings mode">
+            <button type="button" data-r3-mode="simple" aria-pressed="false">Simple</button>
+            <button type="button" data-r3-mode="advanced" aria-pressed="true">Advanced</button>
+          </div>
+          <div class="set-head-right">
+            <button type="button" class="find-trigger" id="r3-find-trigger" title="Switch to Advanced search (Ctrl+F)" hidden>
+              <svg class="i" width="15" height="15" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <span>Find a setting</span>
+              <kbd>Ctrl F</kbd>
+            </button>
+            <label class="search-box" id="r3-search-wrap">
+              <svg class="i" width="16" height="16" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="r3-search" type="search" placeholder="Find a setting, like mic or ram">
+              <kbd>Ctrl F</kbd>
+            </label>
+            <button type="button" class="btn plain square" aria-label="Close" title="Close" onclick="showToast('Close dialog (draft check runs if changed)')">
+              <svg class="i" width="18" height="18" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="set-nav" id="r3-nav">
+          <nav aria-label="Parts of the settings">
+            <button type="button" data-r3-nav="recording" aria-current="true">Recording</button>
+            <button type="button" data-r3-nav="sound">Sound</button>
+            <button type="button" data-r3-nav="keys">Keys</button>
+            <button type="button" data-r3-nav="sharing">Sharing</button>
+            <button type="button" data-r3-nav="storage">Storage</button>
+            <button type="button" data-r3-nav="privacy">Privacy</button>
+            <button type="button" data-r3-nav="rare">Rarely needed</button>
+          </nav>
+          <p class="small dim" style="padding:12px">LumaClip 1.2.0<br>Mockup preview</p>
+        </div>
+
+        <div class="set-column" id="r3-body"></div>
+
+        <footer>
+          <div class="grow" id="r3-foot-msg"></div>
+          <button type="button" class="btn" id="r3-cancel">Cancel</button>
+          <button type="button" class="btn main" id="r3-save" disabled>Save</button>
+        </footer>
+      </div>
+    </section>
+
+    <!-- ==================== R5 ==================== -->
+    <section id="tab-r5" class="panel" role="tabpanel">
+      <div class="intro-bar">
+        <div>
+          <h1>R5 · RAM Replay Buffer &amp; 3-Layer Safeguards</h1>
+          <p>
+            Promotes <em>Where the replay waits</em> from <em>Rarely needed</em> into <strong>Recording</strong>, limits RAM mode to <strong>30 s / 1 min / 2 min</strong>, displays real installed RAM headroom, and enforces both UI warnings/guards and daemon runtime ceilings.
+          </p>
+        </div>
+      </div>
+
+      <div class="control-strip">
+        <span class="label">Simulated PC</span>
+        <div class="preset-pills" id="r5-pcs">
+          <button type="button" class="preset-pill active" data-ram="64">64 GB RAM · RTX 4090</button>
+          <button type="button" class="preset-pill" data-ram="16">16 GB RAM · RTX 4070</button>
+          <button type="button" class="preset-pill" data-ram="8">8 GB RAM · RTX 3060</button>
+        </div>
+        <span class="label" style="margin-left:auto">Test scenarios</span>
+        <div class="preset-pills">
+          <button type="button" class="preset-pill" id="r5-sc-stepdown">5 min Disk → RAM</button>
+          <button type="button" class="preset-pill" id="r5-sc-heavy">4K120 Max HEVC on 16 GB</button>
+          <button type="button" class="preset-pill" id="r5-sc-8gb">8 GB PC warning</button>
+        </div>
+      </div>
+
+      <div class="r5-card">
+        <div class="r5-meter-wrap" id="r5-meter"></div>
+        <div id="r5-rows" style="padding: 8px 16px 14px"></div>
+        <div class="r5-daemon-box" id="r5-daemon"></div>
+      </div>
+    </section>
+
+    <!-- ==================== R2 ==================== -->
+    <section id="tab-r2" class="panel" role="tabpanel">
+      <div class="intro-bar">
+        <div>
+          <h1>R2 · Editor Start/End Trim Handle &amp; Zoom Fix</h1>
+          <p>
+            Use the <strong>mouse wheel</strong> over the timeline strip below (or the zoom buttons). In <strong>Before</strong> mode, zooming pushes the Start handle off-screen so it unmounts and left-edge drags move the playhead instead. In <strong>After</strong> mode, a docked pill keeps it accessible and <strong>Reset zoom</strong> / <strong>All</strong> always recover cleanly.
+          </p>
+        </div>
+      </div>
+
+      <div class="control-strip">
+        <span class="label">Behavior</span>
+        <div class="seg" role="group" aria-label="R2 mode">
+          <button type="button" data-r2-mode="before" aria-pressed="false">Before (Current Bug)</button>
+          <button type="button" data-r2-mode="after" aria-pressed="true">After (Proposed Fix)</button>
+        </div>
+        <span class="label" style="margin-left:8px">Zoom</span>
+        <button type="button" class="btn small" id="r2-zoom-in">+ Zoom in</button>
+        <button type="button" class="btn small" id="r2-zoom-out">− Zoom out</button>
+        <button type="button" class="btn small" id="r2-zoom-repro">Repro scroll past start</button>
+        <span class="small dim" style="margin-left:auto">Scroll wheel to zoom · Shift+Wheel to pan</span>
+      </div>
+
+      <div class="ed-mock">
+        <div class="ed-preview">
+          <div class="tc" id="r2-tc">0:00.0</div>
+          <div class="sub" id="r2-preview-sub">Kept 0:00.0 – 2:00.0 · Drag handles or scroll the strip below</div>
+        </div>
+
+        <div class="ed-tools">
+          <button type="button" class="ed-play" id="r2-play" aria-label="Play">
+            <svg class="i solid" width="16" height="16" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+          </button>
+          <div class="ed-time num">
+            <span id="r2-played">0:00.0</span> <span class="dim">/ <span id="r2-total">2:00.0</span></span>
+          </div>
+          <div class="ed-keep">
+            <span class="soft small">Keep last</span>
+            <div class="seg" role="group" aria-label="Keep last">
+              <button type="button" data-r2-last="15" aria-pressed="false">15 s</button>
+              <button type="button" data-r2-last="30" aria-pressed="false">30 s</button>
+              <button type="button" data-r2-last="60" aria-pressed="false">1 min</button>
+              <button type="button" data-r2-last="all" aria-pressed="true">All</button>
+            </div>
+          </div>
+          <span class="grow"></span>
+          <button type="button" class="btn plain small" id="r2-undo" disabled>Undo</button>
+        </div>
+
+        <div class="ed-whole num">
+          <span>0:00</span>
+          <div class="ed-bar" id="r2-bar" title="Double-click to reset zoom">
+            <i id="r2-bar-kept"></i>
+            <div class="ed-window-u" id="r2-bar-win" hidden></div>
+            <b id="r2-bar-play"></b>
+          </div>
+          <span>2:00</span>
+          <button type="button" class="btn small" id="r2-reset-zoom" hidden>Reset zoom</button>
+        </div>
+
+        <div class="ed-strip" id="r2-strip">
+          <div class="ed-filmlane" id="r2-film"></div>
+          <div class="ed-soundlane" id="r2-sound"></div>
+          <div class="ed-shade" id="r2-shade-l"></div>
+          <div class="ed-shade" id="r2-shade-r"></div>
+          <div class="ed-kept" id="r2-kept"></div>
+          <div id="r2-handles"></div>
+          <div class="ed-playline" id="r2-playline"></div>
+        </div>
+
+        <div class="ed-times num" id="r2-times">
+          <span class="start" id="r2-t-start">0:00.0</span>
+          <b id="r2-t-kept">Kept 2:00.0</b>
+          <span class="end" id="r2-t-end">2:00.0</span>
+        </div>
+
+        <div class="ed-status ok" id="r2-status">
+          <span id="r2-status-text">Showing full clip (0:00.0 – 2:00.0). Scroll the mouse wheel over the strip to zoom in.</span>
+          <span class="num soft" id="r2-view-readout">View: 0:00.0 – 2:00.0 (1.0x)</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast-bar" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    "use strict";
+
+    // ==================== Shared Utilities ====================
+    const QUALITY_LIMITS_MBPS = {
+      compact:  [[8, 12],  [14, 21],  [22, 33]],
+      balanced: [[12, 18], [20, 30],  [32, 48]],
+      archival: [[22, 33], [35, 52],  [55, 82]],
+      maximum:  [[45, 65], [70, 100], [100, 140]],
+      custom:   [[200, 200], [200, 200], [200, 200]],
+    };
+    const QUALITY_NAMES = {
+      compact: "Small files",
+      balanced: "Balanced",
+      archival: "High",
+      maximum: "Highest",
+      custom: "Custom 200 Mbps",
+    };
+    const QUALITY_SENTENCE = {
+      compact: "small files",
+      balanced: "balanced quality",
+      archival: "high quality",
+      maximum: "the highest quality",
+      custom: "my own numbers for quality",
+    };
+    const SIZE_NAMES = { native: "Same as the game", p1080: "1080p", p1440: "1440p", p2160: "2160p" };
+    const SIZE_SENTENCE = { native: "the game's own size", p1080: "1080p", p1440: "1440p", p2160: "2160p" };
+    const DISK_LENGTHS = [30, 60, 120, 300, 600, 1200];
+    const RAM_LENGTHS = [30, 60, 120];
+    const RAM_WARN_SHARE = 0.15;
+    const RAM_MAX_SHARE = 0.25;
+    const MIN_RECOMMENDED_RAM_GB = 16;
+
+    function lengthName(secs) {
+      const w = Math.round(secs);
+      const m = Math.floor(w / 60);
+      const s = w % 60;
+      const parts = [];
+      if (m > 0) parts.push(`${m} minute${m === 1 ? "" : "s"}`);
+      if (s > 0) parts.push(`${s} second${s === 1 ? "" : "s"}`);
+      return parts.join(" ");
+    }
+
+    function lastName(secs) {
+      return `the last ${lengthName(secs).replace(/^1 (?=minute$)/, "")}`;
+    }
+
+    function roughSize(bytes) {
+      const mb = bytes / (1024 * 1024);
+      if (mb < 999.5) return `${bytes > 0 ? Math.max(1, Math.round(mb)) : 0} MB`;
+      const gb = mb / 1024;
+      return `${gb < 9.95 ? gb.toFixed(1).replace(/\.0$/, "") : Math.round(gb).toLocaleString("en")} GB`;
+    }
+
+    function bitrateLimitMbps(cfg) {
+      const h = cfg.resolution === "p1080" ? 1080 : cfg.resolution === "p1440" ? 1440 : 2160;
+      const row = h >= 2000 ? 2 : h >= 1350 ? 1 : 0;
+      const col = cfg.fps >= 100 ? 1 : 0;
+      const base = (QUALITY_LIMITS_MBPS[cfg.quality] || QUALITY_LIMITS_MBPS.balanced)[row][col];
+      const mult = cfg.codec === "hevc" ? 1.3 : 1.0;
+      return Math.round(base * mult);
+    }
+
+    function ramMaxBytes(cfg, secs = cfg.secs) {
+      const videoMbps = bitrateLimitMbps(cfg);
+      const audioMbps = (cfg.tracks * 192) / 1000;
+      return ((videoMbps + audioMbps) * 1_000_000 * (secs + 4)) / 8;
+    }
+
+    function ramTypBytes(cfg, secs = cfg.secs) {
+      const videoMbps = bitrateLimitMbps(cfg) * 0.6;
+      const audioMbps = (cfg.tracks * 192) / 1000;
+      return ((videoMbps + audioMbps) * 1_000_000 * (secs + 4)) / 8;
+    }
+
+    function fineClock(ms) {
+      const t = Math.max(0, Math.round(ms / 100));
+      const tenths = t % 10;
+      const totalSecs = Math.floor(t / 10);
+      const s = totalSecs % 60;
+      const m = Math.floor(totalSecs / 60);
+      return `${m}:${String(s).padStart(2, "0")}.${tenths}`;
+    }
+
+    function shortClock(ms) {
+      const totalSecs = Math.max(0, Math.round(ms / 1000));
+      const m = Math.floor(totalSecs / 60);
+      const s = totalSecs % 60;
+      return `${m}:${String(s).padStart(2, "0")}`;
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    function esc(str) {
+      return String(str).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    // ==================== Tabs & Hash Routing ====================
+    function activateTab(id) {
+      const valid = ["r1", "r3", "r5", "r2"].includes(id) ? id : "r1";
+      document.querySelectorAll(".shell-tab").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === valid)));
+      document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${valid}`));
+      if (valid === "r2") renderR2();
+      try {
+        if (typeof location !== "undefined" && location.hash !== `#${valid}`) {
+          history.replaceState(null, "", `#${valid}`);
+        }
+      } catch {}
+    }
+    document.querySelectorAll(".shell-tab").forEach((b) => b.addEventListener("click", () => activateTab(b.dataset.tab)));
+    window.addEventListener("hashchange", () => activateTab(location.hash.slice(1)));
+
+    // ==================== R1: Storage Cap Copy ====================
+    const r1State = { version: "after", secs: 120, gb: 50 };
+    const R1_TIERS = [25, 50, 100, 200, 500];
+
+    function renderR1() {
+      const phrase = document.getElementById("r1-limit-phrase");
+      phrase.textContent = r1State.gb > 0
+        ? `Above ${r1State.gb.toLocaleString("en")} GB, move the oldest ones without a star to the Recycle Bin`
+        : "Let them take as much room as they need";
+
+      const pill = document.getElementById("r1-ver-pill");
+      pill.className = r1State.version === "after" ? "tag-pill good" : "tag-pill bad";
+      pill.textContent = r1State.version === "after" ? "Proposed neutral copy (~89 clips)" : "Current copy (89 clips or more)";
+
+      // Matches default screenshot math: 20 Mbps * secs / 8 = 300,000,000 bytes for 2 min
+      const clipBytes = (20 * 1_000_000 * r1State.secs) / 8;
+      const box = document.getElementById("r1-choices");
+      let html = `<div role="group" aria-label="Room for clips">`;
+      for (const gb of R1_TIERS) {
+        const count = Math.floor((gb * 1024 ** 3) / clipBytes).toLocaleString("en");
+        const worth = r1State.version === "after" ? `~${count} clips` : `${count} clips or more`;
+        html += `<button type="button" class="fs-line" data-r1-gb="${gb}" aria-pressed="${r1State.gb === gb}">
+          <span>${gb.toLocaleString("en")} GB</span>
+          <span class="num">${worth}</span>
+        </button>`;
+      }
+      html += `<button type="button" class="fs-line" data-r1-gb="0" aria-pressed="${r1State.gb === 0}">
+        <span>No limit</span><span class="num">until the drive is full</span>
+      </button></div>`;
+      const noteLen = lengthName(r1State.secs);
+      html += r1State.version === "after"
+        ? `<p class="small soft">Estimated for ${noteLen.replace(/^(\d+) (minute|second)s?$/, "$1-$2")} clips (calm scenes fit more). A clip with a star is never touched and does not count.</p>`
+        : `<p class="small soft">Counted with clips of ${noteLen}. A clip with a star is never touched and does not count.</p>`;
+      box.innerHTML = html;
+
+      box.querySelectorAll("[data-r1-gb]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          r1State.gb = Number(btn.dataset.r1Gb);
+          renderR1();
+        });
+      });
+    }
+
+    document.querySelectorAll("[data-r1-ver]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        r1State.version = btn.dataset.r1Ver;
+        document.querySelectorAll("[data-r1-ver]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+        renderR1();
+      });
+    });
+    document.querySelectorAll("[data-r1-len]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        r1State.secs = Number(btn.dataset.r1Len);
+        document.querySelectorAll("[data-r1-len]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+        renderR1();
+      });
+    });
+
+    // ==================== R3: Settings Simple ↔ Advanced ====================
+    const R3_DEFAULT = {
+      secs: 120,
+      prevDiskSecs: 120,
+      storage_mode: "disk_circular",
+      resolution: "native",
+      fps: 60,
+      quality: "balanced",
+      codec: "av1",
+      tracks: 3,
+      game_sound: true,
+      voice_sound: true,
+      mic_sound: true,
+      other_sound: false,
+      clips_dir: "C:\\Users\\fergo\\Videos\\LumaClip",
+      limit_gb: 50,
+      desktop: false,
+      private_guard: true,
+      autostart: true,
+      save_sound: true,
+      save_toast: true,
+    };
+    const r3State = {
+      mode: "advanced",
+      nav: "recording",
+      query: "",
+      openPart: null,
+      rareOpen: false,
+      saved: { ...R3_DEFAULT },
+      draft: { ...R3_DEFAULT },
+      totalRamGb: 64,
+    };
+
+    const R3_FIELDS = [
+      ["secs", "Keep ready"],
+      ["storage_mode", "Where the replay waits"],
+      ["resolution", "Picture size"],
+      ["fps", "Frames per second"],
+      ["quality", "Quality"],
+      ["game_sound", "Record the game"],
+      ["voice_sound", "Record voice chat"],
+      ["mic_sound", "Record my microphone"],
+      ["other_sound", "Record music and browser"],
+      ["limit_gb", "Use at most"],
+      ["desktop", "Record the desktop too"],
+      ["private_guard", "Keep private windows out of clips"],
+      ["autostart", "Start with Windows"],
+      ["save_sound", "Sounds"],
+      ["save_toast", "Show a notice"],
+    ];
+
+    const R3_ICONS = {
+      replay: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>`,
+      sound: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>`,
+      storage: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+      privacy: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 8-7 9-4-1-7-4.5-7-9V6z"/></svg>`,
+      app: `<svg class="i" width="15" height="15" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>`,
+    };
+
+    const R3_PART_KEYS = {
+      length: ["secs"],
+      place: ["storage_mode"],
+      size: ["resolution"],
+      fps: ["fps"],
+      quality: ["quality"],
+      sound: ["game_sound", "voice_sound", "mic_sound", "other_sound"],
+      folder: ["clips_dir"],
+      limit: ["limit_gb"],
+      desktop: ["desktop"],
+      private: ["private_guard"],
+      autostart: ["autostart"],
+      tell: ["save_sound", "save_toast"],
+    };
+
+    function r3IsPartChanged(partId) {
+      return (R3_PART_KEYS[partId] || []).some((k) => r3State.draft[k] !== r3State.saved[k]);
+    }
+
+    function r3ChangedNames() {
+      return R3_FIELDS.filter(([k]) => r3State.draft[k] !== r3State.saved[k]).map(([, label]) => label);
+    }
+
+    function r3SetMode(mode, focusSearch = false) {
+      r3State.mode = mode;
+      if (mode === "simple") r3State.query = "";
+      document.querySelectorAll("[data-r3-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.r3Mode === mode)));
+      document.getElementById("r3-dialog").classList.toggle("simple-mode", mode === "simple");
+      document.getElementById("r3-nav").hidden = mode === "simple";
+      document.getElementById("r3-search-wrap").hidden = mode === "simple";
+      document.getElementById("r3-find-trigger").hidden = mode !== "simple";
+      renderR3();
+      if (focusSearch) {
+        const s = document.getElementById("r3-search");
+        s.focus();
+        s.select();
+      }
+    }
+
+    function r3RenderSimple(body) {
+      const d = r3State.draft;
+      const tracks = [
+        d.game_sound && "the game",
+        d.voice_sound && "voice chat",
+        d.mic_sound && "my microphone",
+        d.other_sound && "all other sound",
+      ].filter(Boolean);
+      const listJoin = (arr) => arr.length < 2 ? (arr[0] || "") : `${arr.slice(0, -1).join(", ")} and ${arr.at(-1)}`;
+      const soundText = tracks.length === 0 ? "no sound" : tracks.length === 1 ? `${tracks[0]} only` : `${listJoin(tracks)}, each on its own track`;
+      const tellParts = [d.save_sound && "play a sound", d.save_toast && "show a notice"].filter(Boolean);
+      const tellText = `${listJoin(tellParts) || "say nothing"} when a clip is safe`;
+      const clipBytes = (bitrateLimitMbps(d) * 1_000_000 * d.secs) / 8;
+      const clipCountStr = (gb) => Math.floor((gb * 1024 ** 3) / clipBytes).toLocaleString("en");
+
+      const chip = (id, text) => {
+        const active = r3State.openPart === id;
+        const mod = r3IsPartChanged(id) ? `<span class="mod-dot" aria-label="Changed"></span>` : "";
+        return `<button type="button" class="chip" data-part="${id}" aria-expanded="${active}">${mod}${esc(text)}</button>`;
+      };
+      const folderChip = `<button type="button" class="chip" data-r3-folder="1" title="${esc(d.clips_dir)}">LumaClip folder</button>`;
+
+      const rows = [
+        {
+          icon: R3_ICONS.replay,
+          label: "Replay",
+          parts: ["length", "place", "size", "fps", "quality"],
+          html: `Keep ${chip("length", lastName(d.secs))} ${chip("place", d.storage_mode === "ram_only" ? "in memory" : "on the disk")}, at ${chip("size", SIZE_SENTENCE[d.resolution])}, ${chip("fps", `${d.fps} fps`)} and ${chip("quality", QUALITY_SENTENCE[d.quality])}.`,
+          meta: d.storage_mode === "ram_only"
+            ? `Up to ${roughSize(ramMaxBytes(d))} of ${r3State.totalRamGb} GB memory · typically ~${roughSize(ramTypBytes(d))}`
+            : `Fixed file on disk · minimal RAM`,
+        },
+        {
+          icon: R3_ICONS.sound,
+          label: "Sound",
+          parts: ["sound"],
+          html: `Record ${tracks.length ? "the sound of " : ""}${chip("sound", soundText)}.`,
+        },
+        {
+          icon: R3_ICONS.storage,
+          label: "Storage",
+          parts: ["limit"],
+          html: `Put clips in ${folderChip}. ${chip("limit", d.limit_gb > 0 ? `Above ${d.limit_gb} GB → Recycle Bin (~${clipCountStr(d.limit_gb)} clips)` : "No storage limit")}.`,
+        },
+        {
+          icon: R3_ICONS.privacy,
+          label: "Privacy",
+          parts: ["desktop", "private"],
+          html: `Record ${chip("desktop", d.desktop ? "games and desktop" : "games only")}, and ${chip("private", d.private_guard ? "keep private windows out" : "treat private windows like others")}.`,
+        },
+        {
+          icon: R3_ICONS.app,
+          label: "App",
+          parts: ["autostart", "tell"],
+          html: `Start ${chip("autostart", d.autostart ? "with Windows" : "only when I open it")}, and ${chip("tell", tellText)}.`,
+        },
+      ];
+
+      let html = `<div class="var-a-wrap">`;
+      for (const r of rows) {
+        const showDrawer = r.parts.includes(r3State.openPart);
+        html += `<div class="var-a-row">
+          <div class="var-a-rail">${r.icon}<span>${r.label}</span></div>
+          <div>
+            <p class="var-a-sentence">${r.html}</p>
+            ${r.meta ? `<p class="var-a-meta num">${esc(r.meta)}</p>` : ""}
+            ${showDrawer ? `<div class="var-a-drawer">${r3DrawerHtml(r3State.openPart, clipBytes)}</div>` : ""}
+          </div>
+        </div>`;
+      }
+      html += `<div class="var-a-foot">
+        <span>Want to test your mic and save a sample clip?</span>
+        <button type="button" class="link small" id="r3-run-test">Run setup test</button>
+      </div></div>`;
+      body.innerHTML = html;
+
+      body.querySelectorAll("[data-part]").forEach((el) => {
+        el.addEventListener("click", () => {
+          r3State.openPart = r3State.openPart === el.dataset.part ? null : el.dataset.part;
+          renderR3();
+        });
+      });
+      body.querySelectorAll("[data-r3-folder]").forEach((el) => {
+        el.addEventListener("click", () => showToast("Opens Windows folder picker"));
+      });
+      body.querySelectorAll("[data-r3-set]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const [key, valRaw] = [btn.dataset.r3Key, btn.dataset.r3Set];
+          const val = valRaw === "true" ? true : valRaw === "false" ? false : isNaN(Number(valRaw)) ? valRaw : Number(valRaw);
+          r3Apply(key, val);
+        });
+      });
+      body.querySelector("#r3-run-test")?.addEventListener("click", () => showToast("Opens FirstStart setup test (asks first if unsaved changes exist)"));
+    }
+
+    function r3DrawerHtml(partId, clipBytes) {
+      const d = r3State.draft;
+      const line = (key, val, label, worth = "") =>
+        `<button type="button" class="fs-line" data-r3-key="${key}" data-r3-set="${val}" aria-pressed="${d[key] === val}">
+          <span class="cut">${esc(label)}</span>${worth ? `<span class="num">${esc(worth)}</span>` : ""}
+        </button>`;
+      const sw = (key, label) =>
+        `<div class="fs-line"><span>${esc(label)}</span><button type="button" class="switch" role="switch" aria-checked="${d[key]}" data-r3-key="${key}" data-r3-set="${!d[key]}" aria-label="${esc(label)}"></button></div>`;
+
+      if (partId === "length") {
+        const list = d.storage_mode === "ram_only" ? RAM_LENGTHS : DISK_LENGTHS;
+        const rows = list.map((s) => line("secs", s, lengthName(s), roughSize(ramMaxBytes(d, s)))).join("");
+        const note = d.storage_mode === "ram_only"
+          ? "In memory offers 30 s, 1 min, or 2 min so games always have plenty of RAM."
+          : "Longer is safe: you choose later how much of the clip to send.";
+        return `<div class="choice-list">${rows}</div><p class="choice-note">${note}</p>`;
+      }
+      if (partId === "place") {
+        return `<div class="choice-list">${
+          line("storage_mode", "disk_circular", "On the disk", "Up to 20 min") +
+          line("storage_mode", "ram_only", "In memory", `Up to ${roughSize(ramMaxBytes(d, Math.min(d.secs, 120)))} of ${r3State.totalRamGb} GB`)
+        }</div><p class="choice-note">In memory avoids continuous SSD writes until you save a clip, and keeps up to 2 minutes.</p>`;
+      }
+      if (partId === "size") return `<div class="choice-list">${Object.entries(SIZE_NAMES).map(([v, n]) => line("resolution", v, n)).join("")}</div><p class="choice-note">The game's own size costs the least, because nothing is scaled.</p>`;
+      if (partId === "fps") return `<div class="choice-list">${[60, 120].map((f) => line("fps", f, `${f} fps`)).join("")}</div><p class="choice-note">More than 60 is for slow motion. Discord and most sites show 60.</p>`;
+      if (partId === "quality") return `<div class="choice-list">${["compact", "balanced", "archival", "maximum"].map((q) => line("quality", q, QUALITY_NAMES[q])).join("")}</div><p class="choice-note">Max bitrate at ${SIZE_SENTENCE[d.resolution]} and ${d.fps} fps is ${bitrateLimitMbps(d)} Mbps. Calm scenes use less.</p>`;
+      if (partId === "sound") return `<div class="choice-list">${sw("game_sound", "The game") + sw("voice_sound", "Voice chat (Discord, TeamSpeak)") + sw("mic_sound", "My microphone") + sw("other_sound", "All other sound (music, browser)")}</div><p class="choice-note">Each track can still be muted clip by clip in the editor.</p>`;
+      if (partId === "limit") {
+        return `<div class="choice-list">${
+          [25, 50, 100, 200, 500].map((gb) => line("limit_gb", gb, `${gb} GB`, `~${Math.floor((gb * 1024 ** 3) / clipBytes).toLocaleString("en")} clips`)).join("") +
+          line("limit_gb", 0, "No limit", "until drive is full")
+        }</div><p class="choice-note">Estimated for ${lengthName(d.secs)} clips (calm scenes fit more). Starred clips never count.</p>`;
+      }
+      if (partId === "desktop") return `<div class="choice-list">${line("desktop", false, "Games only") + line("desktop", true, "Games, and the desktop when no game runs")}</div>`;
+      if (partId === "private") return `<div class="choice-list">${line("private_guard", true, "Keep them out of my clips") + line("private_guard", false, "Treat them like all others")}</div><p class="choice-note">Blocks password managers and private browser windows.</p>`;
+      if (partId === "autostart") return `<div class="choice-list">${line("autostart", true, "With Windows", "quietly, in the tray") + line("autostart", false, "Only when I open it")}</div>`;
+      if (partId === "tell") return `<div class="choice-list">${sw("save_sound", "A sound when a clip is safe") + sw("save_toast", "A notice from Windows")}</div>`;
+      return "";
+    }
+
+    function r3Apply(key, val) {
+      const d = r3State.draft;
+      if (key === "storage_mode" && val === "ram_only" && d.storage_mode !== "ram_only") {
+        d.prevDiskSecs = d.secs;
+        if (d.secs > 120) {
+          d.secs = 120;
+          showToast("In memory keeps up to 2 minutes (changed from " + lengthName(d.prevDiskSecs) + ")");
+        }
+      } else if (key === "storage_mode" && val === "disk_circular" && d.storage_mode === "ram_only") {
+        d.secs = d.prevDiskSecs;
+      } else if (key === "secs" && d.storage_mode === "disk_circular") {
+        d.prevDiskSecs = val;
+      }
+      d[key] = val;
+      renderR3();
+    }
+
+    function r3Highlight(text, q) {
+      if (!q) return esc(text);
+      const safe = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return esc(text).replace(new RegExp(`(${safe})`, "gi"), "<mark>$1</mark>");
+    }
+
+    function r3RenderAdvanced(body) {
+      const d = r3State.draft;
+      const q = r3State.query.trim().toLowerCase();
+      const rows = [
+        {
+          part: "recording", name: "Keep ready", words: "duration length buffer replay minutes seconds",
+          note: d.storage_mode === "ram_only" ? "In memory keeps up to 2 minutes" : "How far back Alt+F10 reaches",
+          changed: d.secs !== r3State.saved.secs,
+          control: `<select class="set-select" data-r3-sel="secs">${(d.storage_mode === "ram_only" ? RAM_LENGTHS : DISK_LENGTHS).map((s) => `<option value="${s}" ${d.secs === s ? "selected" : ""}>${lengthName(s)}</option>`).join("")}</select>`,
+        },
+        {
+          part: "recording", name: "Where the replay waits", words: "ram memory disk ssd wear ring buffer",
+          note: d.storage_mode === "ram_only"
+            ? `Takes up to ${roughSize(ramMaxBytes(d))} of your ${r3State.totalRamGb} GB memory (typically ~${roughSize(ramTypBytes(d))})`
+            : "In a fixed-size file on the disk; memory holds only the last few seconds",
+          changed: d.storage_mode !== r3State.saved.storage_mode,
+          control: `<select class="set-select" data-r3-sel="storage_mode"><option value="disk_circular" ${d.storage_mode === "disk_circular" ? "selected" : ""}>On the disk</option><option value="ram_only" ${d.storage_mode === "ram_only" ? "selected" : ""}>In memory</option></select>`,
+        },
+        {
+          part: "recording", name: "Picture size", words: "resolution 4k 1440p 1080p native",
+          note: "The game's own size costs the least, because nothing is scaled",
+          changed: d.resolution !== r3State.saved.resolution,
+          control: `<select class="set-select" data-r3-sel="resolution">${Object.entries(SIZE_NAMES).map(([v, n]) => `<option value="${v}" ${d.resolution === v ? "selected" : ""}>${n}</option>`).join("")}</select>`,
+        },
+        {
+          part: "recording", name: "Frames per second", words: "fps 60 120 framerate",
+          note: "More than 60 is for slow motion",
+          changed: d.fps !== r3State.saved.fps,
+          control: `<select class="set-select" data-r3-sel="fps"><option value="60" ${d.fps === 60 ? "selected" : ""}>60</option><option value="120" ${d.fps === 120 ? "selected" : ""}>120</option></select>`,
+        },
+        {
+          part: "recording", name: "Quality", words: "bitrate cq sharp balanced compact high",
+          note: "How sharp the recording is, and how much room it takes",
+          changed: d.quality !== r3State.saved.quality,
+          control: `<select class="set-select" data-r3-sel="quality">${["compact", "balanced", "archival", "maximum"].map((v) => `<option value="${v}" ${d.quality === v ? "selected" : ""}>${QUALITY_NAMES[v]}</option>`).join("")}</select>`,
+        },
+        {
+          part: "sound", name: "Record the game", words: "audio game track",
+          note: "Main game audio track",
+          changed: d.game_sound !== r3State.saved.game_sound,
+          control: `<button type="button" class="switch" role="switch" aria-checked="${d.game_sound}" data-r3-tog="game_sound"></button>`,
+        },
+        {
+          part: "sound", name: "Record voice chat", words: "audio discord teamspeak friends",
+          note: "On a track of its own (Discord, TeamSpeak)",
+          changed: d.voice_sound !== r3State.saved.voice_sound,
+          control: `<button type="button" class="switch" role="switch" aria-checked="${d.voice_sound}" data-r3-tog="voice_sound"></button>`,
+        },
+        {
+          part: "sound", name: "Record my microphone", words: "audio mic voice",
+          note: "On a track of its own",
+          changed: d.mic_sound !== r3State.saved.mic_sound,
+          control: `<button type="button" class="switch" role="switch" aria-checked="${d.mic_sound}" data-r3-tog="mic_sound"></button>`,
+        },
+        {
+          part: "storage", name: "Use at most", words: "storage cap gb room delete clean",
+          note: d.limit_gb > 0 ? `Above ${d.limit_gb} GB, the oldest unstarred clips go to the Recycle Bin` : "Nothing is deleted by itself",
+          changed: d.limit_gb !== r3State.saved.limit_gb,
+          control: `<select class="set-select" data-r3-sel="limit_gb">${[25, 50, 100, 200, 500, 0].map((g) => `<option value="${g}" ${d.limit_gb === g ? "selected" : ""}>${g === 0 ? "No limit" : `${g} GB`}</option>`).join("")}</select>`,
+        },
+        {
+          part: "privacy", name: "Keep private windows out of clips", words: "privacy incognito bank password",
+          note: "Blocks password managers and private browser windows",
+          changed: d.private_guard !== r3State.saved.private_guard,
+          control: `<button type="button" class="switch" role="switch" aria-checked="${d.private_guard}" data-r3-tog="private_guard"></button>`,
+        },
+        {
+          part: "rare", name: "Show the first start again", words: "setup wizard onboarding test clip",
+          note: "With the test that saves a clip",
+          changed: false,
+          control: `<button type="button" class="btn small" onclick="showToast('Opens FirstStart setup screen')">Show it</button>`,
+        },
+      ];
+
+      const visible = q ? rows.filter((r) => (r.name + " " + r.note + " " + r.words).toLowerCase().includes(q)) : rows;
+      let html = "";
+      if (!q) {
+        html += `<p class="set-summary">LumaClip keeps <b>${esc(lastName(d.secs))}</b> of your game <b>${d.storage_mode === "ram_only" ? "in memory" : "on the disk"}</b>, at <b>${esc(SIZE_SENTENCE[d.resolution])}</b>, and puts clips in <b>${esc(d.clips_dir)}</b>.</p>`;
+      }
+      if (visible.length === 0) {
+        html += `<p class="soft" style="padding:26px 12px">Nothing is called "${esc(r3State.query)}". <button type="button" class="link" id="r3-clear-q">Show all settings</button></p>`;
+      } else {
+        const partTitles = { recording: "Recording", sound: "Sound", storage: "Storage", privacy: "Privacy", rare: "Rarely needed" };
+        for (const pid of ["recording", "sound", "storage", "privacy", "rare"]) {
+          const group = visible.filter((r) => r.part === pid);
+          if (group.length === 0) continue;
+          const hiddenRare = pid === "rare" && !q && !r3State.rareOpen;
+          html += `<div class="set-section-head" id="r3-sec-${pid}">
+            <h2>${partTitles[pid]}</h2>
+            ${pid === "rare" && !q ? `<button type="button" class="link small" id="r3-toggle-rare">${r3State.rareOpen ? "Hide" : "Show"}</button>` : ""}
+          </div>`;
+          if (hiddenRare) continue;
+          for (const r of group) {
+            html += `<div class="set-row ${r.changed ? "changed" : ""}">
+              <div class="set-text">
+                <h3>${r3Highlight(r.name, q)}</h3>
+                <p>${r3Highlight(r.note, q)}</p>
+              </div>
+              ${r.changed ? `<span class="tag-pill good" style="font-size:11px">Changed</span>` : ""}
+              <div class="set-control">${r.control}</div>
+            </div>`;
+          }
+        }
+      }
+      body.innerHTML = html;
+
+      body.querySelectorAll("[data-r3-sel]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const raw = sel.value;
+          const val = isNaN(Number(raw)) ? raw : Number(raw);
+          r3Apply(sel.dataset.r3Sel, val);
+        });
+      });
+      body.querySelectorAll("[data-r3-tog]").forEach((btn) => {
+        btn.addEventListener("click", () => r3Apply(btn.dataset.r3Tog, !r3State.draft[btn.dataset.r3Tog]));
+      });
+      body.querySelector("#r3-toggle-rare")?.addEventListener("click", () => {
+        r3State.rareOpen = !r3State.rareOpen;
+        renderR3();
+      });
+      body.querySelector("#r3-clear-q")?.addEventListener("click", () => {
+        r3State.query = "";
+        document.getElementById("r3-search").value = "";
+        renderR3();
+      });
+    }
+
+    function renderR3() {
+      const body = document.getElementById("r3-body");
+      if (r3State.mode === "simple") r3RenderSimple(body);
+      else r3RenderAdvanced(body);
+
+      const changed = r3ChangedNames();
+      const footMsg = document.getElementById("r3-foot-msg");
+      const saveBtn = document.getElementById("r3-save");
+      if (changed.length === 0) {
+        footMsg.innerHTML = `<span class="small dim">No unsaved changes · Mode preference persists in localStorage</span>`;
+        saveBtn.disabled = true;
+      } else {
+        const shown = changed.length > 3 ? `${changed.slice(0, 2).join(", ")} and ${changed.length - 2} more` : changed.join(", ");
+        footMsg.innerHTML = `<span>${changed.length} change${changed.length === 1 ? "" : "s"}: ${esc(shown)}</span>`;
+        saveBtn.disabled = false;
+      }
+      document.querySelectorAll("[data-r3-nav]").forEach((b) => b.setAttribute("aria-current", String(b.dataset.r3Nav === r3State.nav)));
+    }
+
+    document.querySelectorAll("[data-r3-mode]").forEach((b) => b.addEventListener("click", () => r3SetMode(b.dataset.r3Mode)));
+    document.getElementById("r3-find-trigger").addEventListener("click", () => r3SetMode("advanced", true));
+    document.getElementById("r3-search").addEventListener("input", (e) => {
+      r3State.query = e.target.value;
+      renderR3();
+    });
+    document.querySelectorAll("[data-r3-nav]").forEach((b) => {
+      b.addEventListener("click", () => {
+        r3State.nav = b.dataset.r3Nav;
+        if (b.dataset.r3Nav === "rare") r3State.rareOpen = true;
+        renderR3();
+        document.getElementById(`r3-sec-${b.dataset.r3Nav}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    });
+    document.getElementById("r3-save").addEventListener("click", () => {
+      r3State.saved = { ...r3State.draft };
+      showToast("Settings saved");
+      renderR3();
+    });
+    document.getElementById("r3-cancel").addEventListener("click", () => {
+      r3State.draft = { ...r3State.saved };
+      r3State.openPart = null;
+      showToast("Reverted unsaved changes");
+      renderR3();
+    });
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && document.getElementById("tab-r3").classList.contains("active")) {
+        e.preventDefault();
+        r3SetMode("advanced", true);
+      }
+    });
+
+    // ==================== R5: RAM Buffer & Safeguards ====================
+    const r5State = {
+      totalRamGb: 64,
+      storage_mode: "ram_only",
+      secs: 120,
+      prevDiskSecs: 300,
+      resolution: "p1440",
+      fps: 60,
+      quality: "balanced",
+      codec: "av1",
+      tracks: 3,
+      stepdownNote: null,
+    };
+
+    function r5EnforceGuard() {
+      const totalBytes = r5State.totalRamGb * 1024 ** 3;
+      if (r5State.storage_mode !== "ram_only") return;
+      if (r5State.secs > 120) {
+        r5State.stepdownNote = `In memory keeps up to 2 minutes (changed from ${lengthName(r5State.secs)}).`;
+        r5State.secs = 120;
+      }
+      if (ramMaxBytes(r5State, r5State.secs) > totalBytes * RAM_MAX_SHARE) {
+        const safe = [...RAM_LENGTHS].reverse().find((s) => ramMaxBytes(r5State, s) <= totalBytes * RAM_MAX_SHARE);
+        if (safe && safe < r5State.secs) {
+          r5State.stepdownNote = `Stepped down to ${lengthName(safe)} so it stays under 25% of your ${r5State.totalRamGb} GB memory.`;
+          r5State.secs = safe;
+        }
+      }
+    }
+
+    function renderR5() {
+      const d = r5State;
+      const totalBytes = d.totalRamGb * 1024 ** 3;
+      const maxB = ramMaxBytes(d, d.secs);
+      const typB = ramTypBytes(d, d.secs);
+      const share = maxB / totalBytes;
+      const typShare = typB / totalBytes;
+      const isBad = d.storage_mode === "ram_only" && share > RAM_MAX_SHARE;
+      const isAmber = d.storage_mode === "ram_only" && !isBad && (share > RAM_WARN_SHARE || d.totalRamGb < MIN_RECOMMENDED_RAM_GB);
+
+      // Scale bar to 30% of system RAM so 15% and 25% ticks sit cleanly
+      const scaleMaxPct = (v) => Math.min(100, (v / 0.30) * 100);
+      const cls = isBad ? "bad" : isAmber ? "amber" : "";
+
+      document.getElementById("r5-meter").innerHTML = `
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap">
+          <div>
+            <strong>${d.storage_mode === "ram_only" ? "RAM Replay Footprint" : "Disk Replay Footprint"}</strong>
+            <span class="small soft" style="margin-left:8px">${d.storage_mode === "ram_only" ? `of ${d.totalRamGb} GB installed memory` : "RAM holds only the last few seconds"}</span>
+          </div>
+          <span class="num ${isBad ? "bad" : isAmber ? "amber" : "soft"}">
+            ${d.storage_mode === "ram_only"
+              ? `Typical ~${roughSize(typB)} · Max ${roughSize(maxB)} (${(share * 100).toFixed(1)}%)`
+              : `Ring file ~${roughSize(Math.max(64 * 1024 ** 2, ((bitrateLimitMbps(d) * 1000 + 1024) * 1000 * d.secs * 1.35) / 8))}`}
+          </span>
+        </div>
+        ${d.storage_mode === "ram_only" ? `
+          <div class="r5-meter-track">
+            <div class="r5-meter-max ${cls}" style="width:${scaleMaxPct(share)}%"></div>
+            <div class="r5-meter-typ ${cls}" style="width:${scaleMaxPct(typShare)}%"></div>
+            <div class="r5-tick warn" title="15% soft warning threshold"></div>
+            <div class="r5-tick cap" title="25% hard option guard"></div>
+          </div>
+          <div class="row small dim" style="justify-content:space-between">
+            <span>0%</span>
+            <span class="amber">15% warn (${roughSize(totalBytes * 0.15)})</span>
+            <span class="bad">25% cap (${roughSize(totalBytes * 0.25)})</span>
+            <span>30%</span>
+          </div>
+        ` : `<p class="small dim" style="margin-top:6px">Pre-allocated circular file on disk. Safe for up to 20 minutes even on 8 GB PCs.</p>`}
+      `;
+
+      const lengthOpts = d.storage_mode === "ram_only" ? RAM_LENGTHS : DISK_LENGTHS;
+      const keepNotes = [];
+      if (d.stepdownNote) keepNotes.push(`<p class="warn-amber">${esc(d.stepdownNote)}</p>`);
+      else if (d.storage_mode === "ram_only") keepNotes.push(`<p>In memory offers 30 seconds, 1 minute, or 2 minutes. Switch to On the disk for longer replays.</p>`);
+      else keepNotes.push(`<p>How far back Alt+F10 reaches (custom lengths up to 20 min allowed on disk).</p>`);
+
+      let placeNote = "";
+      if (d.storage_mode === "ram_only") {
+        if (isBad) placeNote = `<p class="warn-bad">Exceeds 25% of your ${d.totalRamGb} GB memory even at 30 seconds. Switch to On the disk or lower Quality/FPS.</p>`;
+        else if (d.totalRamGb < MIN_RECOMMENDED_RAM_GB) placeNote = `<p class="warn-amber">This PC has ${d.totalRamGb} GB of memory. Keeping the replay on the disk leaves more room for games.</p>`;
+        else if (share > RAM_WARN_SHARE) placeNote = `<p class="warn-amber">Uses ${(share * 100).toFixed(1)}% of your ${d.totalRamGb} GB memory at peak. Consider On the disk or a shorter length.</p>`;
+        else placeNote = `<p class="note-info">Takes up to ${roughSize(maxB)} of your ${d.totalRamGb} GB memory (typically ~${roughSize(typB)}). Zero SSD writes until you save.</p>`;
+      } else {
+        placeNote = `<p>In a fixed-size file on the disk. Memory holds only the last few seconds.</p>`;
+      }
+
+      document.getElementById("r5-rows").innerHTML = `
+        <div class="set-row">
+          <div class="set-text"><h3>Keep ready</h3>${keepNotes.join("")}</div>
+          <div class="set-control">
+            <select class="set-select" id="r5-secs">
+              ${lengthOpts.map((s) => {
+                const blocked = d.storage_mode === "ram_only" && ramMaxBytes(d, s) > totalBytes * RAM_MAX_SHARE;
+                return `<option value="${s}" ${d.secs === s ? "selected" : ""} ${blocked ? "disabled" : ""}>${lengthName(s)}${blocked ? " (too large for RAM)" : ""}</option>`;
+              }).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-text"><h3>Where the replay waits</h3>${placeNote}</div>
+          <div class="set-control">
+            <select class="set-select" id="r5-mode">
+              <option value="disk_circular" ${d.storage_mode === "disk_circular" ? "selected" : ""}>On the disk</option>
+              <option value="ram_only" ${d.storage_mode === "ram_only" ? "selected" : ""}>In memory</option>
+            </select>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-text"><h3>Picture size</h3><p>Higher sizes multiply RAM usage quickly</p></div>
+          <div class="set-control">
+            <select class="set-select" id="r5-res">
+              ${[["p1080", "1080p"], ["p1440", "1440p"], ["p2160", "2160p"]].map(([v, n]) => `<option value="${v}" ${d.resolution === v ? "selected" : ""}>${n}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-text"><h3>Frames per second</h3><p>120 fps raises the bitrate cap by ~50%</p></div>
+          <div class="set-control">
+            <select class="set-select" id="r5-fps">
+              <option value="60" ${d.fps === 60 ? "selected" : ""}>60 fps</option>
+              <option value="120" ${d.fps === 120 ? "selected" : ""}>120 fps</option>
+            </select>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-text"><h3>Quality</h3><p>Current max ceiling: <span class="num">${bitrateLimitMbps(d)} Mbps</span></p></div>
+          <div class="set-control">
+            <select class="set-select" id="r5-qual">
+              ${["compact", "balanced", "archival", "maximum", "custom"].map((v) => `<option value="${v}" ${d.quality === v ? "selected" : ""}>${QUALITY_NAMES[v]}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-text"><h3>Video format</h3><p>HEVC uses 30% higher bitrate than AV1</p></div>
+          <div class="set-control">
+            <select class="set-select" id="r5-codec">
+              <option value="av1" ${d.codec === "av1" ? "selected" : ""}>AV1</option>
+              <option value="hevc" ${d.codec === "hevc" ? "selected" : ""}>HEVC (+30%)</option>
+            </select>
+          </div>
+        </div>
+      `;
+
+      // Daemon Layer 3 readout
+      const simulatedFreeGb = Math.max(2, Math.round(d.totalRamGb * 0.6));
+      const freeCapBytes = (simulatedFreeGb * 1024 ** 3) / 4;
+      const bytesPerSec = ((bitrateLimitMbps(d) * 1000 + 1024) * 1000) / 8;
+      const runtimeSecs = d.storage_mode === "ram_only"
+        ? Math.min(d.secs, 120, Math.max(30, Math.floor(freeCapBytes / bytesPerSec)))
+        : d.secs;
+      document.getElementById("r5-daemon").innerHTML = `
+        <span class="tag-pill ${d.storage_mode === "ram_only" ? "good" : ""}">Daemon RingPlan</span>
+        <span class="soft">
+          ${d.storage_mode === "ram_only"
+            ? `Enforces <b>max 120 s</b> &amp; <b>${roughSize(freeCapBytes)}</b> cap (25% of ~${simulatedFreeGb} GB free RAM) → effective window: <b class="num">${lengthName(runtimeSecs)}</b>. Evicts oldest GOPs if live bytes ever exceed ceiling.`
+            : `Disk circular ring active (<code>ring.luma</code>). Falls back to RAM (capped at free/4) only if the drive disconnects or hangs.`}
+        </span>
+      `;
+
+      document.getElementById("r5-secs").addEventListener("change", (e) => { d.secs = Number(e.target.value); d.stepdownNote = null; renderR5(); });
+      document.getElementById("r5-mode").addEventListener("change", (e) => {
+        const next = e.target.value;
+        d.stepdownNote = null;
+        if (next === "ram_only" && d.storage_mode !== "ram_only") {
+          d.prevDiskSecs = d.secs;
+          d.storage_mode = next;
+          r5EnforceGuard();
+        } else if (next === "disk_circular" && d.storage_mode === "ram_only") {
+          d.storage_mode = next;
+          d.secs = d.prevDiskSecs;
+        }
+        renderR5();
+      });
+      document.getElementById("r5-res").addEventListener("change", (e) => { d.resolution = e.target.value; d.stepdownNote = null; r5EnforceGuard(); renderR5(); });
+      document.getElementById("r5-fps").addEventListener("change", (e) => { d.fps = Number(e.target.value); d.stepdownNote = null; r5EnforceGuard(); renderR5(); });
+      document.getElementById("r5-qual").addEventListener("change", (e) => { d.quality = e.target.value; d.stepdownNote = null; r5EnforceGuard(); renderR5(); });
+      document.getElementById("r5-codec").addEventListener("change", (e) => { d.codec = e.target.value; d.stepdownNote = null; r5EnforceGuard(); renderR5(); });
+    }
+
+    document.querySelectorAll("#r5-pcs [data-ram]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        r5State.totalRamGb = Number(btn.dataset.ram);
+        r5State.stepdownNote = null;
+        document.querySelectorAll("#r5-pcs [data-ram]").forEach((b) => b.classList.toggle("active", b === btn));
+        r5EnforceGuard();
+        renderR5();
+      });
+    });
+    document.getElementById("r5-sc-stepdown").addEventListener("click", () => {
+      r5State.totalRamGb = 64; r5State.storage_mode = "disk_circular"; r5State.secs = 300;
+      r5State.resolution = "p1440"; r5State.fps = 60; r5State.quality = "balanced"; r5State.codec = "av1";
+      r5State.prevDiskSecs = 300; r5State.storage_mode = "ram_only"; r5State.stepdownNote = null;
+      document.querySelectorAll("#r5-pcs [data-ram]").forEach((b) => b.classList.toggle("active", b.dataset.ram === "64"));
+      r5EnforceGuard();
+      renderR5();
+      showToast("Switched 5 min Disk → RAM: auto-stepped down to 2 minutes");
+    });
+    document.getElementById("r5-sc-heavy").addEventListener("click", () => {
+      r5State.totalRamGb = 16; r5State.storage_mode = "ram_only"; r5State.secs = 120;
+      r5State.resolution = "p2160"; r5State.fps = 120; r5State.quality = "maximum"; r5State.codec = "hevc";
+      r5State.stepdownNote = null;
+      document.querySelectorAll("#r5-pcs [data-ram]").forEach((b) => b.classList.toggle("active", b.dataset.ram === "16"));
+      r5EnforceGuard();
+      renderR5();
+    });
+    document.getElementById("r5-sc-8gb").addEventListener("click", () => {
+      r5State.totalRamGb = 8; r5State.storage_mode = "ram_only"; r5State.secs = 120;
+      r5State.resolution = "p1440"; r5State.fps = 60; r5State.quality = "balanced"; r5State.codec = "av1";
+      r5State.stepdownNote = null;
+      document.querySelectorAll("#r5-pcs [data-ram]").forEach((b) => b.classList.toggle("active", b.dataset.ram === "8"));
+      r5EnforceGuard();
+      renderR5();
+    });
+
+    // ==================== R2: Editor Trim Handle & Zoom Fix ====================
+    const R2_DUR = 120_000;
+    const r2 = {
+      mode: "after",
+      start: 0,
+      end: R2_DUR,
+      play: 0,
+      viewFrom: 0,
+      viewTo: R2_DUR,
+      past: [],
+      statusMsg: "Showing full clip (0:00.0 – 2:00.0). Scroll the mouse wheel over the strip to zoom in.",
+      statusKind: "ok",
+    };
+
+    const r2PlaceIn = (ms) => (ms - r2.viewFrom) / Math.max(1, r2.viewTo - r2.viewFrom);
+    const r2TimeAt = (share) => r2.viewFrom + Math.max(0, Math.min(1, share)) * (r2.viewTo - r2.viewFrom);
+    const r2ClampView = (from, len) => {
+      const l = Math.min(R2_DUR, Math.max(4000, len));
+      const f = Math.round(Math.max(0, Math.min(from, R2_DUR - l)));
+      r2.viewFrom = f;
+      r2.viewTo = f + Math.round(l);
+    };
+    const r2ViewOf = (s, e) => {
+      const aside = Math.max(2000, (e - s) * 0.24);
+      r2.viewFrom = Math.max(0, Math.round(s - aside));
+      r2.viewTo = Math.min(R2_DUR, Math.round(e + aside));
+    };
+    const r2PushUndo = () => { r2.past.push({ start: r2.start, end: r2.end }); if (r2.past.length > 30) r2.past.shift(); };
+    const r2SetStatus = (msg, kind = "ok") => { r2.statusMsg = msg; r2.statusKind = kind; };
+
+    function renderR2() {
+      const left = r2PlaceIn(r2.start);
+      const right = r2PlaceIn(r2.end);
+      const offLeft = left < -0.001;
+      const offRight = right > 1.001;
+      const zoomed = r2.viewFrom > 0 || r2.viewTo < R2_DUR;
+      const inside = (x) => Math.max(0, Math.min(1, x));
+
+      document.getElementById("r2-tc").textContent = fineClock(r2.play);
+      document.getElementById("r2-played").textContent = fineClock(Math.max(0, Math.min(r2.play - r2.start, r2.end - r2.start)));
+      document.getElementById("r2-total").textContent = fineClock(r2.end - r2.start);
+      document.getElementById("r2-preview-sub").textContent = `Kept ${fineClock(r2.start)} – ${fineClock(r2.end)} · Mode: ${r2.mode === "before" ? "Before (buggy)" : "After (fixed)"}`;
+      document.getElementById("r2-undo").disabled = r2.past.length === 0;
+
+      // Keep last buttons
+      document.querySelectorAll("[data-r2-last]").forEach((b) => {
+        const v = b.dataset.r2Last;
+        const pressed = v === "all" ? (r2.start === 0 && r2.end === R2_DUR) : (r2.end === R2_DUR && Math.round((R2_DUR - r2.start) / 1000) === Number(v));
+        b.setAttribute("aria-pressed", String(pressed));
+      });
+
+      // Overview bar
+      const bk = document.getElementById("r2-bar-kept");
+      bk.style.left = `${(r2.start / R2_DUR) * 100}%`;
+      bk.style.width = `${((r2.end - r2.start) / R2_DUR) * 100}%`;
+      document.getElementById("r2-bar-play").style.left = `${(r2.play / R2_DUR) * 100}%`;
+      const bw = document.getElementById("r2-bar-win");
+      bw.hidden = !zoomed;
+      bw.style.left = `${(r2.viewFrom / R2_DUR) * 100}%`;
+      bw.style.width = `${((r2.viewTo - r2.viewFrom) / R2_DUR) * 100}%`;
+      document.getElementById("r2-reset-zoom").hidden = !(r2.mode === "after" && zoomed);
+
+      // Procedural filmstrip frames anchored to view window
+      const filmEl = document.getElementById("r2-film");
+      const frameCount = 12;
+      let filmHtml = "";
+      for (let i = 0; i < frameCount; i++) {
+        const ms = r2TimeAt((i + 0.5) / frameCount);
+        const hue = Math.round(200 + Math.sin(ms / 14000) * 30);
+        const light = Math.round(14 + Math.cos(ms / 9000) * 5);
+        filmHtml += `<i style="background:linear-gradient(135deg,hsl(${hue},26%,${light + 5}%),hsl(${hue + 14},18%,${light}%))"><span>${shortClock(ms)}</span></i>`;
+      }
+      filmEl.innerHTML = filmHtml;
+
+      // Waveform SVG
+      const bars = 96;
+      let dPath = "";
+      for (let i = 0; i < bars; i++) {
+        const ms = r2TimeAt((i + 0.5) / bars);
+        const amp = Math.max(0.08, Math.min(0.92, 0.35 + 0.3 * Math.sin(ms / 2400) + 0.25 * Math.cos(ms / 7100) + 0.1 * Math.sin(ms / 600)));
+        const x = (i / bars) * 100;
+        const h = amp * 13;
+        dPath += `M${x.toFixed(2)},${(16 - h).toFixed(1)}V${(16 + h).toFixed(1)}`;
+      }
+      document.getElementById("r2-sound").innerHTML = `<svg viewBox="0 0 100 32" preserveAspectRatio="none"><path d="${dPath}" stroke="var(--soft)" stroke-width="1.6" fill="none" vector-effect="non-scaling-stroke"/></svg>`;
+
+      // Shades & kept frame
+      document.getElementById("r2-shade-l").style.cssText = `left:0;width:${inside(left) * 100}%`;
+      document.getElementById("r2-shade-r").style.cssText = `left:${inside(right) * 100}%;right:0`;
+      const kept = document.getElementById("r2-kept");
+      kept.style.left = `${inside(left) * 100}%`;
+      kept.style.width = `${Math.max(0, inside(right) - inside(left)) * 100}%`;
+      kept.classList.toggle("off-left", r2.mode === "after" && offLeft);
+      kept.classList.toggle("off-right", r2.mode === "after" && offRight);
+
+      // Handles (exact bug reproduction in Before mode!)
+      const handlesEl = document.getElementById("r2-handles");
+      let hHtml = "";
+      if (!offLeft) {
+        hHtml += `<div class="ed-handle start" data-h="start" style="left:${left * 100}%" title="Start, ${fineClock(r2.start)} — drag to trim"></div>`;
+      } else if (r2.mode === "after") {
+        hHtml += `<div class="ed-handle offscreen start" data-h="off-start" style="left:0%" title="Start is off-screen (${fineClock(r2.start)}). Click to jump back, or drag inward to trim.">‹</div>`;
+      }
+      if (!offRight) {
+        hHtml += `<div class="ed-handle end" data-h="end" style="left:${right * 100}%" title="End, ${fineClock(r2.end)} — drag to trim"></div>`;
+      } else if (r2.mode === "after") {
+        hHtml += `<div class="ed-handle offscreen end" data-h="off-end" style="left:100%" title="End is off-screen (${fineClock(r2.end)}). Click to jump back, or drag inward to trim.">›</div>`;
+      }
+      handlesEl.innerHTML = hHtml;
+
+      handlesEl.querySelectorAll("[data-h]").forEach((el) => {
+        el.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const kind = el.dataset.h;
+          const strip = document.getElementById("r2-strip");
+          const rect = strip.getBoundingClientRect();
+          const startX = e.clientX;
+          const before = { start: r2.start, end: r2.end };
+          let moved = false;
+          try { el.setPointerCapture(e.pointerId); } catch {}
+
+          const onMove = (m) => {
+            if (!moved && Math.abs(m.clientX - startX) < 3) return;
+            moved = true;
+            const share = (m.clientX - rect.left) / rect.width;
+            const ms = Math.round(r2TimeAt(share));
+            if (kind === "start" || kind === "off-start") {
+              r2.start = Math.max(0, Math.min(ms, r2.end - 500));
+              r2.play = r2.start;
+              r2SetStatus(`Trimming start to ${fineClock(r2.start)} (never moved playhead unintentionally).`, "ok");
+            } else {
+              r2.end = Math.min(R2_DUR, Math.max(ms, r2.start + 500));
+              r2.play = r2.end;
+              r2SetStatus(`Trimming end to ${fineClock(r2.end)}.`, "ok");
+            }
+            renderR2();
+          };
+          const onUp = () => {
+            el.removeEventListener("pointermove", onMove);
+            el.removeEventListener("pointerup", onUp);
+            if (moved) {
+              r2.past.push(before);
+              renderR2();
+              return;
+            }
+            // Click on off-screen pill: pan to reveal real handle
+            if (kind === "off-start") {
+              const span = r2.viewTo - r2.viewFrom;
+              r2ClampView(Math.max(0, r2.start - Math.min(2000, span * 0.15)), span);
+              r2SetStatus(`Jumped back to Start handle (${fineClock(r2.start)}) while keeping your zoom.`, "ok");
+              renderR2();
+            } else if (kind === "off-end") {
+              const span = r2.viewTo - r2.viewFrom;
+              r2ClampView(Math.min(R2_DUR - span, r2.end - span + Math.min(2000, span * 0.15)), span);
+              r2SetStatus(`Jumped to End handle (${fineClock(r2.end)}) while keeping your zoom.`, "ok");
+              renderR2();
+            }
+          };
+          el.addEventListener("pointermove", onMove);
+          el.addEventListener("pointerup", onUp);
+        });
+      });
+
+      // Playline
+      const pl = document.getElementById("r2-playline");
+      const pp = r2PlaceIn(r2.play);
+      pl.style.left = `${pp * 100}%`;
+      pl.hidden = pp < 0 || pp > 1;
+
+      // Times row
+      const ts = document.getElementById("r2-t-start");
+      ts.style.left = `${inside(left) * 100}%`;
+      ts.textContent = r2.mode === "after" && offLeft ? `‹ ${fineClock(r2.start)}` : fineClock(r2.start);
+      ts.classList.toggle("off", r2.mode === "after" && offLeft);
+
+      const te = document.getElementById("r2-t-end");
+      te.style.left = `${inside(right) * 100}%`;
+      te.textContent = r2.mode === "after" && offRight ? `${fineClock(r2.end)} ›` : fineClock(r2.end);
+      te.classList.toggle("off", r2.mode === "after" && offRight);
+
+      const tk = document.getElementById("r2-t-kept");
+      tk.hidden = inside(right) - inside(left) <= 0.22;
+      tk.style.left = `${((inside(left) + inside(right)) / 2) * 100}%`;
+      tk.textContent = `Kept ${fineClock(r2.end - r2.start)}`;
+
+      // Status strip
+      const st = document.getElementById("r2-status");
+      st.className = `ed-status ${r2.statusKind}`;
+      document.getElementById("r2-status-text").textContent = r2.statusMsg;
+      const mult = R2_DUR / Math.max(1, r2.viewTo - r2.viewFrom);
+      document.getElementById("r2-view-readout").textContent = `View: ${fineClock(r2.viewFrom)} – ${fineClock(r2.viewTo)} (${mult.toFixed(1)}x)`;
+    }
+
+    // Strip wheel zoom & Shift+Wheel pan
+    document.getElementById("r2-strip").addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const share = (e.clientX - rect.left) / rect.width;
+      const span = r2.viewTo - r2.viewFrom;
+      if (r2.mode === "after" && (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY))) {
+        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        r2ClampView(r2.viewFrom + Math.sign(delta) * span * 0.12, span);
+        r2SetStatus("Panned timeline horizontally with Shift+Wheel.", "ok");
+      } else {
+        const around = r2TimeAt(share);
+        const factor = e.deltaY > 0 ? 1.25 : 0.8;
+        const newLen = Math.min(R2_DUR, Math.max(4000, span * factor));
+        r2ClampView(around - share * newLen, newLen);
+        if (r2.mode === "before" && r2PlaceIn(r2.start) < -0.001) {
+          r2SetStatus("BUG: Start handle unmounted! Drag the left edge of the frame — it moves the cyan playhead instead.", "bug");
+        } else if (r2.mode === "after" && (r2PlaceIn(r2.start) < -0.001 || r2PlaceIn(r2.end) > 1.001)) {
+          r2SetStatus("Handle is off-screen — click the ‹/› edge pill to jump back, or drag inward to trim.", "ok");
+        } else {
+          r2SetStatus(`Zoomed timeline (${(R2_DUR / (r2.viewTo - r2.viewFrom)).toFixed(1)}x).`, "ok");
+        }
+      }
+      renderR2();
+    }, { passive: false });
+
+    // Strip pointerdown = seek playhead (reproduces the exact bug in Before mode!)
+    document.getElementById("r2-strip").addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const strip = e.currentTarget;
+      const rect = strip.getBoundingClientRect();
+      try { strip.setPointerCapture(e.pointerId); } catch {}
+      const seekAt = (clientX) => {
+        r2.play = Math.round(r2TimeAt((clientX - rect.left) / rect.width));
+        if (r2.mode === "before" && r2PlaceIn(r2.start) < -0.001 && clientX - rect.left < 40) {
+          r2SetStatus(`BUG REPRODUCED: Wanted Start handle, but it was unmounted — moved playhead to ${fineClock(r2.play)} instead!`, "bug");
+        } else {
+          r2SetStatus(`Moved playhead to ${fineClock(r2.play)}.`, "ok");
+        }
+        renderR2();
+      };
+      seekAt(e.clientX);
+      const onMove = (m) => seekAt(m.clientX);
+      const onUp = () => {
+        strip.removeEventListener("pointermove", onMove);
+        strip.removeEventListener("pointerup", onUp);
+      };
+      strip.addEventListener("pointermove", onMove);
+      strip.addEventListener("pointerup", onUp);
+    });
+
+    // Overview window drag & double-click reset
+    document.getElementById("r2-bar").addEventListener("dblclick", () => {
+      if (r2.mode === "after") {
+        r2ClampView(0, R2_DUR);
+        r2SetStatus("Reset zoom to full clip (double-clicked Overview bar).", "ok");
+        renderR2();
+      }
+    });
+    document.getElementById("r2-bar-win").addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const bar = document.getElementById("r2-bar");
+      const win = e.currentTarget;
+      const startX = e.clientX;
+      const startFrom = r2.viewFrom;
+      const span = r2.viewTo - r2.viewFrom;
+      try { win.setPointerCapture(e.pointerId); } catch {}
+      const onMove = (m) => {
+        const dx = (m.clientX - startX) / bar.clientWidth;
+        r2ClampView(startFrom + dx * R2_DUR, span);
+        renderR2();
+      };
+      const onUp = () => { win.removeEventListener("pointermove", onMove); win.removeEventListener("pointerup", onUp); };
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", onUp);
+    });
+
+    document.querySelectorAll("[data-r2-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        r2.mode = btn.dataset.r2Mode;
+        document.querySelectorAll("[data-r2-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+        if (r2.mode === "before" && r2PlaceIn(r2.start) < -0.001) {
+          r2SetStatus("BUG: Start handle unmounted! Drag the left edge of the frame — it moves the cyan playhead instead.", "bug");
+        } else if (r2.mode === "after" && (r2PlaceIn(r2.start) < -0.001 || r2PlaceIn(r2.end) > 1.001)) {
+          r2SetStatus("Docked edge pill restored — click ‹/› to reveal or drag inward to trim.", "ok");
+        }
+        renderR2();
+      });
+    });
+
+    document.getElementById("r2-zoom-in").addEventListener("click", () => {
+      const span = r2.viewTo - r2.viewFrom;
+      const center = (r2.viewFrom + r2.viewTo) / 2;
+      r2ClampView(center - (span * 0.7) / 2, span * 0.7);
+      if (r2.mode === "before" && r2PlaceIn(r2.start) < -0.001) {
+        r2SetStatus("BUG: Start handle unmounted! Drag the left edge — it moves the cyan playhead instead.", "bug");
+      } else {
+        r2SetStatus("Zoomed in. Docked edge pill appears when a handle leaves view (After mode).", "ok");
+      }
+      renderR2();
+    });
+    document.getElementById("r2-zoom-out").addEventListener("click", () => {
+      const span = r2.viewTo - r2.viewFrom;
+      const center = (r2.viewFrom + r2.viewTo) / 2;
+      r2ClampView(center - (span * 1.45) / 2, span * 1.45);
+      renderR2();
+    });
+    document.getElementById("r2-zoom-repro").addEventListener("click", () => {
+      r2.start = 0; r2.end = R2_DUR; r2.play = 42_000;
+      r2.viewFrom = 12_000; r2.viewTo = 84_000;
+      if (r2.mode === "before") {
+        r2SetStatus("BUG: Start handle unmounted! Drag the left edge — it moves the cyan playhead instead. Also try clicking All!", "bug");
+      } else {
+        r2SetStatus("Start (0:00.0) and End (2:00.0) are both off-screen. Click ‹/›, drag inward, click All, or click Reset zoom.", "ok");
+      }
+      renderR2();
+    });
+    document.getElementById("r2-reset-zoom").addEventListener("click", () => {
+      r2ClampView(0, R2_DUR);
+      r2SetStatus("Reset zoom to full clip (0:00.0 – 2:00.0).", "ok");
+      renderR2();
+    });
+    document.getElementById("r2-undo").addEventListener("click", () => {
+      const prev = r2.past.pop();
+      if (!prev) return;
+      r2.start = prev.start; r2.end = prev.end;
+      r2ViewOf(r2.start, r2.end);
+      r2SetStatus("Undid last trim.", "ok");
+      renderR2();
+    });
+    document.querySelectorAll("[data-r2-last]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const v = btn.dataset.r2Last;
+        if (v === "all") {
+          const alreadyAll = r2.start === 0 && r2.end === R2_DUR;
+          if (!alreadyAll) r2PushUndo();
+          r2.start = 0; r2.end = R2_DUR;
+          if (r2.mode === "after") {
+            r2ClampView(0, R2_DUR);
+            r2SetStatus(alreadyAll ? "Clicked All while already at 0:00–2:00 — zoom STILL reset cleanly!" : "Kept all of clip and reset zoom.", "ok");
+          } else if (!alreadyAll) {
+            r2ClampView(0, R2_DUR);
+            r2SetStatus("All reset zoom because start_ms/end_ms changed.", "ok");
+          } else {
+            r2SetStatus("BUG: Clicking All did NOT reset zoom because start_ms/end_ms were already 0 and 2:00!", "bug");
+          }
+        } else {
+          r2PushUndo();
+          r2.start = R2_DUR - Number(v) * 1000;
+          r2.end = R2_DUR;
+          r2.play = r2.start;
+          r2ViewOf(r2.start, r2.end);
+          r2SetStatus(`Kept last ${v === "60" ? "1 min" : v + " s"}.`, "ok");
+        }
+        renderR2();
+      });
+    });
+
+    // ==================== Init ====================
+    renderR1();
+    renderR3();
+    renderR5();
+    renderR2();
+    if (location.hash) activateTab(location.hash.slice(1));
+  </script>
+</body>
+</html>

@@ -331,6 +331,8 @@ fn main() {
             commands::editor::plan_discord_lengths,
             commands::editor::render_friend_still,
             commands::jobs::start_job,
+            commands::jobs::stitch_clips,
+            commands::jobs::stitch_preflight,
             commands::jobs::list_jobs,
             commands::jobs::cancel_job,
             commands::jobs::retry_job,

@@ -7,6 +7,7 @@ const m = {};
 for (const part of ["clips", "light", "lamp", "jobs", "lengths", "format", "evenings", "sound", "piles"]) {
   Object.assign(m, await loadTs(`src/utils/${part}.ts`));
 }
+const stitch = await loadTs("src/library/stitch.ts");
 const eq = (actual, expected, label) => assert.strictEqual(actual, expected, label);
 const same = (actual, expected, label) => assert.deepStrictEqual(actual, expected, label);
 const near = (actual, expected, label) => assert.ok(Math.abs(actual - expected) < 0.01, `${label}: ${actual}`);
@@ -21,6 +22,7 @@ test("the moment a clip is about", () => {
   eq(m.momentOf({ ...clip, origin: "recording" }), 60_000, "a recording: the middle");
   eq(m.momentOf({ ...clip, markers: [pin(9_000), pin(70_000), pin(30_000)] }), 70_000, "the last mark");
   eq(m.momentOf({ ...clip, markers: [pin(9_000), pin(70_000, "auto_audio_spike")] }), 9_000, "a loud sound is no mark");
+  eq(m.momentOf({ ...clip, markers: [pin(9_000), pin(70_000, "stitch_join")] }), 9_000, "a clip join is no mark");
   eq(m.momentOf({ ...clip, markers: [pin(130_000)] }), 116_000, "a mark behind the end does not count");
   eq(m.momentOf({ ...clip, markers: [pin(9_000)], moment_ms: 5 }), 5, "the one set by hand comes first");
   eq(m.momentOf({ ...clip, moment_ms: 500_000 }), 119_999, "never behind the end");
@@ -141,6 +143,138 @@ test("what a finished or failed job says", () => {
   const post = { kind: "post_to_channel", result: null, error: "Look in #clips." };
   eq(m.failedMessage(post), "It was not posted: Look in #clips.");
   eq(m.failedMessage({ ...post, unsure: true }), "Not sure that it arrived: Look in #clips.");
+
+  const stitched = {
+    kind: "stitch_clips",
+    result: { ...result, clip: { title: "vodka (3 clips)" }, notes: ["3 originals moved to Recycle Bin."] },
+    error: null,
+  };
+  eq(m.doneMessage(stitched), "Stitched clip saved: vodka (3 clips). 3 originals moved to Recycle Bin.");
+  eq(m.doneMessage({ ...stitched, result: { ...result, clip: null, notes: [] } }), "Stitched clip saved.");
+  eq(m.failedMessage({ kind: "stitch_clips", result: null, error: "Different video formats." }), "The clips were not stitched: Different video formats.");
+});
+
+test("stitch helpers order oldest first, exclude screenshots, detect tiers and overlaps, and default opt-ins off", () => {
+  const track = (index, name) => ({ index, name, sample_rate: 48_000, channels: 2 });
+  const makeClip = (id, minute, durationMs = 120_000, more = {}) => {
+    const when = new Date(2026, 11, 29, 19, minute, 0).toISOString();
+    return {
+      id,
+      title: "vodka",
+      game_name: "vodka",
+      game_exe: "vodka.exe",
+      file_path: `D:\\Clips\\${id}.mp4`,
+      created_at: when,
+      recorded_at: when,
+      duration_ms: durationMs,
+      width: 2560,
+      height: 1440,
+      fps: 60,
+      codec: "av110_bit",
+      is_hdr: true,
+      file_size_bytes: 300_000_000,
+      starred: false,
+      tracks: [track(0, "Game"), track(1, "Voice"), track(2, "Microphone")],
+      markers: [],
+      edit: null,
+      origin: "replay",
+      ...more,
+    };
+  };
+  const shot = {
+    id: "shot1",
+    title: "vodka",
+    game_name: "vodka",
+    game_exe: "vodka.exe",
+    file_path: "D:\\Clips\\shot1.png",
+    created_at: new Date(2026, 11, 29, 19, 8, 0).toISOString(),
+    width: 2560,
+    height: 1440,
+    is_hdr: true,
+    starred: false,
+    crop: null,
+    picture_bytes: 500_000,
+    has_original: false,
+  };
+
+  const c1 = makeClip("c1", 7);
+  const c2 = makeClip("c2", 9, 122_000);
+  const c3 = makeClip("c3", 10, 121_000);
+  const defaults = stitch.createStitchDefaults([c3, shot, c1, c2]);
+  same(defaults.clipIds, ["c1", "c2", "c3"], "ordered oldest first");
+  eq(defaults.excludedScreenshots, 1, "screenshot excluded from stitch");
+  eq(defaults.allowConvert, false, "convert always defaults false");
+  eq(defaults.deleteOriginals, false, "delete originals always defaults false");
+
+  // Tier 1: matching video + audio; overlap between c2 (19:07–19:09) and c3 (19:08–19:10)
+  const t1 = stitch.assessStitch([c1, c2, c3]);
+  eq(t1.tier, 1);
+  eq(t1.canSubmit, true);
+  same(t1.outlierIds, []);
+  eq(t1.overlaps.length, 1, "adjacent overlap between c2 and c3 detected");
+  eq(t1.overlaps[0].fromIndex, 1);
+  eq(t1.overlaps[0].toIndex, 2);
+  eq(stitch.suggestStitchTitle([c1, c2, c3]), "vodka (3 clips)");
+
+  // Reordering does not miss overlapping clips of the same game; different game skips overlap.
+  eq(stitch.detectOverlaps(stitch.reorderItems([c1, c2, c3], 2, 1)).length, 1);
+  eq(stitch.detectOverlaps([c2, makeClip("other", 10, 121_000, { game_exe: "other.exe", game_name: "Other" })]).length, 0);
+
+  // Tier 2: same video, fewer audio lanes or differing lane names
+  const c3TwoTracks = makeClip("c3", 10, 121_000, { tracks: [track(0, "Game"), track(1, "Microphone")] });
+  const t2 = stitch.assessStitch([c1, c2, c3TwoTracks]);
+  eq(t2.tier, 2);
+  eq(t2.canSubmit, true);
+  same(t2.audioPadIds, ["c3"]);
+  same(t2.unifiedTracks, ["Game", "Voice chat", "My microphone"]);
+
+  const c2VoiceOnly = makeClip("c2", 9, 122_000, { tracks: [track(0, "Game"), track(1, "Voice")] });
+  const t2DifferentNames = stitch.assessStitch([c2VoiceOnly, c3TwoTracks]);
+  eq(t2DifferentNames.tier, 2, "same track count but different lane keys still pads");
+  same(t2DifferentNames.audioPadIds, ["c2", "c3"]);
+
+  // Tier 3: majority anchor flags only the true outlier regardless of position
+  const outlier = makeClip("out", 6, 100_000, {
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    codec: "hevc10_bit",
+    is_hdr: false,
+    tracks: [track(0, "Game"), track(1, "Voice")],
+    starred: true,
+  });
+  const t3Blocked = stitch.assessStitch([outlier, c1, c2, c3]);
+  eq(t3Blocked.tier, 3);
+  eq(t3Blocked.anchor.id, "c1", "majority format wins even when outlier is first");
+  same(t3Blocked.outlierIds, ["out"]);
+  assert.match(t3Blocked.mismatchReasons.out, /1080p \(vs 1440p\)/);
+  assert.match(t3Blocked.mismatchReasons.out, /SDR \(vs HDR\)/);
+  assert.match(t3Blocked.mismatchReasons.out, /HEVC \(vs AV1\)/);
+  eq(t3Blocked.starredCount, 1);
+  eq(t3Blocked.canSubmit, false, "cannot submit Tier 3 without opting into convert");
+  same(t3Blocked.lcd, { width: 1920, height: 1080, fps: 60, isHdr: false, codec: "av110_bit", trackCount: 3 });
+
+  const t3Allowed = stitch.assessStitch([outlier, c1, c2, c3], { allowConvert: true });
+  eq(t3Allowed.canSubmit, true);
+
+  // Offline clips block submission until removed
+  const withOffline = stitch.assessStitch([c1, c2, c3], { offlineIds: new Set(["c2"]) });
+  eq(withOffline.canSubmit, false);
+  same(withOffline.offlineIds, ["c2"]);
+  eq(withOffline.mismatchReasons.c2, "Not connected right now");
+
+  // A clip trimmed without re-encoding is in the right format, and still only joins by converting.
+  const trimmed = stitch.assessStitch([c1, c2, c3], { needsConvertIds: new Set(["c2"]) });
+  eq(trimmed.tier, 3, "what its file hides cannot be stream-copied");
+  same(trimmed.outlierIds, [], "it is no format outlier");
+  same(trimmed.convertOnlyIds, ["c2"]);
+  eq(trimmed.mismatchReasons.c2, stitch.TRIMMED_WITHOUT_REENCODING);
+  eq(trimmed.canSubmit, false, "not without opting into convert");
+  eq(stitch.assessStitch([c1, c2, c3], { needsConvertIds: new Set(["c2"]), allowConvert: true }).canSubmit, true);
+  const both = stitch.assessStitch([outlier, c1, c2, c3], { needsConvertIds: new Set(["out"]) });
+  same([both.outlierIds, both.convertOnlyIds], [["out"], []], "an outlier is not counted twice");
+  assert.match(both.mismatchReasons.out, /HEVC \(vs AV1\)/);
+  eq(stitch.assessStitch([c1, c3], { needsConvertIds: new Set(["c2"]) }).tier, 1, "taken out of the list, it no longer counts");
 });
 
 test("evenings last until six in the morning and are called what people call them", () => {
