@@ -87,6 +87,20 @@ async function startStitch({
   }
 }
 
+/**
+ * Which of these clips can only be stitched by converting: those trimmed without re-encoding.
+ * That is in their files, and not in the Library's list. None when it could not be found out:
+ * the job then says it for itself.
+ */
+export async function stitchPreflight(clipIds: readonly string[]): Promise<string[]> {
+  try {
+    const ids = await invoke<string[] | null>("stitch_preflight", { clipIds });
+    return Array.isArray(ids) ? ids : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function cancel(id: string) {
   try {
     await cancelJob(id);

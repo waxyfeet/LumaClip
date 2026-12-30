@@ -27,6 +27,8 @@ export interface StitchAssessment {
   anchor: ClipRecord | null;
   anchorTrackCount: number;
   outlierIds: string[];
+  /** Clips in the format of the others that can still only be joined by converting. */
+  convertOnlyIds: string[];
   mismatchReasons: Record<string, string>;
   audioPadIds: string[];
   unifiedTracks: string[];
@@ -430,12 +432,26 @@ export interface AssessStitchOptions {
   offlineIds?: ReadonlySet<string>;
   allowConvert?: boolean;
   supportsAv1Hw?: boolean;
+  /**
+   * Clips whose files keep footage that they do not show, as a trim without re-encoding
+   * leaves it: the answer of `stitch_preflight`. Joined by stream copy, the hidden pictures
+   * would play in the middle of the new clip, so the engine refuses them unless it converts.
+   */
+  needsConvertIds?: ReadonlySet<string>;
 }
+
+/** What a row says of a clip that is in the right format and still cannot be copied. */
+export const TRIMMED_WITHOUT_REENCODING = "Trimmed without re-encoding — can only be joined by converting";
 
 /** Evaluates compatibility tier, outliers, audio pads, overlaps, and LCD conversion target. */
 export function assessStitch(
   clips: readonly ClipRecord[],
-  { offlineIds = new Set<string>(), allowConvert = false, supportsAv1Hw = true }: AssessStitchOptions = {}
+  {
+    offlineIds = new Set<string>(),
+    allowConvert = false,
+    supportsAv1Hw = true,
+    needsConvertIds = new Set<string>(),
+  }: AssessStitchOptions = {}
 ): StitchAssessment {
   const presentOffline = clips.filter((c) => offlineIds.has(c.id)).map((c) => c.id);
   const online = clips.filter((c) => !offlineIds.has(c.id));
@@ -460,7 +476,13 @@ export function assessStitch(
     online.length === 0 || online.every((clip) => laneSignature(clipLanes(clip)) === firstSig);
 
   const hasVideoMismatch = online.some((clip) => anchor !== null && !sameVideoFormat(anchor, clip));
-  const tier: StitchTier = hasVideoMismatch ? 3 : audioMatches ? 1 : 2;
+  // Those that differ in format as well are outliers already, and are not counted twice.
+  const convertOnlyIds = online
+    .filter((clip) => needsConvertIds.has(clip.id) && (anchor === null || sameVideoFormat(anchor, clip)))
+    .map((clip) => clip.id);
+  for (const id of convertOnlyIds) mismatchReasons[id] = TRIMMED_WITHOUT_REENCODING;
+  const mustConvert = hasVideoMismatch || online.some((clip) => needsConvertIds.has(clip.id));
+  const tier: StitchTier = mustConvert ? 3 : audioMatches ? 1 : 2;
   const audioPadIds =
     tier === 2
       ? online.filter((clip) => (unified.perClipMissing.get(clip.id) ?? 0) > 0).map((c) => c.id)
@@ -481,6 +503,7 @@ export function assessStitch(
     anchor,
     anchorTrackCount,
     outlierIds,
+    convertOnlyIds,
     mismatchReasons,
     audioPadIds,
     unifiedTracks: unified.names,

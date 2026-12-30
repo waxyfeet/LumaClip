@@ -262,6 +262,19 @@ test("stitch helpers order oldest first, exclude screenshots, detect tiers and o
   eq(withOffline.canSubmit, false);
   same(withOffline.offlineIds, ["c2"]);
   eq(withOffline.mismatchReasons.c2, "Not connected right now");
+
+  // A clip trimmed without re-encoding is in the right format, and still only joins by converting.
+  const trimmed = stitch.assessStitch([c1, c2, c3], { needsConvertIds: new Set(["c2"]) });
+  eq(trimmed.tier, 3, "what its file hides cannot be stream-copied");
+  same(trimmed.outlierIds, [], "it is no format outlier");
+  same(trimmed.convertOnlyIds, ["c2"]);
+  eq(trimmed.mismatchReasons.c2, stitch.TRIMMED_WITHOUT_REENCODING);
+  eq(trimmed.canSubmit, false, "not without opting into convert");
+  eq(stitch.assessStitch([c1, c2, c3], { needsConvertIds: new Set(["c2"]), allowConvert: true }).canSubmit, true);
+  const both = stitch.assessStitch([outlier, c1, c2, c3], { needsConvertIds: new Set(["out"]) });
+  same([both.outlierIds, both.convertOnlyIds], [["out"], []], "an outlier is not counted twice");
+  assert.match(both.mismatchReasons.out, /HEVC \(vs AV1\)/);
+  eq(stitch.assessStitch([c1, c3], { needsConvertIds: new Set(["c2"]) }).tier, 1, "taken out of the list, it no longer counts");
 });
 
 test("evenings last until six in the morning and are called what people call them", () => {

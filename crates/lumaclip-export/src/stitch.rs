@@ -78,6 +78,21 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Footage a file keeps before its start or after its end without showing it, as a trim
+/// without re-encoding leaves it behind an edit list. With more than this the file cannot be
+/// joined to others by stream copy: the hidden pictures would play in the middle of the clip.
+const MOST_HIDDEN_SECS: f64 = 0.05;
+
+fn hides_footage(index: &Mp4Index) -> bool {
+    index.video.hidden_lead_secs() > MOST_HIDDEN_SECS || index.video.hidden_tail_secs() > MOST_HIDDEN_SECS
+}
+
+/// Whether the clip in this file can only be stitched by converting, whatever it is joined
+/// with. Reads the index only, so it can be asked before the job starts.
+pub fn needs_convert_to_stitch(path: &Path) -> Result<bool> {
+    Ok(hides_footage(&Mp4Index::read(path)?))
+}
+
 /// Formats one `file '...'` line for FFmpeg's concat demuxer on Windows.
 pub(crate) fn concat_manifest_line(path: &Path) -> String {
     let raw = path.to_string_lossy();
@@ -599,9 +614,7 @@ where
     let all_audio_aac = indices
         .iter()
         .all(|idx| idx.audio.iter().all(|a| &a.format == b"mp4a"));
-    let has_elst_trim = indices
-        .iter()
-        .any(|idx| idx.video.hidden_lead_secs() > 0.05 || idx.video.hidden_tail_secs() > 0.05);
+    let has_elst_trim = indices.iter().any(hides_footage);
 
     let first_video = (
         req.inputs[0].width,
@@ -1175,5 +1188,66 @@ mod tests {
         assert!(!t3_out.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bench_input(path: &Path) -> StitchInput {
+        // As `cut_tests::Bench` makes its clips.
+        input(&path.to_string_lossy(), 256, 144, 60, ClipCodec::H264, false, vec![track(0, "Game"), track(1, "Voice")])
+    }
+
+    /// A clip that was trimmed without re-encoding has the same format as the others, and
+    /// still cannot be copied into a stitch: that is known before the job, so that the dialog
+    /// can ask, and the job refuses it without the user's word.
+    #[test]
+    fn a_trim_without_reencoding_is_told_before_the_job_and_refused_without_convert() {
+        let Some(bench) = crate::cut_tests::Bench::new("stitch_trim") else { return };
+        let whole = bench.clip("whole.mp4", 6, 2, "");
+        let source = bench.clip("source.mp4", 8, 2, "");
+        let trim = crate::run_export(&bench.request(&source, "trim.mp4", (4_000, 7_000), 2), |_| {}).unwrap();
+        assert!(trim.video_stream_copied && trim.hidden_lead_ms > 500, "{}", trim.hidden_lead_ms);
+
+        assert!(!needs_convert_to_stitch(&whole).unwrap());
+        assert!(needs_convert_to_stitch(&trim.output_path).unwrap());
+        assert!(needs_convert_to_stitch(&bench.path("missing.mp4")).is_err());
+
+        let request = StitchRequest {
+            inputs: vec![bench_input(&whole), bench_input(&trim.output_path)],
+            output_path: bench.path("stitched.mp4"),
+            allow_convert: false,
+            supports_av1_hw: false,
+            ffmpeg_override: Some(bench.ffmpeg.clone()),
+        };
+        let err = run_stitch_cancellable(&request, &AtomicBool::new(false), |_| {}).unwrap_err();
+        assert!(err.to_string().contains("previously trimmed losslessly"), "{err:#}");
+        assert!(!request.output_path.exists());
+    }
+
+    /// The same two clips with the user's word: one pass through the card's encoder, and the
+    /// trim plays from its own first picture.
+    #[test]
+    #[ignore = "uses the graphics card's encoder"]
+    fn a_trim_without_reencoding_is_joined_by_converting() {
+        let Some(bench) = crate::cut_tests::Bench::new("stitch_trim_convert") else { return };
+        let whole = bench.clip("whole.mp4", 6, 2, "");
+        let source = bench.clip("source.mp4", 8, 2, "");
+        let trim = crate::run_export(&bench.request(&source, "trim.mp4", (4_000, 7_000), 2), |_| {}).unwrap();
+        let request = StitchRequest {
+            inputs: vec![bench_input(&whole), bench_input(&trim.output_path)],
+            output_path: bench.path("stitched.mp4"),
+            allow_convert: true,
+            supports_av1_hw: false,
+            ffmpeg_override: Some(bench.ffmpeg.clone()),
+        };
+        let done = run_stitch_cancellable(&request, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(done.tier, StitchTier::ConvertLcd);
+        assert_eq!(done.input_durations_ms, [6_000, 3_000]);
+        assert!((8_900..=9_100).contains(&done.duration_ms), "{}", done.duration_ms);
+        let written = Mp4Index::read(&request.output_path).unwrap();
+        assert_eq!(written.audio.len(), 2);
+        assert!(!hides_footage(&written));
+        // 360 pictures of the whole clip, then the trim from picture 240 of its source on.
+        let pictures = bench.pictures(&request.output_path);
+        assert_eq!(pictures.len(), 540, "{}", pictures.len());
+        assert_eq!((pictures[0], pictures[359], pictures[360], pictures[539]), (0, 359, 240, 419));
     }
 }

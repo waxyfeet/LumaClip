@@ -1,8 +1,9 @@
 // Modal dialog for ordering clips, inspecting compatibility, and starting a stitch_clips job.
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Dialog } from "../kit/Dialog";
 import { Icon } from "../kit/icons";
-import { stitchClips } from "../state/jobs";
+import { useHardware } from "../state/config";
+import { stitchClips, stitchPreflight } from "../state/jobs";
 import { useLibrary } from "../state/library";
 import type { ClipRecord } from "../types";
 import { ownName, playedAt } from "../utils/clips";
@@ -21,6 +22,9 @@ import {
 } from "./stitch";
 import { sizeText } from "./words";
 
+/** While the program has not said which clips need converting. */
+const NONE: ReadonlySet<string> = new Set();
+
 interface StitchDialogProps {
   clipIds: readonly string[];
   clips: readonly ClipRecord[];
@@ -29,6 +33,7 @@ interface StitchDialogProps {
 
 export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
   const offlineMap = useLibrary((l) => l.offline.clips);
+  const { card } = useHardware();
   const initial = useMemo(() => {
     const idSet = new Set(clipIds);
     const chosen = clips.filter((c) => idSet.has(c.id));
@@ -45,6 +50,19 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // Which clips can only be joined by converting is in their files: asked once as the dialog
+  // opens. Null until the answer is there, and nothing is started before it.
+  const [needsConvertIds, setNeedsConvertIds] = useState<ReadonlySet<string> | null>(null);
+  useEffect(() => {
+    let open = true;
+    void stitchPreflight(initial.clipIds).then((ids) => {
+      if (open) setNeedsConvertIds(new Set(ids));
+    });
+    return () => {
+      open = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const byId = useMemo(() => new Map(clips.map((c) => [c.id, c])), [clips]);
   const items = useMemo(
@@ -52,12 +70,17 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
     [order, byId]
   );
   const offlineIds = useMemo(() => new Set(Object.keys(offlineMap)), [offlineMap]);
+  // The format that a conversion gives is the one the job will write: HEVC on a card without
+  // AV1, and where the card is not known, as the job decides it then.
+  const supportsAv1Hw = card?.supports_av1_10bit ?? false;
   const assessment = useMemo(
-    () => assessStitch(items, { offlineIds, allowConvert }),
-    [items, offlineIds, allowConvert]
+    () =>
+      assessStitch(items, { offlineIds, allowConvert, supportsAv1Hw, needsConvertIds: needsConvertIds ?? NONE }),
+    [items, offlineIds, allowConvert, supportsAv1Hw, needsConvertIds]
   );
   const placeholder = useMemo(() => suggestStitchTitle(items), [items]);
   const outlierSet = useMemo(() => new Set(assessment.outlierIds), [assessment.outlierIds]);
+  const convertOnlySet = useMemo(() => new Set(assessment.convertOnlyIds), [assessment.convertOnlyIds]);
   const audioPadSet = useMemo(() => new Set(assessment.audioPadIds), [assessment.audioPadIds]);
   const trimmedSet = useMemo(() => new Set(assessment.trimmedIds), [assessment.trimmedIds]);
 
@@ -74,8 +97,10 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
     setOrder((current) => (current.length <= 2 ? current : current.filter((itemId) => itemId !== id)));
   };
 
+  const canStart = assessment.canSubmit && needsConvertIds !== null;
+
   const submit = async () => {
-    if (!assessment.canSubmit || submitting) return;
+    if (!canStart || submitting) return;
     setSubmitting(true);
     const job = await stitchClips({
       clipIds: items.map((c) => c.id),
@@ -90,7 +115,18 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
   };
 
   const videoMismatchCount = assessment.outlierIds.filter((id) => !offlineIds.has(id)).length;
+  const convertOnlyCount = assessment.convertOnlyIds.length;
   const lcd = assessment.lcd;
+  /** Why these clips cannot be joined as they are: what the red line of a Tier 3 says. */
+  const whyNotLossless = (anchor: ClipRecord) =>
+    [
+      videoMismatchCount > 0 &&
+        `${count(videoMismatchCount, "outlier")} ${videoMismatchCount === 1 ? "doesn't" : "don't"} match ${formatResolution(anchor.width, anchor.height)} ${anchor.is_hdr ? "HDR" : "SDR"}, ${codecLabel(anchor.codec)}`,
+      convertOnlyCount > 0 &&
+        `${count(convertOnlyCount, "clip")} ${convertOnlyCount === 1 ? "was" : "were"} trimmed without re-encoding`,
+    ]
+      .filter(Boolean)
+      .join(", and ");
 
   const canClose = () => {
     if (!submitting) onClose();
@@ -166,10 +202,7 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
                 <>
                   <span className="bad stitch-inline">
                     <Icon name="warning" size={16} />
-                    Cannot stitch losslessly: {count(videoMismatchCount, "outlier")}{" "}
-                    {videoMismatchCount === 1 ? "doesn't" : "don't"} match{" "}
-                    {formatResolution(assessment.anchor.width, assessment.anchor.height)}{" "}
-                    {assessment.anchor.is_hdr ? "HDR" : "SDR"}, {codecLabel(assessment.anchor.codec)}.
+                    Cannot stitch losslessly: {whyNotLossless(assessment.anchor)}.
                   </span>
                   <span className="small soft">
                     Remove the flagged clip(s) for instant lossless stitching, or convert all {items.length} clips to
@@ -200,8 +233,10 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
             const name = ownName(clip) ?? clip.game_name;
             const time = timeOfDay(playedAt(clip));
             const reason = assessment.mismatchReasons[clip.id];
-            const needsConvert =
-              willConvert &&
+            // In the format of the others, but its file keeps footage that it does not show.
+            const isConvertOnly = convertOnlySet.has(clip.id);
+            const isFlagged = isOutlier || isConvertOnly;
+            const differsFromTarget =
               lcd !== null &&
               (clip.width !== lcd.width ||
                 clip.height !== lcd.height ||
@@ -209,12 +244,13 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
                 clip.is_hdr !== lcd.isHdr ||
                 clip.codec !== lcd.codec ||
                 clip.tracks.length !== lcd.trackCount);
+            const needsConvert = willConvert && (differsFromTarget || isConvertOnly);
 
             const rowClass = [
               "stitch-row",
               dragIndex === idx && "is-dragging",
               dragOverIndex === idx && dragIndex !== idx && "is-drag-over",
-              isOutlier && !willConvert && "is-mismatch",
+              isFlagged && !willConvert && "is-mismatch",
               needsConvert && "is-convert",
             ]
               .filter(Boolean)
@@ -268,8 +304,10 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
                     {isTrimmed && <span className="stitch-tag amber">trimmed in editor</span>}
                   </div>
                   <div className="small dim cut">
-                    {isOutlier && !willConvert ? (
-                      <span className="bad">{isOffline ? reason : `Outlier: ${reason}`}</span>
+                    {isFlagged && !willConvert ? (
+                      <span className="bad">{isOffline || isConvertOnly ? reason : `Outlier: ${reason}`}</span>
+                    ) : needsConvert && lcd && !differsFromTarget ? (
+                      <span className="stitch-amber">Will convert: trimmed without re-encoding</span>
                     ) : needsConvert && lcd ? (
                       <span className="stitch-amber">
                         Will convert: {formatResolution(clip.width, clip.height)} {clip.is_hdr ? "HDR" : "SDR"}{" "}
@@ -388,7 +426,7 @@ export function StitchDialog({ clipIds, clips, onClose }: StitchDialogProps) {
         <button
           type="button"
           className="btn main"
-          disabled={!assessment.canSubmit || submitting}
+          disabled={!canStart || submitting}
           onClick={() => void submit()}
         >
           <Icon name="stitch" />

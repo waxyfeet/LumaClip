@@ -16,6 +16,7 @@ const m = await loadWindow(`
   export { blocks, goTo, leaveShots, memory, move, openPile, pick, place, settle } from "./library/place";
   export { rowsOf, shelvesOf } from "./library/shelf";
   export { useLibraryKeys } from "./library/useLibraryKeys";
+  export { hardware } from "./state/config";
   export { begin, jobChanged, jobs, readJobs, stitchClips } from "./state/jobs";
   export { library, removeClips } from "./state/library";
   export { dismissToast, toasts } from "./state/toasts";
@@ -685,4 +686,68 @@ test("stitchClips invokes stitch_clips command, dialog defaults opt-ins off, and
   eq(m.markName({ id: "j2", timestamp_ms: 60000, kind: "stitch_join", label: null }), "Clip join");
   eq(m.markName({ id: "p1", timestamp_ms: 1000, kind: "manual_pin", label: null }), "Your mark");
   eq(m.markName({ id: "a1", timestamp_ms: 2000, kind: "auto_audio_spike", label: null }), "A loud moment");
+});
+
+test("the stitch dialog asks which clips need converting, starts nothing before the answer, and offers the conversion", async () => {
+  const tracks = [{ index: 0, name: "Game", sample_rate: 48000, channels: 2 }];
+  const c1 = clip("a", 50, 0, { codec: "av110_bit", tracks });
+  const c2 = clip("b", 52, 0, { codec: "av110_bit", tracks });
+  openLibrary(c1, c2);
+  m.jobs.set([]);
+  // b was trimmed without re-encoding: the same format as a, and its file hides footage.
+  page.answers.stitch_preflight = () => ["b"];
+  page.answers.stitch_clips = () => job("78", "waiting", { kind: "stitch_clips", clip_ids: ["a", "b"] });
+
+  document.body.children = [];
+  let dialog;
+  try {
+    dialog = m.draw(m.StitchDialog, { clipIds: ["a", "b"], clips: [c1, c2], onClose: () => {} });
+    const checks = () => dialog.find("input").filter((i) => i.props.type === "checkbox");
+    const start = (name) => dialog.find("button", name)[0];
+    same(told("stitch_preflight"), [{ clipIds: ["a", "b"] }]);
+    eq(checks().length, 1, "by the Library's list these two can be copied: only Delete original clips after");
+    eq(start("Stitch together").props.disabled, true, "nothing starts before the answer");
+
+    await new Promise((go) => setImmediate(go));
+    dialog.again();
+    eq(checks().length, 2, "Convert to match is offered for the trimmed clip");
+    eq(checks()[0].props.checked, false, "and is not chosen for the user");
+    eq(start("Stitch together").props.disabled, true, "not without the opt-in");
+    eq(dialog.find("span", "Cannot stitch losslessly: 1 clip was trimmed without re-encoding.").length > 0, true);
+    eq(dialog.find("span", "Trimmed without re-encoding — can only be joined by converting").length > 0, true, "the row says why");
+
+    checks()[0].props.onChange({ target: { checked: true } });
+    dialog.again();
+    eq(start("Convert & stitch").props.disabled, false);
+    eq(dialog.find("span", "Convert target: 1440p · 60 fps · SDR · HEVC · 1 track").length > 0, true, "no card with AV1 is known here");
+    eq(dialog.find("span", "Will convert: 1440p SDR AV1 → 1440p SDR HEVC").length, 2, "both rows change format then");
+    m.hardware.set({ card: { supports_av1_10bit: true }, problem: null });
+    dialog.again();
+    eq(dialog.find("span", "Convert target: 1440p · 60 fps · SDR · AV1 · 1 track").length > 0, true, "the format the job will write");
+    eq(dialog.find("span", "Will convert: trimmed without re-encoding").length, 1, "only the trimmed clip is the reason");
+    start("Convert & stitch").props.onClick();
+    await new Promise((go) => setImmediate(go));
+    same(told("stitch_clips"), [{ clipIds: ["a", "b"], title: null, allowConvert: true, deleteOriginals: false }]);
+  } finally {
+    m.hardware.set({ card: null, problem: null });
+    dialog?.leave();
+    delete document.body.children;
+  }
+
+  // When the program cannot say, the dialog is as it was: the job then refuses for itself.
+  page.asked.length = 0;
+  page.answers.stitch_preflight = () => {
+    throw new Error("The catalogue is busy");
+  };
+  document.body.children = [];
+  try {
+    dialog = m.draw(m.StitchDialog, { clipIds: ["a", "b"], clips: [c1, c2], onClose: () => {} });
+    await new Promise((go) => setImmediate(go));
+    dialog.again();
+    eq(dialog.find("button", "Stitch together")[0].props.disabled, false, "it can still be started");
+    eq(dialog.find("input").filter((i) => i.props.type === "checkbox").length, 1);
+  } finally {
+    dialog?.leave();
+    delete document.body.children;
+  }
 });
